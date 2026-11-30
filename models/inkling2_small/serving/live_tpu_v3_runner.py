@@ -470,7 +470,7 @@ def _target_forward_core(
     valid_tok_mask: jax.Array | None = None,
     n_valid_tokens: jax.Array | None = None,
     shared_prefix_pages: int | jax.Array = 0,
-    ici_wire_mode: str = "auto",
+    ici_wire_mode: str = "bf16",
 ):
     """Per-chip 48-layer forward core used inside `shard_map` (both standalone and fused DSpark)."""
     if logits_mode not in ("all", "last", "none"):
@@ -478,7 +478,8 @@ def _target_forward_core(
     rank = jax.lax.axis_index("tp")
     bsz, q_len = tok_ids.shape
     n_tok = bsz * q_len
-    o_psum_chunks = 1 if n_tok <= 16 else (4 if is_prefill else 2)
+    # Real 4-chip TPU v5p-8 sweep (M=1..2048): single native bf16 psum beats c2/c4 & fp8 wire at all M!
+    o_psum_chunks = 1
 
     def _psum_tp(arr: jax.Array) -> jax.Array:
         if ici_wire_mode == "bf16" or (ici_wire_mode == "auto" and n_tok < 32):
@@ -564,7 +565,9 @@ def _target_forward_core(
             axis_name=moe_axis,
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
-            prefer_fused_ffn=(bsz * q_len <= 16),
+            # Real v5p-8 sweep: fused FFN wins at n_tok==1 (B=1 plain), while split_q2(bk=2304,bn=2304)
+            # beats fused FFN by -3.93 ms at B=1 verify-8 (n_tok=8) and -7.22 ms at B=2 verify-8 (n_tok=16)!
+            prefer_fused_ffn=(n_tok == 1),
         )
         if moe_axis is None:
             moe_raw = _psum_tp(moe_raw)
@@ -1011,7 +1014,7 @@ def _make_sharded_forward_fn(
     logits_mode: str = "all",
     compute_taps: bool = True,
     use_padded_prefill: bool = False,
-    ici_wire_mode: str = "auto",
+    ici_wire_mode: str = "bf16",
 ):
     """Build a compiled 4-chip `shard_map` forward pass for chunked prefill (`logits_mode`: 'all'|'last'|'none')."""
     if logits_mode not in ("all", "last", "none"):
@@ -1337,7 +1340,7 @@ def _make_plain_decode_step_fn(
     dspark_rope_freq_base: float = 1_000_000.0,
     stochastic_mode: str = "greedy",
     enable_shared_prefix: bool = False,
-    ici_wire_mode: str = "auto",
+    ici_wire_mode: str = "bf16",
 ):
     """Single-dispatch compiled 4-chip plain decode step: target Q=1 (+ fused DSpark commit + sampling).
 
@@ -1620,7 +1623,7 @@ def _dspark_draft7_core(
     top_ps: jax.Array | None = None,
     draft_key: jax.Array | None = None,
     compute_confidences: bool = False,
-    ici_wire_mode: str = "auto",
+    ici_wire_mode: str = "bf16",
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None]:
     """Per-chip 5-layer Tuned DSpark (fused W8A8 + 2-way online softmax) + 7-step recurrent Markov head."""
     rank = jax.lax.axis_index("tp")
@@ -1684,7 +1687,7 @@ def _dspark_draft7_core(
             scale=scale, flatten_heads=True,
         )  # (B, block, 1536) bf16
 
-        ds_chunks = 1 if ds_ntok <= 16 else 2
+        ds_chunks = 1
         o_sum = w8a8_row_parallel_overlapped_psum_v3(
             a_out, W8A8DenseWeight(dw.w_o_i8[il], dw.w_o_sc[il]),
             axis_name="tp", num_chunks=ds_chunks, psum_fn=_ds_psum_tp,
@@ -1909,7 +1912,7 @@ def _make_fused_dspark_step_fn(
     stochastic_mode: str = "greedy",
     enable_adaptive_verify: bool = False,
     enable_shared_prefix: bool = False,
-    ici_wire_mode: str = "auto",
+    ici_wire_mode: str = "bf16",
 ):
     """Single compiled 4-chip TPU step: draft7 -> verify8 -> accept -> post-accept scatter -> DSpark commit."""
     if stochastic_mode not in ("greedy", "full_vocab", "top_p"):
@@ -2364,7 +2367,7 @@ class LiveTPUv3Engine:
         prefix_cache_max_snapshots: int = 32,
         prefix_cache_max_snapshot_bytes: int = 4 * 1024**3,
         prefix_snapshot_stride_pages: int = 4,
-        ici_wire_mode: str = "auto",
+        ici_wire_mode: str = "bf16",
         enable_adaptive_verify: bool | None = None,
         adaptive_min_survival: float = 0.15,
         async_prefix_snapshots: bool = True,

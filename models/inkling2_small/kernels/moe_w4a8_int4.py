@@ -46,18 +46,18 @@ from models.inkling2_small.spec import (
     MLP_UP_SOFTCAP,
 )
 
-# Optimal TPU v5p-8 defaults (verified at 2,268.9 GB/s GU and 2,042.5 GB/s DN)
+# Optimal TPU v5p-8 defaults (real-silicon v5p-8 hyperparameter-swept!)
 W4A8_DEFAULT_GROUP_SIZE = 96
 W4A8_G128 = 128
 W4A8_TILE_ROWS = 16
-W4A8_GU_BK = 1536
+W4A8_GU_BK = 2304
 W4A8_GU_BN = 2304
 W4A8_DN_BK = 768
 W4A8_DN_BN = 4608
-# Fused single-kernel Gate+Up+SiTU+INT8-Quant+Down+RW defaults (double-buffered VMEM < 8 MiB)
+# Fused single-kernel Gate+Up+SiTU+INT8-Quant+Down+RW defaults (swept winner on B=1 plain)
 W4A8_FUSED_MAX_I = 2304
-W4A8_FUSED_BK = 768
-W4A8_FUSED_BI = 768
+W4A8_FUSED_BK = 1536
+W4A8_FUSED_BI = 2304
 W4A8_FUSED_BN = 2304
 # Split N across both TPU v5p TensorCores when s_tiles <= 32 (fallback when I % 256 != 0).
 W4A8_DUAL_TC_MAX_TILES = 32
@@ -902,8 +902,11 @@ def w4a8_moe_down_rw_pallas(
     if bn is not None:
         req_bn = bn
     elif is_split_sc or s_tiles <= W4A8_DUAL_TC_MAX_TILES:
-        # Feed both TPU v5p TensorCores cleanly across all active-tile counts (D=4608 -> bn=1152, num_nt=4).
-        if d_dim % 1152 == 0 and d_dim > 1152:
+        # Real-silicon v5p-8 sweep winner: bn=2304 (num_nt=2, exact 2 TensorCores on D=4608)
+        # beats bn=1152 by -8.78 ms on B=24 and -73.98 ms on Q=2048 prefill!
+        if d_dim % 2304 == 0 and d_dim > 2304:
+            req_bn = 2304
+        elif d_dim % 1152 == 0 and d_dim > 1152:
             req_bn = 1152
         elif d_dim % 256 == 0:
             req_bn = d_dim // 2

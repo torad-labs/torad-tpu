@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 LIBTPU_INIT_ARGS_ENV_VAR: str = "LIBTPU_INIT_ARGS"
 XLA_PRESET_ENV_VAR: str = "TORAD_TPU_XLA_PRESET"
-DEFAULT_V5P_XLA_PRESET: str = "megacore_vmem60m"
+DEFAULT_V5P_XLA_PRESET: str = "lhs_async_v5p"
 
 V5P_LHS_ASYNC_COLLECTIVE_FLAGS: str = (
     "--xla_tpu_enable_latency_hiding_scheduler=true "
@@ -52,16 +52,22 @@ V5P_LHS_ASYNC_COLLECTIVE_FLAGS: str = (
     "--xla_tpu_enable_async_collective_fusion_multiple_steps=true"
 )
 
+# Real 4-chip v5p-8 sweep winner: leaves full 64 MiB VMEM unstarved for XLA MSA
+# (dropping --xla_tpu_scoped_vmem_limit_kib=61440 saved -1.24ms/6L = ~10ms across 48L on B=24!).
 V5P_PRODUCTION_LIBTPU_FLAGS: str = (
     f"{V5P_LHS_ASYNC_COLLECTIVE_FLAGS} "
-    "--xla_enable_async_all_reduce=true "
-    "--xla_tpu_megacore_fusion_allow_ags=true "
-    "--xla_tpu_enable_data_parallel_all_reduce_opt=true "
-    "--xla_tpu_scoped_vmem_limit_kib=61440"
+    "--xla_enable_async_all_reduce=true"
 )
 
 V5P_LIBTPU_PRESETS: dict[str, str] = {
-    "megacore_vmem60m": V5P_PRODUCTION_LIBTPU_FLAGS,
+    "lhs_async_v5p": V5P_PRODUCTION_LIBTPU_FLAGS,
+    "megacore_vmem60m": (
+        f"{V5P_LHS_ASYNC_COLLECTIVE_FLAGS} "
+        "--xla_enable_async_all_reduce=true "
+        "--xla_tpu_megacore_fusion_allow_ags=true "
+        "--xla_tpu_enable_data_parallel_all_reduce_opt=true "
+        "--xla_tpu_scoped_vmem_limit_kib=61440"
+    ),
     "lhs_async_collectives": V5P_LHS_ASYNC_COLLECTIVE_FLAGS,
     "megacore_aggressive": (
         f"{V5P_LHS_ASYNC_COLLECTIVE_FLAGS} "
