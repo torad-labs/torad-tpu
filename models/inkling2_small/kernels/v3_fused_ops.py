@@ -1,0 +1,1503 @@
+"""VMEM-Fused v3 Operations for 4-Chip TPU v5p-8 Inference (`live_tpu_v3_runner.py`).
+
+Eliminates three major memory-bandwidth & launch bottlenecks in `live_tpu_v3_runner.py`:
+
+  1. `attn_res_mix_norm_v3`:
+       - Replaces the 97x/step `(9, B, Q, 4608) float32` `jnp.concatenate` (`3.09 GB/step` at
+         `B=24, Q=8`) + separate `_rms_norm` HBM round-trip with:
+         (a) A single-pass VMEM Pallas TPU `v5p` kernel (`bt=16` token tiles, `~1.3 MiB` VMEM)
+             that streams `blocks_normed (8, bt, D) bf16` + `cur (bt, D) bf16` from HBM3 ONCE,
+             computes gamma-free `cur_norm`, scores all `Q_m` (`1` or `3`) queries with SMEM
+             scalar-prefetched `n_blocks` masking, mixes in FP32, applies `has_attn_res` and
+             post-mix `norm_weight` RMSNorm in VMEM, and writes `(Q_m, B, Q, D) bf16` directly
+             with zero intermediate HBM writes (`temp_bytes = 0 B` on `bt`-aligned tokens).
+         (b) A zero-concat pure-JAX path (`use_pallas=False`) using mixed-dtype `lax.dot_general`
+             directly on `bf16` `blocks_normed` without `astype(f32)` or `(9, B, Q, D)` concat.
+
+  2. Zero-Cost 64-Column Mega-GEMM Sink & Dynamic-Conv Packing:
+       - `pack_swa_qkvgrs_np` / `split_swa_qkvgrs`: packs SWA `w_sink (D, 12)` into the 64
+         MXU pad columns of `w_qkvgr (D, 3776) -> (D, 3840)` (`30 * 128`), eliminating 40
+         separate `inp @ w_sink` matmuls/step at zero extra MXU cost (using 2-slice INT8
+         residual encoding inside the free zero-pad lanes for ~14-bit effective weight precision).
+       - `pack_glob_qgrs_np` / `split_glob_qgrs`: packs Global `w_sink (D, 12)` into the 64
+         MXU pad columns of `w_qgr (D, 3264) -> (D, 3328)` (`26 * 128`), eliminating 8 matmuls/step.
+       - `pack_glob_kv_dyn_np` / `split_glob_kv_dyn`: packs Global `k_conv_proj` / `v_conv_proj`
+         `(D, 8)` alongside `w_k` / `w_v` `(D, 256) -> (D, 384)` (`3 * 128`), eliminating 16
+         separate `inp_kv @ conv_proj` matmuls/step.
+
+  3. Fused DSpark RMSNorm + Full-Lane `pltpu.roll` NeoX RoPE & INT8 Context KV Two-Way Attention:
+       - `dspark_rms_rope_v3` / `dspark_qk_rms_rope_v3`: fuses per-head `_rms_norm` + NeoX RoPE
+         using full 128-lane `pltpu.roll(..., shift=64, axis=1)` on TPU `v5p` (or zero-concat
+         `(..., 2, 64)` view rotation on CPU), eliminating minor-axis `[:64]`/`[64:]` slice+concat.
+       - `quantize_dspark_ctx_kv_i8` & `dspark_two_way_attn_v3`: halves DSpark context KV HBM3
+         footprint and bandwidth via per-token INT8 context KV + deferred 1D scale multiplication
+         on both `Q @ K_ctx^T` and `P_ctx @ V_ctx` while also supporting `bf16` context KV.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+import numpy as np
+
+from models.inkling2_small.spec import (
+    D_REL,
+    HEAD_DIM,
+    KV_HEADS_PER_CHIP,
+    Q_HEADS_PER_CHIP,
+    RMS_NORM_EPS,
+    SCONV_KERNEL_SIZE,
+)
+
+LOG2E: float = 1.4426950408889634
+NEG_INF: float = -1e30
+DSPARK_ROPE_FREQ_BASE: float = 1_000_000.0
+
+# Exact TP=4 per-chip column counts for Inkling 2 Small Mega-GEMMs
+SWA_Q_COLS: int = Q_HEADS_PER_CHIP * HEAD_DIM          # 1536
+SWA_GATE_COLS: int = Q_HEADS_PER_CHIP * HEAD_DIM       # 1536
+SWA_KV_COLS: int = KV_HEADS_PER_CHIP * HEAD_DIM        # 256
+SWA_REL_COLS: int = Q_HEADS_PER_CHIP * D_REL           # 192
+SWA_QKVGR_COLS: int = 3776                             # 1536 + 1536 + 256 + 256 + 192
+SWA_SINK_COLS: int = Q_HEADS_PER_CHIP                  # 12
+SWA_QKVGRS_PADDED_COLS: int = 3840                     # 30 * 128 (uses 64 existing MXU pad cols)
+
+GLOB_QGR_COLS: int = 3264                              # 1536 + 1536 + 192
+GLOB_SINK_COLS: int = Q_HEADS_PER_CHIP                 # 12
+GLOB_QGRS_PADDED_COLS: int = 3328                      # 26 * 128 (uses 64 existing MXU pad cols)
+
+GLOB_KV_COLS: int = KV_HEADS_PER_CHIP * HEAD_DIM       # 256
+GLOB_CONV_DYN_COLS: int = KV_HEADS_PER_CHIP * SCONV_KERNEL_SIZE  # 8
+GLOB_KV_DYN_PADDED_COLS: int = 384                     # 3 * 128
+
+__all__ = [
+    "DSPARK_ROPE_FREQ_BASE",
+    "GLOB_CONV_DYN_COLS",
+    "GLOB_KV_COLS",
+    "GLOB_KV_DYN_PADDED_COLS",
+    "GLOB_QGRS_PADDED_COLS",
+    "GLOB_QGR_COLS",
+    "GLOB_SINK_COLS",
+    "SWA_QKVGRS_PADDED_COLS",
+    "SWA_QKVGR_COLS",
+    "SWA_SINK_COLS",
+    "attn_res_mix_norm_jax_v3",
+    "attn_res_mix_norm_pallas_v3",
+    "attn_res_mix_norm_v3",
+    "dspark_qk_rms_rope_v3",
+    "dspark_rms_rope_jax_v3",
+    "dspark_rms_rope_pallas_v3",
+    "dspark_rms_rope_v3",
+    "dspark_two_way_attn_v3",
+    "pack_glob_kv_dyn_np",
+    "pack_glob_qgrs_np",
+    "pack_swa_qkvgrs_np",
+    "quantize_dspark_ctx_kv_i8",
+    "split_glob_kv_dyn",
+    "split_glob_qgrs",
+    "split_swa_qkvgrs",
+]
+
+
+def _is_tpu_backend() -> bool:
+    return jax.default_backend() == "tpu"
+
+
+def _is_static_python_bool(val: object) -> bool:
+    return isinstance(val, (bool, np.bool_))
+
+
+# ===========================================================================
+# 1. Zero-Concat Single-Pass VMEM Block Attention Residuals + Fused RMSNorm
+# ===========================================================================
+def _normalize_query_and_norm_w(
+    query: jax.Array,
+    norm_weight: jax.Array | None,
+    d: int,
+) -> tuple[jax.Array, jax.Array | None, int]:
+    if query.ndim == 1:
+        if query.shape != (d,):
+            raise ValueError(f"Expected 1D query shape ({d},), got {query.shape}")
+        q_2d = query.astype(jnp.float32)[None, :]
+    elif query.ndim == 2:
+        if query.shape[1] != d or query.shape[0] < 1:
+            raise ValueError(f"Expected 2D query shape (Q_m, {d}), got {query.shape}")
+        q_2d = query.astype(jnp.float32)
+    else:
+        raise ValueError(f"query must be 1D (D,) or 2D (Q_m, D), got {query.shape}")
+
+    q_m = int(q_2d.shape[0])
+    if norm_weight is None:
+        return q_2d, None, q_m
+
+    if norm_weight.ndim == 1:
+        if norm_weight.shape != (d,):
+            raise ValueError(f"Expected 1D norm_weight shape ({d},), got {norm_weight.shape}")
+        nw_2d = jnp.broadcast_to(norm_weight.astype(jnp.float32)[None, :], (q_m, d))
+    elif norm_weight.ndim == 2:
+        if norm_weight.shape == (q_m, d):
+            nw_2d = norm_weight.astype(jnp.float32)
+        elif norm_weight.shape == (1, d) and q_m > 1:
+            nw_2d = jnp.broadcast_to(norm_weight.astype(jnp.float32), (q_m, d))
+        else:
+            raise ValueError(
+                f"Expected 2D norm_weight shape ({q_m}, {d}), got {norm_weight.shape}"
+            )
+    else:
+        raise ValueError(f"norm_weight must be 1D or 2D, got {norm_weight.shape}")
+    return q_2d, nw_2d, q_m
+
+
+def _validate_attn_res_inputs(
+    blocks_normed: jax.Array,
+    cur: jax.Array,
+    query: jax.Array,
+    norm_weight: jax.Array | None,
+    squeeze_single: bool,
+) -> tuple[int, tuple[int, ...], int, int, jax.Array, jax.Array | None, int]:
+    if cur.ndim < 2:
+        raise ValueError(f"Expected cur with shape (..., D) and ndim >= 2, got {cur.shape}")
+    lead_shape = cur.shape[:-1]
+    d = int(cur.shape[-1])
+    if blocks_normed.ndim != cur.ndim + 1 or blocks_normed.shape[1:] != cur.shape:
+        raise ValueError(
+            f"Expected blocks_normed shape (N_BLOCKS, *cur.shape) = (N_BLOCKS, *{cur.shape}), "
+            f"got {blocks_normed.shape}"
+        )
+    n_stack = int(blocks_normed.shape[0])
+    if n_stack < 1:
+        raise ValueError(f"blocks_normed must have N_BLOCKS >= 1, got {n_stack}")
+    q_2d, nw_2d, q_m = _normalize_query_and_norm_w(query, norm_weight, d)
+    if squeeze_single and q_m != 1:
+        raise ValueError(f"squeeze_single=True requires Q_m == 1, got Q_m={q_m}")
+    t_orig = math.prod(lead_shape)
+    return n_stack, lead_shape, t_orig, d, q_2d, nw_2d, q_m
+
+
+def attn_res_mix_norm_jax_v3(
+    blocks_normed: jax.Array,
+    n_blocks: jax.Array | int,
+    cur: jax.Array,
+    query: jax.Array,
+    norm_weight: jax.Array | None = None,
+    *,
+    has_attn_res: jax.Array | bool | None = None,
+    eps: float = RMS_NORM_EPS,
+    squeeze_single: bool = False,
+) -> jax.Array:
+    """Zero-concat pure-JAX v3 Block Attention Residuals + optional fused post-mix RMSNorm.
+
+    Avoids both `blocks_normed.astype(jnp.float32)` and `(9, B, Q, D)` `jnp.concatenate` by
+    applying `jax.lax.dot_general(..., preferred_element_type=jnp.float32)` directly to
+    `bf16` `blocks_normed` and `cur_norm`, mixing into FP32, and fusing post-mix RMSNorm.
+    """
+    n_stack, lead_shape, t_orig, d, q_2d, nw_2d, q_m = _validate_attn_res_inputs(
+        blocks_normed, cur, query, norm_weight, squeeze_single
+    )
+    if t_orig == 0:
+        out_shape = lead_shape + (d,) if squeeze_single else (q_m,) + lead_shape + (d,)
+        return jnp.empty(out_shape, dtype=jnp.bfloat16)
+
+    cur_flat = cur.reshape(t_orig, d)
+    cur_f32 = cur_flat.astype(jnp.float32)
+    inv_d = 1.0 / float(d)
+
+    # Static Python False shortcut (e.g. unrolled SWA layer 0): never touches blocks_normed!
+    if _is_static_python_bool(has_attn_res) and not bool(has_attn_res):
+        if nw_2d is not None:
+            rstd = jax.lax.rsqrt(jnp.sum(cur_f32 * cur_f32, axis=-1, keepdims=True) * inv_d + eps)
+            normed_base = cur_f32 * rstd  # (T, D) f32
+            out_m = (normed_base[None, :, :] * nw_2d[:, None, :]).astype(jnp.bfloat16)
+        else:
+            out_m = jnp.broadcast_to(cur_flat.astype(jnp.bfloat16)[None, :, :], (q_m, t_orig, d))
+        return out_m[0].reshape(lead_shape + (d,)) if squeeze_single else out_m.reshape((q_m,) + lead_shape + (d,))
+
+    blocks_bf16 = blocks_normed.astype(jnp.bfloat16).reshape(n_stack, t_orig, d)
+    cur_rstd = jax.lax.rsqrt(jnp.sum(cur_f32 * cur_f32, axis=-1, keepdims=True) * inv_d + eps)
+    # Match `_rms_norm(cur, None, eps)` bf16 rounding 1:1 with `live_tpu_v3_runner.py`
+    cur_norm_bf16 = (cur_f32 * cur_rstd).astype(jnp.bfloat16)
+
+    inv_sqrt_d = jnp.float32(1.0 / math.sqrt(float(d)))
+    # Mixed-dtype dot_general: reads `blocks_bf16` directly as bf16 with FP32 accumulation!
+    # scores_blk: (S, T, Q_m) f32 ; scores_cur: (T, Q_m) f32
+    scores_blk = (
+        jax.lax.dot_general(
+            blocks_bf16,
+            q_2d,
+            dimension_numbers=(((2,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        * inv_sqrt_d
+    )
+    scores_cur = (
+        jax.lax.dot_general(
+            cur_norm_bf16,
+            q_2d,
+            dimension_numbers=(((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        * inv_sqrt_d
+    )
+
+    n_blks_i32 = jnp.asarray(n_blocks, dtype=jnp.int32).reshape(())
+    valid_blk = jnp.arange(n_stack, dtype=jnp.int32) < n_blks_i32  # (S,)
+    scores_blk = jnp.where(valid_blk[:, None, None], scores_blk, jnp.float32(NEG_INF))
+    scores_all = jnp.concatenate([scores_blk, scores_cur[None, :, :]], axis=0)  # (S+1, T, Q_m)
+    weights = jax.nn.softmax(scores_all, axis=0)                                # (S+1, T, Q_m)
+
+    # Mix along axis S directly from bf16 blocks_bf16 + bf16 cur_norm_bf16 -> (T, Q_m, D) f32
+    w_blk = weights[:n_stack]   # (S, T, Q_m) f32
+    w_cur = weights[n_stack]    # (T, Q_m) f32
+    mixed_tmd = (
+        jax.lax.dot_general(
+            w_blk,
+            blocks_bf16,
+            dimension_numbers=(((0,), (0,)), ((1,), (1,))),
+            preferred_element_type=jnp.float32,
+        )
+        + w_cur[:, :, None] * cur_norm_bf16.astype(jnp.float32)[:, None, :]
+    )  # (T, Q_m, D) f32
+
+    if has_attn_res is not None and not _is_static_python_bool(has_attn_res):
+        do_mix = jnp.asarray(has_attn_res, dtype=jnp.bool_).reshape(())
+        mixed_tmd = jnp.where(do_mix, mixed_tmd, cur_f32[:, None, :])
+
+    if nw_2d is not None:
+        out_rstd = jax.lax.rsqrt(
+            jnp.sum(mixed_tmd * mixed_tmd, axis=-1, keepdims=True) * inv_d + eps
+        )
+        out_tmd = (mixed_tmd * out_rstd * nw_2d[None, :, :]).astype(jnp.bfloat16)
+    else:
+        out_tmd = mixed_tmd.astype(jnp.bfloat16)
+
+    if q_m == 1:
+        if squeeze_single:
+            return out_tmd.reshape(lead_shape + (d,))
+        return out_tmd.reshape((1,) + lead_shape + (d,))
+    return jnp.swapaxes(out_tmd, 0, 1).reshape((q_m,) + lead_shape + (d,))
+
+
+def _cur_only_rms_norm_kernel(
+    cur_ref,    # (bt, d) bf16
+    *nw_and_out,
+    q_m: int,
+    apply_norm: bool,
+    eps: float,
+    out_is_2d: bool,
+):
+    if apply_norm:
+        nw_ref, out_ref = nw_and_out
+    else:
+        (out_ref,) = nw_and_out
+        nw_ref = None
+
+    x_cur = cur_ref[...].astype(jnp.float32)
+    inv_d = jnp.float32(1.0 / cur_ref.shape[1])
+    if apply_norm:
+        assert nw_ref is not None
+        rstd = jax.lax.rsqrt(jnp.sum(x_cur * x_cur, axis=-1, keepdims=True) * inv_d + jnp.float32(eps))
+        base = x_cur * rstd
+        if out_is_2d:
+            out_ref[...] = (base * nw_ref[0:1, :]).astype(jnp.bfloat16)
+        else:
+            for m in range(q_m):
+                out_ref[m, :, :] = (base * nw_ref[m : m + 1, :]).astype(jnp.bfloat16)
+    else:
+        y = cur_ref[...].astype(jnp.bfloat16)
+        if out_is_2d:
+            out_ref[...] = y
+        else:
+            for m in range(q_m):
+                out_ref[m, :, :] = y
+
+
+def _attn_res_mix_norm_v3_kernel(
+    *refs,
+    n_stack: int,
+    q_m: int,
+    apply_norm: bool,
+    dynamic_has_attn_res: bool,
+    eps: float,
+    out_is_2d: bool,
+    q_is_1d: bool,
+    nw_is_1d: bool,
+):
+    idx = 0
+    nb_smem = refs[idx]
+    idx += 1
+    har_smem = None
+    if dynamic_has_attn_res:
+        har_smem = refs[idx]
+        idx += 1
+    blocks_ref = refs[idx]
+    cur_ref = refs[idx + 1]
+    q_ref = refs[idx + 2]
+    idx += 3
+    nw_ref = None
+    if apply_norm:
+        nw_ref = refs[idx]
+        idx += 1
+    out_ref = refs[idx]
+
+    d = cur_ref.shape[1]
+    inv_d = jnp.float32(1.0 / d)
+    inv_sqrt_d = jnp.float32(1.0 / math.sqrt(float(d)))
+    eps_f32 = jnp.float32(eps)
+    n_blks = nb_smem[0]
+
+    # 1. Load `cur` once into VREG/VMEM and compute gamma-free `cur_norm` (exact bf16 round)
+    x_cur = cur_ref[...].astype(jnp.float32)
+    cur_rstd = jax.lax.rsqrt(jnp.sum(x_cur * x_cur, axis=-1, keepdims=True) * inv_d + eps_f32)
+    cur_norm = (x_cur * cur_rstd).astype(jnp.bfloat16).astype(jnp.float32)
+
+    # 2. Convert committed `blocks_ref` slices once into FP32 (reused across Pass 1, Pass 2 & all Q_m)
+    xs = [blocks_ref[s, :, :].astype(jnp.float32) for s in range(n_stack)]
+
+    # Precompute SMEM scalar masks for slots 0..n_stack-1 (zero i1 vector layout hazards!)
+    slot_mults = []
+    slot_biases = []
+    for s in range(n_stack):
+        is_valid_s = jnp.int32(s) < n_blks
+        slot_mults.append(jax.lax.select(is_valid_s, jnp.float32(1.0), jnp.float32(0.0)))
+        slot_biases.append(jax.lax.select(is_valid_s, jnp.float32(0.0), jnp.float32(NEG_INF)))
+
+    if dynamic_has_attn_res:
+        assert har_smem is not None
+        do_mix = har_smem[0] != 0
+        mix_mult = jax.lax.select(do_mix, jnp.float32(1.0), jnp.float32(0.0))
+        cur_mult = jax.lax.select(do_mix, jnp.float32(0.0), jnp.float32(1.0))
+    else:
+        mix_mult = jnp.float32(1.0)
+        cur_mult = jnp.float32(0.0)
+
+    # 3. For each query m in 0..q_m-1: score -> stable 9-way (bt, 1) softmax -> FP32 mix -> RMSNorm
+    for m in range(q_m):
+        q_row = q_ref[...][None, :] if q_is_1d else q_ref[m : m + 1, :]  # (1, d) f32
+
+        all_logits = []
+        for s in range(n_stack):
+            raw_s = jnp.sum(xs[s] * q_row, axis=-1, keepdims=True) * inv_sqrt_d  # (bt, 1) f32
+            all_logits.append(raw_s * slot_mults[s] + slot_biases[s])
+        logit_cur = jnp.sum(cur_norm * q_row, axis=-1, keepdims=True) * inv_sqrt_d
+        all_logits.append(logit_cur)
+
+        # Unrolled (bt, 1) online max + exp + sum avoids non-8-aligned (9, bt) tensor shapes in Mosaic
+        m_max = all_logits[0]
+        for lg in all_logits[1:]:
+            m_max = jnp.maximum(m_max, lg)
+        exps = [jnp.exp(lg - m_max) for lg in all_logits]
+        denom = exps[0]
+        for ex in exps[1:]:
+            denom = denom + ex
+        inv_denom = 1.0 / denom
+
+        mix = (exps[n_stack] * inv_denom) * cur_norm
+        for s in range(n_stack):
+            mix = mix + (exps[s] * inv_denom) * xs[s]
+
+        if dynamic_has_attn_res:
+            mix = mix * mix_mult + x_cur * cur_mult
+
+        if apply_norm:
+            assert nw_ref is not None
+            out_rstd = jax.lax.rsqrt(
+                jnp.sum(mix * mix, axis=-1, keepdims=True) * inv_d + eps_f32
+            )
+            nw_row = nw_ref[...][None, :] if nw_is_1d else nw_ref[m : m + 1, :]  # (1, d) f32
+            y_m = (mix * out_rstd * nw_row).astype(jnp.bfloat16)
+        else:
+            y_m = mix.astype(jnp.bfloat16)
+
+        if out_is_2d:
+            out_ref[...] = y_m
+        else:
+            out_ref[m, :, :] = y_m
+
+
+def attn_res_mix_norm_pallas_v3(
+    blocks_normed: jax.Array,
+    n_blocks: jax.Array | int,
+    cur: jax.Array,
+    query: jax.Array,
+    norm_weight: jax.Array | None = None,
+    *,
+    has_attn_res: jax.Array | bool | None = None,
+    eps: float = RMS_NORM_EPS,
+    squeeze_single: bool = False,
+    bt: int = 16,
+) -> jax.Array:
+    """Single-pass VMEM Pallas TPU `v5p` kernel for v3 Block Attention Residuals + Fused RMSNorm."""
+    n_stack, lead_shape, t_orig, d, q_2d, nw_2d, q_m = _validate_attn_res_inputs(
+        blocks_normed, cur, query, norm_weight, squeeze_single
+    )
+    if d % 128 != 0:
+        raise ValueError(f"D={d} must be a multiple of 128 for TPU v5p tiling")
+    if bt % 16 != 0 or bt <= 0:
+        raise ValueError(f"bt={bt} must be a positive multiple of 16 for bf16 TPU tile alignment")
+
+    if t_orig == 0:
+        out_shape = lead_shape + (d,) if squeeze_single else (q_m,) + lead_shape + (d,)
+        return jnp.empty(out_shape, dtype=jnp.bfloat16)
+
+    cur_flat = cur.astype(jnp.bfloat16).reshape(t_orig, d)
+    pad_t = (bt - (t_orig % bt)) % bt
+    t_padded = t_orig + pad_t
+    num_t_tiles = t_padded // bt
+    apply_norm = nw_2d is not None
+    out_is_2d = q_m == 1
+
+    # Static Python False shortcut: single-input VMEM RMSNorm (never DMAs blocks_normed!)
+    if _is_static_python_bool(has_attn_res) and not bool(has_attn_res):
+        cur_in = jnp.pad(cur_flat, ((0, pad_t), (0, 0))) if pad_t else cur_flat
+        in_specs_cur = [pl.BlockSpec((bt, d), lambda i: (i, 0))]
+        call_args_cur: list[jax.Array] = [cur_in]
+        if apply_norm:
+            assert nw_2d is not None
+            in_specs_cur.append(pl.BlockSpec((q_m, d), lambda i: (0, 0)))
+            call_args_cur.append(nw_2d)
+
+        if out_is_2d:
+            o_shape = jax.ShapeDtypeStruct((t_padded, d), jnp.bfloat16)
+            o_spec = pl.BlockSpec((bt, d), lambda i: (i, 0))
+        else:
+            o_shape = jax.ShapeDtypeStruct((q_m, t_padded, d), jnp.bfloat16)
+            o_spec = pl.BlockSpec((q_m, bt, d), lambda i: (0, i, 0))
+
+        out = pl.pallas_call(
+            functools.partial(
+                _cur_only_rms_norm_kernel,
+                q_m=q_m,
+                apply_norm=apply_norm,
+                eps=eps,
+                out_is_2d=out_is_2d,
+            ),
+            out_shape=o_shape,
+            grid=(num_t_tiles,),
+            in_specs=tuple(in_specs_cur),
+            out_specs=o_spec,
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel",),
+                vmem_limit_bytes=60 * 1024**2,
+            ),
+            name=f"inkling2_v5p_cur_rms_norm_q{q_m}",
+        )(*call_args_cur)
+
+        if out_is_2d:
+            out_trim = out[:t_orig] if pad_t else out
+            return (
+                out_trim.reshape(lead_shape + (d,))
+                if squeeze_single
+                else out_trim.reshape((1,) + lead_shape + (d,))
+            )
+        out_trim = out[:, :t_orig, :] if pad_t else out
+        return out_trim.reshape((q_m,) + lead_shape + (d,))
+
+    blocks_flat = blocks_normed.astype(jnp.bfloat16).reshape(n_stack, t_orig, d)
+    if pad_t:
+        blocks_in = jnp.pad(blocks_flat, ((0, 0), (0, pad_t), (0, 0)))
+        cur_in = jnp.pad(cur_flat, ((0, pad_t), (0, 0)))
+    else:
+        blocks_in = blocks_flat
+        cur_in = cur_flat
+
+    # Pass full `(q_m, d)` arrays directly (block shape == array shape -> ZERO HBM concat/temp!)
+    dynamic_has_ar = has_attn_res is not None and not _is_static_python_bool(has_attn_res)
+    nb_1d = jnp.asarray(n_blocks, dtype=jnp.int32).reshape((1,))
+    scalar_args: list[jax.Array] = [nb_1d]
+    if dynamic_has_ar:
+        scalar_args.append(jnp.asarray(has_attn_res, dtype=jnp.int32).reshape((1,)))
+
+    q_is_1d = query.ndim == 1
+    nw_is_1d = (norm_weight is not None) and (norm_weight.ndim == 1 or norm_weight.shape == (1, d))
+    q_arg = query.astype(jnp.float32) if q_is_1d else q_2d
+    in_specs = [
+        pl.BlockSpec((n_stack, bt, d), lambda i, *_: (0, i, 0)),
+        pl.BlockSpec((bt, d), lambda i, *_: (i, 0)),
+        pl.BlockSpec((d,), lambda i, *_: (0,)) if q_is_1d else pl.BlockSpec((q_m, d), lambda i, *_: (0, 0)),
+    ]
+    vmem_args: list[jax.Array] = [blocks_in, cur_in, q_arg]
+    if apply_norm:
+        assert norm_weight is not None and nw_2d is not None
+        if norm_weight.ndim == 1:
+            nw_is_1d = True
+            in_specs.append(pl.BlockSpec((d,), lambda i, *_: (0,)))
+            vmem_args.append(norm_weight.astype(jnp.float32))
+        elif norm_weight.shape == (1, d) and q_m > 1:
+            nw_is_1d = False
+            in_specs.append(pl.BlockSpec((q_m, d), lambda i, *_: (0, 0)))
+            vmem_args.append(nw_2d)
+        else:
+            nw_is_1d = False
+            in_specs.append(pl.BlockSpec((q_m, d), lambda i, *_: (0, 0)))
+            vmem_args.append(nw_2d)
+
+    if out_is_2d:
+        o_shape = jax.ShapeDtypeStruct((t_padded, d), jnp.bfloat16)
+        o_spec = pl.BlockSpec((bt, d), lambda i, *_: (i, 0))
+    else:
+        o_shape = jax.ShapeDtypeStruct((q_m, t_padded, d), jnp.bfloat16)
+        o_spec = pl.BlockSpec((q_m, bt, d), lambda i, *_: (0, i, 0))
+
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=len(scalar_args),
+        grid=(num_t_tiles,),
+        in_specs=in_specs,
+        out_specs=o_spec,
+    )
+
+    out = pl.pallas_call(
+        functools.partial(
+            _attn_res_mix_norm_v3_kernel,
+            n_stack=n_stack,
+            q_m=q_m,
+            apply_norm=apply_norm,
+            dynamic_has_attn_res=dynamic_has_ar,
+            eps=eps,
+            out_is_2d=out_is_2d,
+            q_is_1d=q_is_1d,
+            nw_is_1d=nw_is_1d,
+        ),
+        out_shape=o_shape,
+        grid_spec=grid_spec,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=60 * 1024**2,
+        ),
+        name=f"inkling2_v5p_attn_res_mix_norm_v3_q{q_m}",
+    )(*scalar_args, *vmem_args)
+
+    if out_is_2d:
+        out_trim = out[:t_orig] if pad_t else out
+        if squeeze_single:
+            return out_trim.reshape(lead_shape + (d,))
+        return out_trim.reshape((1,) + lead_shape + (d,))
+    out_trim = out[:, :t_orig, :] if pad_t else out
+    return out_trim.reshape((q_m,) + lead_shape + (d,))
+
+
+def attn_res_mix_norm_v3(
+    blocks_normed: jax.Array,
+    n_blocks: jax.Array | int,
+    cur: jax.Array,
+    query: jax.Array,
+    norm_weight: jax.Array | None = None,
+    *,
+    has_attn_res: jax.Array | bool | None = None,
+    eps: float = RMS_NORM_EPS,
+    squeeze_single: bool = False,
+    bt: int = 16,
+    use_pallas: bool | None = None,
+) -> jax.Array:
+    """Unified v3 Block Attention Residuals + Fused RMSNorm (`Pallas` on TPU, zero-concat `JAX` on CPU).
+
+    Args:
+        blocks_normed: `(8, B, Q, D)` or `(8, T, D)` `bf16` (already RMS-normalized committed blocks).
+        n_blocks:      scalar `int32` in `0..8` (slots `< n_blocks` valid; `cur_norm` always valid).
+        cur:           `(B, Q, D)` or `(T, D)` `bf16`.
+        query:         `(Q_m, D)` or `(D,)` `f32` (`Q_m = 1` for SWA/FFN/output, `3` for Global Q/K/V).
+        norm_weight:   optional `(D,)` or `(Q_m, D)` `f32` fused post-mix RMSNorm gamma.
+        has_attn_res:  optional scalar `bool` (Python `bool` or traced JAX `bool` array). When False,
+                       skips mix and directly returns `_rms_norm(cur, norm_weight, eps)` (or `cur`).
+        eps:           RMSNorm epsilon (`1e-6`).
+        squeeze_single: when True (and `Q_m == 1`), returns `(B, Q, D)` instead of `(1, B, Q, D)`.
+        bt:            Pallas token tile height (default `16`).
+        use_pallas:    explicit override (`None` -> True on TPU backend, False on CPU backend).
+    Returns:
+        `(Q_m, B, Q, D)` `bf16` (or `(B, Q, D)` `bf16` when `squeeze_single=True`).
+    """
+    if use_pallas is None:
+        use_pallas = _is_tpu_backend()
+    if use_pallas:
+        return attn_res_mix_norm_pallas_v3(
+            blocks_normed,
+            n_blocks,
+            cur,
+            query,
+            norm_weight,
+            has_attn_res=has_attn_res,
+            eps=eps,
+            squeeze_single=squeeze_single,
+            bt=bt,
+        )
+    return attn_res_mix_norm_jax_v3(
+        blocks_normed,
+        n_blocks,
+        cur,
+        query,
+        norm_weight,
+        has_attn_res=has_attn_res,
+        eps=eps,
+        squeeze_single=squeeze_single,
+    )
+
+
+# ===========================================================================
+# 2. Zero-Cost 64-Col Mega-GEMM Sink & Dynamic-Conv Packers / Splitters
+# ===========================================================================
+def _quantize_cols_i8_np(mat_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-output-column symmetric INT8 quantization along axis `-2` (`(..., K, N)`)."""
+    amax = np.max(np.abs(mat_f32), axis=-2)
+    nonzero = amax > 0.0
+    sc = np.where(nonzero, np.maximum(amax / 127.0, 1e-12), 0.0).astype(np.float32)
+    safe_sc = np.where(nonzero, sc, 1.0)[..., None, :]
+    q_i8 = np.where(
+        nonzero[..., None, :],
+        np.clip(np.rint(mat_f32 / safe_sc), -127.0, 127.0),
+        0.0,
+    ).astype(np.int8)
+    return q_i8, sc
+
+
+def _pack_base_plus_small_fp_np(
+    base_mat: np.ndarray,
+    extra_mat: np.ndarray,
+    *,
+    pad_to_multiple: int = 128,
+    residual_slice: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Quantize `base_mat (..., K, N_base)` + `extra_mat (..., K, N_extra)` to aligned W8A8.
+
+    When `padded_cols >= N_base + 2 * N_extra` and `residual_slice=True`, uses `N_extra`
+    otherwise-zero pad columns to store the INT8 residual `extra - q_hi * sc_hi`, giving
+    ~14-bit effective weight precision on `sinks` / `conv_proj` at zero extra HBM or MXU cost!
+    """
+    base_f32 = np.asarray(base_mat, dtype=np.float32)
+    extra_f32 = np.asarray(extra_mat, dtype=np.float32)
+    if base_f32.ndim < 2 or extra_f32.ndim != base_f32.ndim:
+        raise ValueError(
+            f"Incompatible ranks: base={base_f32.shape}, extra={extra_f32.shape}"
+        )
+    if base_f32.shape[:-1] != extra_f32.shape[:-1]:
+        raise ValueError(
+            f"Leading/K dims must match: base={base_f32.shape}, extra={extra_f32.shape}"
+        )
+    if pad_to_multiple < 1:
+        raise ValueError(f"pad_to_multiple must be >= 1, got {pad_to_multiple}")
+
+    n_base = base_f32.shape[-1]
+    n_extra = extra_f32.shape[-1]
+    raw_cols = n_base + n_extra
+    padded_cols = ((raw_cols + pad_to_multiple - 1) // pad_to_multiple) * pad_to_multiple
+
+    base_i8, base_sc = _quantize_cols_i8_np(base_f32)
+    ex_hi_i8, ex_hi_sc = _quantize_cols_i8_np(extra_f32)
+
+    i8_parts = [base_i8, ex_hi_i8]
+    sc_parts = [base_sc, ex_hi_sc]
+    used_cols = raw_cols
+
+    if residual_slice and (padded_cols >= raw_cols + n_extra):
+        rem_f32 = extra_f32 - ex_hi_i8.astype(np.float32) * ex_hi_sc[..., None, :]
+        ex_lo_i8, ex_lo_sc = _quantize_cols_i8_np(rem_f32)
+        i8_parts.append(ex_lo_i8)
+        sc_parts.append(ex_lo_sc)
+        used_cols += n_extra
+
+    pad_cols = padded_cols - used_cols
+    if pad_cols > 0:
+        lead_k = base_f32.shape[:-1]
+        lead_only = base_f32.shape[:-2]
+        i8_parts.append(np.zeros(lead_k + (pad_cols,), dtype=np.int8))
+        sc_parts.append(np.zeros(lead_only + (pad_cols,), dtype=np.float32))
+
+    return np.concatenate(i8_parts, axis=-1), np.concatenate(sc_parts, axis=-1)
+
+
+def pack_swa_qkvgrs_np(
+    w_q_or_qkvgr: np.ndarray,
+    w_gate_or_sink: np.ndarray,
+    w_k: np.ndarray | None = None,
+    w_v: np.ndarray | None = None,
+    w_rel: np.ndarray | None = None,
+    w_sink: np.ndarray | None = None,
+    *,
+    pad_to_multiple: int = 128,
+    residual_slice: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pack SWA `[w_q, w_gate, w_k, w_v, w_rel]` (`3776` cols) + `w_sink` (`12` cols) -> `(..., D, 3840)` W8A8.
+
+    Accepts either:
+      - 6 matrices: `(w_q, w_gate, w_k, w_v, w_rel, w_sink)`, or
+      - 2 matrices: `(w_qkvgr, w_sink)` where `w_qkvgr` already concatenated `[w_q..w_rel]`.
+    """
+    if w_k is None and w_v is None and w_rel is None and w_sink is None:
+        w_qkvgr = np.asarray(w_q_or_qkvgr, dtype=np.float32)
+        sink = np.asarray(w_gate_or_sink, dtype=np.float32)
+    else:
+        if w_k is None or w_v is None or w_rel is None or w_sink is None:
+            raise ValueError(
+                "Pass either (w_qkvgr, w_sink) or all 6 (w_q, w_gate, w_k, w_v, w_rel, w_sink)"
+            )
+        w_qkvgr = np.concatenate(
+            [
+                np.asarray(w_q_or_qkvgr, dtype=np.float32),
+                np.asarray(w_gate_or_sink, dtype=np.float32),
+                np.asarray(w_k, dtype=np.float32),
+                np.asarray(w_v, dtype=np.float32),
+                np.asarray(w_rel, dtype=np.float32),
+            ],
+            axis=-1,
+        )
+        sink = np.asarray(w_sink, dtype=np.float32)
+
+    if w_qkvgr.shape[-1] != SWA_QKVGR_COLS:
+        raise ValueError(f"Expected w_qkvgr last dim {SWA_QKVGR_COLS}, got {w_qkvgr.shape}")
+    if sink.shape[-1] != SWA_SINK_COLS:
+        raise ValueError(f"Expected w_sink last dim {SWA_SINK_COLS}, got {sink.shape}")
+
+    return _pack_base_plus_small_fp_np(
+        w_qkvgr, sink, pad_to_multiple=pad_to_multiple, residual_slice=residual_slice
+    )
+
+
+def split_swa_qkvgrs(
+    qkvgrs: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Split `(..., 3840)` (or unpadded `(..., 3788)`) SWA Mega-GEMM output into `(q_p, g_p, k_p, v_p, r_p, sinks)`."""
+    cols = int(qkvgrs.shape[-1])
+    min_cols = SWA_QKVGR_COLS + SWA_SINK_COLS
+    if cols < min_cols:
+        raise ValueError(f"Expected SWA qkvgrs last dim >= {min_cols}, got {qkvgrs.shape}")
+
+    q_p = qkvgrs[..., 0:1536]
+    g_p = qkvgrs[..., 1536:3072]
+    k_p = qkvgrs[..., 3072:3328]
+    v_p = qkvgrs[..., 3328:3584]
+    r_p = qkvgrs[..., 3584:3776]
+    s_hi = qkvgrs[..., 3776:3788]
+    if cols >= 3776 + 2 * SWA_SINK_COLS:
+        s_lo = qkvgrs[..., 3788:3800]
+        sinks = (s_hi.astype(jnp.float32) + s_lo.astype(jnp.float32)).astype(qkvgrs.dtype)
+    else:
+        sinks = s_hi
+    return q_p, g_p, k_p, v_p, r_p, sinks
+
+
+def pack_glob_qgrs_np(
+    w_q_or_qgr: np.ndarray,
+    w_gate_or_sink: np.ndarray,
+    w_rel: np.ndarray | None = None,
+    w_sink: np.ndarray | None = None,
+    *,
+    pad_to_multiple: int = 128,
+    residual_slice: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pack Global `[w_q, w_gate, w_rel]` (`3264` cols) + `w_sink` (`12` cols) -> `(..., D, 3328)` W8A8.
+
+    Accepts either:
+      - 4 matrices: `(w_q, w_gate, w_rel, w_sink)`, or
+      - 2 matrices: `(w_qgr, w_sink)` where `w_qgr` already concatenated `[w_q, w_gate, w_rel]`.
+    """
+    if w_rel is None and w_sink is None:
+        w_qgr = np.asarray(w_q_or_qgr, dtype=np.float32)
+        sink = np.asarray(w_gate_or_sink, dtype=np.float32)
+    else:
+        if w_rel is None or w_sink is None:
+            raise ValueError("Pass either (w_qgr, w_sink) or all 4 (w_q, w_gate, w_rel, w_sink)")
+        w_qgr = np.concatenate(
+            [
+                np.asarray(w_q_or_qgr, dtype=np.float32),
+                np.asarray(w_gate_or_sink, dtype=np.float32),
+                np.asarray(w_rel, dtype=np.float32),
+            ],
+            axis=-1,
+        )
+        sink = np.asarray(w_sink, dtype=np.float32)
+
+    if w_qgr.shape[-1] != GLOB_QGR_COLS:
+        raise ValueError(f"Expected w_qgr last dim {GLOB_QGR_COLS}, got {w_qgr.shape}")
+    if sink.shape[-1] != GLOB_SINK_COLS:
+        raise ValueError(f"Expected w_sink last dim {GLOB_SINK_COLS}, got {sink.shape}")
+
+    return _pack_base_plus_small_fp_np(
+        w_qgr, sink, pad_to_multiple=pad_to_multiple, residual_slice=residual_slice
+    )
+
+
+def split_glob_qgrs(
+    qgrs: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Split `(..., 3328)` (or unpadded `(..., 3276)`) Global Q-branch output into `(q_p, g_p, r_p, sinks)`."""
+    cols = int(qgrs.shape[-1])
+    min_cols = GLOB_QGR_COLS + GLOB_SINK_COLS
+    if cols < min_cols:
+        raise ValueError(f"Expected Global qgrs last dim >= {min_cols}, got {qgrs.shape}")
+
+    q_p = qgrs[..., 0:1536]
+    g_p = qgrs[..., 1536:3072]
+    r_p = qgrs[..., 3072:3264]
+    s_hi = qgrs[..., 3264:3276]
+    if cols >= 3264 + 2 * GLOB_SINK_COLS:
+        s_lo = qgrs[..., 3276:3288]
+        sinks = (s_hi.astype(jnp.float32) + s_lo.astype(jnp.float32)).astype(qgrs.dtype)
+    else:
+        sinks = s_hi
+    return q_p, g_p, r_p, sinks
+
+
+def pack_glob_kv_dyn_np(
+    w_kv: np.ndarray,
+    w_conv_proj: np.ndarray,
+    *,
+    pad_to_multiple: int = 128,
+    residual_slice: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pack Global `w_k`/`w_v` (`256` cols) + `k_conv_proj`/`v_conv_proj` (`8` cols) -> `(..., D, 384)` W8A8."""
+    kv = np.asarray(w_kv, dtype=np.float32)
+    dyn = np.asarray(w_conv_proj, dtype=np.float32)
+    if kv.shape[-1] != GLOB_KV_COLS:
+        raise ValueError(f"Expected w_kv last dim {GLOB_KV_COLS}, got {kv.shape}")
+    if dyn.shape[-1] != GLOB_CONV_DYN_COLS:
+        raise ValueError(f"Expected w_conv_proj last dim {GLOB_CONV_DYN_COLS}, got {dyn.shape}")
+
+    return _pack_base_plus_small_fp_np(
+        kv, dyn, pad_to_multiple=pad_to_multiple, residual_slice=residual_slice
+    )
+
+
+def split_glob_kv_dyn(
+    kv_all: jax.Array,
+    *,
+    h_kv: int = KV_HEADS_PER_CHIP,
+    kernel_size: int = SCONV_KERNEL_SIZE,
+    reshape_dyn: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Split `(..., 384)` (or `(..., 264)`) Global KV+DynConv output into `(kv_p, kv_dyn)`.
+
+    When `reshape_dyn=True` (default), `kv_dyn` has shape `(*lead, h_kv, kernel_size)` = `(*lead, 2, 4)`,
+    plugging directly into `_short_conv_1d(kv_p, past, w_static, kv_dyn)`.
+    """
+    cols = int(kv_all.shape[-1])
+    dyn_cols = h_kv * kernel_size
+    min_cols = GLOB_KV_COLS + dyn_cols
+    if cols < min_cols:
+        raise ValueError(f"Expected Global kv_dyn last dim >= {min_cols}, got {kv_all.shape}")
+
+    kv_p = kv_all[..., 0:GLOB_KV_COLS]
+    d_hi = kv_all[..., GLOB_KV_COLS : GLOB_KV_COLS + dyn_cols]
+    if cols >= GLOB_KV_COLS + 2 * dyn_cols:
+        d_lo = kv_all[..., GLOB_KV_COLS + dyn_cols : GLOB_KV_COLS + 2 * dyn_cols]
+        kv_dyn = (d_hi.astype(jnp.float32) + d_lo.astype(jnp.float32)).astype(kv_all.dtype)
+    else:
+        kv_dyn = d_hi
+
+    if reshape_dyn:
+        kv_dyn = kv_dyn.reshape(*kv_all.shape[:-1], h_kv, kernel_size)
+    return kv_p, kv_dyn
+
+
+# ===========================================================================
+# 3. Fused DSpark RMSNorm + Full-Lane `pltpu.roll` NeoX RoPE & INT8 Context KV
+# ===========================================================================
+def _normalize_rope_positions(x_shape: tuple[int, ...], positions: jax.Array) -> jax.Array:
+    """Validate and expand `positions` to match `x.shape[:-2]` (`(*lead_tok,)` `int32`)."""
+    lead_tok = x_shape[:-2]
+    if positions.shape == lead_tok:
+        return positions.astype(jnp.int32)
+    if len(lead_tok) == 2 and positions.shape == (lead_tok[0],):
+        return positions.astype(jnp.int32)[:, None] + jnp.arange(lead_tok[1], dtype=jnp.int32)[None, :]
+    raise ValueError(f"Expected positions shape {lead_tok}, got {positions.shape} for x={x_shape}")
+
+
+def dspark_rms_rope_jax_v3(
+    x: jax.Array,
+    norm_weight: jax.Array | None,
+    positions: jax.Array,
+    *,
+    freq_base: float = DSPARK_ROPE_FREQ_BASE,
+    eps: float = RMS_NORM_EPS,
+) -> jax.Array:
+    """Zero-concat vectorized fused RMSNorm + NeoX RoPE (`(..., 2, D//2)` view rotation).
+
+    Matches `_rope_neox(_rms_norm(x, norm_weight, eps), positions, freq_base)` in
+    `live_tpu_v3_runner.py` without minor-axis `[:half]`/`[half:]` slice+concat.
+    """
+    if x.ndim < 3:
+        raise ValueError(f"Expected x with shape (..., H, D) and ndim >= 3, got {x.shape}")
+    h, d = int(x.shape[-2]), int(x.shape[-1])
+    if d % 2 != 0:
+        raise ValueError(f"RoPE head_dim must be even, got {d}")
+    half = d // 2
+    pos = _normalize_rope_positions(x.shape, positions)
+
+    xf = x.astype(jnp.float32)
+    inv_rms = jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
+    y_norm = xf * inv_rms
+    if norm_weight is not None:
+        if norm_weight.shape == (d,):
+            y_norm = y_norm * norm_weight.astype(jnp.float32)
+        elif norm_weight.shape == (h, d):
+            y_norm = y_norm * norm_weight.astype(jnp.float32)
+        else:
+            raise ValueError(
+                f"Expected norm_weight shape ({d},) or ({h}, {d}), got {norm_weight.shape}"
+            )
+    # Match `_rms_norm` bf16 rounding before RoPE
+    x_norm = y_norm.astype(jnp.bfloat16).astype(jnp.float32)
+
+    inv_freq = 1.0 / (jnp.float32(freq_base) ** (jnp.arange(0, half, dtype=jnp.float32) * jnp.float32(2.0 / d)))
+    angles = pos.astype(jnp.float32)[..., None, None] * inv_freq  # (..., 1, half)
+    cos = jnp.cos(angles)
+    sin = jnp.sin(angles)
+
+    # Zero-concat NeoX rotation on (..., H, 2, half): [x1, x2] * cos + [x2, x1] * [-sin, +sin]
+    x_pair = x_norm.reshape(*x.shape[:-1], 2, half)
+    x_swapped = jnp.roll(x_pair, shift=1, axis=-2)
+    sgn_pair = jnp.asarray([-1.0, 1.0], dtype=jnp.float32).reshape((1,) * (x.ndim - 1) + (2, 1))
+    y_pair = x_pair * cos[..., None, :] + x_swapped * (sin[..., None, :] * sgn_pair)
+    return y_pair.reshape(x.shape).astype(jnp.bfloat16)
+
+
+def _build_neox_rope_const(d: int, freq_base: float) -> jax.Array:
+    """Compile-time `(2, d) float32` `[inv_full, sgn_full]` matching `_rope_neox` XLA `lax.pow`."""
+    half = d // 2
+    inv_half = 1.0 / (
+        jnp.float32(freq_base) ** (jnp.arange(0, half, dtype=jnp.float32) * jnp.float32(2.0 / d))
+    )
+    inv_full = jnp.concatenate([inv_half, inv_half], axis=0)
+    sgn_full = jnp.concatenate(
+        [-jnp.ones((half,), dtype=jnp.float32), jnp.ones((half,), dtype=jnp.float32)], axis=0
+    )
+    return jnp.stack([inv_full, sgn_full], axis=0)
+
+
+def _dspark_rms_rope_shared_w_kernel(
+    pos_smem,       # (num_tiles, bt_tok) int32
+    x_ref,          # (bt_tok * h, d) bf16
+    rope_const_ref, # (2, d) f32: [inv_full, sgn_full]
+    *nw_and_out,
+    bt_tok: int,
+    h: int,
+    d: int,
+    apply_norm_w: bool,
+    eps: float,
+):
+    if apply_norm_w:
+        nw_ref, out_ref = nw_and_out
+    else:
+        (out_ref,) = nw_and_out
+        nw_ref = None
+
+    tile_i = pl.program_id(0)
+    inv_row = rope_const_ref[0:1, :]
+    sgn_row = rope_const_ref[1:2, :]
+    half_d = d // 2
+    inv_d = jnp.float32(1.0 / d)
+    eps_f32 = jnp.float32(eps)
+
+    cos_blocks = []
+    sin_blocks = []
+    for t in range(bt_tok):
+        ang = pos_smem[tile_i, t].astype(jnp.float32) * inv_row
+        cos_blocks.append(jnp.broadcast_to(jnp.cos(ang), (h, d)))
+        sin_blocks.append(jnp.broadcast_to(jnp.sin(ang) * sgn_row, (h, d)))
+    cos_tile = jnp.concatenate(cos_blocks, axis=0)
+    sin_tile = jnp.concatenate(sin_blocks, axis=0)
+
+    xf = x_ref[...].astype(jnp.float32)
+    rstd = jax.lax.rsqrt(jnp.sum(xf * xf, axis=-1, keepdims=True) * inv_d + eps_f32)
+    y_norm = xf * rstd
+    if apply_norm_w:
+        assert nw_ref is not None
+        y_norm = y_norm * nw_ref[...].astype(jnp.float32)[None, :]
+    x_norm = y_norm.astype(jnp.bfloat16).astype(jnp.float32)
+    y = x_norm * cos_tile + pltpu.roll(x_norm, shift=half_d, axis=1) * sin_tile
+    out_ref[...] = y.astype(jnp.bfloat16)
+
+
+def _dspark_rms_rope_per_head_w_kernel(
+    pos_smem,       # (num_tiles, bt_tok) int32
+    x_ref,          # (bt_tok * h, d) bf16
+    nw_ref,         # (h, d) f32
+    rope_const_ref, # (2, d) f32: [inv_full, sgn_full]
+    out_ref,        # (bt_tok * h, d) bf16
+    *,
+    bt_tok: int,
+    h: int,
+    d: int,
+    eps: float,
+):
+    tile_i = pl.program_id(0)
+    inv_row = rope_const_ref[0:1, :]
+    sgn_row = rope_const_ref[1:2, :]
+    half_d = d // 2
+    inv_d = jnp.float32(1.0 / d)
+    eps_f32 = jnp.float32(eps)
+
+    cos_blocks = []
+    sin_blocks = []
+    for t in range(bt_tok):
+        ang = pos_smem[tile_i, t].astype(jnp.float32) * inv_row
+        cos_blocks.append(jnp.broadcast_to(jnp.cos(ang), (h, d)))
+        sin_blocks.append(jnp.broadcast_to(jnp.sin(ang) * sgn_row, (h, d)))
+    cos_tile = jnp.concatenate(cos_blocks, axis=0)
+    sin_tile = jnp.concatenate(sin_blocks, axis=0)
+    nw_tile = jnp.concatenate([nw_ref[...].astype(jnp.float32)] * bt_tok, axis=0)
+
+    xf = x_ref[...].astype(jnp.float32)
+    rstd = jax.lax.rsqrt(jnp.sum(xf * xf, axis=-1, keepdims=True) * inv_d + eps_f32)
+    x_norm = (xf * rstd * nw_tile).astype(jnp.bfloat16).astype(jnp.float32)
+    y = x_norm * cos_tile + pltpu.roll(x_norm, shift=half_d, axis=1) * sin_tile
+    out_ref[...] = y.astype(jnp.bfloat16)
+
+
+def dspark_rms_rope_pallas_v3(
+    x: jax.Array,
+    norm_weight: jax.Array | None,
+    positions: jax.Array,
+    *,
+    freq_base: float = DSPARK_ROPE_FREQ_BASE,
+    eps: float = RMS_NORM_EPS,
+) -> jax.Array:
+    """Pallas TPU `v5p` fused per-head RMSNorm + full-lane `pltpu.roll` NeoX RoPE."""
+    if x.ndim < 3:
+        raise ValueError(f"Expected x with shape (..., H, D) and ndim >= 3, got {x.shape}")
+    h, d = int(x.shape[-2]), int(x.shape[-1])
+    if d % 128 != 0:
+        raise ValueError(f"Expected head_dim multiple of 128 for TPU v5p lanes, got {d}")
+    if norm_weight is not None and norm_weight.shape not in ((d,), (h, d)):
+        raise ValueError(f"Expected norm_weight shape ({d},) or ({h}, {d}), got {norm_weight.shape}")
+
+    pos = _normalize_rope_positions(x.shape, positions)
+    lead_tok = x.shape[:-2]
+    t_orig = math.prod(lead_tok)
+    if t_orig == 0:
+        return jnp.empty(x.shape, dtype=jnp.bfloat16)
+
+    # Tile in bounded `bt_tok` chunks (`bt_tok = 8` for H=2 or H=12 -> 16 or 96 rows/tile!)
+    row_align = 16 // math.gcd(16, h)
+    bt_tok = max(8, row_align)
+    pad_tok = (bt_tok - (t_orig % bt_tok)) % bt_tok
+    t_padded = t_orig + pad_tok
+    num_tiles = t_padded // bt_tok
+
+    x_flat = x.astype(jnp.bfloat16).reshape(t_orig, h, d)
+    pos_flat = pos.reshape(t_orig)
+    if pad_tok > 0:
+        x_flat = jnp.pad(x_flat, ((0, pad_tok), (0, 0), (0, 0)))
+        pos_flat = jnp.pad(pos_flat, ((0, pad_tok),))
+
+    x_tiled = x_flat.reshape(num_tiles, bt_tok * h, d)
+    pos_tiled = pos_flat.reshape(num_tiles, bt_tok)
+    rope_const = _build_neox_rope_const(d, freq_base)
+
+    if norm_weight is None or norm_weight.ndim == 1:
+        in_specs = [
+            pl.BlockSpec((None, bt_tok * h, d), lambda i, *_: (i, 0, 0)),
+            pl.BlockSpec((2, d), lambda i, *_: (0, 0)),
+        ]
+        vmem_args: list[jax.Array] = [x_tiled, rope_const]
+        apply_nw = norm_weight is not None
+        if apply_nw:
+            assert norm_weight is not None
+            in_specs.append(pl.BlockSpec((d,), lambda i, *_: (0,)))
+            vmem_args.append(norm_weight.astype(jnp.float32))
+
+        grid_spec = pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(num_tiles,),
+            in_specs=in_specs,
+            out_specs=pl.BlockSpec((None, bt_tok * h, d), lambda i, *_: (i, 0, 0)),
+        )
+        out_tiled = pl.pallas_call(
+            functools.partial(
+                _dspark_rms_rope_shared_w_kernel,
+                bt_tok=bt_tok,
+                h=h,
+                d=d,
+                apply_norm_w=apply_nw,
+                eps=eps,
+            ),
+            out_shape=jax.ShapeDtypeStruct((num_tiles, bt_tok * h, d), jnp.bfloat16),
+            grid_spec=grid_spec,
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            name=f"inkling2_v5p_dspark_rms_rope_h{h}",
+        )(pos_tiled, *vmem_args)
+    else:
+        grid_spec = pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(num_tiles,),
+            in_specs=[
+                pl.BlockSpec((None, bt_tok * h, d), lambda i, *_: (i, 0, 0)),
+                pl.BlockSpec((h, d), lambda i, *_: (0, 0)),
+                pl.BlockSpec((2, d), lambda i, *_: (0, 0)),
+            ],
+            out_specs=pl.BlockSpec((None, bt_tok * h, d), lambda i, *_: (i, 0, 0)),
+        )
+        out_tiled = pl.pallas_call(
+            functools.partial(
+                _dspark_rms_rope_per_head_w_kernel,
+                bt_tok=bt_tok,
+                h=h,
+                d=d,
+                eps=eps,
+            ),
+            out_shape=jax.ShapeDtypeStruct((num_tiles, bt_tok * h, d), jnp.bfloat16),
+            grid_spec=grid_spec,
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            name=f"inkling2_v5p_dspark_rms_rope_ph_h{h}",
+        )(pos_tiled, x_tiled, norm_weight.astype(jnp.float32), rope_const)
+
+    out_flat = out_tiled.reshape(t_padded, h, d)
+    if pad_tok > 0:
+        out_flat = out_flat[:t_orig]
+    return out_flat.reshape(x.shape)
+
+
+def _dspark_qk_rms_rope_kernel(
+    pos_smem,       # (num_tiles, bt_tok) int32
+    q_ref,          # (bt_tok * h_q, d) bf16
+    k_ref,          # (bt_tok * h_kv, d) bf16
+    qw_ref,         # (d,) f32
+    kw_ref,         # (d,) f32
+    rope_const_ref, # (2, d) f32
+    q_out_ref,      # (bt_tok * h_q, d) bf16
+    k_out_ref,      # (bt_tok * h_kv, d) bf16
+    *,
+    bt_tok: int,
+    h_q: int,
+    h_kv: int,
+    d: int,
+    eps: float,
+):
+    tile_i = pl.program_id(0)
+    inv_row = rope_const_ref[0:1, :]
+    sgn_row = rope_const_ref[1:2, :]
+    qw_row = qw_ref[...].astype(jnp.float32)[None, :]
+    kw_row = kw_ref[...].astype(jnp.float32)[None, :]
+    half_d = d // 2
+    inv_d = jnp.float32(1.0 / d)
+    eps_f32 = jnp.float32(eps)
+
+    cos_q_list, sin_q_list = [], []
+    cos_k_list, sin_k_list = [], []
+    for t in range(bt_tok):
+        ang = pos_smem[tile_i, t].astype(jnp.float32) * inv_row
+        c = jnp.cos(ang)
+        s = jnp.sin(ang) * sgn_row
+        cos_q_list.append(jnp.broadcast_to(c, (h_q, d)))
+        sin_q_list.append(jnp.broadcast_to(s, (h_q, d)))
+        cos_k_list.append(jnp.broadcast_to(c, (h_kv, d)))
+        sin_k_list.append(jnp.broadcast_to(s, (h_kv, d)))
+
+    cos_q = jnp.concatenate(cos_q_list, axis=0)
+    sin_q = jnp.concatenate(sin_q_list, axis=0)
+    cos_k = jnp.concatenate(cos_k_list, axis=0)
+    sin_k = jnp.concatenate(sin_k_list, axis=0)
+
+    qf = q_ref[...].astype(jnp.float32)
+    q_norm = (
+        qf * jax.lax.rsqrt(jnp.sum(qf * qf, axis=-1, keepdims=True) * inv_d + eps_f32) * qw_row
+    ).astype(jnp.bfloat16).astype(jnp.float32)
+    q_out_ref[...] = (q_norm * cos_q + pltpu.roll(q_norm, shift=half_d, axis=1) * sin_q).astype(
+        jnp.bfloat16
+    )
+
+    kf = k_ref[...].astype(jnp.float32)
+    k_norm = (
+        kf * jax.lax.rsqrt(jnp.sum(kf * kf, axis=-1, keepdims=True) * inv_d + eps_f32) * kw_row
+    ).astype(jnp.bfloat16).astype(jnp.float32)
+    k_out_ref[...] = (k_norm * cos_k + pltpu.roll(k_norm, shift=half_d, axis=1) * sin_k).astype(
+        jnp.bfloat16
+    )
+
+
+def dspark_rms_rope_v3(
+    x: jax.Array,
+    norm_weight: jax.Array | None,
+    positions: jax.Array,
+    *,
+    freq_base: float = DSPARK_ROPE_FREQ_BASE,
+    eps: float = RMS_NORM_EPS,
+    use_pallas: bool | None = None,
+) -> jax.Array:
+    """Unified fused DSpark RMSNorm + NeoX RoPE (`pltpu.roll` on TPU `v5p`, zero-concat view on CPU)."""
+    if use_pallas is None:
+        use_pallas = _is_tpu_backend()
+    if use_pallas:
+        return dspark_rms_rope_pallas_v3(
+            x, norm_weight, positions, freq_base=freq_base, eps=eps
+        )
+    return dspark_rms_rope_jax_v3(
+        x, norm_weight, positions, freq_base=freq_base, eps=eps
+    )
+
+
+def dspark_qk_rms_rope_v3(
+    q: jax.Array,
+    k: jax.Array,
+    q_norm_weight: jax.Array,
+    k_norm_weight: jax.Array,
+    positions: jax.Array,
+    *,
+    freq_base: float = DSPARK_ROPE_FREQ_BASE,
+    eps: float = RMS_NORM_EPS,
+    use_pallas: bool | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Single-launch paired Q+K fused DSpark RMSNorm + NeoX RoPE (`pltpu.roll` on TPU, view on CPU)."""
+    if q.ndim != k.ndim or q.ndim < 3 or q.shape[:-2] != k.shape[:-2] or q.shape[-1] != k.shape[-1]:
+        raise ValueError(f"Incompatible q {q.shape} and k {k.shape}")
+    if use_pallas is None:
+        use_pallas = _is_tpu_backend()
+    if not use_pallas:
+        return (
+            dspark_rms_rope_jax_v3(q, q_norm_weight, positions, freq_base=freq_base, eps=eps),
+            dspark_rms_rope_jax_v3(k, k_norm_weight, positions, freq_base=freq_base, eps=eps),
+        )
+    if q_norm_weight.ndim != 1 or k_norm_weight.ndim != 1:
+        return (
+            dspark_rms_rope_pallas_v3(q, q_norm_weight, positions, freq_base=freq_base, eps=eps),
+            dspark_rms_rope_pallas_v3(k, k_norm_weight, positions, freq_base=freq_base, eps=eps),
+        )
+
+    h_q, d = int(q.shape[-2]), int(q.shape[-1])
+    h_kv = int(k.shape[-2])
+    if d % 128 != 0:
+        raise ValueError(f"Expected head_dim multiple of 128 for TPU v5p lanes, got {d}")
+    if q_norm_weight.shape != (d,) or k_norm_weight.shape != (d,):
+        raise ValueError(f"Expected 1D ({d},) Q/K norm weights, got {q_norm_weight.shape}, {k_norm_weight.shape}")
+
+    pos = _normalize_rope_positions(q.shape, positions)
+    lead_tok = q.shape[:-2]
+    t_orig = math.prod(lead_tok)
+    if t_orig == 0:
+        return jnp.empty(q.shape, dtype=jnp.bfloat16), jnp.empty(k.shape, dtype=jnp.bfloat16)
+
+    row_align = 16 // math.gcd(16, math.gcd(h_q, h_kv))
+    bt_tok = max(8, row_align)
+    pad_tok = (bt_tok - (t_orig % bt_tok)) % bt_tok
+    t_padded = t_orig + pad_tok
+    num_tiles = t_padded // bt_tok
+
+    q_flat = q.astype(jnp.bfloat16).reshape(t_orig, h_q, d)
+    k_flat = k.astype(jnp.bfloat16).reshape(t_orig, h_kv, d)
+    pos_flat = pos.reshape(t_orig)
+    if pad_tok > 0:
+        q_flat = jnp.pad(q_flat, ((0, pad_tok), (0, 0), (0, 0)))
+        k_flat = jnp.pad(k_flat, ((0, pad_tok), (0, 0), (0, 0)))
+        pos_flat = jnp.pad(pos_flat, ((0, pad_tok),))
+
+    q_tiled = q_flat.reshape(num_tiles, bt_tok * h_q, d)
+    k_tiled = k_flat.reshape(num_tiles, bt_tok * h_kv, d)
+    pos_tiled = pos_flat.reshape(num_tiles, bt_tok)
+    rope_const = _build_neox_rope_const(d, freq_base)
+
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(num_tiles,),
+        in_specs=[
+            pl.BlockSpec((None, bt_tok * h_q, d), lambda i, *_: (i, 0, 0)),
+            pl.BlockSpec((None, bt_tok * h_kv, d), lambda i, *_: (i, 0, 0)),
+            pl.BlockSpec((d,), lambda i, *_: (0,)),
+            pl.BlockSpec((d,), lambda i, *_: (0,)),
+            pl.BlockSpec((2, d), lambda i, *_: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((None, bt_tok * h_q, d), lambda i, *_: (i, 0, 0)),
+            pl.BlockSpec((None, bt_tok * h_kv, d), lambda i, *_: (i, 0, 0)),
+        ],
+    )
+    q_o, k_o = pl.pallas_call(
+        functools.partial(
+            _dspark_qk_rms_rope_kernel,
+            bt_tok=bt_tok,
+            h_q=h_q,
+            h_kv=h_kv,
+            d=d,
+            eps=eps,
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((num_tiles, bt_tok * h_q, d), jnp.bfloat16),
+            jax.ShapeDtypeStruct((num_tiles, bt_tok * h_kv, d), jnp.bfloat16),
+        ],
+        grid_spec=grid_spec,
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        name=f"inkling2_v5p_dspark_qk_rms_rope_hq{h_q}_hkv{h_kv}",
+    )(
+        pos_tiled,
+        q_tiled,
+        k_tiled,
+        q_norm_weight.astype(jnp.float32),
+        k_norm_weight.astype(jnp.float32),
+        rope_const,
+    )
+    q_out = q_o.reshape(t_padded, h_q, d)[:t_orig].reshape(q.shape)
+    k_out = k_o.reshape(t_padded, h_kv, d)[:t_orig].reshape(k.shape)
+    return q_out, k_out
+
+
+def quantize_dspark_ctx_kv_i8(
+    k_c: jax.Array,
+    v_c: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Per-token per-head symmetric INT8 quantization of DSpark context K and V (`[-127, 127]`).
+
+    Works for any leading shape `(..., HEAD_DIM)` (both `(B, N_tok, H_kv, 128)` before transpose
+    and `(B, H_kv, ctx_len, 128)` after transpose).
+
+    Returns:
+        `(k_i8, k_sc, v_i8, v_sc)` where `k_i8, v_i8` are `int8 (..., D)` and
+        `k_sc, v_sc` are `bf16 (...)`.
+    """
+    if k_c.shape != v_c.shape:
+        raise ValueError(f"Expected matching k_c and v_c shapes, got {k_c.shape} vs {v_c.shape}")
+    k_f = k_c.astype(jnp.float32)
+    v_f = v_c.astype(jnp.float32)
+    k_sc = jnp.maximum(jnp.max(jnp.abs(k_f), axis=-1) / 127.0, 1e-12).astype(jnp.bfloat16)
+    v_sc = jnp.maximum(jnp.max(jnp.abs(v_f), axis=-1) / 127.0, 1e-12).astype(jnp.bfloat16)
+    k_i8 = jnp.clip(jnp.rint(k_f / k_sc.astype(jnp.float32)[..., None]), -127.0, 127.0).astype(jnp.int8)
+    v_i8 = jnp.clip(jnp.rint(v_f / v_sc.astype(jnp.float32)[..., None]), -127.0, 127.0).astype(jnp.int8)
+    return k_i8, k_sc, v_i8, v_sc
+
+
+def dspark_two_way_attn_v3(
+    q: jax.Array,
+    k_blk: jax.Array,
+    v_blk: jax.Array,
+    k_ctx_l: jax.Array,
+    v_ctx_l: jax.Array,
+    ctx_valid: jax.Array,
+    *,
+    k_ctx_sc: jax.Array | None = None,
+    v_ctx_sc: jax.Array | None = None,
+    scale: float | None = None,
+    flatten_heads: bool = False,
+) -> jax.Array:
+    """2-Way Online-Softmax DSpark Bidirectional Attention supporting BOTH `bf16` and `int8` ctx KV.
+
+    When `k_ctx_l` / `v_ctx_l` are `int8` (`+ bf16` `k_ctx_sc, v_ctx_sc`), uses deferred 1D scale
+    multiplication on BOTH `Q @ K_ctx^T` and `P_ctx @ V_ctx`:
+      - `logits_ctx = einsum(q_h, k_ctx_i8.astype(bf16)) * (k_ctx_sc * scale)`
+      - `acc_ctx    = einsum((p_ctx * v_ctx_sc).astype(bf16), v_ctx_i8.astype(bf16))`
+    so `k_ctx_l` and `v_ctx_l` stream from HBM3 at 1 byte/elem (2x less HBM traffic & footprint)
+    and `int8 -> bf16` converts losslessly inside the MXU load without 128-wide VPU dequantization!
+
+    Args:
+        q:          `(B, block, H_q, HEAD_DIM)` `bf16`
+        k_blk:      `(B, block, H_kv, HEAD_DIM)` `bf16`
+        v_blk:      `(B, block, H_kv, HEAD_DIM)` `bf16`
+        k_ctx_l:    `(B, H_kv, ctx_len, HEAD_DIM)` `bf16` or `int8`
+        v_ctx_l:    `(B, H_kv, ctx_len, HEAD_DIM)` `bf16` or `int8`
+        ctx_valid:  `(B, ctx_len)` `bool`
+        k_ctx_sc:   `(B, H_kv, ctx_len)` `bf16`/`f32` (required when `k_ctx_l` is quantized)
+        v_ctx_sc:   `(B, H_kv, ctx_len)` `bf16`/`f32` (required when `v_ctx_l` is quantized)
+        scale:      softmax scale (defaults to `1 / sqrt(HEAD_DIM)`)
+        flatten_heads: if True, returns `(B, block, H_q * HEAD_DIM)` `bf16`;
+                       otherwise returns `(B, block, H_q, HEAD_DIM)` `bf16`.
+    """
+    if q.ndim != 4 or k_blk.ndim != 4 or v_blk.ndim != 4:
+        raise ValueError(f"Expected 4D q, k_blk, v_blk; got {q.shape}, {k_blk.shape}, {v_blk.shape}")
+    bsz, block, h_q, head_dim = q.shape
+    h_kv = int(k_blk.shape[2])
+    if k_blk.shape != (bsz, block, h_kv, head_dim) or v_blk.shape != (bsz, block, h_kv, head_dim):
+        raise ValueError(f"Mismatched k_blk/v_blk shapes: {k_blk.shape}, {v_blk.shape}")
+    if h_q % h_kv != 0:
+        raise ValueError(f"H_q={h_q} must be divisible by H_kv={h_kv}")
+    if k_ctx_l.ndim != 4 or v_ctx_l.shape != k_ctx_l.shape:
+        raise ValueError(f"Expected matching 4D k_ctx_l/v_ctx_l, got {k_ctx_l.shape} vs {v_ctx_l.shape}")
+    ctx_len = int(k_ctx_l.shape[2])
+    if k_ctx_l.shape != (bsz, h_kv, ctx_len, head_dim):
+        raise ValueError(
+            f"Expected k_ctx_l shape ({bsz}, {h_kv}, {ctx_len}, {head_dim}), got {k_ctx_l.shape}"
+        )
+    if ctx_valid.shape != (bsz, ctx_len):
+        raise ValueError(f"Expected ctx_valid shape ({bsz}, {ctx_len}), got {ctx_valid.shape}")
+
+    is_quant_ctx = (k_ctx_l.dtype == jnp.int8) or (k_ctx_sc is not None) or (v_ctx_sc is not None)
+    if is_quant_ctx:
+        if k_ctx_sc is None or v_ctx_sc is None:
+            raise ValueError("Both k_ctx_sc and v_ctx_sc must be provided for INT8 context KV")
+        if k_ctx_sc.shape != (bsz, h_kv, ctx_len) or v_ctx_sc.shape != (bsz, h_kv, ctx_len):
+            raise ValueError(
+                f"Expected k_ctx_sc/v_ctx_sc shape ({bsz}, {h_kv}, {ctx_len}), "
+                f"got {k_ctx_sc.shape}, {v_ctx_sc.shape}"
+            )
+
+    gqa = h_q // h_kv
+    sm_scale = (1.0 / math.sqrt(float(head_dim))) if scale is None else float(scale)
+
+    q_h = (
+        q.reshape(bsz, block, h_kv, gqa, head_dim)
+        .transpose(0, 2, 1, 3, 4)
+        .reshape(bsz, h_kv, block * gqa, head_dim)
+        .astype(jnp.bfloat16)
+    )
+
+    # 1. Context attention (read-only on split ctx ring — zero buffer concat, deferred 1D scales)
+    raw_logits_ctx = jnp.einsum(
+        "bhqd,bhkd->bhqk",
+        q_h,
+        k_ctx_l.astype(jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    )
+    if is_quant_ctx:
+        assert k_ctx_sc is not None and v_ctx_sc is not None
+        logits_ctx = raw_logits_ctx * (k_ctx_sc.astype(jnp.float32)[:, :, None, :] * sm_scale)
+    else:
+        logits_ctx = raw_logits_ctx * sm_scale
+
+    valid_4d = ctx_valid[:, None, None, :]
+    logits_ctx = jnp.where(valid_4d, logits_ctx, jnp.float32(NEG_INF))
+    m_ctx = jnp.max(logits_ctx, axis=-1)  # (B, H_kv, block * gqa)
+    p_ctx = jnp.where(
+        valid_4d,
+        jnp.exp2((logits_ctx - m_ctx[..., None]) * LOG2E),
+        0.0,
+    )
+    l_ctx = jnp.sum(p_ctx, axis=-1)
+    p_ctx_for_v = (
+        (p_ctx * v_ctx_sc.astype(jnp.float32)[:, :, None, :]).astype(jnp.bfloat16)
+        if is_quant_ctx
+        else p_ctx.astype(jnp.bfloat16)
+    )
+    acc_ctx = jnp.einsum(
+        "bhqk,bhkd->bhqd",
+        p_ctx_for_v,
+        v_ctx_l.astype(jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    )
+
+    # 2. Bidirectional 8-token block attention (all `block` tokens valid)
+    k_blk_t = k_blk.transpose(0, 2, 1, 3).astype(jnp.bfloat16)  # (B, H_kv, block, D)
+    v_blk_t = v_blk.transpose(0, 2, 1, 3).astype(jnp.bfloat16)
+    logits_blk = (
+        jnp.einsum(
+            "bhqd,bhkd->bhqk",
+            q_h,
+            k_blk_t,
+            preferred_element_type=jnp.float32,
+        )
+        * sm_scale
+    )
+    m_blk = jnp.max(logits_blk, axis=-1)
+    p_blk = jnp.exp2((logits_blk - m_blk[..., None]) * LOG2E)
+    l_blk = jnp.sum(p_blk, axis=-1)
+    acc_blk = jnp.einsum(
+        "bhqk,bhkd->bhqd",
+        p_blk.astype(jnp.bfloat16),
+        v_blk_t,
+        preferred_element_type=jnp.float32,
+    )
+
+    # 3. Exact FP32 online-softmax merge of Context + Block
+    m_all = jnp.maximum(m_ctx, m_blk)
+    w_ctx = jnp.exp2((m_ctx - m_all) * LOG2E)
+    w_blk = jnp.exp2((m_blk - m_all) * LOG2E)
+    l_all = l_ctx * w_ctx + l_blk * w_blk
+    a_out = (acc_ctx * w_ctx[..., None] + acc_blk * w_blk[..., None]) / jnp.maximum(
+        l_all[..., None], 1e-12
+    )
+    a_4d = (
+        a_out.reshape(bsz, h_kv, block, gqa, head_dim)
+        .transpose(0, 2, 1, 3, 4)
+        .reshape(bsz, block, h_q, head_dim)
+        .astype(jnp.bfloat16)
+    )
+    if flatten_heads:
+        return a_4d.reshape(bsz, block, h_q * head_dim)
+    return a_4d

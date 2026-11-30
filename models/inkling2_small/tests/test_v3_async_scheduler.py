@@ -1,0 +1,654 @@
+"""Unit tests for `v3_async_scheduler`: zero-executor SSE queues, off-thread detok, & HBM3 sizer."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from typing import Any, Optional
+
+import pytest
+from tokenizers import Tokenizer
+from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+from tokenizers.models import BPE
+from tokenizers.pre_tokenizers import ByteLevel
+from tokenizers.trainers import BpeTrainer
+
+from models.inkling2_small.serving.v3_async_scheduler import (
+    AsyncLiveTPUv3Scheduler,
+    DualAsyncQueue,
+    IncrementalTokenizerDecoder,
+    aget_stream_item,
+    compute_v3_hbm_kv_budget,
+    recommend_global_kv_pages,
+    resolve_stop_token_ids,
+)
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Fake Engine & Tokenizer Fixtures (Fast & Light on CPU)
+# ---------------------------------------------------------------------------
+class _CountingVocabTokenizer:
+    """Tokenizer double counting `get_vocab()` calls and mapping integer IDs to pieces."""
+
+    def __init__(self, pieces: Optional[dict[int, str]] = None, stop_id: int = 999) -> None:
+        self.vocab_calls = 0
+        self._stop_id = stop_id
+        self._pieces = pieces or {}
+        self._lock = threading.Lock()
+
+    def get_vocab(self) -> dict[str, int]:
+        with self._lock:
+            self.vocab_calls += 1
+        return {
+            "<|content_model_end_sampling|>": self._stop_id,
+            "<|endoftext|>": self._stop_id + 1,
+        }
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        del skip_special_tokens
+        return "".join(self._pieces.get(int(i), f"t{i} ") for i in ids)
+
+
+class _NonWeakrefTokenizer:
+    """C/Rust PyO3-like tokenizer without `__weakref__` slot (`weakref.ref` raises `TypeError`)."""
+
+    __slots__ = ("vocab_calls", "_stop_id")
+
+    def __init__(self, stop_id: int = 888) -> None:
+        self.vocab_calls = 0
+        self._stop_id = stop_id
+
+    def get_vocab(self) -> dict[str, int]:
+        self.vocab_calls += 1
+        return {"<|content_model_end_sampling|>": self._stop_id}
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        del skip_special_tokens
+        return "".join(f"w{i} " for i in ids)
+
+
+class _FakeSession:
+    def __init__(self, sid: str, prompt_tokens: list[int]) -> None:
+        self.session_id = sid
+        self.token_ids: list[int] = []
+        self.prefill_tokens: list[int] = list(prompt_tokens)
+        self.prefill_pos: int = 0
+
+
+class _ScriptedEngine:
+    """Configurable CPU mock of `LiveTPUv3Engine` supporting DSpark bursts, plain decode, & chunked prefill."""
+
+    def __init__(
+        self,
+        *,
+        max_slots: int = 32,
+        max_context: int = 8192,
+        supports_stochastic_dspark: bool = True,
+        burst_script: Optional[dict[int, list[list[int]]]] = None,
+        first_tok_map: Optional[dict[int, int]] = None,
+        default_burst: Optional[list[int]] = None,
+    ) -> None:
+        self.dspark_weights = object()
+        self.max_slots = max_slots
+        self.max_context = max_context
+        self.supports_stochastic_dspark = supports_stochastic_dspark
+        self.sessions: dict[str, _FakeSession] = {}
+        self._burst_script = burst_script or {}
+        self._first_tok_map = first_tok_map or {}
+        self._default_burst = default_burst or [2, 3, 4, 5]
+        self._step_cursor: dict[str, int] = {}
+        self._prompt_tag: dict[str, int] = {}
+        self.events: list[str] = []
+        self.dspark_calls: int = 0
+        self.plain_calls: int = 0
+        self.fail_next_plain: bool = False
+        self.slow_decode_ev: Optional[threading.Event] = None
+        self.lock = threading.Lock()
+
+    def begin_prefill(self, sid: str, prompt_tokens: list[int]) -> _FakeSession:
+        with self.lock:
+            if len(self.sessions) >= self.max_slots:
+                raise RuntimeError("All session slots are occupied")
+            sess = _FakeSession(sid, prompt_tokens)
+            self.sessions[sid] = sess
+            self._step_cursor[sid] = 0
+            self._prompt_tag[sid] = int(prompt_tokens[0]) if prompt_tokens else 0
+            return sess
+
+    def prefill_one_chunk(
+        self, sid: str, *, temperature: float = 0.0, top_p: float = 1.0
+    ) -> tuple[int, Optional[int]]:
+        del temperature, top_p
+        with self.lock:
+            sess = self.sessions[sid]
+            rem = len(sess.prefill_tokens) - sess.prefill_pos
+            chunk = min(512, rem)
+            sess.prefill_pos += chunk
+            self.events.append(f"prefill:{sid}:{chunk}")
+            if sess.prefill_pos < len(sess.prefill_tokens):
+                return chunk, None
+            sess.token_ids = list(sess.prefill_tokens)
+            tag = self._prompt_tag[sid]
+            first_tok = self._first_tok_map.get(tag, 1)
+            return chunk, first_tok
+
+    def decode_step_dspark(
+        self,
+        sids: list[str],
+        ancs: list[int],
+        *,
+        temperatures: Optional[list[float]] = None,
+        top_ps: Optional[list[float]] = None,
+    ) -> list[list[int]]:
+        del temperatures, top_ps
+        if self.slow_decode_ev is not None:
+            self.slow_decode_ev.wait(timeout=1.0)
+        with self.lock:
+            self.dspark_calls += 1
+            self.events.append(f"dspark:{len(sids)}")
+            out: list[list[int]] = []
+            for sid, anc in zip(sids, ancs):
+                sess = self.sessions[sid]
+                sess.token_ids.append(int(anc))
+                tag = self._prompt_tag[sid]
+                idx = self._step_cursor[sid]
+                self._step_cursor[sid] = idx + 1
+                script = self._burst_script.get(tag)
+                if script is not None and idx < len(script):
+                    burst = list(script[idx])
+                else:
+                    burst = list(self._default_burst)
+                if len(burst) > 1:
+                    sess.token_ids.extend(burst[:-1])
+                out.append(burst)
+            return out
+
+    def decode_step_plain(
+        self,
+        sids: list[str],
+        inps: list[int],
+        *,
+        temperatures: Optional[list[float]] = None,
+        top_ps: Optional[list[float]] = None,
+        top_p: float = 0.95,
+    ) -> list[int]:
+        del temperatures, top_ps, top_p
+        with self.lock:
+            self.plain_calls += 1
+            self.events.append(f"plain:{len(sids)}")
+            if self.fail_next_plain:
+                self.fail_next_plain = False
+                raise RuntimeError("injected plain decode error")
+            out: list[int] = []
+            for sid, inp in zip(sids, inps):
+                self.sessions[sid].token_ids.append(int(inp))
+                out.append(7)
+            return out
+
+    def close_session(self, sid: str) -> None:
+        with self.lock:
+            self.sessions.pop(sid, None)
+            self._step_cursor.pop(sid, None)
+            self._prompt_tag.pop(sid, None)
+
+
+# ---------------------------------------------------------------------------
+# 1. 64 Concurrent Async SSE Consumers (< 1s, ZERO `run_in_executor` Threads!)
+# ---------------------------------------------------------------------------
+def test_64_concurrent_async_sse_consumers_zero_executor_threads():
+    """64 concurrent SSE streams complete in < 1s with `loop.run_in_executor` strictly forbidden."""
+    tok = _CountingVocabTokenizer(
+        pieces={
+            1: "<|message_model|><|content_thinking|>plan<|end_message|><|message_model|><|content_text|>tok1 ",
+            2: "tok2 ",
+            3: "tok3 ",
+            4: "tok4 ",
+            5: "tok5 ",
+        }
+    )
+    eng = _ScriptedEngine(max_slots=32, default_burst=[2, 3, 4, 5])
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=True, max_batch_size=32)
+
+    async def _run_all() -> None:
+        loop = asyncio.get_running_loop()
+
+        def _forbid_executor(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("loop.run_in_executor must NEVER be called by async SSE consumers!")
+
+        orig_run_in_exec = loop.run_in_executor
+        loop.run_in_executor = _forbid_executor  # type: ignore[method-assign]
+        try:
+            t0 = time.perf_counter()
+
+            async def _one_sse_client(client_idx: int) -> tuple[str, str, dict[str, Any]]:
+                _, out_q = sched.submit(
+                    [100 + client_idx, 200],
+                    max_tokens=9,
+                    temperature=1.0,
+                    top_p=1.0,
+                    loop=loop,
+                )
+                r_parts: list[str] = []
+                c_parts: list[str] = []
+                done_meta: dict[str, Any] = {}
+                while True:
+                    # Exercise both direct `out_q.aget()` and `aget_stream_item(out_q, loop)`
+                    item = (
+                        await out_q.aget()
+                        if (client_idx % 2 == 0)
+                        else await aget_stream_item(out_q, loop)
+                    )
+                    if item is None:
+                        break
+                    assert "error" not in item, f"Unexpected stream error: {item}"
+                    if item.get("done"):
+                        done_meta = item
+                        continue
+                    if item.get("reasoning"):
+                        r_parts.append(item["reasoning"])
+                    if item.get("content"):
+                        c_parts.append(item["content"])
+                return "".join(r_parts), "".join(c_parts), done_meta
+
+            results = await asyncio.gather(*(_one_sse_client(i) for i in range(64)))
+            elapsed = time.perf_counter() - t0
+            assert elapsed < 1.0, f"64 concurrent SSE streams took {elapsed:.3f}s (expected < 1.0s)"
+
+            for r_txt, c_txt, meta in results:
+                assert r_txt == "plan"
+                assert c_txt.startswith("tok1 tok2 tok3 ")
+                assert meta.get("done") is True
+                assert meta.get("finish_reason") == "length"
+                assert meta.get("completion_tokens") == 9
+        finally:
+            loop.run_in_executor = orig_run_in_exec  # type: ignore[method-assign]
+
+    try:
+        asyncio.run(_run_all())
+        assert len(eng.sessions) == 0
+        assert len(sched._active) == 0
+        # Also verify synchronous `.get()` / `.get_nowait()` fallback compatibility on DualAsyncQueue
+        dq = DualAsyncQueue()
+        dq.put({"content": "sync-1"})
+        dq.put(None)
+        assert dq.get(timeout=1.0) == {"content": "sync-1"}
+        assert dq.get_nowait() is None
+    finally:
+        sched.stop()
+
+
+# ---------------------------------------------------------------------------
+# 2. Off-Thread Detokenizer Exactness: UTF-8 Splits, Tool JSON, Stop Strings, Max Tokens, Cancel
+# ---------------------------------------------------------------------------
+def _build_bpe_test_tokenizer() -> Tokenizer:
+    tok = Tokenizer(BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    tok.decoder = ByteLevelDecoder()
+    specials = [
+        "<unk>",
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+        "<|endoftext|>",
+    ]
+    # Minimal byte-level vocabulary (256 base bytes + specials + merges) so multi-byte UTF-8
+    # emojis/CJK split across multiple byte-level tokens while covering all 256 UTF-8 bytes!
+    trainer = BpeTrainer(
+        vocab_size=320,
+        special_tokens=specials,
+        initial_alphabet=ByteLevel.alphabet(),
+    )
+    tok.train_from_iterator(
+        [
+            "Hello world! Read path args name STOP START END",
+            "🚀🔥🎉 café naïve 你好世界\n",
+        ],
+        trainer=trainer,
+    )
+    return tok
+
+
+def _chunk_into_8(ids: list[int]) -> list[list[int]]:
+    return [ids[i : i + 8] for i in range(0, len(ids), 8)]
+
+
+def test_off_thread_detokenizer_utf8_tools_stop_strings_max_tokens_and_cancel():
+    """Verify multi-byte UTF-8 splits, tool JSON, mid-burst `stop_strings`, `max_tokens`, & cancellation."""
+    bpe_tok = _build_bpe_test_tokenizer()
+
+    # Stream A (tag=10): Multi-byte UTF-8 split across tokens + `<|content_invoke_tool_json|>`
+    raw_a = (
+        "<|message_model|><|content_thinking|>Check 🚀你好 café<|end_message|>"
+        "<|message_model|><|content_text|> opening file 🎉你好!<|end_message|>"
+        '<|message_model|>Read<|content_invoke_tool_json|>{"name":"Read","args":{"path":" utf8_🚀.py"}}<|end_message|>'
+        "<|content_model_end_sampling|>"
+    )
+    ids_a = bpe_tok.encode(raw_a, add_special_tokens=False).ids
+
+    # Stream B (tag=20): Mid-DSpark-8-token-burst `stop_strings` truncation + false-alarm prefix ("START")
+    # Also append extra bursts AFTER `<<STOP>>` to prove post-stop tokens NEVER leak even across steps!
+    raw_b = (
+        "<|message_model|><|content_text|>Before START ok <<STOP>>LEAKED_SAME_BURST and LEAKED_NEXT_STEP"
+        "<|end_message|><|content_model_end_sampling|>"
+    )
+    ids_b = bpe_tok.encode(raw_b, add_special_tokens=False).ids
+
+    # Stream C (tag=30): Exact `max_tokens` cap mid-8-token-burst
+    raw_c = "<|message_model|><|content_text|>" + ("alpha beta gamma " * 10) + "<|end_message|>"
+    ids_c = bpe_tok.encode(raw_c, add_special_tokens=False).ids
+
+    eng = _ScriptedEngine(
+        max_slots=8,
+        first_tok_map={10: ids_a[0], 20: ids_b[0], 30: ids_c[0], 40: ids_c[0]},
+        burst_script={
+            10: _chunk_into_8(ids_a[1:]),
+            20: _chunk_into_8(ids_b[1:]) + [[ids_b[1]] * 8, [ids_b[1]] * 8],
+            30: _chunk_into_8(ids_c[1:]),
+            40: _chunk_into_8(ids_c[1:]) * 20,
+        },
+    )
+    sched = AsyncLiveTPUv3Scheduler(eng, bpe_tok, use_dspark=True, max_batch_size=8)
+
+    async def _collect(out_q: Any) -> tuple[str, str, list[dict[str, Any]], dict[str, Any]]:
+        r_acc: list[str] = []
+        c_acc: list[str] = []
+        t_acc: list[dict[str, Any]] = []
+        done_d: dict[str, Any] = {}
+        while True:
+            it = await out_q.aget()
+            if it is None:
+                break
+            if it.get("done"):
+                done_d = it
+                continue
+            if it.get("reasoning"):
+                r_acc.append(it["reasoning"])
+            if it.get("content"):
+                c_acc.append(it["content"])
+            if it.get("tool_calls"):
+                t_acc.extend(it["tool_calls"])
+        return "".join(r_acc), "".join(c_acc), t_acc, done_d
+
+    async def _run_cases() -> None:
+        loop = asyncio.get_running_loop()
+
+        # Case A: UTF-8 splits + tool call JSON
+        _, qa = sched.submit([10], max_tokens=512, temperature=1.0, top_p=1.0, loop=loop)
+        r_a, c_a, tc_a, done_a = await _collect(qa)
+        assert "\ufffd" not in r_a and "\ufffd" not in c_a
+        assert r_a == "Check 🚀你好 café"
+        assert c_a == " opening file 🎉你好!"
+        assert len(tc_a) == 1
+        assert tc_a[0]["function"]["name"] == "Read"
+        assert json.loads(tc_a[0]["function"]["arguments"]) == {"path": " utf8_🚀.py"}
+        assert done_a["finish_reason"] == "tool_calls"
+        assert done_a["completion_tokens"] == len(ids_a)
+
+        # Case B: `stop_strings=("<<STOP>>", "<<OTHER>>")` mid-8-token burst
+        _, qb = sched.submit(
+            [20],
+            max_tokens=512,
+            temperature=1.0,
+            top_p=1.0,
+            stop_strings=("<<STOP>>", "<<OTHER>>"),
+            loop=loop,
+        )
+        _, c_b, _, done_b = await _collect(qb)
+        assert c_b == "Before START ok ", f"Stop-string truncation leaked content: {c_b!r}"
+        assert "<<STOP>>" not in c_b and "LEAKED" not in c_b
+        assert done_b["finish_reason"] == "stop"
+        assert done_b["completion_tokens"] < len(ids_b)
+
+        # Case C: Exact `max_tokens=11` cap mid-burst
+        _, qc = sched.submit([30], max_tokens=11, temperature=1.0, top_p=1.0, loop=loop)
+        _, c_c, _, done_c = await _collect(qc)
+        assert c_c != ""
+        assert done_c["finish_reason"] == "length"
+        assert done_c["completion_tokens"] == 11
+
+        # Case D: Mid-stream request cancellation frees session slot & terminates queue promptly
+        cancel_ev = threading.Event()
+        _, qd = sched.submit(
+            [40], max_tokens=500, temperature=1.0, top_p=1.0, loop=loop, cancelled=cancel_ev
+        )
+        first_item = await asyncio.wait_for(qd.aget(), timeout=2.0)
+        assert first_item is not None
+        gate = threading.Event()
+        eng.slow_decode_ev = gate
+        cancel_ev.set()
+        gate.set()
+        eng.slow_decode_ev = None
+        while (await asyncio.wait_for(qd.aget(), timeout=2.0)) is not None:
+            pass
+        assert len(eng.sessions) == 0
+
+        # Case E: Pre-admission cancellation immediately emits None without leaking slots
+        pre_cancel = threading.Event()
+        pre_cancel.set()
+        _, qe = sched.submit(
+            [40], max_tokens=32, temperature=1.0, top_p=1.0, loop=loop, cancelled=pre_cancel
+        )
+        assert (await asyncio.wait_for(qe.aget(), timeout=2.0)) is None
+        assert len(eng.sessions) == 0
+
+    try:
+        asyncio.run(_run_cases())
+    finally:
+        sched.stop()
+
+
+# ---------------------------------------------------------------------------
+# 3. `tokenizer.get_vocab()` Called At Most ONCE Across 50+ Requests
+# ---------------------------------------------------------------------------
+def test_tokenizer_get_vocab_called_at_most_once_across_50_requests():
+    """Verify per-tokenizer stop-ID caching prevents 201K-entry `get_vocab()` copies per request."""
+    tok_py = _CountingVocabTokenizer()
+    eng = _ScriptedEngine(max_slots=16, default_burst=[2, 3, 999])
+    sched = AsyncLiveTPUv3Scheduler(eng, tok_py, use_dspark=True, max_batch_size=16)
+
+    async def _run_50() -> None:
+        loop = asyncio.get_running_loop()
+        queues = [
+            sched.submit([i + 1], max_tokens=16, temperature=1.0, top_p=1.0, loop=loop)[1]
+            for i in range(50)
+        ]
+        for q in queues:
+            while (await q.aget()) is not None:
+                pass
+
+    try:
+        asyncio.run(_run_50())
+        # Also construct 50 standalone IncrementalTokenizerDecoders without passing `stop_ids`
+        for _ in range(50):
+            dec = IncrementalTokenizerDecoder(tok_py)
+            assert 999 in dec.stop_ids
+        assert tok_py.vocab_calls == 1, (
+            f"Expected tokenizer.get_vocab() called at most ONCE, got {tok_py.vocab_calls}"
+        )
+
+        # Also verify non-weakrefable C/Rust PyO3-style tokenizer (`__slots__ = (...)`)
+        tok_rust_like = _NonWeakrefTokenizer(stop_id=777)
+        for _ in range(50):
+            sids = resolve_stop_token_ids(tok_rust_like)
+            dec_r = IncrementalTokenizerDecoder(tok_rust_like)
+            assert sids == frozenset({777}) and 777 in dec_r.stop_ids
+        assert tok_rust_like.vocab_calls == 1
+    finally:
+        sched.stop()
+
+
+# ---------------------------------------------------------------------------
+# 4. Adaptive Prefill Budget, Multi-Prompt Coalescing, & Error Survival
+# ---------------------------------------------------------------------------
+def test_adaptive_prefill_budget_coalescing_and_error_recovery():
+    """Verify idle vs active prefill token budgets, `prefill_batched_chunks`, & decode error isolation."""
+    tok = _CountingVocabTokenizer()
+    eng = _ScriptedEngine(max_slots=8, supports_stochastic_dspark=False)
+    sched = AsyncLiveTPUv3Scheduler(
+        eng,
+        tok,
+        use_dspark=True,
+        max_batch_size=8,
+        prefill_token_budget=512,
+        idle_prefill_token_budget=2048,
+    )
+
+    try:
+        # 1. Error recovery on decode failure + sync `.get()` drop-in compatibility
+        eng.fail_next_plain = True
+        _, q_err = sched.submit([1, 2], max_tokens=4, temperature=0.6, top_p=0.9)
+        err_items = []
+        while (it := q_err.get(timeout=2.0)) is not None:
+            err_items.append(it)
+        assert any("error" in x for x in err_items)
+        assert sched._thread.is_alive() and sched._detok_thread.is_alive()
+
+        # 2. Active decode interleaving: 2048-tok prefill runs 512-tok chunks interleaved with decode!
+        eng.events.clear()
+        gate = threading.Event()
+        eng.slow_decode_ev = gate
+        _, q_short = sched.submit([1, 2, 3], max_tokens=20, temperature=0.0, top_p=1.0)
+        assert q_short.get(timeout=2.0) is not None
+        _, q_long = sched.submit([7] * 2048, max_tokens=2, temperature=0.0, top_p=1.0)
+        gate.set()
+        eng.slow_decode_ev = None
+        for q_cur in (q_short, q_long):
+            while q_cur.get(timeout=3.0) is not None:
+                pass
+        p_idxs = [i for i, e in enumerate(eng.events) if e.endswith(":512")]
+        d_idxs = [i for i, e in enumerate(eng.events) if e.startswith("dspark:")]
+        assert len(p_idxs) == 4
+        assert any(p_idxs[0] < d < p_idxs[-1] for d in d_idxs)
+
+        # 3. Optional `prefill_batched_chunks` hook coalesces multiple waiting prefills together!
+        batched_calls: list[list[str]] = []
+
+        def _prefill_batched(
+            sids: list[str], *, temperatures: list[float], top_ps: list[float]
+        ) -> list[tuple[int, Optional[int]]]:
+            assert len(temperatures) == len(sids) and len(top_ps) == len(sids)
+            batched_calls.append(list(sids))
+            return [
+                eng.prefill_one_chunk(sid, temperature=t, top_p=p)
+                for sid, t, p in zip(sids, temperatures, top_ps)
+            ]
+
+        eng.prefill_batched_chunks = _prefill_batched  # type: ignore[attr-defined]
+        # Hold scheduler briefly on a slow decode so 3 prefills queue up simultaneously
+        gate2 = threading.Event()
+        eng.slow_decode_ev = gate2
+        _, q_hold = sched.submit([1, 2], max_tokens=6, temperature=0.0, top_p=1.0)
+        assert q_hold.get(timeout=2.0) is not None
+        waiters = [
+            sched.submit([9] * 64, max_tokens=2, temperature=0.0, top_p=1.0)[1]
+            for _ in range(3)
+        ]
+        time.sleep(0.02)
+        gate2.set()
+        eng.slow_decode_ev = None
+        for q_w in [q_hold, *waiters]:
+            while q_w.get(timeout=3.0) is not None:
+                pass
+        assert any(len(c) >= 2 for c in batched_calls), (
+            f"Expected coalesced batched prefill call with >= 2 sessions, got {batched_calls}"
+        )
+    finally:
+        sched.stop()
+
+
+# ---------------------------------------------------------------------------
+# 5. Automatic HBM3 KV Pool Capacity Sizer (`recommend_global_kv_pages`)
+# ---------------------------------------------------------------------------
+class _MockDevice:
+    def __init__(self, stats: Optional[dict[str, int]], *, raise_err: bool = False) -> None:
+        self._stats = stats
+        self._raise = raise_err
+
+    def memory_stats(self) -> Optional[dict[str, int]]:
+        if self._raise:
+            raise RuntimeError("CPU device has no HBM stats")
+        return self._stats
+
+
+def test_recommend_global_kv_pages_exact_hbm3_byte_accounting():
+    """Verify exact byte accounting on mock `v5p-8` HBM3 telemetry (`73.36 / 95.73 GiB` -> `>= 3,328` pages)."""
+    gib = 1024**3
+    limit_bytes = int(round(95.73 * gib))
+    weights_bytes = int(round(73.36 * gib))
+
+    dev_v5p = _MockDevice({"bytes_limit": limit_bytes, "bytes_in_use": weights_bytes})
+
+    budget_i8 = compute_v3_hbm_kv_budget([dev_v5p], kv_dtype_bytes=1.0)
+    # Exact SessionSlotStatesV3 at max_slots=32 (slot_table_size=33): 795,463,680 bytes (~0.741 GiB)
+    assert budget_i8["slot_state_bytes"] == 795_463_680
+    # Exact DSparkSlotKVStateV3 at max_slots=32, dspark_ctx_len=4096: 277,804,032 bytes (~0.259 GiB)
+    assert budget_i8["dspark_state_bytes"] == 277_804_032
+    # Exact GlobalKVPoolV3 INT8 per-page bytes: 4.0 MiB data + 0.5 MiB bf16 scales = 4,718,592 bytes
+    assert budget_i8["bytes_per_page"] == 4_718_592
+
+    pages_i8 = recommend_global_kv_pages([dev_v5p], kv_dtype_bytes=1.0)
+    assert pages_i8 % 64 == 0
+    assert 3328 <= pages_i8 <= 3904, f"Unexpected INT8 page recommendation: {pages_i8}"
+
+    pages_i4 = recommend_global_kv_pages([dev_v5p], kv_dtype_bytes=0.5)
+    assert pages_i4 % 64 == 0
+    assert pages_i4 >= 6016, f"Unexpected INT4 page recommendation: {pages_i4}"
+    assert pages_i4 > pages_i8
+
+    # Also check with main + DSpark weights (~75.50 GiB in use -> ~3,328 INT8 / ~6,016 INT4)
+    dev_with_dspark_w = _MockDevice(
+        {"bytes_limit": limit_bytes, "bytes_in_use": int(round(75.50 * gib))}
+    )
+    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=1.0) == 3328
+    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=0.5) == 6016
+
+    # Tight HBM clamps cleanly to `>= fallback_pages`
+    dev_tight = _MockDevice({"bytes_limit": limit_bytes, "bytes_in_use": int(round(92.0 * gib))})
+    assert recommend_global_kv_pages([dev_tight], fallback_pages=1280) == 1280
+
+    # CPU / missing / raising `memory_stats()` cleanly returns `fallback_pages`
+    assert recommend_global_kv_pages([], fallback_pages=1280) == 1280
+    assert recommend_global_kv_pages([_MockDevice(None)], fallback_pages=1280) == 1280
+    assert recommend_global_kv_pages([_MockDevice({})], fallback_pages=1280) == 1280
+    assert recommend_global_kv_pages([_MockDevice(None, raise_err=True)], fallback_pages=1280) == 1280
+
+
+def test_tpu_thread_zero_bubble_under_slow_detokenizer():
+    """Verify TPU scheduler thread post-step stays in microseconds even when `tokenizer.decode` is slow."""
+
+    class _SlowTokenizer(_CountingVocabTokenizer):
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            time.sleep(0.0002)  # 200 us per Rust decode call -> 16 * 8 * 200 us = 25.6 ms per step if sync!
+            return super().decode(ids, skip_special_tokens=skip_special_tokens)
+
+    slow_tok = _SlowTokenizer(
+        pieces={1: "<|message_model|><|content_text|>a "}
+    )
+    eng = _ScriptedEngine(max_slots=16, default_burst=[2, 3, 4, 5, 6, 7, 8, 9])
+    sched = AsyncLiveTPUv3Scheduler(eng, slow_tok, use_dspark=True, max_batch_size=16)
+
+    async def _run_batch() -> None:
+        loop = asyncio.get_running_loop()
+        qs = [
+            sched.submit([i + 1], max_tokens=25, temperature=1.0, top_p=1.0, loop=loop)[1]
+            for i in range(16)
+        ]
+        for q in qs:
+            while (await q.aget()) is not None:
+                pass
+
+    try:
+        asyncio.run(_run_batch())
+        assert sched.decode_steps_dispatched >= 3
+        # Synchronous detokenization on the TPU thread would take >= 25,600 us; off-thread stays < 500 us!
+        assert sched.last_host_post_step_us < 500.0, (
+            f"TPU post-step bubble too large: {sched.last_host_post_step_us:.1f} us"
+        )
+    finally:
+        sched.stop()
+
