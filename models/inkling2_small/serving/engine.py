@@ -20,11 +20,13 @@ from Cloudflare R2) and 5-layer Claude-Code-tuned DSpark drafter across 4 TPU `v
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 import math
 import os
+from threading import Lock
 import time
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, Optional, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -176,6 +178,10 @@ from models.inkling2_small.serving.scan_pipeline import (
     pack_compact_verify_conv_ring_v3,
     select_accepted_conv_window_v3,
 )
+from models.inkling2_small.serving.warmup_planner import (
+    WARMUP_DECODE_BUCKETS,
+    build_tiered_warmup_plan,
+)
 from models.inkling2_small.spec import (
     D_REL,
     HEAD_DIM,
@@ -198,6 +204,14 @@ DSPARK_SINK_LEN = 512
 _DSPARK_LOCAL_LAYERS: tuple[int, ...] = (0, 1, 3, 4)
 _DSPARK_LOCAL_IDX: dict[int, int] = {0: 0, 1: 1, 3: 2, 4: 3}
 _DSPARK_GLOBAL_LAYER: int = 2
+
+
+def _compile_arg(arr):
+    return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=arr.sharding, weak_type=arr.weak_type)
+
+
+def _compiled_result(program):
+    return program.result() if isinstance(program, Future) else program
 
 
 def _w8a8_dense_linear_f32(x: jax.Array, w_i8: jax.Array, w_sc: jax.Array) -> jax.Array:
@@ -3541,6 +3555,10 @@ class LiveTPUv3Engine:
         self._fwd_fns: dict[tuple[Any, ...], Callable] = {}
         self._plain_decode_fns: dict[tuple[Any, ...], Callable] = {}
         self._fused_dspark_fns: dict[tuple[Any, ...], Callable] = {}
+        self._compile_lock = Lock()
+        self._compiles_in_flight: dict[tuple[int, tuple[Any, ...]], Future] = {}
+        self._prefill_compiled: dict[tuple[Any, ...], Callable] = {}
+        self._prefill_commit_compiled: dict[tuple[Any, ...], Callable] = {}
         self._plain_decode_compiled: dict[tuple[Any, ...], Callable] = {}
         self._fused_dspark_compiled: dict[tuple[Any, ...], Callable] = {}
         self._sharding_rep = NamedSharding(self.mesh, P())
@@ -3554,6 +3572,12 @@ class LiveTPUv3Engine:
             _make_dspark_commit_fn(self.mesh, rope_freq_base=dspark_weights.rope_freq_base)
             if dspark_weights is not None
             else None
+        )
+
+        # Record sharding/shape before serving starts. Background lowering must never
+        # inspect a cache buffer while the scheduler may be donating it.
+        self._compile_state = jax.tree.map(
+            _compile_arg, (self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv)
         )
 
         # Zero-copy donated slot reset / fused boundary extract / restore helpers + async D2H snapshotter
@@ -4213,7 +4237,7 @@ class LiveTPUv3Engine:
                 is_prefill=is_prefill,
                 global_num_splits=min(16, max(1, page_bucket)),
                 logits_mode=logits_mode,
-                compute_taps=(self.dkv is not None),
+                compute_taps=(self.dspark_weights is not None),
                 use_padded_prefill=use_padded_prefill,
                 ici_wire_mode=self.ici_wire_mode,
             )
@@ -4234,11 +4258,7 @@ class LiveTPUv3Engine:
         )
         if key not in self._plain_decode_fns:
             max_tiles = choose_moe_max_tiles(batch_size, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
-            has_dspark = (
-                self.dspark_weights is not None
-                and self.dkv is not None
-                and self._dspark_arrs is not None
-            )
+            has_dspark = self.dspark_weights is not None
             self._plain_decode_fns[key] = _make_plain_decode_step_fn(
                 self.mesh,
                 num_layers=self.num_layers,
@@ -4690,6 +4710,102 @@ class LiveTPUv3Engine:
         g = rng or np.random.default_rng()
         return int(g.choice(ids_s, p=probs_s))
 
+    def _compile_once(self, cache, key, lower, executor=None):
+        """Return (executable or in-flight future, owned by this caller)."""
+        compiled = cache.get(key)
+        if compiled is not None:
+            return compiled, False
+        pending_key = (id(cache), key)
+        with self._compile_lock:
+            compiled = cache.get(key)
+            if compiled is not None:
+                return compiled, False
+            pending = self._compiles_in_flight.get(pending_key)
+            if pending is not None:
+                return pending, False
+            pending = Future()
+            self._compiles_in_flight[pending_key] = pending
+
+        def fail(exc):
+            with self._compile_lock:
+                del self._compiles_in_flight[pending_key]
+            pending.set_exception(exc)
+
+        def compile_lowered(lowered):
+            try:
+                compiled = lowered.compile()
+            except BaseException as exc:
+                fail(exc)
+            else:
+                with self._compile_lock:
+                    cache[key] = compiled
+                    del self._compiles_in_flight[pending_key]
+                pending.set_result(compiled)
+
+        try:
+            # JAX tracing happens on the calling thread, XLA compilation on the worker.
+            lowered = lower()
+            if executor is None:
+                compile_lowered(lowered)
+            else:
+                executor.submit(compile_lowered, lowered)
+        except BaseException as exc:
+            fail(exc)
+        return pending, True
+
+    def _prefill_program(self, key, args, executor=None):
+        def get_fn():
+            return self._get_fwd_fn(*key[:5], use_padded_prefill=key[5])
+
+        if executor is None and jax.config.jax_disable_jit:
+            return get_fn(), False
+        return self._compile_once(
+            self._prefill_compiled, key, lambda: get_fn().lower(*args), executor,
+        )
+
+    def _decode_program(self, *, plain, batch, pages, mode, shared, adaptive, has_dspark, args, executor=None):
+        if plain:
+            cache = self._plain_decode_compiled
+            key = (batch, pages, mode, shared, has_dspark)
+
+            def get_fn():
+                return self._get_plain_decode_fn(batch, pages, stochastic_mode=mode, enable_shared_prefix=shared)
+
+        else:
+            cache = self._fused_dspark_compiled
+            key = (batch, pages, mode, adaptive, shared)
+
+            def get_fn():
+                return self._get_fused_dspark_fn(
+                    batch, pages, stochastic_mode=mode, enable_adaptive_verify=adaptive,
+                    enable_shared_prefix=shared,
+                )
+
+        if executor is None and jax.config.jax_disable_jit:
+            return get_fn(), False
+        return self._compile_once(cache, key, lambda: get_fn().lower(*args), executor)
+
+    def _put_replicated(self, *args):
+        return jax.device_put(args, self._sharding_rep)
+
+    def _prefill_commit_program(self, batch, q_len, args, executor=None):
+        if executor is None and jax.config.jax_disable_jit:
+            return self._dspark_commit_fn, False
+        return self._compile_once(
+            self._prefill_commit_compiled, (batch, q_len),
+            lambda: self._dspark_commit_fn.lower(*args), executor,
+        )
+
+    def _commit_prefill_taps(self, taps, positions, slot_ids, valid_mask):
+        metadata = self._put_replicated(
+            np.asarray(positions, dtype=np.int32),
+            np.asarray(slot_ids, dtype=np.int32),
+            np.asarray(valid_mask, dtype=np.bool_),
+        )
+        args = (self._dspark_arrs, self.dkv, taps, *metadata)
+        program, _ = self._prefill_commit_program(positions.shape[0], positions.shape[1], args)
+        self.dkv = _compiled_result(program)(*args)
+
     def _run_forward_raw(
         self,
         *,
@@ -4706,38 +4822,26 @@ class LiveTPUv3Engine:
         valid_tok_mask: np.ndarray | None = None,
         n_valid_tokens: np.ndarray | None = None,
     ):
-        bsz, q_len = tok_ids.shape
-        page_bucket = int(block_tables.shape[1])
         use_padded = (valid_tok_mask is not None) and (n_valid_tokens is not None)
-        fn = self._get_fwd_fn(
-            is_prefill,
-            bsz,
-            q_len,
-            page_bucket,
-            logits_mode,
-            use_padded_prefill=use_padded,
-        )
-        w = self.weights
-        args: tuple[Any, ...] = (
-            w.token_embd, w.token_embd_norm, w.output_res_query, w.output_norm,
-            w.lm_head_i8, w.lm_head_sc,
-            w.swa, w.glob, w.moe,
-            self.gkv, self.slots,
-            jnp.asarray(tok_ids, dtype=jnp.int32),
-            jnp.asarray(q_positions, dtype=jnp.int32),
-            jnp.asarray(slot_ids, dtype=jnp.int32),
-            jnp.asarray(valid_batch, dtype=jnp.bool_),
-            jnp.asarray(block_tables, dtype=jnp.int32),
-            jnp.asarray(seq_lens, dtype=jnp.int32),
-            jnp.asarray(write_phys, dtype=jnp.int32),
-            jnp.asarray(write_offs, dtype=jnp.int32),
+        key = (is_prefill, *tok_ids.shape, block_tables.shape[1], logits_mode, use_padded)
+        metadata = (
+            np.asarray(tok_ids, dtype=np.int32),
+            np.asarray(q_positions, dtype=np.int32),
+            np.asarray(slot_ids, dtype=np.int32),
+            np.asarray(valid_batch, dtype=np.bool_),
+            np.asarray(block_tables, dtype=np.int32),
+            np.asarray(seq_lens, dtype=np.int32),
+            np.asarray(write_phys, dtype=np.int32),
+            np.asarray(write_offs, dtype=np.int32),
         )
         if use_padded:
-            assert valid_tok_mask is not None and n_valid_tokens is not None
-            args = args + (
-                jnp.asarray(valid_tok_mask, dtype=jnp.bool_),
-                jnp.asarray(n_valid_tokens, dtype=jnp.int32),
+            metadata += (
+                np.asarray(valid_tok_mask, dtype=np.bool_),
+                np.asarray(n_valid_tokens, dtype=np.int32),
             )
+        args = (*self._w_common, self.gkv, self.slots, *self._put_replicated(*metadata))
+        program, _ = self._prefill_program(key, args)
+        fn = _compiled_result(program)
         if logits_mode == "none":
             self.gkv, self.slots, greedy_ids, taps = fn(*args)
             return greedy_ids, None, None, taps, None
@@ -4899,14 +5003,7 @@ class LiveTPUv3Engine:
             and self._dspark_arrs is not None
             and need_dspark_commit
         ):
-            self.dkv = self._dspark_commit_fn(
-                self._dspark_arrs,
-                self.dkv,
-                taps,
-                jnp.asarray(batch.q_positions, dtype=jnp.int32),
-                jnp.asarray([sess.slot_id], dtype=jnp.int32),
-                jnp.asarray(batch.valid_tok_mask, dtype=jnp.bool_),
-            )
+            self._commit_prefill_taps(taps, batch.q_positions, [sess.slot_id], batch.valid_tok_mask)
             sess.dspark_pos = pos + n_valid
 
         pos += n_valid
@@ -5131,14 +5228,7 @@ class LiveTPUv3Engine:
                 and self._dspark_arrs is not None
             ):
                 tok_mask_2d = mbatch.valid_batch[:, None] & mbatch.valid_tok_mask
-                self.dkv = self._dspark_commit_fn(
-                    self._dspark_arrs,
-                    self.dkv,
-                    taps,
-                    jnp.asarray(mbatch.q_positions, dtype=jnp.int32),
-                    jnp.asarray(mbatch.slot_ids, dtype=jnp.int32),
-                    jnp.asarray(tok_mask_2d, dtype=jnp.bool_),
-                )
+                self._commit_prefill_taps(taps, mbatch.q_positions, mbatch.slot_ids, tok_mask_2d)
 
             greedy_np = np.asarray(greedy)
             tv_np = np.asarray(tv)
@@ -5191,25 +5281,156 @@ class LiveTPUv3Engine:
         self,
         *,
         prefill_chunks: tuple[int, ...] = PADDED_PREFILL_BUCKETS,
-        decode_batches: tuple[int, ...] = (1, 8, 16, 24),
+        decode_batches: tuple[int, ...] = WARMUP_DECODE_BUCKETS,
         include_stochastic: bool = True,
-        include_top_p: bool = False,
+        include_top_p: bool = True,
         include_greedy: bool = True,
-        include_shared_prefix: bool = False,
+        include_shared_prefix: bool = True,
         include_batched_prefill: bool | None = None,
-    ) -> None:
-        """Pre-compile hot prefill, decode & slot/page helper XLA/Mosaic executables before serving."""
-        t0 = time.perf_counter()
-        pb = min(self.PAGE_BUCKETS[0], self.max_pages_per_seq)
-        has_dspark = (
-            self.dspark_weights is not None
-            and self.dkv is not None
-            and self._dspark_arrs is not None
-        )
-        use_aot = bool(self.devices and self.devices[0].platform == "tpu")
+        tier: str = "all",
+        max_compile_workers: Optional[int] = None,
+        run_dummy_exec: bool = True,
+    ) -> dict[str, Any]:
+        """Compile the selected shapes. Run dummy kernels/helpers only before serving.
 
-        # 1. Warm slot/page reset, boundary extract/restore, and batched H2D helpers on dummy slot 0 / page 0
-        #    so the first live session open, turn park, or Host DDR5 resume has ZERO XLA compile pause!
+        Compile-only warmup uses abstract sharded arguments captured at engine init. It
+        can run during serving, even while live decode is donating KV/slot buffers.
+        """
+        t0 = time.perf_counter()
+        plan = build_tiered_warmup_plan(
+            prefill_chunks=prefill_chunks,
+            decode_batches=decode_batches,
+            max_context=self.max_context,
+            max_slots=self.max_slots,
+            include_stochastic=include_stochastic,
+            include_top_p=include_top_p,
+            include_greedy=include_greedy,
+            include_shared_prefix=include_shared_prefix,
+            include_batched_prefill=include_batched_prefill,
+        ).select(tier)
+        if max_compile_workers is None:
+            is_tpu = bool(self.devices and self.devices[0].platform == "tpu")
+            default_workers = min(8, max(2, (os.cpu_count() or 4) // 8)) if is_tpu else 1
+            max_compile_workers = int(os.environ.get("TORAD_TPU_WARMUP_WORKERS", default_workers))
+        if max_compile_workers < 1:
+            raise ValueError("warmup compile workers must be at least 1")
+
+        pb = min(self.PAGE_BUCKETS[0], self.max_pages_per_seq)
+        weights, gkv, slots, dw, dkv = self._compile_state
+        has_dspark = dw is not None and dkv is not None
+        fused_decode = has_dspark and self.draft_depth > 0
+
+        def spec(dtype, *shape):
+            return jax.ShapeDtypeStruct(shape, dtype, sharding=self._sharding_rep)
+
+        requests = []
+        prefill_runs = []
+        decode_runs = []
+        commits = {}
+        warm_helpers = plan.slot_page_helpers and run_dummy_exec
+        with ThreadPoolExecutor(max_workers=max_compile_workers, thread_name_prefix="xla-warmup") as executor:
+            for shape in plan.prefill:
+                b, q = shape.batch_size, shape.q_len
+                bq_i = spec(np.int32, b, q)
+                b_i = spec(np.int32, b)
+                bq_mask = spec(np.bool_, b, q)
+                args = (
+                    *weights, gkv, slots, bq_i, bq_i, b_i, spec(np.bool_, b),
+                    spec(np.int32, b, pb), b_i, bq_i, bq_i, bq_mask, b_i,
+                )
+                key = (q > 1, b, q, pb, shape.logits_mode, True)
+                request = self._prefill_program(key, args, executor)
+                requests.append(request)
+                prefill_runs.append((shape, request[0]))
+
+            for shape in plan.decode:
+                b = shape.batch_size
+                # Without speculative decode, its normal shapes use the plain kernel;
+                # the separate B=1 plain fallback is then already covered.
+                if shape.plain and not fused_decode:
+                    continue
+                plain = shape.plain or not fused_decode
+                adaptive = (b >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
+                width = (_PLAIN_META_HDR if plain else self._dspark_meta_hdr) + pb
+                state_args = (dw, dkv) if has_dspark else ()
+                args = (*weights, gkv, slots, *state_args, spec(np.int32, b, width))
+                request = self._decode_program(
+                    plain=plain, batch=b, pages=pb, mode=shape.stochastic_mode,
+                    shared=shape.shared_prefix, adaptive=adaptive, has_dspark=has_dspark,
+                    args=args, executor=executor,
+                )
+                requests.append(request)
+                decode_runs.append((b, plain, width, request[0]))
+
+            if has_dspark and self._dspark_commit_fn is not None:
+                for b, q in dict.fromkeys((s.batch_size, s.q_len) for s in plan.prefill):
+                    args = (
+                        dw, dkv, spec(jnp.bfloat16, b, q, 8, HIDDEN_SIZE),
+                        spec(np.int32, b, q), spec(np.int32, b), spec(np.bool_, b, q),
+                    )
+                    request = self._prefill_commit_program(b, q, args, executor)
+                    requests.append(request)
+                    commits[(b, q)] = request[0]
+
+            if warm_helpers:
+                self._warmup_slot_page_helpers(has_dspark)
+            for program, _ in requests:
+                _compiled_result(program)
+
+        if run_dummy_exec:
+            for shape, program in prefill_runs:
+                b, q = shape.batch_size, shape.q_len
+                positions = np.broadcast_to(np.arange(q, dtype=np.int32), (b, q))
+                slot_ids = np.zeros((b,), dtype=np.int32)
+                valid_mask = np.zeros((b, q), dtype=np.bool_)
+                n_valid = np.ones((b,), dtype=np.int32)
+                metadata = self._put_replicated(
+                    np.zeros((b, q), dtype=np.int32), positions, slot_ids,
+                    np.zeros((b,), dtype=np.bool_), np.zeros((b, pb), dtype=np.int32),
+                    np.full((b,), q if b == 1 else 1, dtype=np.int32),
+                    np.zeros((b, q), dtype=np.int32), positions % BLOCKSPEC_PAGE_SIZE, valid_mask, n_valid,
+                )
+                result = _compiled_result(program)(*self._w_common, self.gkv, self.slots, *metadata)
+                self.gkv, self.slots = result[:2]
+                commit = commits.pop((b, q), None)
+                if commit is not None:
+                    self.dkv = _compiled_result(commit)(
+                        self._dspark_arrs, self.dkv, result[-1], metadata[1], metadata[2], metadata[-2],
+                    )
+
+            for b, plain, width, program in decode_runs:
+                meta = np.zeros((b, width), dtype=np.int32)
+                if plain:
+                    meta[:, 4] = 1  # seq_lens
+                    c_base = 7
+                else:
+                    c_base = self._dspark_meta_c_base
+                    meta[0, c_base + 3] = np.float32(self.adaptive_min_survival).view(np.int32)
+                meta[:, c_base] = np.float32(1.0).view(np.int32)  # temps
+                meta[:, c_base + 1] = np.float32(0.95).view(np.int32)  # top_ps
+                live_dspark = (self._dspark_arrs, self.dkv) if has_dspark else ()
+                result = _compiled_result(program)(
+                    *self._w_common, self.gkv, self.slots, *live_dspark, *self._put_replicated(meta),
+                )
+                self.gkv, self.slots = result[:2]
+                if has_dspark:
+                    self.dkv = result[2]
+            jax.block_until_ready((self.gkv, self.slots, self.dkv))
+
+        compiled = sum(owned for _, owned in requests)
+        summary = {
+            "tier": tier,
+            "compiled": compiled,
+            "skipped_cached": len(requests) - compiled,
+            "elapsed_s": time.perf_counter() - t0,
+            "workers": max_compile_workers,
+            "ran_slot_page_helpers": warm_helpers,
+        }
+        print(f"[live_v3] Warmup {summary}", flush=True)
+        return summary
+
+    def _warmup_slot_page_helpers(self, has_dspark):
+        # Warm the normal JIT dispatch path using reserved slot/page zero.
         z_sid = jnp.int32(0)
         z_pid = jnp.int32(0)
         self.slots = self._reset_slot_fn(self.slots, z_sid)
@@ -5235,185 +5456,6 @@ class LiveTPUv3Engine:
             self.gkv,
             jax.device_put(np.zeros((_cap,), dtype=np.int32), self._sharding_rep),
             _p_batch_dev,
-        )
-
-        # 2. Warm single-session prefill buckets (`none` + `last`) AND `_dspark_commit_fn` per `q`
-        dummy_bt = np.zeros((1, pb), dtype=np.int32)
-        dummy_sids = np.zeros((1,), dtype=np.int32)
-        dummy_valid = np.zeros((1,), dtype=np.bool_)
-        for q in prefill_chunks:
-            if q > self.max_context:
-                continue
-            l_modes = ["none", "last"] if q >= 32 else ["last"]
-            last_taps = None
-            q_pos_1 = np.arange(q, dtype=np.int32)[None, :]
-            vmask_1 = np.zeros((1, q), dtype=np.bool_)
-            for l_mode in l_modes:
-                _, _, _, last_taps, _ = self._run_forward_raw(
-                    is_prefill=(q > 1),
-                    tok_ids=np.zeros((1, q), dtype=np.int32),
-                    q_positions=q_pos_1,
-                    slot_ids=dummy_sids,
-                    valid_batch=dummy_valid,
-                    block_tables=dummy_bt,
-                    seq_lens=np.full((1,), q, dtype=np.int32),
-                    write_phys=np.zeros((1, q), dtype=np.int32),
-                    write_offs=q_pos_1 % BLOCKSPEC_PAGE_SIZE,
-                    logits_mode=l_mode,
-                    valid_tok_mask=vmask_1,
-                    n_valid_tokens=np.ones((1,), dtype=np.int32),
-                )
-            if has_dspark and self._dspark_commit_fn is not None and last_taps is not None:
-                self.dkv = self._dspark_commit_fn(
-                    self._dspark_arrs,
-                    self.dkv,
-                    last_taps,
-                    jnp.asarray(q_pos_1, dtype=jnp.int32),
-                    jnp.asarray(dummy_sids, dtype=jnp.int32),
-                    jnp.asarray(vmask_1, dtype=jnp.bool_),
-                )
-
-        # 3. Warm coalesced multi-session `(B=4, Q in {256, 512}, logits_mode='last')` prefill buckets
-        warm_bp = (
-            bool(include_shared_prefix and self.max_slots >= COALESCED_BATCH_SIZE)
-            if include_batched_prefill is None
-            else bool(include_batched_prefill and self.max_slots >= COALESCED_BATCH_SIZE)
-        )
-        if warm_bp:
-            bp_b = COALESCED_BATCH_SIZE
-            for qb in COALESCED_Q_BUCKETS:
-                if qb > self.max_context:
-                    continue
-                q_pos_b = np.broadcast_to(np.arange(qb, dtype=np.int32)[None, :], (bp_b, qb)).copy()
-                vmask_b = np.zeros((bp_b, qb), dtype=np.bool_)
-                sids_b = np.zeros((bp_b,), dtype=np.int32)
-                _, _, _, taps_b, _ = self._run_forward_raw(
-                    is_prefill=(qb > 1),
-                    tok_ids=np.zeros((bp_b, qb), dtype=np.int32),
-                    q_positions=q_pos_b,
-                    slot_ids=sids_b,
-                    valid_batch=np.zeros((bp_b,), dtype=np.bool_),
-                    block_tables=np.zeros((bp_b, pb), dtype=np.int32),
-                    seq_lens=np.ones((bp_b,), dtype=np.int32),
-                    write_phys=np.zeros((bp_b, qb), dtype=np.int32),
-                    write_offs=q_pos_b % BLOCKSPEC_PAGE_SIZE,
-                    logits_mode="last",
-                    valid_tok_mask=vmask_b,
-                    n_valid_tokens=np.ones((bp_b,), dtype=np.int32),
-                )
-                if has_dspark and self._dspark_commit_fn is not None and taps_b is not None:
-                    self.dkv = self._dspark_commit_fn(
-                        self._dspark_arrs,
-                        self.dkv,
-                        taps_b,
-                        jnp.asarray(q_pos_b, dtype=jnp.int32),
-                        jnp.asarray(sids_b, dtype=jnp.int32),
-                        jnp.asarray(vmask_b, dtype=jnp.bool_),
-                    )
-        print(
-            f"[live_v3] Warmed prefill buckets {prefill_chunks} (coalesced_B4={warm_bp}) in {time.perf_counter() - t0:.1f}s",
-            flush=True,
-        )
-
-        stoch_modes = (
-            ("full_vocab", include_stochastic),
-            ("top_p", include_top_p),
-            ("greedy", include_greedy),
-        )
-        for b in decode_batches:
-            if b > self.max_slots:
-                continue
-            tb = time.perf_counter()
-            sp_flags = [False, True] if (include_shared_prefix and b >= 2) else [False]
-            # Warm single-dispatch plain Q=1 for B=1 (fallback path)
-            if b == 1:
-                meta_p = np.zeros((b, _PLAIN_META_HDR + pb), dtype=np.int32)
-                meta_p[:, 4] = 1  # seq_lens = 1
-                meta_p[:, 7] = np.float32(1.0).view(np.int32)  # temps = 1.0
-                meta_p[:, 8] = np.float32(0.95).view(np.int32)  # top_ps
-                meta_p_j = jax.device_put(meta_p, self._sharding_rep)
-                for _sm, _en in stoch_modes:
-                    if not _en:
-                        continue
-                    fn_p = self._get_plain_decode_fn(b, pb, stochastic_mode=_sm)
-                    ck = (b, pb, _sm, False, has_dspark)
-                    if has_dspark:
-                        if use_aot:
-                            comp_p = fn_p.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_p_j).compile()
-                            self._plain_decode_compiled[ck] = comp_p
-                            self.gkv, self.slots, self.dkv, _, _ = comp_p(
-                                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_p_j
-                            )
-                        else:
-                            self.gkv, self.slots, self.dkv, _, _ = fn_p(
-                                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_p_j
-                            )
-                    else:
-                        if use_aot:
-                            comp_p = fn_p.lower(*self._w_common, self.gkv, self.slots, meta_p_j).compile()
-                            self._plain_decode_compiled[ck] = comp_p
-                            self.gkv, self.slots, _, _ = comp_p(*self._w_common, self.gkv, self.slots, meta_p_j)
-                        else:
-                            self.gkv, self.slots, _, _ = fn_p(*self._w_common, self.gkv, self.slots, meta_p_j)
-            if has_dspark and self.draft_depth > 0:
-                use_adaptive = (b >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
-                c_base = self._dspark_meta_c_base
-                meta_d = np.zeros((b, self._dspark_meta_hdr + pb), dtype=np.int32)
-                meta_d[:, c_base + 0] = np.float32(1.0).view(np.int32)  # temps = 1.0
-                meta_d[:, c_base + 1] = np.float32(0.95).view(np.int32)  # top_ps
-                meta_d[0, c_base + 3] = np.float32(self.adaptive_min_survival).view(np.int32)
-                meta_d_j = jax.device_put(meta_d, self._sharding_rep)
-                for _sp in sp_flags:
-                    for _sm, _en in stoch_modes:
-                        if not _en:
-                            continue
-                        # Avoid Cartesian compile bloat on non-default modes:
-                        # - `full_vocab` (`T=1.0, top_p=1.0` default): warm all `B` x `shared_prefix`
-                        # - `top_p`: warm `B=1` + fast `outer_unroll=1` `B>=8` (`sp=False`)
-                        # - `greedy`: warm `B=1` only (lazily compiles if ever sent at `B>=2`)
-                        if _sm == "greedy" and b > 1:
-                            continue
-                        if _sm == "top_p" and (_sp or (1 < b < 8)):
-                            continue
-                        fn_d = self._get_fused_dspark_fn(
-                            b,
-                            pb,
-                            stochastic_mode=_sm,
-                            enable_adaptive_verify=use_adaptive,
-                            enable_shared_prefix=_sp,
-                        )
-                        ck = (b, pb, _sm, use_adaptive, _sp)
-                        if use_aot:
-                            comp_d = fn_d.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_d_j).compile()
-                            self._fused_dspark_compiled[ck] = comp_d
-                            self.gkv, self.slots, self.dkv, _, _, _ = comp_d(
-                                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_d_j
-                            )
-                        else:
-                            self.gkv, self.slots, self.dkv, _, _, _ = fn_d(
-                                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_d_j
-                            )
-            print(
-                f"[live_v3] Warmed decode B={b} in {time.perf_counter() - tb:.1f}s "
-                f"(elapsed={time.perf_counter() - t0:.1f}s)",
-                flush=True,
-            )
-        hbm_used = 0.0
-        hbm_lim = 0.0
-        if self.devices and hasattr(self.devices[0], "memory_stats"):
-            try:
-                st = self.devices[0].memory_stats()
-                hbm_used = st.get("bytes_in_use", 0) / (1024**3)
-                hbm_lim = st.get("bytes_limit", 0) / (1024**3)
-            except Exception:
-                pass
-        print(
-            f"[live_v3] Warmed shapes in {time.perf_counter() - t0:.1f}s "
-            f"(prefill={prefill_chunks}, decode_B={decode_batches}, "
-            f"stochastic={include_stochastic}, top_p={include_top_p}, "
-            f"greedy={include_greedy}, shared_prefix={include_shared_prefix}, "
-            f"chip0_HBM={hbm_used:.2f}/{hbm_lim:.2f} GiB)",
-            flush=True,
         )
 
     def prefill(
@@ -5445,40 +5487,19 @@ class LiveTPUv3Engine:
             and self.dkv is not None
             and self._dspark_arrs is not None
         )
-        fn = self._get_plain_decode_fn(
-            b_pad,
-            pb,
-            stochastic_mode=stochastic_mode,
-            enable_shared_prefix=use_shared_prefix,
-        )
-        c_key = (b_pad, pb, stochastic_mode, use_shared_prefix, has_dspark)
-        use_aot = bool(self.devices and self.devices[0].platform == "tpu")
+        args = (*self._w_common, self.gkv, self.slots)
         if has_dspark:
-            if use_aot:
-                compiled = self._plain_decode_compiled.get(c_key)
-                if compiled is None:
-                    compiled = fn.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j).compile()
-                    self._plain_decode_compiled[c_key] = compiled
-                self.gkv, self.slots, self.dkv, next_tokens, next_meta = compiled(
-                    *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
-                )
-            else:
-                self.gkv, self.slots, self.dkv, next_tokens, next_meta = fn(
-                    *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
-                )
+            args += (self._dspark_arrs, self.dkv)
+        args += (meta_j,)
+        program, _ = self._decode_program(
+            plain=True, batch=b_pad, pages=pb, mode=stochastic_mode, shared=use_shared_prefix,
+            adaptive=False, has_dspark=has_dspark, args=args,
+        )
+        result = _compiled_result(program)(*args)
+        if has_dspark:
+            self.gkv, self.slots, self.dkv, next_tokens, next_meta = result
         else:
-            if use_aot:
-                compiled = self._plain_decode_compiled.get(c_key)
-                if compiled is None:
-                    compiled = fn.lower(*self._w_common, self.gkv, self.slots, meta_j).compile()
-                    self._plain_decode_compiled[c_key] = compiled
-                self.gkv, self.slots, next_tokens, next_meta = compiled(
-                    *self._w_common, self.gkv, self.slots, meta_j,
-                )
-            else:
-                self.gkv, self.slots, next_tokens, next_meta = fn(
-                    *self._w_common, self.gkv, self.slots, meta_j,
-                )
+            self.gkv, self.slots, next_tokens, next_meta = result
         return next_tokens, next_meta
 
     def submit_plain_step(
@@ -5724,26 +5745,12 @@ class LiveTPUv3Engine:
         meta_j: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Dispatch one compiled DSpark step asynchronously on TPU without blocking."""
-        fn = self._get_fused_dspark_fn(
-            b_pad,
-            pb,
-            stochastic_mode=stochastic_mode,
-            enable_adaptive_verify=use_adaptive,
-            enable_shared_prefix=use_shared_prefix,
+        args = (*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j)
+        program, _ = self._decode_program(
+            plain=False, batch=b_pad, pages=pb, mode=stochastic_mode, shared=use_shared_prefix,
+            adaptive=use_adaptive, has_dspark=True, args=args,
         )
-        c_key = (b_pad, pb, stochastic_mode, use_adaptive, use_shared_prefix)
-        if self.devices and self.devices[0].platform == "tpu":
-            compiled = self._fused_dspark_compiled.get(c_key)
-            if compiled is None:
-                compiled = fn.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j).compile()
-                self._fused_dspark_compiled[c_key] = compiled
-            self.gkv, self.slots, self.dkv, emitted8, n_accepts, next_meta = compiled(
-                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
-            )
-        else:
-            self.gkv, self.slots, self.dkv, emitted8, n_accepts, next_meta = fn(
-                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
-            )
+        self.gkv, self.slots, self.dkv, emitted8, n_accepts, next_meta = _compiled_result(program)(*args)
         return emitted8, n_accepts, next_meta
 
     def submit_dspark_step(
