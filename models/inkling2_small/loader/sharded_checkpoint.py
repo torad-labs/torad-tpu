@@ -377,8 +377,52 @@ def unpack_u8_to_int4_jax(packed_u8: jax.Array, orig_last: int) -> jax.Array:
 
 _PACK_JIT_CACHE: dict[tuple[tuple[int, ...], str], Any] = {}
 _EXTRACT_PACK_JIT_CACHE: dict[tuple[tuple[int, ...], int, str], Any] = {}
-_SLICE_UPDATE_JIT_CACHE: dict[tuple[tuple[int, ...], tuple[int, ...], str, int], Any] = {}
+_SLICE_UPDATE_JIT_CACHE: dict[tuple[tuple[int, ...], tuple[int, ...], str, int, bool], Any] = {}
 _JIT_LOCK = threading.Lock()
+_SUBCHUNK_TARGET_BYTES: int = 128 * 1024 * 1024
+_SUBCHUNK_MAX_SPLITS: int = 32
+
+
+def _choose_exact_divisor_step(dim: int, max_step: int, max_splits: int = _SUBCHUNK_MAX_SPLITS) -> int:
+    """Largest exact divisor `d` of `dim` with `d <= max_step` and `dim // d <= max_splits`."""
+    if dim <= 1 or max_step >= dim:
+        return max(1, dim)
+    hi = min(dim, max(1, max_step))
+    min_step = max(1, (dim + max_splits - 1) // max_splits)
+    for d in range(hi, min_step - 1, -1):
+        if dim % d == 0:
+            return d
+    # Fall back to smallest exact divisor >= min_step (still caps split count <= max_splits)
+    for d in range(min_step, dim + 1):
+        if dim % d == 0:
+            return d
+    return dim
+
+
+def _choose_subchunk_plan(host_np: np.ndarray, target_bytes: int | None = None) -> tuple[int, int]:
+    """Return `(step0, step1)` dividing `(shape[0], shape[1])` to cap per-call HBM scratch.
+
+    Slicing 972 MiB MoE chunks down to <= 128 MiB cuts `jit__upd_i4`'s bottom-of-HBM XLA
+    program reservation from ~2.85 GiB to ~360 MiB and shrinks transient `dev_slice` buffers
+    8x, preventing PJRT HBM3 fragmentation OOMs during large checkpoint loads.
+    """
+    limit = _SUBCHUNK_TARGET_BYTES if target_bytes is None else max(1, int(target_bytes))
+    nbytes = int(host_np.nbytes)
+    s0_full = int(host_np.shape[0]) if host_np.ndim >= 1 else 1
+    s1_full = int(host_np.shape[1]) if host_np.ndim >= 2 else 1
+    if nbytes <= limit or host_np.ndim < 1:
+        return s0_full, s1_full
+
+    bytes_per_0 = max(1, nbytes // max(1, s0_full))
+    step0 = _choose_exact_divisor_step(s0_full, max(1, limit // bytes_per_0))
+    rem_bytes = bytes_per_0 * step0
+    # Never split the last axis (packed int4 nibble dimension when ndim == 2).
+    if host_np.ndim < 3 or rem_bytes <= limit:
+        return step0, s1_full
+
+    bytes_per_01 = max(1, rem_bytes // max(1, s1_full))
+    step1 = _choose_exact_divisor_step(s1_full, max(1, limit // bytes_per_01))
+    return step0, step1
 
 
 def _get_extract_pack_slice_jit(
@@ -436,9 +480,11 @@ def _get_slice_update_jit(
     packed_slice_shape: tuple[int, ...],
     dtype_name: str,
     orig_last: int,
+    *,
+    split_ax1: bool = False,
 ) -> Any:
     """Return a `donate_argnums=0` in-place `dynamic_update_slice` JIT (compiles once per tensor!)."""
-    key = (full_shard_shape, packed_slice_shape, dtype_name, orig_last)
+    key = (full_shard_shape, packed_slice_shape, dtype_name, orig_last, bool(split_ax1))
     fn = _SLICE_UPDATE_JIT_CACHE.get(key)
     if fn is not None:
         return fn
@@ -446,24 +492,56 @@ def _get_slice_update_jit(
         fn = _SLICE_UPDATE_JIT_CACHE.get(key)
         if fn is None:
             ndim = len(full_shard_shape)
-            zero_tail = (0,) * (ndim - 2)
-            if dtype_name == "int4":
-                @jax.jit(donate_argnums=(0,))
-                def _upd_i4(buf: jax.Array, raw_u8: jax.Array, start_idx: jax.Array) -> jax.Array:
-                    vals = unpack_u8_to_int4_jax(raw_u8, orig_last)
-                    return lax.dynamic_update_slice(buf, vals[None, ...], (0, start_idx) + zero_tail)
-                fn = _upd_i4
-            elif dtype_name == "bfloat16":
-                @jax.jit(donate_argnums=(0,))
-                def _upd_bf16(buf: jax.Array, raw_u16: jax.Array, start_idx: jax.Array) -> jax.Array:
-                    vals = lax.bitcast_convert_type(raw_u16, jnp.bfloat16)
-                    return lax.dynamic_update_slice(buf, vals[None, ...], (0, start_idx) + zero_tail)
-                fn = _upd_bf16
+            if split_ax1 and ndim >= 3:
+                zero_tail = (0,) * (ndim - 3)
+                if dtype_name == "int4":
+                    @jax.jit(donate_argnums=(0,))
+                    def _upd_i4_2d(
+                        buf: jax.Array, raw_u8: jax.Array, start_idx: jax.Array, start_ax1: jax.Array
+                    ) -> jax.Array:
+                        vals = unpack_u8_to_int4_jax(raw_u8, orig_last)
+                        return lax.dynamic_update_slice(
+                            buf, vals[None, ...], (0, start_idx, start_ax1) + zero_tail
+                        )
+                    fn = _upd_i4_2d
+                elif dtype_name == "bfloat16":
+                    @jax.jit(donate_argnums=(0,))
+                    def _upd_bf16_2d(
+                        buf: jax.Array, raw_u16: jax.Array, start_idx: jax.Array, start_ax1: jax.Array
+                    ) -> jax.Array:
+                        vals = lax.bitcast_convert_type(raw_u16, jnp.bfloat16)
+                        return lax.dynamic_update_slice(
+                            buf, vals[None, ...], (0, start_idx, start_ax1) + zero_tail
+                        )
+                    fn = _upd_bf16_2d
+                else:
+                    @jax.jit(donate_argnums=(0,))
+                    def _upd_raw_2d(
+                        buf: jax.Array, vals: jax.Array, start_idx: jax.Array, start_ax1: jax.Array
+                    ) -> jax.Array:
+                        return lax.dynamic_update_slice(
+                            buf, vals[None, ...], (0, start_idx, start_ax1) + zero_tail
+                        )
+                    fn = _upd_raw_2d
             else:
-                @jax.jit(donate_argnums=(0,))
-                def _upd_raw(buf: jax.Array, vals: jax.Array, start_idx: jax.Array) -> jax.Array:
-                    return lax.dynamic_update_slice(buf, vals[None, ...], (0, start_idx) + zero_tail)
-                fn = _upd_raw
+                zero_tail = (0,) * (ndim - 2)
+                if dtype_name == "int4":
+                    @jax.jit(donate_argnums=(0,))
+                    def _upd_i4(buf: jax.Array, raw_u8: jax.Array, start_idx: jax.Array) -> jax.Array:
+                        vals = unpack_u8_to_int4_jax(raw_u8, orig_last)
+                        return lax.dynamic_update_slice(buf, vals[None, ...], (0, start_idx) + zero_tail)
+                    fn = _upd_i4
+                elif dtype_name == "bfloat16":
+                    @jax.jit(donate_argnums=(0,))
+                    def _upd_bf16(buf: jax.Array, raw_u16: jax.Array, start_idx: jax.Array) -> jax.Array:
+                        vals = lax.bitcast_convert_type(raw_u16, jnp.bfloat16)
+                        return lax.dynamic_update_slice(buf, vals[None, ...], (0, start_idx) + zero_tail)
+                    fn = _upd_bf16
+                else:
+                    @jax.jit(donate_argnums=(0,))
+                    def _upd_raw(buf: jax.Array, vals: jax.Array, start_idx: jax.Array) -> jax.Array:
+                        return lax.dynamic_update_slice(buf, vals[None, ...], (0, start_idx) + zero_tail)
+                    fn = _upd_raw
             _SLICE_UPDATE_JIT_CACHE[key] = fn
     return fn
 
@@ -1337,32 +1415,23 @@ def _load_sharded_weights(
     def _wanted(name: str) -> bool:
         return load_dspark or not name.startswith("dspark.")
 
-    chunked_metas = [
-        m for m in tensors_meta
-        if m.get("present", True) and m.get("storage") == "chunked" and _wanted(str(m["name"]))
-    ]
+    chunked_metas = sorted(
+        (
+            m for m in tensors_meta
+            if m.get("present", True) and m.get("storage") == "chunked" and _wanted(str(m["name"]))
+        ),
+        key=lambda m: -int(m.get("nbytes_per_chip", 0)),
+    )
     bundle_files = sorted(manifest.get("bundle_files", []), key=lambda x: int(x["chip"]))
     if len(bundle_files) != num_chips:
         raise ValueError(f"Expected {num_chips} bundle files in manifest, got {len(bundle_files)}")
 
-    # One queue spans tensor boundaries: otherwise the workers idle at every
-    # tensor tail, and a one-chunk tensor can use only num_chips workers.
-    stream_items = []
-    pending = [0] * len(chunked_metas)
-    tensor_bytes = [0] * len(chunked_metas)
     max_obj_bytes = 0
     total_remote_bytes = 0
-    for tensor_idx, m in enumerate(chunked_metas):
+    for m in chunked_metas:
         for ch in m["chunks"]:
-            lo = int(ch["start"])
-            slice_shape = tuple(int(d) for d in ch["slice_shape"])
             for obj in ch["objects"]:
                 nb = int(obj["nbytes"])
-                rel = str(obj["path"])
-                tag = (tensor_idx, int(obj["chip"]), lo, slice_shape, rel)
-                sha = str(obj.get("sha256", "")) if verify_sha256 else ""
-                stream_items.append((tag, _join_prefix(prefix, rel), nb, sha))
-                pending[tensor_idx] += 1
                 max_obj_bytes = max(max_obj_bytes, nb)
                 total_remote_bytes += nb
     for bf in bundle_files:
@@ -1393,49 +1462,6 @@ def _load_sharded_weights(
                 print(f"[ckpt_load] SharedMemory prefetcher unavailable ({exc}); using threaded reader", flush=True)
                 shm_fetcher = None
 
-    chip_buffers: dict[int, list[jax.Array]] = {}
-
-    def _on_chunk_ready(tag: Any, raw: memoryview | bytearray, nbytes: int) -> None:
-        tensor_idx, c, lo, slice_shape, _rel = tag
-        m = chunked_metas[tensor_idx]
-        per_chip_shape = tuple(int(d) for d in m["per_chip_shape"])
-        dtype_name = str(m["dtype"])
-        shape = (1,) + per_chip_shape
-        orig_last = per_chip_shape[-1] if per_chip_shape else 1
-        if tensor_idx not in chip_buffers:
-            chip_buffers[tensor_idx] = [
-                jnp.zeros(shape, dtype=_DTYPE_NAME_TO_JNP[dtype_name], device=device)
-                for device in chip_devices
-            ]
-        chip_bufs = chip_buffers[tensor_idx]
-
-        host_np = _raw_bytes_to_host_np(raw, slice_shape, dtype_name)
-        if shm_fetcher is not None and chip_devices[c].platform == "cpu":
-            # CPU device_put can alias its input; the SHM slot is reused.
-            host_np = host_np.copy()
-        dev_slice = jax.device_put(host_np, chip_devices[c])
-        # Keep host payloads within the prefetch window even if H2D is slower than GCS.
-        dev_slice.block_until_ready()
-        dev_lo = jax.device_put(np.int32(lo), chip_devices[c])
-        upd_fn = _get_slice_update_jit(shape, tuple(host_np.shape), dtype_name, orig_last)
-        chip_bufs[c] = upd_fn(chip_bufs[c], dev_slice, dev_lo)
-
-        pending[tensor_idx] -= 1
-        tensor_bytes[tensor_idx] += nbytes
-        if pending[tensor_idx] == 0:
-            for buf in chip_bufs:
-                buf.block_until_ready()
-            name = str(m["name"])
-            if sharding_tp is not None:
-                arr = jax.make_array_from_single_device_arrays(
-                    (num_chips,) + per_chip_shape, sharding_tp, chip_bufs
-                )
-            else:
-                arr = jnp.concatenate(chip_bufs, axis=0)
-            arrays_by_name[name] = arr
-            chip_buffers.pop(tensor_idx)
-            print(f"[ckpt_load] Loaded {name}: {tensor_bytes[tensor_idx] / 1e9:.2f} GB", flush=True)
-
     def _fetch_chunk(rel: str, nbytes: int, expected_sha: str) -> bytearray:
         raw = _read_object_bytes(prefix, rel, nbytes, max_workers=range_workers_per_chunk)
         if expected_sha:
@@ -1444,27 +1470,122 @@ def _load_sharded_weights(
                 raise IOError(f"SHA-256 mismatch for {rel}: {got} != {expected_sha}")
         return raw
 
+    def _apply_chunk_to_chip(
+        chip_bufs: list[jax.Array],
+        c: int,
+        lo: int,
+        slice_shape: tuple[int, ...],
+        full_shape: tuple[int, ...],
+        dtype_name: str,
+        orig_last: int,
+        raw: memoryview | bytearray,
+    ) -> None:
+        host_np = _raw_bytes_to_host_np(raw, slice_shape, dtype_name)
+        step0, step1 = _choose_subchunk_plan(host_np)
+        dim0 = int(host_np.shape[0]) if host_np.ndim >= 1 else 1
+        dim1 = int(host_np.shape[1]) if host_np.ndim >= 2 else 1
+        split_ax1 = host_np.ndim >= 3 and step1 < dim1
+        is_cpu = chip_devices[c].platform == "cpu"
+
+        for i0 in range(0, dim0, step0):
+            ax1_starts = range(0, dim1, step1) if split_ax1 else (0,)
+            for i1 in ax1_starts:
+                if split_ax1:
+                    sub_np = host_np[i0 : i0 + step0, i1 : i1 + step1]
+                elif step0 < dim0:
+                    sub_np = host_np[i0 : i0 + step0]
+                else:
+                    sub_np = host_np
+                if not sub_np.flags.c_contiguous or (shm_fetcher is not None and is_cpu):
+                    sub_np = np.ascontiguousarray(sub_np).copy()
+                upd_fn = _get_slice_update_jit(
+                    full_shape,
+                    tuple(int(d) for d in sub_np.shape),
+                    dtype_name,
+                    orig_last,
+                    split_ax1=split_ax1,
+                )
+                dev_slice = jax.device_put(sub_np, chip_devices[c])
+                dev_lo = jax.device_put(np.int32(lo + i0), chip_devices[c])
+                if split_ax1:
+                    dev_ax1 = jax.device_put(np.int32(i1), chip_devices[c])
+                    chip_bufs[c] = upd_fn(chip_bufs[c], dev_slice, dev_lo, dev_ax1)
+                    chip_bufs[c].block_until_ready()
+                    dev_ax1.delete()
+                else:
+                    chip_bufs[c] = upd_fn(chip_bufs[c], dev_slice, dev_lo)
+                    chip_bufs[c].block_until_ready()
+                dev_slice.delete()
+                dev_lo.delete()
+
     try:
-        # 1. Place chunked tensors directly into their final device buffers.
-        # Reuse the same bounded SHM slots (or threaded prefetch window).
-        if shm_fetcher is not None:
-            shm_fetcher.stream_objects(stream_items, _on_chunk_ready)
-        else:
-            inflight = deque()
-            task_iter = iter(stream_items)
-            with ThreadPoolExecutor(max_workers=max(1, max_chunk_workers)) as pool:
-                for tag, _url, nbytes, sha in task_iter:
-                    fut = pool.submit(_fetch_chunk, tag[-1], nbytes, sha)
-                    inflight.append((fut, tag, nbytes))
-                    if len(inflight) >= max(1, max_prefetch_chunks):
+        # 1. Load chunked tensors largest-first, strictly one tensor at a time, so HBM3
+        # never interleaves multi-tensor buffers or pins transient slices underneath PJRT's
+        # bottom-of-memory XLA program reservation.
+        for m in chunked_metas:
+            name = str(m["name"])
+            per_chip_shape = tuple(int(d) for d in m["per_chip_shape"])
+            dtype_name = str(m["dtype"])
+            full_shape = (1,) + per_chip_shape
+            orig_last = per_chip_shape[-1] if per_chip_shape else 1
+            t_tensor = time.perf_counter()
+
+            chip_bufs = [
+                jnp.zeros(full_shape, dtype=_DTYPE_NAME_TO_JNP[dtype_name], device=device)
+                for device in chip_devices
+            ]
+            tensor_items: list[tuple[tuple[int, int, tuple[int, ...], str], str, int, str]] = []
+            for ch in m["chunks"]:
+                lo = int(ch["start"])
+                slice_shape = tuple(int(d) for d in ch["slice_shape"])
+                for obj in ch["objects"]:
+                    nb = int(obj["nbytes"])
+                    rel = str(obj["path"])
+                    sha = str(obj.get("sha256", "")) if verify_sha256 else ""
+                    tensor_items.append(((int(obj["chip"]), lo, slice_shape, rel), _join_prefix(prefix, rel), nb, sha))
+
+            tensor_bytes_box = [0]
+
+            def _on_tensor_chunk(tag: Any, raw: memoryview | bytearray, nbytes: int) -> None:
+                c_idx, lo_idx, sl_shape, _rel = tag
+                _apply_chunk_to_chip(
+                    chip_bufs, c_idx, lo_idx, sl_shape, full_shape, dtype_name, orig_last, raw
+                )
+                tensor_bytes_box[0] += nbytes
+
+            if shm_fetcher is not None:
+                shm_fetcher.stream_objects(tensor_items, _on_tensor_chunk)
+            else:
+                inflight: deque[tuple[Future[bytearray], Any, int]] = deque()
+                with ThreadPoolExecutor(max_workers=max(1, max_chunk_workers)) as pool:
+                    for tag, _url, nbytes, sha in tensor_items:
+                        fut = pool.submit(_fetch_chunk, tag[-1], nbytes, sha)
+                        inflight.append((fut, tag, nbytes))
+                        if len(inflight) >= max(1, max_prefetch_chunks):
+                            ready, ready_tag, ready_nbytes = inflight.popleft()
+                            _on_tensor_chunk(ready_tag, ready.result(), ready_nbytes)
+                    while inflight:
                         ready, ready_tag, ready_nbytes = inflight.popleft()
-                        _on_chunk_ready(ready_tag, ready.result(), ready_nbytes)
-                        del ready
-                while inflight:
-                    ready, ready_tag, ready_nbytes = inflight.popleft()
-                    _on_chunk_ready(ready_tag, ready.result(), ready_nbytes)
-                    del ready
-        bytes_loaded = sum(tensor_bytes)
+                        _on_tensor_chunk(ready_tag, ready.result(), ready_nbytes)
+
+            for buf in chip_bufs:
+                buf.block_until_ready()
+            if sharding_tp is not None:
+                arr = jax.make_array_from_single_device_arrays(
+                    (num_chips,) + per_chip_shape, sharding_tp, chip_bufs
+                )
+            else:
+                arr = jnp.concatenate(chip_bufs, axis=0)
+            arrays_by_name[name] = arr
+            bytes_loaded += tensor_bytes_box[0]
+            with _JIT_LOCK:
+                _SLICE_UPDATE_JIT_CACHE.clear()
+            dt_t = max(time.perf_counter() - t_tensor, 1e-6)
+            print(
+                f"[ckpt_load] Loaded {name}: {tensor_bytes_box[0] / 1e9:.2f} GB in {dt_t:.1f}s "
+                f"({tensor_bytes_box[0] / 1e6 / dt_t:.1f} MB/s)",
+                flush=True,
+            )
 
         # 2. Fetch all per-chip small-tensor bundles in parallel and place onto devices
         bundle_raws: list[bytearray] = [bytearray() for _ in range(num_chips)]

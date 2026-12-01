@@ -378,10 +378,10 @@ def test_background_compile_cache_upload_does_not_raise(tmp_path: Path, monkeypa
 
 
 @pytest.mark.parametrize("use_multiproc_shm", [True, False])
-def test_remote_weight_reads_overlap_tensors_and_cache_restore(
+def test_remote_weight_reads_overlap_cache_restore_and_isolate_tensors(
     tmp_path: Path, use_multiproc_shm: bool, monkeypatch: pytest.MonkeyPatch
 ):
-    """A slow tensor tail or cache lookup must not stall the next weight reads."""
+    """Cache restore overlaps remote weight reads, while chunked tensors load largest-first without HBM interleaving."""
     from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
     import threading
 
@@ -410,12 +410,20 @@ def test_remote_weight_reads_overlap_tensors_and_cache_restore(
     (cache / "executable-cache").write_bytes(b"warm")
     upload_compile_cache_to_checkpoint(cache, str(ckpt_dir))
     manifest = json.loads((ckpt_dir / MANIFEST_FILENAME).read_bytes())
-    first, second, *_ = [m for m in manifest["tensors"] if m.get("storage") == "chunked"]
-    slow_weight = first["chunks"][-1]["objects"][-1]["path"]
-    next_weight = second["chunks"][0]["objects"][0]["path"]
+    ordered_chunked = sorted(
+        (m for m in manifest["tensors"] if m.get("storage") == "chunked"),
+        key=lambda m: -int(m.get("nbytes_per_chip", 0)),
+    )
+    path_to_rank: dict[str, int] = {}
+    for rank, m in enumerate(ordered_chunked):
+        for ch in m["chunks"]:
+            for obj in ch["objects"]:
+                path_to_rank[str(obj["path"])] = rank
+
     weight_started = threading.Event()
-    next_weight_started = threading.Event()
-    overlaps = {}
+    overlaps: dict[str, bool] = {}
+    seen_ranks: list[int] = []
+    seen_lock = threading.Lock()
 
     class _RangeHandler(SimpleHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -427,10 +435,10 @@ def test_remote_weight_reads_overlap_tensors_and_cache_restore(
                 overlaps["cache"] = weight_started.wait(10)
             if self.headers.get("Range") and rel != COMPILE_CACHE_ARCHIVE_NAME:
                 weight_started.set()
-                if rel == next_weight:
-                    next_weight_started.set()
-                if rel == slow_weight:
-                    overlaps["weights"] = next_weight_started.wait(10)
+                rank = path_to_rank.get(rel)
+                if rank is not None:
+                    with seen_lock:
+                        seen_ranks.append(rank)
             fp = ckpt_dir / rel
             if not fp.is_file():
                 self.send_error(404)
@@ -470,10 +478,56 @@ def test_remote_weight_reads_overlap_tensors_and_cache_restore(
             shm_min_total_bytes=0,
             compile_cache_dir=tmp_path / "restored",
         )
-        assert overlaps == {"cache": True, "weights": True}
+        assert overlaps == {"cache": True}
+        # Strictly non-decreasing tensor rank proves largest-first per-tensor HBM isolation.
+        assert seen_ranks and seen_ranks == sorted(seen_ranks)
+        assert len(checkpoint._SLICE_UPDATE_JIT_CACHE) == 0
         assert (tmp_path / "restored" / "executable-cache").read_bytes() == b"warm"
         assert rep.total_bytes > 0
         assert verify_weights_exact_parity(w_ref, w_loaded, ref_dspark=ds_ref, cand_dspark=ds_loaded)["exact_match"]
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_subchunk_plan_and_bit_exact_subchunked_int4_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Sub-chunking caps HBM scratch on 972 MiB MoE chunks and preserves bit-exact parity."""
+    from models.inkling2_small.loader import sharded_checkpoint as checkpoint
+
+    # Real TPU v5p-8 Inkling 2 Small MoE chunk sizes (972.00 MiB each) -> <= 128 MiB sub-chunks
+    w_gu_chunk = np.broadcast_to(np.uint8(0), (1, 128, 3456, 2304))
+    s0, s1 = checkpoint._choose_subchunk_plan(w_gu_chunk)
+    assert (s0, s1) == (1, 16)
+    assert (w_gu_chunk.nbytes * s0 * s1) // (1 * 128) <= 128 * 1024 * 1024
+
+    w_dn_chunk = np.broadcast_to(np.uint8(0), (2, 128, 1728, 2304))
+    s0, s1 = checkpoint._choose_subchunk_plan(w_dn_chunk)
+    assert (s0, s1) == (1, 32)
+    assert (w_dn_chunk.nbytes * s0 * s1) // (2 * 128) <= 128 * 1024 * 1024
+
+    # 2D bf16 embedding table must only split axis 0 (never packed/last dim)
+    emb_chunk = np.broadcast_to(np.uint16(0), (201088, 1152))
+    s0, s1 = checkpoint._choose_subchunk_plan(emb_chunk)
+    assert s1 == 1152 and 201088 % s0 == 0 and (emb_chunk.nbytes * s0) // 201088 <= 128 * 1024 * 1024
+
+    # Force multi-axis sub-chunking (`split_ax1=True` & `step0 < dim0`) on a real roundtrip
+    w_ref, ds_ref = _make_synthetic_weights(num_chips=4, moe_sharding="tp4", include_dspark=True)
+    ckpt_dir = tmp_path / "subchunk_ckpt"
+    save_sharded_checkpoint(
+        w_ref,
+        str(ckpt_dir),
+        dspark_weights=ds_ref,
+        bundle_threshold_bytes=1024,
+        max_chunk_bytes=65536,
+        max_upload_workers=4,
+        compute_sha256=True,
+    )
+    monkeypatch.setattr(checkpoint, "_SUBCHUNK_TARGET_BYTES", 512)
+    w_loaded, ds_loaded, _, _ = load_sharded_checkpoint(
+        str(ckpt_dir),
+        load_dspark=True,
+        verify_sha256=True,
+        use_multiproc_shm=False,
+    )
+    assert len(checkpoint._SLICE_UPDATE_JIT_CACHE) == 0
+    assert verify_weights_exact_parity(w_ref, w_loaded, ref_dspark=ds_ref, cand_dspark=ds_loaded)["exact_match"]
