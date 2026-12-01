@@ -1793,11 +1793,10 @@ def _target_forward_core(
         logits_loc = _w8a8_dense_linear_f32(h_for_logits, lm_head_i8, lm_head_sc)  # (B, Q_out, V_loc) f32
         global_v = rank * v_loc + jnp.arange(v_loc, dtype=jnp.int32)
         raw_valid_v = global_v[None, None, :] < unpadded_vocab_size
-        # tanh would otherwise turn +/-Inf into ordinary capped logits.
+        # tanh would otherwise turn +/-Inf into ordinary capped logits; finite inputs stay finite after tanh.
         loc_nonfinite = jnp.any(raw_valid_v & (~jnp.isfinite(logits_loc)), axis=-1)
         if final_logit_softcapping > 0.0:
             logits_loc = final_logit_softcapping * jnp.tanh(logits_loc / final_logit_softcapping)
-            loc_nonfinite |= jnp.any(raw_valid_v & (~jnp.isfinite(logits_loc)), axis=-1)
         logits_loc = jnp.where(raw_valid_v, logits_loc, NEG_INF)
 
         # Fast on-device greedy argmax across chips (skipped when full_vocab Gumbel sampler runs directly!)
@@ -5040,6 +5039,11 @@ class LiveTPUv3Engine:
         return pending, True
 
     def _prefill_program(self, key, args, executor=None):
+        if executor is None:
+            compiled = self._prefill_compiled.get(key)
+            if compiled is not None:
+                return compiled, False
+
         def get_fn():
             return self._get_fwd_fn(*key[:5], use_padded_prefill=key[5])
 
@@ -5061,6 +5065,10 @@ class LiveTPUv3Engine:
         if plain:
             cache = self._plain_decode_compiled
             key = (batch, pages, mode, shared, has_dspark)
+            if executor is None:
+                compiled = cache.get(key)
+                if compiled is not None:
+                    return compiled, False
 
             def get_fn():
                 return self._get_plain_decode_fn(batch, pages, stochastic_mode=mode, enable_shared_prefix=shared)
@@ -5077,6 +5085,10 @@ class LiveTPUv3Engine:
         else:
             cache = self._fused_dspark_compiled
             key = (batch, pages, mode, adaptive, shared)
+            if executor is None:
+                compiled = cache.get(key)
+                if compiled is not None:
+                    return compiled, False
 
             def get_fn():
                 return self._get_fused_dspark_fn(
@@ -5104,6 +5116,11 @@ class LiveTPUv3Engine:
         return jax.device_put(args, self._sharding_rep)
 
     def _prefill_commit_program(self, batch, q_len, args, executor=None):
+        ckey = (batch, q_len)
+        if executor is None:
+            compiled = self._prefill_commit_compiled.get(ckey)
+            if compiled is not None:
+                return compiled, False
         if executor is None and jax.config.jax_disable_jit:
             return self._dspark_commit_fn, False
         shape_desc = XLAShapeDescriptor(
@@ -5114,7 +5131,7 @@ class LiveTPUv3Engine:
             logits_mode="none",
         )
         return self._compile_once(
-            self._prefill_commit_compiled, (batch, q_len),
+            self._prefill_commit_compiled, ckey,
             lambda: self._dspark_commit_fn.lower(*args), executor, shape_desc=shape_desc,
         )
 
@@ -5321,11 +5338,6 @@ class LiveTPUv3Engine:
         eff_tenant = (tenant_id or "default").strip() or "default"
         sess.tenant_id = eff_tenant
         sess.grammar_observed_count = len(prompt_tokens)
-        if len(prompt_tokens) >= 8:
-            try:
-                self.repo_span_corpus.ingest_tokens(eff_tenant, prompt_tokens)
-            except Exception:
-                pass
         try:
             if self.prefix_cache is not None:
                 if self.tiered_kv is not None:

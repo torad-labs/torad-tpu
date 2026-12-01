@@ -1681,7 +1681,9 @@ class AsyncLiveTPUv3Scheduler:
             live_rows = [toks for toks in mat.emitted_tokens if toks]
             if live_rows:
                 acc_drafts = sum(max(0, len(toks) - 1) for toks in live_rows)
-                self._draft_ctrl.update_acceptance(acc_drafts, len(live_rows) * draft_k_cur)
+                # Truncated-geometric Bernoulli trials: `acc` accepts + 1 rejection (capped at `draft_k`).
+                draft_trials = sum(min(draft_k_cur, max(0, len(toks) - 1) + 1) for toks in live_rows)
+                self._draft_ctrl.update_acceptance(acc_drafts, draft_trials)
         else:
             self.engine.commit_plain_materialized(
                 sig.session_ids, mat.input_tokens, mat.emitted_tokens
@@ -2127,9 +2129,13 @@ class AsyncLiveTPUv3Scheduler:
                                                 )
                                             t_post0 = time.perf_counter()
                                             acc_drafts = sum(max(0, len(toks) - 1) for toks in emitted_lists)
-                                            self._draft_ctrl.update_acceptance(
-                                                acc_drafts, len(emitted_lists) * draft_k_cur
+                                            draft_trials = sum(
+                                                min(draft_k_cur, max(0, len(toks) - 1) + 1)
+                                                for toks in emitted_lists
+                                                if toks
                                             )
+                                            if draft_trials > 0:
+                                                self._draft_ctrl.update_acceptance(acc_drafts, draft_trials)
                                             for act, toks in zip(grp_acts, emitted_lists):
                                                 if self._scan_emitted_tokens_o1(act, toks, max_ctx, detok_entries):
                                                     still_active.append(act)

@@ -56,23 +56,38 @@ class SpanChunkEntry:
 
 
 class _NGramTable:
-    """Sorted (key, chunk_id, end_offset) arrays, lazily re-sorted after appends."""
+    """Sorted (key, chunk_id, end_offset) arrays, lazily concatenated and sorted after appends."""
 
     def __init__(self) -> None:
         self.keys = np.empty(0, dtype=np.uint64)
         self.ids = np.empty(0, dtype=np.int64)
         self.offs = np.empty(0, dtype=np.int64)
+        self._pending_keys: list[np.ndarray] = []
+        self._pending_ids: list[np.ndarray] = []
+        self._pending_offs: list[np.ndarray] = []
         self._dirty = False
 
     def append(self, keys: np.ndarray, ids: np.ndarray, offs: np.ndarray) -> None:
-        self.keys = np.concatenate([self.keys, keys])
-        self.ids = np.concatenate([self.ids, ids])
-        self.offs = np.concatenate([self.offs, offs])
+        self._pending_keys.append(keys)
+        self._pending_ids.append(ids)
+        self._pending_offs.append(offs)
         self._dirty = True
 
     def ensure_sorted(self) -> None:
         if not self._dirty:
             return
+        if self._pending_keys:
+            if self.keys.size:
+                self.keys = np.concatenate([self.keys, *self._pending_keys])
+                self.ids = np.concatenate([self.ids, *self._pending_ids])
+                self.offs = np.concatenate([self.offs, *self._pending_offs])
+            else:
+                self.keys = np.concatenate(self._pending_keys)
+                self.ids = np.concatenate(self._pending_ids)
+                self.offs = np.concatenate(self._pending_offs)
+            self._pending_keys.clear()
+            self._pending_ids.clear()
+            self._pending_offs.clear()
         order = np.argsort(self.keys, kind="stable")
         self.keys = np.ascontiguousarray(self.keys[order])
         self.ids = np.ascontiguousarray(self.ids[order])
@@ -89,7 +104,7 @@ class _NGramTable:
         return self.ids[lo:hi], self.offs[lo:hi]
 
     def live_size(self) -> int:
-        return int(self.keys.shape[0])
+        return int(self.keys.shape[0]) + sum(int(a.shape[0]) for a in self._pending_keys)
 
 
 class TenantRepoIndexV3:

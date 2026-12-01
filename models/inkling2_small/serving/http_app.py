@@ -699,7 +699,7 @@ def build_v3_app(
     turn_prefetch = SpeculativeTurnPrefetchCoordinatorV3(clock=clock_fn)
     app.state.turn_prefetch = turn_prefetch
     block_deduplicator = IntraSessionBlockDeduplicatorV3(
-        enabled=(os.environ.get("TORAD_TPU_DEDUP_BLOCKS", "1") != "0")
+        enabled=(os.environ.get("TORAD_TPU_DEDUP_BLOCKS", "0") == "1")
     )
     app.state.block_deduplicator = block_deduplicator
     canary_gate = CanaryShadowGateV3(clock=clock_fn)
@@ -1534,22 +1534,6 @@ def build_v3_app(
             tools=tools,
             reasoning_effort=reasoning_effort,
         )
-        if tool_calls:
-            try:
-                turn_prefetch.prepare_continuation_seed(
-                    "default",
-                    messages,
-                    assistant_msg,
-                    tools=tools,
-                    reasoning_effort=reasoning_effort,
-                    render_and_encode_fn=lambda ms, tools=None, reasoning_effort=None: _render_and_encode(
-                        list(ms), tools, reasoning_effort
-                    ),
-                    prior_prompt_tokens=prompt_tokens,
-                    assistant_generated_tokens=tuple(int(t) for t in gen_before_eos) + (int(_end_sampling_tid),),
-                )
-            except Exception:
-                pass
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
