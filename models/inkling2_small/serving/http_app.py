@@ -15,7 +15,7 @@ Endpoints:
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import partial
 import hmac
 import inspect
@@ -64,6 +64,10 @@ from models.inkling2_small.serving.compaction_guard import (
 from models.inkling2_small.serving.context_chunk_dedup import IntraSessionBlockDeduplicatorV3
 from models.inkling2_small.serving.disagg_kv_handoff import DisaggKVHandoffEndpointV3
 from models.inkling2_small.serving.flight_recorder import ServingFlightRecorderV3
+from models.inkling2_small.serving.kv_cache_topology_inspector import (
+    KVCacheTopologyInspectorV3,
+    format_topology_markdown,
+)
 from models.inkling2_small.serving.multi_tenant_quota_ledger import TenantCostLedgerV3
 from models.inkling2_small.serving.numerical_canary import (
     NumericalCanaryConfig,
@@ -74,6 +78,13 @@ from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCo
 from models.inkling2_small.serving.prometheus_fleet_exporter import (
     StatefulFleetAlertEvaluatorV3,
     render_engine_component_gauges,
+)
+from models.inkling2_small.serving.prompt_cache_savings_reporter import (
+    PromptCacheSavingsLedgerV3,
+    compute_prompt_cache_attribution,
+)
+from models.inkling2_small.serving.request_admission_token_estimator import (
+    PreTokenizationContextGuardV3,
 )
 from models.inkling2_small.serving.request_hedging_circuit_breaker import TailLatencyHedgerAndBreakerV3
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
@@ -283,6 +294,7 @@ class _SLOSpan:
         flight_recorder: Optional[ServingFlightRecorderV3] = None,
         qos_shaper: Optional[TenantQoSShaperV3] = None,
         quota_ledger: Optional[TenantCostLedgerV3] = None,
+        prompt_cache_savings: Optional[PromptCacheSavingsLedgerV3] = None,
         qos_tier: str = "standard",
     ) -> None:
         self.tenant_id = tid
@@ -291,6 +303,7 @@ class _SLOSpan:
         self.flight_recorder = flight_recorder
         self.qos_shaper = qos_shaper
         self.quota_ledger = quota_ledger
+        self.prompt_cache_savings = prompt_cache_savings
         self.qos_tier = qos_tier
         self.request_id: str = ""
         self.t0 = float(clock())
@@ -385,6 +398,16 @@ class _SLOSpan:
                     actual_decode_tokens=comp,
                     chip_ms=e2e_ms,
                 )
+            except Exception:
+                pass
+        if self.prompt_cache_savings is not None:
+            try:
+                attr = compute_prompt_cache_attribution(
+                    max(0, p_toks),
+                    matched_cached_tokens=max(0, c_toks),
+                    page_size=BLOCKSPEC_PAGE_SIZE,
+                )
+                self.prompt_cache_savings.record(self.tenant_id, attr)
             except Exception:
                 pass
         if self.flight_recorder is not None:
@@ -661,6 +684,24 @@ def build_v3_app(
     app.state.quota_ledger = quota_ledger
     alert_evaluator = StatefulFleetAlertEvaluatorV3()
     app.state.alert_evaluator = alert_evaluator
+    prompt_cache_savings = PromptCacheSavingsLedgerV3()
+    app.state.prompt_cache_savings = prompt_cache_savings
+    kv_topology_inspector = KVCacheTopologyInspectorV3(clock=clock_fn)
+    app.state.kv_topology_inspector = kv_topology_inspector
+    pretokenization_guard = PreTokenizationContextGuardV3(max_context=max_context)
+    app.state.pretokenization_guard = pretokenization_guard
+    _tok_vocab_n = 0
+    try:
+        _vs_fn = getattr(tokenizer, "get_vocab_size", None)
+        if callable(_vs_fn):
+            _tok_vocab_n = int(_vs_fn())
+        else:
+            _gv_fn = getattr(tokenizer, "get_vocab", None)
+            if callable(_gv_fn):
+                _tok_vocab_n = len(_gv_fn())
+    except Exception:
+        _tok_vocab_n = 0
+    _allow_early_pretoken_400 = _tok_vocab_n >= 200_000
     sse_coalesce_Counter = [0]
 
     @app.get("/health")
@@ -808,6 +849,11 @@ def build_v3_app(
         out_metrics["spot_autoscaler"] = spot_autoscaler.stats()
         out_metrics["hedger_breaker"] = hedger_breaker.stats()
         out_metrics["quota_ledger"] = quota_ledger.stats()
+        out_metrics["prompt_cache_savings"] = prompt_cache_savings.stats()
+        out_metrics["pretokenization_guard"] = pretokenization_guard.stats()
+        kv_scrub = getattr(eng, "kv_page_scrubber", None)
+        if kv_scrub is not None:
+            out_metrics["kv_page_scrubber"] = kv_scrub.stats()
         out_metrics["sse_coalesced_deltas"] = sse_coalesce_Counter[0]
         pf_plan_fn = getattr(scheduler, "prefill_planner_stats", None)
         if callable(pf_plan_fn):
@@ -955,6 +1001,25 @@ def build_v3_app(
             "transitions": [a.__dict__ for a in transitions],
             "active_alerts": [a.__dict__ for a in alert_evaluator.active_alerts()],
         }
+
+    @app.get("/internal/kv-topology")
+    async def internal_kv_topology(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        eng = getattr(scheduler, "engine", None)
+        pc = getattr(eng, "prefix_cache", None) if eng is not None else None
+        tkv = getattr(eng, "tiered_kv", None) if eng is not None else None
+        sess_map = getattr(eng, "sessions", None) or {}
+        pt_snap = {sid: tuple(s.page_table) for sid, s in list(sess_map.items())}
+        report = kv_topology_inspector.inspect(
+            prefix_cache=pc,
+            tiered_kv=tkv,
+            active_session_page_tables=pt_snap,
+        )
+        if request.query_params.get("format") == "markdown":
+            return PlainTextResponse(format_topology_markdown(report))
+        return asdict(report)
 
     @app.post("/internal/kv-handoff/negotiate")
     async def kv_handoff_negotiate(request: Request):
@@ -1290,11 +1355,33 @@ def build_v3_app(
             else ()
         )
 
+        pre_est = pretokenization_guard.estimate(messages, tools=tools)
+        if _allow_early_pretoken_400 and pre_est.guaranteed_over_context:
+            max_prompt = max(1, max_context - 1)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "exceed_context_size_error",
+                        "code": "context_length_exceeded",
+                        "n_prompt_tokens": pre_est.strict_lower_bound_tokens,
+                        "n_ctx": max_context,
+                        "message": (
+                            f"This model's maximum context length is {max_context} tokens. "
+                            f"However, your messages require at least {pre_est.strict_lower_bound_tokens} tokens "
+                            f"(prompt is too long: >= {pre_est.strict_lower_bound_tokens} tokens > {max_prompt} maximum)."
+                        ),
+                    }
+                },
+            )
+
         # Offload large prompt rendering + BPE encoding off the asyncio event loop so 294K-320K prompts
         # never stall concurrent SSE token streams under 20-30 active sessions.
         messages, prompt_tokens = await asyncio.to_thread(
             _render_and_encode_guarded, messages, tools, reasoning_effort
         )
+        if not pre_est.is_compaction:
+            pretokenization_guard.observe_actual_encoding(pre_est, len(prompt_tokens))
         if len(prompt_tokens) >= max_context:
             max_prompt = max(1, max_context - 1)
             return JSONResponse(
@@ -1325,6 +1412,7 @@ def build_v3_app(
             flight_recorder=flight_recorder,
             qos_shaper=qos_shaper,
             quota_ledger=quota_ledger,
+            prompt_cache_savings=prompt_cache_savings,
             qos_tier=qos_tier,
         )
         req_id, out_q = scheduler.submit(
@@ -1561,9 +1649,24 @@ def build_v3_app(
         raw_stop = body.get("stop_sequences")
         stop_strings = tuple(str(s) for s in raw_stop) if isinstance(raw_stop, list) else ()
 
+        pre_est_a = pretokenization_guard.estimate(messages, tools=tools)
+        if _allow_early_pretoken_400 and pre_est_a.guaranteed_over_context:
+            max_prompt = max(1, max_context - 1)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": f"prompt is too long: >= {pre_est_a.strict_lower_bound_tokens} tokens > {max_prompt} maximum",
+                    }
+                },
+            )
+
         messages, prompt_tokens = await asyncio.to_thread(
             _render_and_encode_guarded, messages, tools, reasoning_effort
         )
+        if not pre_est_a.is_compaction:
+            pretokenization_guard.observe_actual_encoding(pre_est_a, len(prompt_tokens))
         if len(prompt_tokens) >= max_context:
             max_prompt = max(1, max_context - 1)
             return JSONResponse(
@@ -1587,6 +1690,7 @@ def build_v3_app(
             flight_recorder=flight_recorder,
             qos_shaper=qos_shaper,
             quota_ledger=quota_ledger,
+            prompt_cache_savings=prompt_cache_savings,
             qos_tier=qos_tier,
         )
         req_id, out_q = scheduler.submit(

@@ -117,6 +117,7 @@ from models.inkling2_small.serving.kv_fragmentation_defrag import (
     IdleKVDefragPlannerV3,
     measure_page_table_contiguity,
 )
+from models.inkling2_small.serving.kv_page_checksum_scrubber import KVPageIntegrityScrubberV3
 from models.inkling2_small.serving.memory_pressure_governor import (
     GovernorDirectiveV3,
     MemoryTelemetrySample,
@@ -3732,6 +3733,7 @@ class LiveTPUv3Engine:
         self.warmup_auditor = WarmupCoverageAuditorV3(self.abi_spec)
         self.dspark_speedup_guard = DSparkNetSpeedupGuardV3()
         self.kv_defrag_planner = IdleKVDefragPlannerV3()
+        self.kv_page_scrubber = KVPageIntegrityScrubberV3()
         self.moe_load_analyzer = EP4ExpertLoadAnalyzerV3(
             num_layers=self.num_layers,
             num_chips=self.num_chips,
@@ -4078,6 +4080,12 @@ class LiveTPUv3Engine:
         kp_d, vp_d, ks_d, vs_d = jax.device_get(
             self._extract_gkv_page_fn(self.gkv, jnp.int32(phys_page))
         )
+        scrubber = getattr(self, "kv_page_scrubber", None)
+        if scrubber is not None:
+            try:
+                scrubber.register_page(page_hash, kp_d, vp_d, ks_d, vs_d)
+            except Exception:
+                pass
         kv_page = KVPage(k=kp_d, v=vp_d, k_scales=ks_d, v_scales=vs_d)
         self.tiered_kv.insert_page(
             page_hash,
@@ -4231,6 +4239,11 @@ class LiveTPUv3Engine:
                     self.tiered_kv._nvme_promotions += 1
             if kv_p is None:
                 break
+            scrubber = getattr(self, "kv_page_scrubber", None)
+            if scrubber is not None:
+                v_res = scrubber.verify_page(h, kv_p.k, kv_p.v, kv_p.k_scales, kv_p.v_scales)
+                if not v_res.ok and v_res.reason != "unregistered":
+                    break
             if not self._free_pages:
                 self._drain_async_reclaims()
             if not self._free_pages:

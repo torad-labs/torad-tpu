@@ -258,6 +258,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "ReplicaCircuitSnapshot",
         "TailLatencyHedgerAndBreakerV3",
     ),
+    "models.inkling2_small.serving.rolling_upgrade_orchestrator": (
+        "ReplicaUpgradeTarget",
+        "RollingUpgradeOrchestratorV3",
+        "UpgradeRolloutStatusV3",
+        "UpgradeStepActionV3",
+    ),
     "models.inkling2_small.serving.session_checkpoint_bundle": (
         "CrossUpgradeWarmStateBundleV3",
         "MAGIC_WARM_STATE",
@@ -311,6 +317,38 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "IdleKVDefragPlannerV3",
         "PageRelocationMove",
         "measure_page_table_contiguity",
+    ),
+    "models.inkling2_small.serving.kv_cache_topology_inspector": (
+        "AnonymizedPrefixBranchSummary",
+        "KVCacheTopologyInspectorV3",
+        "KVTopologyReportV3",
+        "TierResidencyBreakdown",
+        "format_topology_markdown",
+    ),
+    "models.inkling2_small.serving.kv_page_checksum_scrubber": (
+        "KVPageIntegrityScrubberV3",
+        "PageIntegrityRecord",
+        "ScrubTickSummaryV3",
+        "ScrubVerificationResult",
+        "compute_kv_arrays_fingerprint",
+    ),
+    "models.inkling2_small.serving.prompt_cache_savings_reporter": (
+        "PromptCacheHitAttribution",
+        "PromptCacheSavingsLedgerV3",
+        "compute_prompt_cache_attribution",
+        "format_anthropic_usage_dict",
+        "format_openai_usage_dict",
+    ),
+    "models.inkling2_small.serving.request_admission_token_estimator": (
+        "PreTokenizationContextGuardV3",
+        "TokenBoundEstimate",
+    ),
+    "models.inkling2_small.serving.structured_json_schema_sampler": (
+        "CompiledResponseSchemaV3",
+        "ResponseFormatJumpDrafterV3",
+        "SchemaValidationVerdict",
+        "parse_openai_response_format",
+        "validate_json_against_schema",
     ),
     "models.inkling2_small.serving.live_slo_autotune_loop": (
         "ClosedLoopServingGovernorV3",
