@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+import hashlib
 import math
 import os
 from threading import Lock
@@ -103,6 +104,11 @@ from models.inkling2_small.serving.prompt_lookup_drafter import (
 from models.inkling2_small.serving.adaptive_kv_controller import (
     LayerAdaptiveQuestControllerV3,
     LayerQuestSchedule,
+)
+from models.inkling2_small.serving.compile_cache_manifest import (
+    ABIEnvironmentSpec,
+    WarmupCoverageAuditorV3,
+    XLAShapeDescriptor,
 )
 from models.inkling2_small.serving.memory_pressure_governor import (
     GovernorDirectiveV3,
@@ -3656,6 +3662,20 @@ class LiveTPUv3Engine:
         self.memory_governor = UnifiedMemoryPressureGovernorV3(
             base_max_batch_size=max(2, self.max_slots)
         )
+        _flags_sha = hashlib.sha256(
+            os.environ.get("LIBTPU_INIT_ARGS", "").strip().encode("utf-8")
+        ).hexdigest()
+        self.abi_spec = ABIEnvironmentSpec(
+            jax_version=str(getattr(jax, "__version__", "unknown")),
+            num_chips=self.num_chips,
+            global_kv_mode=self.global_kv_mode,
+            ici_wire_mode=self.ici_wire_mode,
+            shard_post_conv=self.shard_post_conv,
+            draft_depth=(self.draft_depth if dspark_weights is not None else 0),
+            max_pages_per_seq=self.max_pages_per_seq,
+            libtpu_flags_sha256=_flags_sha,
+        )
+        self.warmup_auditor = WarmupCoverageAuditorV3(self.abi_spec)
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0
@@ -4850,15 +4870,26 @@ class LiveTPUv3Engine:
         g = rng or np.random.default_rng()
         return int(g.choice(ids_s, p=probs_s))
 
-    def _compile_once(self, cache, key, lower, executor=None):
+    def _compile_once(
+        self,
+        cache,
+        key,
+        lower,
+        executor=None,
+        shape_desc: XLAShapeDescriptor | None = None,
+    ):
         """Return (executable or in-flight future, owned by this caller)."""
         compiled = cache.get(key)
         if compiled is not None:
+            if shape_desc is not None:
+                self.warmup_auditor.check_before_dispatch(shape_desc)
             return compiled, False
         pending_key = (id(cache), key)
         with self._compile_lock:
             compiled = cache.get(key)
             if compiled is not None:
+                if shape_desc is not None:
+                    self.warmup_auditor.check_before_dispatch(shape_desc)
                 return compiled, False
             pending = self._compiles_in_flight.get(pending_key)
             if pending is not None:
@@ -4872,14 +4903,21 @@ class LiveTPUv3Engine:
             pending.set_exception(exc)
 
         def compile_lowered(lowered):
+            t_c0 = time.perf_counter()
             try:
                 compiled = lowered.compile()
             except BaseException as exc:
                 fail(exc)
             else:
+                comp_ms = (time.perf_counter() - t_c0) * 1000.0
                 with self._compile_lock:
                     cache[key] = compiled
                     del self._compiles_in_flight[pending_key]
+                if shape_desc is not None:
+                    try:
+                        self.warmup_auditor.mark_warm(shape_desc, compile_ms=comp_ms)
+                    except Exception:
+                        pass
                 pending.set_result(compiled)
 
         try:
@@ -4899,8 +4937,16 @@ class LiveTPUv3Engine:
 
         if executor is None and jax.config.jax_disable_jit:
             return get_fn(), False
+        shape_desc = XLAShapeDescriptor(
+            program_kind="prefill",
+            batch_bucket=max(1, int(key[1])),
+            q_len=max(1, int(key[2])),
+            page_bucket=max(0, int(key[3])),
+            logits_mode=str(key[4]),
+            use_padded_prefill=bool(key[5]),
+        )
         return self._compile_once(
-            self._prefill_compiled, key, lambda: get_fn().lower(*args), executor,
+            self._prefill_compiled, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc,
         )
 
     def _decode_program(self, *, plain, batch, pages, mode, shared, adaptive, has_dspark, args, executor=None):
@@ -4911,6 +4957,15 @@ class LiveTPUv3Engine:
             def get_fn():
                 return self._get_plain_decode_fn(batch, pages, stochastic_mode=mode, enable_shared_prefix=shared)
 
+            shape_desc = XLAShapeDescriptor(
+                program_kind="plain_decode",
+                batch_bucket=max(1, int(batch)),
+                q_len=1,
+                page_bucket=max(0, int(pages)),
+                stochastic_mode=str(mode),
+                adaptive_verify=False,
+                shared_prefix=bool(shared),
+            )
         else:
             cache = self._fused_dspark_compiled
             key = (batch, pages, mode, adaptive, shared)
@@ -4921,9 +4976,21 @@ class LiveTPUv3Engine:
                     enable_shared_prefix=shared,
                 )
 
+            shape_desc = XLAShapeDescriptor(
+                program_kind="dspark_decode",
+                batch_bucket=max(1, int(batch)),
+                q_len=max(1, int(self._verify_q)),
+                page_bucket=max(0, int(pages)),
+                stochastic_mode=str(mode),
+                adaptive_verify=bool(adaptive),
+                shared_prefix=bool(shared),
+            )
+
         if executor is None and jax.config.jax_disable_jit:
             return get_fn(), False
-        return self._compile_once(cache, key, lambda: get_fn().lower(*args), executor)
+        return self._compile_once(
+            cache, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc
+        )
 
     def _put_replicated(self, *args):
         return jax.device_put(args, self._sharding_rep)
@@ -4931,9 +4998,16 @@ class LiveTPUv3Engine:
     def _prefill_commit_program(self, batch, q_len, args, executor=None):
         if executor is None and jax.config.jax_disable_jit:
             return self._dspark_commit_fn, False
+        shape_desc = XLAShapeDescriptor(
+            program_kind="prefill_commit",
+            batch_bucket=max(1, int(batch)),
+            q_len=max(1, int(q_len)),
+            page_bucket=0,
+            logits_mode="none",
+        )
         return self._compile_once(
             self._prefill_commit_compiled, (batch, q_len),
-            lambda: self._dspark_commit_fn.lower(*args), executor,
+            lambda: self._dspark_commit_fn.lower(*args), executor, shape_desc=shape_desc,
         )
 
     def _commit_prefill_taps(self, taps, positions, slot_ids, valid_mask):

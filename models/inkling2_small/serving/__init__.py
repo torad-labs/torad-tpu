@@ -192,6 +192,33 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "PhaseCheckResult",
         "format_e2e_report_markdown",
     ),
+    "models.inkling2_small.serving.compile_cache_manifest": (
+        "ABIEnvironmentSpec",
+        "ShapeDispatchCheck",
+        "WarmupCoverageAuditorV3",
+        "XLAShapeDescriptor",
+        "build_expected_serving_shape_matrix",
+    ),
+    "models.inkling2_small.serving.deterministic_replay_verifier": (
+        "DistributionAuditResult",
+        "LeviathanDistributionVerifierV3",
+        "LogitDriftAuditResult",
+        "QuantizedKVLogitDriftAuditorV3",
+        "compute_categorical_tvd",
+        "compute_logit_kl_and_agreement",
+    ),
+    "models.inkling2_small.serving.spot_fleet_autoscaler": (
+        "AutoscalerDecisionV3",
+        "ReplicaPoolEntry",
+        "ScaleDrainAction",
+        "SpotFleetAutoscalerV3",
+    ),
+    "models.inkling2_small.serving.streaming_backpressure_mux": (
+        "AdaptiveSSETokenCoalescerV3",
+        "BoundedBackpressureStreamV3",
+        "StreamBackpressureStats",
+        "merge_stream_delta_dicts",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

@@ -67,6 +67,8 @@ from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCo
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
 from models.inkling2_small.serving.speculative_tool_prefetch import SpeculativeTurnPrefetchCoordinatorV3
+from models.inkling2_small.serving.spot_fleet_autoscaler import SpotFleetAutoscalerV3
+from models.inkling2_small.serving.streaming_backpressure_mux import merge_stream_delta_dicts
 from models.inkling2_small.serving.tenant_qos_shaper import TenantQoSShaperV3, classify_qos_tier
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
 
@@ -584,6 +586,9 @@ def build_v3_app(
     app.state.block_deduplicator = block_deduplicator
     canary_gate = CanaryShadowGateV3(clock=clock_fn)
     app.state.canary_gate = canary_gate
+    spot_autoscaler = SpotFleetAutoscalerV3(clock=clock_fn)
+    app.state.spot_autoscaler = spot_autoscaler
+    sse_coalesce_Counter = [0]
 
     @app.get("/health")
     async def health():
@@ -699,9 +704,14 @@ def build_v3_app(
         out_metrics["turn_prefetch"] = turn_prefetch.stats()
         out_metrics["block_dedup"] = block_deduplicator.stats()
         out_metrics["canary_gate"] = canary_gate.stats()
+        out_metrics["spot_autoscaler"] = spot_autoscaler.stats()
+        out_metrics["sse_coalesced_deltas"] = sse_coalesce_Counter[0]
         mem_gov = getattr(eng, "memory_governor", None)
         if mem_gov is not None and hasattr(mem_gov, "stats"):
             out_metrics["memory_governor"] = mem_gov.stats()
+        warm_aud = getattr(eng, "warmup_auditor", None)
+        if warm_aud is not None and hasattr(warm_aud, "coverage_report"):
+            out_metrics["warmup_auditor"] = warm_aud.coverage_report()
         if kv_handoff is not None:
             out_metrics["kv_handoff"] = kv_handoff.stats()
         out_metrics["slo"] = slo_recorder.snapshot()
@@ -828,6 +838,38 @@ def build_v3_app(
     def _scheduler_is_alive() -> bool:
         th = getattr(scheduler, "_thread", None)
         return True if th is None else bool(th.is_alive())
+
+    def _maybe_coalesce_ready_backlog(
+        first_item: dict[str, Any],
+        out_q: Any,
+        seen_first_box: list[bool],
+    ) -> dict[str, Any]:
+        if first_item.get("done") or "error" in first_item or first_item.get("tool_calls"):
+            return first_item
+        if not seen_first_box[0]:
+            seen_first_box[0] = True
+            return first_item
+        aq = getattr(out_q, "_aq", None)
+        raw_dq = getattr(aq, "_queue", None) if (aq is not None and getattr(out_q, "_async_active", False)) else None
+        if raw_dq is None or len(raw_dq) < 2:
+            return first_item
+        merged = first_item
+        for _ in range(7):
+            if not raw_dq:
+                break
+            nxt = raw_dq[0]
+            if not isinstance(nxt, dict) or nxt.get("done") or "error" in nxt or nxt.get("tool_calls"):
+                break
+            if "\n" in (merged.get("content") or ""):
+                break
+            try:
+                cand = merge_stream_delta_dicts(merged, nxt)
+            except ValueError:
+                break
+            aq.get_nowait()
+            merged = cand
+            sse_coalesce_Counter[0] += 1
+        return merged
 
     def _maybe_observe_autopin(
         messages: list[dict[str, Any]],
@@ -1079,6 +1121,7 @@ def build_v3_app(
         if stream:
             async def _sse_gen() -> AsyncIterator[bytes]:
                 pending_get: Optional[asyncio.Task[Any]] = None
+                seen_first_oai = [False]
                 s_reason: list[str] = []
                 s_content: list[str] = []
                 s_tcs: list[dict[str, Any]] = []
@@ -1106,6 +1149,7 @@ def build_v3_app(
                         pending_get = None
                         if item is None:
                             break
+                        item = _maybe_coalesce_ready_backlog(item, out_q, seen_first_oai)
                         if "error" in item:
                             yield f"data: {json.dumps({'error': {'message': item['error']}})}\n\n".encode("utf-8")
                             break
@@ -1327,6 +1371,7 @@ def build_v3_app(
         if stream:
             async def _anth_sse() -> AsyncIterator[bytes]:
                 pending_get: Optional[asyncio.Task[Any]] = None
+                seen_first_anth = [False]
                 try:
                     yield _sse_event(
                         "message_start",
@@ -1377,6 +1422,7 @@ def build_v3_app(
                         pending_get = None
                         if item is None:
                             break
+                        item = _maybe_coalesce_ready_backlog(item, out_q, seen_first_anth)
                         if "error" in item:
                             yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": item["error"]}})
                             break
