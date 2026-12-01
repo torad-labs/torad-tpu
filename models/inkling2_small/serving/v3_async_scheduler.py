@@ -51,6 +51,9 @@ from models.inkling2_small.serving.inkling2_chat_format import (
     Inkling2StreamParser,
     ParsedDelta,
 )
+from models.inkling2_small.serving.v3_fair_batch_prefill import (
+    VirtualTokenCounterSchedulerV3,
+)
 from models.inkling2_small.serving.v3_long_context_admission import (
     PrefixAwareAdmissionControllerV3,
     decompose_engine_page_pool_v3,
@@ -363,6 +366,7 @@ class _PendingRequest:
     stop_strings: Tuple[str, ...]
     out_queue: _AsyncOutQueue
     loop: Optional[asyncio.AbstractEventLoop]
+    tenant_id: str = "default"
     created_at: float = field(default_factory=time.perf_counter)
     cancelled: threading.Event = field(default_factory=threading.Event)
 
@@ -504,6 +508,18 @@ class AsyncLiveTPUv3Scheduler:
         self._admission_ctrl = PrefixAwareAdmissionControllerV3(
             max_hol_skips=8, page_size=BLOCKSPEC_PAGE_SIZE
         )
+        self._vtc = VirtualTokenCounterSchedulerV3()
+        self._close_accepts_commit_turn: bool = False
+        close_fn = getattr(engine, "close_session", None)
+        if close_fn is not None:
+            try:
+                import inspect as _inspect_close
+
+                self._close_accepts_commit_turn = (
+                    "commit_turn" in _inspect_close.signature(close_fn).parameters
+                )
+            except (TypeError, ValueError):
+                self._close_accepts_commit_turn = False
         self.decode_steps_dispatched: int = 0
         self.last_host_post_step_us: float = 0.0
 
@@ -536,6 +552,7 @@ class AsyncLiveTPUv3Scheduler:
         stop_strings: Tuple[str, ...] = (),
         loop: Optional[asyncio.AbstractEventLoop] = None,
         cancelled: Optional[threading.Event] = None,
+        tenant_id: str = "default",
     ) -> Tuple[str, _AsyncOutQueue]:
         if loop is None:
             try:
@@ -555,6 +572,7 @@ class AsyncLiveTPUv3Scheduler:
                 stop_strings=clean_stops,
                 out_queue=q,
                 loop=loop,
+                tenant_id=str(tenant_id or "default"),
                 cancelled=cancelled or threading.Event(),
             )
         )
@@ -731,11 +749,17 @@ class AsyncLiveTPUv3Scheduler:
     # ------------------------------------------------------------------
     # Hot TPU Scheduler Thread Helpers (O(1) Integer Checks Only!)
     # ------------------------------------------------------------------
+    def _close_engine_session(self, session_id: str, *, commit_turn: bool = True) -> None:
+        if self._close_accepts_commit_turn:
+            self.engine.close_session(session_id, commit_turn=commit_turn)
+        else:
+            self.engine.close_session(session_id)
+
     def _fail_unstarted_request(
         self, req: _PendingRequest, session_id: Optional[str], exc: Exception
     ) -> None:
         if session_id is not None:
-            self.engine.close_session(session_id)
+            self._close_engine_session(session_id, commit_turn=False)
         req.out_queue.put({"error": str(exc)})
         req.out_queue.put(None)
 
@@ -788,7 +812,16 @@ class AsyncLiveTPUv3Scheduler:
                     self._fail_unstarted_request(req, sid, exc)
             return
 
-        pending_list = list(self._pending)
+        pending_raw = list(self._pending)
+        # Multi-tenant VTC fair ordering when >1 distinct tenants are waiting
+        distinct_tenants = {r.tenant_id for r in pending_raw}
+        if len(distinct_tenants) > 1:
+            pending_list = sorted(
+                pending_raw,
+                key=lambda r: (self._vtc.virtual_time(r.tenant_id), r.created_at),
+            )
+        else:
+            pending_list = pending_raw
         free_unpinned, evictable_cached = decompose_engine_page_pool_v3(self.engine)
         admitted_idx = self._admission_ctrl.select_from_requests(
             pending_list,
@@ -816,6 +849,10 @@ class AsyncLiveTPUv3Scheduler:
                 if hasattr(self.engine, "begin_prefill"):
                     sess = self.engine.begin_prefill(sid, req.prompt_tokens)
                     cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
+                cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
+                self._vtc.charge_tokens(
+                    req.tenant_id, hbm_cached=cached_toks, cold_prefill=cold_toks
+                )
                 self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
             except Exception as exc:
                 self._fail_unstarted_request(req, sid, exc)
@@ -1100,7 +1137,7 @@ class AsyncLiveTPUv3Scheduler:
         if act.async_stopped:
             act.finished = True
             act.finish_reason = "stop"
-            self.engine.close_session(act.session_id)
+            self._close_engine_session(act.session_id, commit_turn=False)
             detok_entries.append(
                 PackedDetokEntry(act=act, token_ids=(), finalize=True, finish_reason="stop")
             )
@@ -1123,13 +1160,18 @@ class AsyncLiveTPUv3Scheduler:
                 break
 
         act.next_input_token = int(raw_tokens[-1])
+        if kept:
+            self._vtc.charge_tokens(act.req.tenant_id, decode=len(kept))
 
         if not act.finished and self._session_len(act.session_id) >= max_ctx:
             act.finished = True
             act.finish_reason = "length"
 
         if act.finished:
-            self.engine.close_session(act.session_id)
+            # Park turn iff `s.token_ids` had no post-stop spec-decode overshoot
+            self._close_engine_session(
+                act.session_id, commit_turn=(len(kept) == len(raw_tokens))
+            )
             detok_entries.append(
                 PackedDetokEntry(
                     act=act,

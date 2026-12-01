@@ -614,6 +614,7 @@ def test_wave3_move4_sharded_post_conv_and_prefix_snapshot_roundtrip():
         global_kv_pages=6,
         dspark_ctx_len=64,
         enable_prefix_cache=True,
+        shard_post_conv=True,
     )
     # Default must shard `conv_attn_post` and `conv_ffn_post` 4-way (`4608 // 4 = 1152`)!
     assert eng_sharded.slots.conv_attn_post.shape[-1] == HIDDEN_SIZE // 4
@@ -781,3 +782,83 @@ def test_wave3_move5_engine_hybrid_int4_and_prefix_snapshot_roundtrip():
     assert t_warm == t_cold
     eng_hyb.close_session("h2-warm")
     eng_hyb_cold.close_session("h2-cold")
+
+
+def test_multi_tenant_turn_parking_pinning_and_host_offload_roundtrip():
+    weights, dspark_w, _ = _make_tiny_4chip_v3_bundle(seed=77)
+    eng = LiveTPUv3Engine(
+        weights,
+        dspark_weights=dspark_w,
+        max_context=4096,
+        max_slots=4,
+        global_kv_pages=10,
+        global_kv_mode="hybrid_int4",
+        dspark_ctx_len=64,
+        enable_prefix_cache=True,
+        idle_offload_ttl_s=1800.0,
+        host_kv_budget_bytes=64 * 1024**2,  # 64 MiB Tier-2 Host DDR5 slab
+    )
+    eng_cold = LiveTPUv3Engine(
+        weights,
+        dspark_weights=None,
+        max_context=4096,
+        max_slots=2,
+        global_kv_pages=10,
+        global_kv_mode="hybrid_int4",
+        enable_prefix_cache=False,
+    )
+
+    rng = np.random.default_rng(78)
+    # 1. Pin an unaligned 1,100-token system prompt (1 full page + 76 sub-page tail tokens)
+    sys_tokens = [int(x) for x in rng.integers(0, 480, size=(1100,))]
+    eng.pin_system_prompt_tokens(sys_tokens, name="claude-code-sys")
+
+    # User turn 1 starts with the 1,100-token system prompt + 25 user tokens -> must match all 1,100 tokens!
+    turn1_prompt = sys_tokens + [int(x) for x in rng.integers(0, 480, size=(25,))]
+    s1 = eng.begin_prefill("u1-t1", turn1_prompt)
+    assert s1.prefill_pos == 1100
+    while True:
+        _, first_tok = eng.prefill_one_chunk("u1-t1", temperature=0.0)
+        if first_tok is not None:
+            break
+    t1_cold = eng_cold.prefill("c1-t1", turn1_prompt, temperature=0.0)
+    assert first_tok == t1_cold
+
+    # Decode 2 steps (generating unaligned assistant tokens) and close session -> parks exact turn tail!
+    em1 = eng.decode_step_dspark(["u1-t1"], [first_tok], temperatures=[0.0])[0]
+    parked_history = list(eng.sessions["u1-t1"].token_ids)
+    eng.close_session("u1-t1")
+    eng_cold.close_session("c1-t1")
+
+    # 2. User turn 2 resumes from exact `parked_history` + 12 new tool-result tokens (0 assistant re-prefill!)
+    turn2_prompt = parked_history + [101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112]
+    s2 = eng.begin_prefill("u1-t2", turn2_prompt)
+    assert s2.prefill_pos == len(parked_history)
+    while True:
+        _, tok_t2_warm = eng.prefill_one_chunk("u1-t2", temperature=0.0)
+        if tok_t2_warm is not None:
+            break
+    tok_t2_cold = eng_cold.prefill("c1-t2", turn2_prompt, temperature=0.0)
+    assert tok_t2_warm == tok_t2_cold
+    eng.close_session("u1-t2")
+    eng_cold.close_session("c1-t2")
+
+    # 3. 30-min idle offload sweep: unpinned non-system pages demote to Host DDR5 RAM and transparently restore!
+    ctx_2048 = [int(x) for x in rng.integers(0, 480, size=(2048,))]
+    _ = eng.prefill("idle-u", ctx_2048 + [9, 8, 7], temperature=0.0)
+    eng.close_session("idle-u")
+    assert eng.tiered_kv is not None
+    eng.tiered_kv.flush_d2h(timeout=5.0)
+    future_now = time.monotonic() + 1900.0
+    sweep = eng.sweep_idle_offload(now=future_now)
+    assert sweep["expired_parked"] >= 1
+    assert sweep["demoted_to_host"] >= 1
+
+    # Resume `idle-u` after 31 mins -> transparently restores offloaded pages from Host DDR5 back into HBM3!
+    resume_prompt = ctx_2048 + [21, 22, 23, 24]
+    tok_resumed = eng.prefill("idle-u-resumed", resume_prompt, temperature=0.0)
+    tok_resumed_cold = eng_cold.prefill("c-resumed", resume_prompt, temperature=0.0)
+    assert tok_resumed == tok_resumed_cold
+    eng.close_session("idle-u-resumed")
+    eng_cold.close_session("c-resumed")
+    eng.tiered_kv.close()

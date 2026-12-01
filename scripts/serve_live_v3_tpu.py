@@ -189,6 +189,18 @@ def main() -> None:
         default=int(os.environ.get("TORAD_TPU_DRAFT_DEPTH", "7")),
         help="DSpark speculative draft depth K in [0..15] (0 disables spec dec; default 7 = 8-token verify).",
     )
+    p.add_argument(
+        "--idle-offload-ttl-seconds",
+        type=float,
+        default=float(os.environ.get("TORAD_TPU_IDLE_OFFLOAD_TTL_S", "1800")),
+        help="Idle seconds in TPU HBM3 before automatically offloading context to Host DDR5 RAM (default 1800 = 30 min; <=0 disables).",
+    )
+    p.add_argument(
+        "--host-kv-gb",
+        type=float,
+        default=float(os.environ.get("TORAD_TPU_HOST_KV_GB", "128")),
+        help="Host DDR5 RAM budget in GiB for Tier-2 offloaded KV pages (default 128 GiB; 0 disables).",
+    )
     bench = p.add_mutually_exclusive_group()
     bench.add_argument("--no-bench", action="store_true")
     bench.add_argument("--bench-matrix", action="store_true",
@@ -298,6 +310,8 @@ def main() -> None:
         global_kv_dtype=kv_dt,
         global_kv_mode=args.kv_dtype,
         draft_depth=args.draft_depth,
+        idle_offload_ttl_s=(args.idle_offload_ttl_seconds if args.idle_offload_ttl_seconds > 0 else None),
+        host_kv_budget_bytes=max(0, int(float(args.host_kv_gb) * (1024**3))),
     )
 
     if args.bench_matrix:
@@ -362,7 +376,9 @@ def main() -> None:
         engine.warmup_shapes(
             decode_batches=tuple(b for b in (1, 2, 4, 8, 16, 24, 32) if b <= args.max_batch_size),
             include_stochastic=True,
-            include_greedy=False,
+            include_top_p=True,
+            include_greedy=True,
+            include_shared_prefix=True,
         )
 
     bench_res = None

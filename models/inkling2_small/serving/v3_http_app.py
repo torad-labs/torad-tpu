@@ -353,6 +353,12 @@ def build_v3_app(
 
         loop = asyncio.get_running_loop()
         cancel_ev = threading.Event()
+        tenant_id = (
+            request.headers.get("x-tenant-id")
+            or str(body.get("user") or "")
+            or str((body.get("metadata") or {}).get("user_id") or "")
+            or "default"
+        )
         req_id, out_q = scheduler.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -361,6 +367,7 @@ def build_v3_app(
             stop_strings=stop_strings,
             loop=loop,
             cancelled=cancel_ev,
+            tenant_id=tenant_id,
         )
         created = int(time.time())
 
@@ -519,6 +526,12 @@ def build_v3_app(
 
         loop = asyncio.get_running_loop()
         cancel_ev = threading.Event()
+        tenant_id = (
+            request.headers.get("x-tenant-id")
+            or str(body.get("user") or "")
+            or str((body.get("metadata") or {}).get("user_id") or "")
+            or "default"
+        )
         req_id, out_q = scheduler.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -527,6 +540,7 @@ def build_v3_app(
             stop_strings=stop_strings,
             loop=loop,
             cancelled=cancel_ev,
+            tenant_id=tenant_id,
         )
         msg_id = f"msg_{req_id}"
 
@@ -746,6 +760,9 @@ def run_v3_gguf_server(
     api_key: Optional[str],
     log_level: str,
     draft_depth: int = 7,
+    idle_offload_ttl_s: float = 1800.0,
+    host_kv_gb: float = 128.0,
+    system_prefix_file: Optional[str] = None,
 ) -> int:
     """Boot the direct-GGUF 4-chip TPU v5p-8 v3 engine directly from a local `.gguf` or HTTPS URL."""
     if kv_mode not in V3_DIRECT_GGUF_KV_MODES:
@@ -820,12 +837,23 @@ def run_v3_gguf_server(
         global_kv_dtype=kv_dt,
         global_kv_mode=kv_mode,
         draft_depth=draft_depth,
+        idle_offload_ttl_s=(idle_offload_ttl_s if idle_offload_ttl_s > 0 else None),
+        host_kv_budget_bytes=max(0, int(float(host_kv_gb) * (1024**3))),
     )
     engine.warmup_shapes(
         decode_batches=tuple(b for b in (1, 2, 4, 8, 16, 24, 32) if b <= max_batch_size),
         include_stochastic=True,
-        include_greedy=False,
+        include_top_p=True,
+        include_greedy=True,
+        include_shared_prefix=True,
     )
+    if system_prefix_file:
+        sys_txt = Path(system_prefix_file).read_text(encoding="utf-8")
+        if sys_txt:
+            sys_prompt_str = render_inkling2_prompt([{"role": "system", "content": sys_txt}])
+            sys_toks = list(tokenizer.encode(sys_prompt_str, add_special_tokens=False).ids)
+            if sys_toks:
+                engine.pin_system_prompt_tokens(sys_toks, name="system")
     scheduler = LiveTPUv3Scheduler(
         engine,
         tokenizer,

@@ -110,6 +110,8 @@ class ServerConfig:
     mock: bool = False
     model_id: str = DEFAULT_MODEL_ID
     log_level: str = "info"
+    idle_offload_ttl_s: float = 1800.0
+    host_kv_gb: float = 128.0
 
     @property
     def runtime_mode(self) -> Literal["mock", "tpu_v5p"]:
@@ -297,6 +299,26 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         choices=("critical", "error", "warning", "info", "debug"),
         help="Uvicorn log level (default 'info').",
     )
+    parser.add_argument(
+        "--idle-offload-ttl-seconds",
+        dest="idle_offload_ttl_s",
+        type=float,
+        default=float(env.get("TORAD_TPU_IDLE_OFFLOAD_TTL_S") or 1800.0),
+        help=(
+            "Idle seconds in TPU HBM3 before automatically offloading context to Host DDR5 RAM "
+            "(env TORAD_TPU_IDLE_OFFLOAD_TTL_S, default 1800 = 30 min; <=0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--host-kv-gb",
+        dest="host_kv_gb",
+        type=float,
+        default=float(env.get("TORAD_TPU_HOST_KV_GB") or 128.0),
+        help=(
+            "Host DDR5 RAM budget in GiB for Tier-2 offloaded KV pages "
+            "(env TORAD_TPU_HOST_KV_GB, default 128.0; 0 disables)."
+        ),
+    )
     return parser
 
 
@@ -356,6 +378,8 @@ def parse_server_args(
         mock=bool(ns.mock),
         model_id=str(ns.model_id),
         log_level=str(ns.log_level),
+        idle_offload_ttl_s=float(ns.idle_offload_ttl_s),
+        host_kv_gb=float(ns.host_kv_gb),
     )
 
 
@@ -1462,6 +1486,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             api_key=config.api_key,
             log_level=config.log_level,
             draft_depth=config.draft_depth,
+            idle_offload_ttl_s=config.idle_offload_ttl_s,
+            host_kv_gb=config.host_kv_gb,
+            system_prefix_file=config.system_prefix_file,
         )
 
     system_prefix_text: Optional[str] = None

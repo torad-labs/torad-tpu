@@ -352,6 +352,26 @@ def _collect_module_targets(repo_root: Path, *, quick: bool) -> list[ModuleTarge
             "models/inkling2_small/serving/v3_long_context_admission",
             repo_root / "models/inkling2_small/serving/v3_long_context_admission.py",
         ),
+        (
+            "models.inkling2_small.serving.v3_session_parking",
+            "models/inkling2_small/serving/v3_session_parking",
+            repo_root / "models/inkling2_small/serving/v3_session_parking.py",
+        ),
+        (
+            "models.inkling2_small.serving.v3_tiered_kv_manager",
+            "models/inkling2_small/serving/v3_tiered_kv_manager",
+            repo_root / "models/inkling2_small/serving/v3_tiered_kv_manager.py",
+        ),
+        (
+            "models.inkling2_small.serving.v3_fair_batch_prefill",
+            "models/inkling2_small/serving/v3_fair_batch_prefill",
+            repo_root / "models/inkling2_small/serving/v3_fair_batch_prefill.py",
+        ),
+        (
+            "models.inkling2_small.kernels.v3_quest_sparse_kv",
+            "models/inkling2_small/kernels/v3_quest_sparse_kv",
+            repo_root / "models/inkling2_small/kernels/v3_quest_sparse_kv.py",
+        ),
     )
     for dotted, rel_out, src_p in optional_v3_targets:
         if src_p.is_file():
