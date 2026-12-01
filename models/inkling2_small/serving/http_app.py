@@ -932,6 +932,7 @@ def run_v3_gguf_server(
     host_kv_gb: float = 128.0,
     system_prefix_file: Optional[str] = None,
     quest_topk_pages: int = 0,
+    export_checkpoint: Optional[str] = None,
 ) -> int:
     """Boot the direct-GGUF 4-chip TPU v5p-8 v3 engine directly from a local `.gguf` or HTTPS URL."""
     if kv_mode not in V3_DIRECT_GGUF_KV_MODES:
@@ -972,6 +973,8 @@ def run_v3_gguf_server(
         is_sharded_checkpoint_source,
         load_sharded_checkpoint,
         maybe_restore_compile_cache_from_checkpoint,
+        save_sharded_checkpoint,
+        upload_compile_cache_to_checkpoint,
     )
     from models.inkling2_small.serving.engine import LiveTPUv3Engine
 
@@ -1015,6 +1018,15 @@ def run_v3_gguf_server(
         dspark_w = None
         if dspark_source:
             dspark_w = load_tuned_dspark_v3(dspark_source, cache_path=cache_dir / "dspark_tuned.gguf")
+        if export_checkpoint:
+            save_sharded_checkpoint(
+                weights,
+                export_checkpoint,
+                dspark_weights=dspark_w,
+                tokenizer_path=tok_path,
+                source_main=model_source,
+                source_dspark=dspark_source,
+            )
 
     kv_dt = jnp.int4 if kv_mode in ("int4", "hybrid_int4") else jnp.int8
     if global_kv_pages <= 0 or global_kv_pages == 1280:
@@ -1047,6 +1059,15 @@ def run_v3_gguf_server(
         include_greedy=True,
         include_shared_prefix=True,
     )
+    if export_checkpoint and compile_cache_raw and compile_cache_raw.lower() != "none":
+        import threading
+        _cdir = Path(compile_cache_raw).expanduser()
+        _exp = export_checkpoint
+        threading.Thread(
+            target=lambda: upload_compile_cache_to_checkpoint(_cdir, _exp),
+            name="upload-compile-cache",
+            daemon=True,
+        ).start()
     if system_prefix_file:
         sys_txt = Path(system_prefix_file).read_text(encoding="utf-8")
         if sys_txt:

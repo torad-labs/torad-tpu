@@ -45,6 +45,7 @@ class ServerConfig:
     idle_offload_ttl_s: float = DEFAULT_IDLE_OFFLOAD_TTL_S
     host_kv_gb: float = DEFAULT_HOST_KV_GB
     quest_topk_pages: int = 0
+    export_checkpoint: Optional[str] = None
 
 
 def _env_int(env: Mapping[str, str], name: str, default: int) -> int:
@@ -178,6 +179,16 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         ),
     )
     parser.add_argument(
+        "--export-checkpoint",
+        dest="export_checkpoint",
+        default=env.get("TORAD_TPU_EXPORT_CHECKPOINT") or None,
+        help=(
+            "Optional local directory or gs:// prefix to export post-tpu_quant 4-chip sharded "
+            "weights + tokenizer + warm compile cache after loading from GGUF "
+            "(env TORAD_TPU_EXPORT_CHECKPOINT)."
+        ),
+    )
+    parser.add_argument(
         "--api-key",
         dest="api_key",
         default=env.get("TORAD_TPU_API_KEY") or None,
@@ -238,6 +249,7 @@ def parse_server_args(
         idle_offload_ttl_s=float(ns.idle_offload_ttl_s),
         host_kv_gb=float(ns.host_kv_gb),
         quest_topk_pages=max(0, int(ns.quest_topk_pages)),
+        export_checkpoint=ns.export_checkpoint if ns.export_checkpoint else None,
     )
 
 
@@ -270,6 +282,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         host_kv_gb=config.host_kv_gb,
         system_prefix_file=config.system_prefix_file,
         quest_topk_pages=config.quest_topk_pages,
+        export_checkpoint=config.export_checkpoint,
     )
 
 
