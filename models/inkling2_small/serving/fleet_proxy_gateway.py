@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from .canary_shadow_gate import CanaryShadowGateV3, ShadowComparisonSample
 from .fleet_kv_aware_router_bridge import KVAwareSpilloverCoordinatorV3
 from .multi_replica_kv_directory import FleetKVPageDirectoryV3, ReplicaKVDigestV3
+from .prefix_cache_hot_key_replication_advisor import SelectivePrefixReplicationControllerV3
 from .prefix_fleet_router import (
     BoundedLoadConsistentHashRingV3,
     NoHealthyReplicaError,
@@ -61,6 +62,7 @@ class FleetGatewayStateV3:
     candidate_url: str | None = None
     kv_directory: FleetKVPageDirectoryV3 = field(default_factory=FleetKVPageDirectoryV3)
     kv_spillover: KVAwareSpilloverCoordinatorV3 | None = None
+    hot_prefix_controller: SelectivePrefixReplicationControllerV3 | None = None
     requests_total: int = 0
     failover_retries: int = 0
     spot_503_rescues: int = 0
@@ -456,10 +458,11 @@ def build_fleet_gateway_app(
             ring.upsert_replica(ReplicaHealthSnapshot(rid, url))
     kv_dir = FleetKVPageDirectoryV3(clock=clock_fn, wall_clock=time.time)
     kv_spill = KVAwareSpilloverCoordinatorV3(ring, kv_dir)
+    hot_prefix = SelectivePrefixReplicationControllerV3(clock=clock_fn)
     state = FleetGatewayStateV3(
         ring, urls, RollingSLORecorderV3(clock=clock_fn),
         canary_gate, candidate_url.rstrip("/") if candidate_url else None,
-        kv_directory=kv_dir, kv_spillover=kv_spill,
+        kv_directory=kv_dir, kv_spillover=kv_spill, hot_prefix_controller=hot_prefix,
     )
 
     @asynccontextmanager
@@ -495,6 +498,9 @@ def build_fleet_gateway_app(
             "canary": state.canary_gate.stats() if state.canary_gate is not None else None,
             "kv_directory": state.kv_directory.stats(),
             "kv_spillover": state.kv_spillover.stats() if state.kv_spillover is not None else None,
+            "hot_prefix_replication": (
+                state.hot_prefix_controller.stats() if state.hot_prefix_controller is not None else None
+            ),
         }
 
     @app.post("/internal/kv-directory/ingest")

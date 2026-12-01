@@ -158,6 +158,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/prefill_ici.py",
         "models/inkling2_small/serving/prefill_storm_guard.py",
         "models/inkling2_small/serving/prefix_cache.py",
+        "models/inkling2_small/serving/prefix_cache_hot_key_replication_advisor.py",
         "models/inkling2_small/serving/prefix_fleet_router.py",
         "models/inkling2_small/serving/prefix_warmup_replayer.py",
         "models/inkling2_small/serving/proactive_compaction_cache.py",
@@ -189,9 +190,11 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/structured_json_schema_sampler.py",
         "models/inkling2_small/serving/structured_tool_grammar.py",
         "models/inkling2_small/serving/tenant_qos_shaper.py",
+        "models/inkling2_small/serving/tenant_rate_limit_headers_and_token_bucket.py",
         "models/inkling2_small/serving/tiered_kv_manager.py",
         "models/inkling2_small/serving/token_budget_reasoning_governor.py",
         "models/inkling2_small/serving/tool_call_schema_healer.py",
+        "models/inkling2_small/serving/tool_choice_and_parallel_calls_governor.py",
         "models/inkling2_small/serving/tree_spec_bridge.py",
         "models/inkling2_small/serving/turn_continuity.py",
         "models/inkling2_small/serving/utf8_byte_piece_and_surrogate_healer.py",
@@ -201,6 +204,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/waves_19_20_e2e_harness.py",
         "models/inkling2_small/serving/waves_21_spot_and_protocol_e2e.py",
         "models/inkling2_small/serving/waves_22_23_e2e_harness.py",
+        "models/inkling2_small/serving/waves_24_e2e_harness.py",
     )
 
     targets = list(pkg_inits)

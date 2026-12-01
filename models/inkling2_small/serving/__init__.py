@@ -553,6 +553,28 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "Waves22To23VerificationReportV3",
         "format_waves_22_23_markdown",
     ),
+    "models.inkling2_small.serving.prefix_cache_hot_key_replication_advisor": (
+        "HotPrefixReplicationPlanV3",
+        "PrefixWarmHintV3",
+        "SelectivePrefixReplicationControllerV3",
+    ),
+    "models.inkling2_small.serving.tenant_rate_limit_headers_and_token_bucket": (
+        "MultiDimensionalRateLimiterV3",
+        "RateLimitDecisionV3",
+        "TenantRateLimitQuotaV3",
+    ),
+    "models.inkling2_small.serving.tool_choice_and_parallel_calls_governor": (
+        "NormalizedToolChoicePlanV3",
+        "PostprocessedToolTurnV3",
+        "ToolChoiceAndParallelGovernorV3",
+        "ToolChoiceConstraintError",
+    ),
+    "models.inkling2_small.serving.waves_24_e2e_harness": (
+        "Wave24PhaseResult",
+        "Waves24RuntimeHarnessV3",
+        "Waves24VerificationReportV3",
+        "format_wave_24_markdown",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

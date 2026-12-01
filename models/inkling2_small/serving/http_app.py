@@ -116,7 +116,14 @@ from models.inkling2_small.serving.sse_responses_event_streamer import Responses
 from models.inkling2_small.serving.streaming_backpressure_mux import merge_stream_delta_dicts
 from models.inkling2_small.serving.streaming_stop_sequence_holdback import StreamingStopSequenceHoldbackV3
 from models.inkling2_small.serving.tenant_qos_shaper import TenantQoSShaperV3, classify_qos_tier
+from models.inkling2_small.serving.tenant_rate_limit_headers_and_token_bucket import (
+    MultiDimensionalRateLimiterV3,
+)
 from models.inkling2_small.serving.tool_call_schema_healer import DeterministicToolCallHealerV3
+from models.inkling2_small.serving.tool_choice_and_parallel_calls_governor import (
+    ToolChoiceAndParallelGovernorV3,
+    ToolChoiceConstraintError,
+)
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
 from models.inkling2_small.serving.utf8_byte_piece_and_surrogate_healer import sanitize_utf8_text_strict
 
@@ -751,6 +758,11 @@ def build_v3_app(
     app.state.qos_admission_queue = qos_admission_queue
     legacy_completions_bridge = LegacyCompletionsAndFIMBridgeV3()
     app.state.legacy_completions_bridge = legacy_completions_bridge
+    tool_choice_governor = ToolChoiceAndParallelGovernorV3()
+    app.state.tool_choice_governor = tool_choice_governor
+    rate_limiter = MultiDimensionalRateLimiterV3(clock=clock_fn, wall_clock=time.time)
+    app.state.rate_limiter = rate_limiter
+    _enforce_rate_limits = os.environ.get("TORAD_TPU_ENFORCE_RATE_LIMITS", "0").strip() == "1"
     _tok_vocab_n = 0
     try:
         _vs_fn = getattr(tokenizer, "get_vocab_size", None)
@@ -923,6 +935,8 @@ def build_v3_app(
         out_metrics["thinking_signatures"] = thinking_signature_codec.stats()
         out_metrics["tool_call_healer"] = tool_call_healer.stats()
         out_metrics["qos_admission_queue"] = qos_admission_queue.stats()
+        out_metrics["tool_choice_governor"] = tool_choice_governor.stats()
+        out_metrics["rate_limiter"] = rate_limiter.stats()
         draft_arb = getattr(eng, "draft_arbitrator", None)
         if draft_arb is not None:
             out_metrics["draft_arbitrator"] = draft_arb.stats()
@@ -1582,6 +1596,22 @@ def build_v3_app(
             )
         messages = body.get("messages") or []
         tools = body.get("tools")
+        tc_plan_c = None
+        if body.get("tool_choice") is not None or body.get("parallel_tool_calls") is not None:
+            try:
+                tc_plan_c = tool_choice_governor.resolve_openai_chat(
+                    tools,
+                    body.get("tool_choice"),
+                    parallel_tool_calls=(
+                        True if body.get("parallel_tool_calls") is None else body.get("parallel_tool_calls")
+                    ),
+                )
+            except (ToolChoiceConstraintError, ValueError) as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+                )
+            tools = list(tc_plan_c.effective_tools) if tc_plan_c.effective_tools else None
         reasoning_effort = body.get("reasoning_effort") or (body.get("thinking") or {}).get("effort")
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         try:
@@ -1656,6 +1686,30 @@ def build_v3_app(
         loop = asyncio.get_running_loop()
         cancel_ev = threading.Event()
         tenant_id, qos_tier = classify_qos_tier(request.headers, body)
+        rl_res_id_c: Optional[str] = None
+        rl_headers_c: Optional[dict[str, str]] = None
+        if _enforce_rate_limits or (tenant_id in rate_limiter._overrides):
+            rl_dec_c = rate_limiter.check_and_reserve(
+                tenant_id,
+                qos_tier=qos_tier,
+                uncached_input_tokens=len(prompt_tokens),
+                cached_input_tokens=0,
+                reserved_output_tokens=min(max(1, max_tokens), 1024),
+            )
+            rl_headers_c = rate_limiter.format_openai_headers(rl_dec_c)
+            if not rl_dec_c.allowed:
+                return JSONResponse(
+                    status_code=429,
+                    headers=rl_headers_c,
+                    content={
+                        "error": {
+                            "type": "rate_limit_error",
+                            "code": "rate_limit_exceeded",
+                            "message": f"Rate limit exceeded on {rl_dec_c.limiting_dimension}; retry after {rl_headers_c.get('Retry-After', '1')}s.",
+                        }
+                    },
+                )
+            rl_res_id_c = rl_dec_c.reservation_id
         idem_scope_c: Optional[str] = None
         if idem_key_c is not None:
             idem_acq_c = idempotency_registry.begin(
@@ -1885,6 +1939,19 @@ def build_v3_app(
             stopped_tid_c,
         )
 
+        if rl_res_id_c is not None:
+            rate_limiter.reconcile_completion(rl_res_id_c, actual_output_tokens=comp_n)
+        if tc_plan_c is not None:
+            post_tc_c = tool_choice_governor.postprocess_assistant_output(
+                tc_plan_c,
+                text="".join(content_parts),
+                tool_calls=tool_calls,
+                strict=False,
+            )
+            tool_calls = list(post_tc_c.tool_calls)
+            if not tool_calls and finish_reason == "tool_calls":
+                finish_reason = "stop"
+
         msg: dict[str, Any] = {
             "role": "assistant",
             "content": (
@@ -1916,7 +1983,9 @@ def build_v3_app(
         if idem_scope_c is not None:
             raw_c = json.dumps(resp_payload_c, ensure_ascii=False).encode("utf-8")
             idempotency_registry.complete_success(idem_scope_c, status_code=200, response_bytes=raw_c)
-            return Response(content=raw_c, status_code=200, media_type="application/json")
+            return Response(content=raw_c, status_code=200, media_type="application/json", headers=rl_headers_c)
+        if rl_headers_c is not None:
+            return JSONResponse(status_code=200, content=resp_payload_c, headers=rl_headers_c)
         return resp_payload_c
 
     @app.post("/v1/completions")
@@ -2579,6 +2648,17 @@ def build_v3_app(
                 content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
             )
         messages, tools, reasoning_effort = _anthropic_to_openai_messages(body)
+        raw_tools_a = tools
+        tc_plan_a = None
+        if body.get("tool_choice") is not None:
+            try:
+                tc_plan_a = tool_choice_governor.resolve_anthropic_messages(tools, body.get("tool_choice"))
+            except (ToolChoiceConstraintError, ValueError) as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
+                )
+            tools = list(tc_plan_a.effective_tools) if tc_plan_a.effective_tools else None
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_tokens") or 4096)
         temperature = float(
@@ -2621,6 +2701,30 @@ def build_v3_app(
         loop = asyncio.get_running_loop()
         cancel_ev = threading.Event()
         tenant_id, qos_tier = classify_qos_tier(request.headers, body)
+        rl_res_id_a: Optional[str] = None
+        rl_headers_a: Optional[dict[str, str]] = None
+        if _enforce_rate_limits or (tenant_id in rate_limiter._overrides):
+            rl_dec_a = rate_limiter.check_and_reserve(
+                tenant_id,
+                qos_tier=qos_tier,
+                uncached_input_tokens=len(prompt_tokens),
+                cached_input_tokens=0,
+                reserved_output_tokens=min(max(1, max_tokens), 1024),
+            )
+            rl_headers_a = rate_limiter.format_anthropic_headers(rl_dec_a)
+            if not rl_dec_a.allowed:
+                return JSONResponse(
+                    status_code=429,
+                    headers=rl_headers_a,
+                    content={
+                        "type": "error",
+                        "error": {
+                            "type": "rate_limit_error",
+                            "message": f"Rate limit exceeded on {rl_dec_a.limiting_dimension}; retry after {rl_headers_a.get('retry-after', '1')}s.",
+                        },
+                    },
+                )
+            rl_res_id_a = rl_dec_a.reservation_id
         activity.enter()
         slo_span_a = _SLOSpan(
             tenant_id,
@@ -2946,6 +3050,19 @@ def build_v3_app(
             stopped_tid_a,
         )
 
+        if rl_res_id_a is not None:
+            rate_limiter.reconcile_completion(rl_res_id_a, actual_output_tokens=comp_n)
+        if tc_plan_a is not None:
+            post_tc_a = tool_choice_governor.postprocess_assistant_output(
+                tc_plan_a,
+                text="".join(content_parts),
+                tool_calls=tool_calls,
+                strict=False,
+            )
+            tool_calls = list(post_tc_a.tool_calls)
+            if not tool_calls and finish_reason == "tool_calls":
+                finish_reason = "stop"
+
         blocks: list[dict[str, Any]] = []
         if reason_parts:
             blocks.append(
@@ -2987,7 +3104,7 @@ def build_v3_app(
 
             def _enc_bp_len(pref_msgs: Sequence[dict[str, Any]], inc_tools: bool) -> int:
                 spec_cur = next(bp_iter)
-                sub_tools = (tools[:spec_cur.tool_prefix_count] if tools and inc_tools else None)
+                sub_tools = (raw_tools_a[:spec_cur.tool_prefix_count] if raw_tools_a and inc_tools else None)
                 rendered_bp = render_inkling2_prompt(
                     list(pref_msgs), tools=sub_tools, reasoning_effort=reasoning_effort
                 )
@@ -3006,7 +3123,7 @@ def build_v3_app(
             ).to_anthropic_usage_dict(comp_n)
         else:
             anth_usage = {"input_tokens": prompt_n, "output_tokens": comp_n}
-        return {
+        resp_payload_a = {
             "id": msg_id,
             "type": "message",
             "role": "assistant",
@@ -3016,6 +3133,9 @@ def build_v3_app(
             "stop_sequence": None,
             "usage": anth_usage,
         }
+        if rl_headers_a is not None:
+            return JSONResponse(status_code=200, content=resp_payload_a, headers=rl_headers_a)
+        return resp_payload_a
 
     return app
 

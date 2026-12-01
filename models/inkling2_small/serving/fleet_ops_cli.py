@@ -85,7 +85,7 @@ def _build_parser(stdout: TextIO | None = None, stderr: TextIO | None = None) ->
         "--suite",
         choices=(
             "all", "lifecycle", "fleet", "scorecard", "governance",
-            "waves16-18", "waves19-20", "wave21", "waves22-23",
+            "waves16-18", "waves19-20", "wave21", "waves22-23", "wave24",
         ),
         default="all",
     )
@@ -221,7 +221,18 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_waves_22_23_markdown(report))
 
-    passed = all(report.passed for report in reports.values())
+    if args.suite == "wave24":
+        from .waves_24_e2e_harness import Waves24RuntimeHarnessV3, format_wave_24_markdown
+
+        report = Waves24RuntimeHarnessV3.run_all()
+        reports["wave24"] = report
+        if not args.json:
+            markdown.append(format_wave_24_markdown(report))
+
+    passed = all(
+        getattr(report, "passed", getattr(report, "all_passed", False))
+        for report in reports.values()
+    )
     if args.json:
         print(json.dumps({"passed": passed, "suites": {key: asdict(report) for key, report in reports.items()}},
                          indent=2), file=stdout)
