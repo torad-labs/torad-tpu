@@ -54,11 +54,13 @@ from models.inkling2_small.serving.scheduler import (
     resolve_stop_token_ids,
 )
 from models.inkling2_small.serving.compact_snapshot_and_autopin import AutoSystemPrefixDetectorV3
+from models.inkling2_small.serving.canary_shadow_gate import CanaryShadowGateV3
 from models.inkling2_small.serving.compaction_guard import (
     fit_compaction_messages_to_budget,
     is_compaction_request,
     resolve_advertised_context,
 )
+from models.inkling2_small.serving.context_chunk_dedup import IntraSessionBlockDeduplicatorV3
 from models.inkling2_small.serving.disagg_kv_handoff import DisaggKVHandoffEndpointV3
 from models.inkling2_small.serving.flight_recorder import ServingFlightRecorderV3
 from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
@@ -576,6 +578,12 @@ def build_v3_app(
     app.state.qos_shaper = qos_shaper
     turn_prefetch = SpeculativeTurnPrefetchCoordinatorV3(clock=clock_fn)
     app.state.turn_prefetch = turn_prefetch
+    block_deduplicator = IntraSessionBlockDeduplicatorV3(
+        enabled=(os.environ.get("TORAD_TPU_DEDUP_BLOCKS", "1") != "0")
+    )
+    app.state.block_deduplicator = block_deduplicator
+    canary_gate = CanaryShadowGateV3(clock=clock_fn)
+    app.state.canary_gate = canary_gate
 
     @app.get("/health")
     async def health():
@@ -689,10 +697,22 @@ def build_v3_app(
         out_metrics["qos_shaper"] = qos_shaper.stats()
         out_metrics["flight_recorder"] = flight_recorder.stats()
         out_metrics["turn_prefetch"] = turn_prefetch.stats()
+        out_metrics["block_dedup"] = block_deduplicator.stats()
+        out_metrics["canary_gate"] = canary_gate.stats()
+        mem_gov = getattr(eng, "memory_governor", None)
+        if mem_gov is not None and hasattr(mem_gov, "stats"):
+            out_metrics["memory_governor"] = mem_gov.stats()
         if kv_handoff is not None:
             out_metrics["kv_handoff"] = kv_handoff.stats()
         out_metrics["slo"] = slo_recorder.snapshot()
         return out_metrics
+
+    @app.get("/internal/canary/status")
+    async def canary_status(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        return canary_gate.stats()
 
     @app.get("/internal/flight-recorder/bundle")
     async def flight_recorder_bundle(request: Request):
@@ -872,6 +892,13 @@ def build_v3_app(
                 )
                 if accel.accelerated:
                     eff_messages = accel.messages
+            except Exception:
+                eff_messages = messages
+        elif len(messages) >= 4:
+            try:
+                dedup = block_deduplicator.deduplicate_messages(messages)
+                if dedup.deduped:
+                    eff_messages = dedup.messages
             except Exception:
                 eff_messages = messages
         fit = fit_compaction_messages_to_budget(

@@ -104,6 +104,12 @@ from models.inkling2_small.serving.adaptive_kv_controller import (
     LayerAdaptiveQuestControllerV3,
     LayerQuestSchedule,
 )
+from models.inkling2_small.serving.memory_pressure_governor import (
+    GovernorDirectiveV3,
+    MemoryTelemetrySample,
+    UnifiedMemoryPressureGovernorV3,
+    probe_linux_host_memory_and_vmas,
+)
 from models.inkling2_small.serving.repo_span_drafter import SharedRepoSpanCorpusV3
 from models.inkling2_small.serving.spec_depth_autotuner import OnlineSpecDepthAutotunerV3
 from models.inkling2_small.serving.structured_tool_grammar import ToolJumpForwardDrafterV3
@@ -3647,6 +3653,9 @@ class LiveTPUv3Engine:
             base_top_k_pages=(self.quest_top_k_pages or 16)
         )
         self.spec_autotuner = OnlineSpecDepthAutotunerV3()
+        self.memory_governor = UnifiedMemoryPressureGovernorV3(
+            base_max_batch_size=max(2, self.max_slots)
+        )
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0
@@ -4023,6 +4032,71 @@ class LiveTPUv3Engine:
             "evicted_from_host": tier_res["evicted"],
             "reclaimed_hbm_pages": reclaimed_hbm,
         }
+
+    def evaluate_memory_pressure(
+        self,
+        *,
+        apply_reclaim: bool = True,
+        now: float | None = None,
+    ) -> GovernorDirectiveV3:
+        """Sample HBM3 + Host DDR5 + Linux VMA + NVMe pressure and optionally execute proactive reclaim."""
+        hbm_used = max(0, self.global_kv_pages - len(self._free_pages))
+        host_kv_used = 0
+        host_kv_max = 0
+        nvme_used = 0
+        nvme_max = 0
+        if self.tiered_kv is not None:
+            t_stats = self.tiered_kv.stats()
+            host_kv_used = int(t_stats.get("host_bytes_used", 0) or 0)
+            host_kv_max = int(getattr(self.tiered_kv, "max_host_bytes", 0) or 0)
+            nvme_tier = getattr(self.tiered_kv, "_nvme_tier", None)
+            if nvme_tier is not None:
+                n_stats = nvme_tier.stats()
+                nvme_used = int(n_stats.get("bytes_on_disk", 0) or 0)
+                nvme_max = int(getattr(nvme_tier, "max_disk_bytes", 0) or 0)
+        snap_used = 0
+        snap_max = 0
+        if self.prefix_cache is not None:
+            p_stats = self.prefix_cache.stats()
+            snap_used = int(p_stats.get("snapshot_bytes", 0) or 0) + int(
+                p_stats.get("parked_tail_bytes", 0) or 0
+            )
+            snap_max = int(getattr(self.prefix_cache, "max_snapshot_bytes", 0) or 0)
+        linux_mem = probe_linux_host_memory_and_vmas()
+        sample = MemoryTelemetrySample(
+            hbm_used_pages=hbm_used,
+            hbm_total_pages=max(1, self.global_kv_pages),
+            host_kv_used_bytes=host_kv_used,
+            host_kv_max_bytes=host_kv_max,
+            snapshot_used_bytes=snap_used,
+            snapshot_max_bytes=snap_max,
+            host_mem_available_bytes=linux_mem["host_mem_available_bytes"],
+            host_mem_total_bytes=linux_mem["host_mem_total_bytes"],
+            vma_count=linux_mem["vma_count"],
+            max_map_count=linux_mem["max_map_count"],
+            nvme_used_bytes=nvme_used,
+            nvme_max_bytes=nvme_max,
+        )
+        directive = self.memory_governor.evaluate(sample)
+        if apply_reclaim and directive.state != "normal":
+            if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3) and directive.shorten_park_ttl_factor < 1.0:
+                ttl = getattr(self.prefix_cache, "park_ttl_s", None)
+                eff_now = now
+                if ttl is not None:
+                    eff_now = (time.monotonic() if now is None else now) + ttl * (
+                        1.0 - directive.shorten_park_ttl_factor
+                    )
+                self.prefix_cache.expire_parked(eff_now)
+                z_reclaimed = self.prefix_cache.drain_reclaimed_pages()
+                if z_reclaimed:
+                    self._free_pages.extend(z_reclaimed)
+            if self.prefix_cache is not None and directive.proactive_hbm_evict_pages > 0:
+                evicted_ids = self.prefix_cache.evict_pages(directive.proactive_hbm_evict_pages)
+                if evicted_ids:
+                    self._free_pages.extend(evicted_ids)
+            if self.tiered_kv is not None and directive.proactive_host_demote_bytes > 0:
+                self.tiered_kv.sweep_ttls(now)
+        return directive
 
     def _restore_host_pages_if_needed(self, prompt_tokens: list[int]) -> int:
         """Transparently restore Tier-2 Host DDR5 KV pages back into HBM3 when an offloaded context resumes."""

@@ -164,6 +164,34 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "TenantQoSShaperV3",
         "classify_qos_tier",
     ),
+    "models.inkling2_small.serving.canary_shadow_gate": (
+        "CanaryGateVerdict",
+        "CanaryProbeSpec",
+        "CanaryShadowGateV3",
+        "ROLLOUT_STAGES",
+        "ShadowComparisonSample",
+        "build_synthetic_canary_probes",
+    ),
+    "models.inkling2_small.serving.context_chunk_dedup": (
+        "CacheBreakpointHint",
+        "DedupedBlockRecord",
+        "DeduplicationResult",
+        "IntraSessionBlockDeduplicatorV3",
+        "extract_cache_control_breakpoints",
+    ),
+    "models.inkling2_small.serving.memory_pressure_governor": (
+        "GovernorDirectiveV3",
+        "MemoryTelemetrySample",
+        "PRESSURE_STATES",
+        "UnifiedMemoryPressureGovernorV3",
+        "probe_linux_host_memory_and_vmas",
+    ),
+    "models.inkling2_small.serving.multi_wave_e2e_harness": (
+        "MultiWaveServingHarnessV3",
+        "MultiWaveVerificationReportV3",
+        "PhaseCheckResult",
+        "format_e2e_report_markdown",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {
