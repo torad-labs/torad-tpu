@@ -100,6 +100,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/adaptive_spec.py",
         "models/inkling2_small/serving/admission.py",
         "models/inkling2_small/serving/agent_loop_circuit_breaker.py",
+        "models/inkling2_small/serving/anthropic_count_tokens_endpoint.py",
         "models/inkling2_small/serving/anthropic_prompt_cache_breakpoints.py",
         "models/inkling2_small/serving/async_decode_pipeline.py",
         "models/inkling2_small/serving/background_warmer.py",
@@ -173,8 +174,10 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/spec_depth_autotuner.py",
         "models/inkling2_small/serving/speculative_tool_prefetch.py",
         "models/inkling2_small/serving/spot_fleet_autoscaler.py",
+        "models/inkling2_small/serving/spot_preemption_live_evacuator.py",
         "models/inkling2_small/serving/sse_responses_event_streamer.py",
         "models/inkling2_small/serving/streaming_backpressure_mux.py",
+        "models/inkling2_small/serving/streaming_stop_sequence_holdback.py",
         "models/inkling2_small/serving/structured_json_schema_sampler.py",
         "models/inkling2_small/serving/structured_tool_grammar.py",
         "models/inkling2_small/serving/tenant_qos_shaper.py",
@@ -186,6 +189,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/warmup_planner.py",
         "models/inkling2_small/serving/waves_11_17_e2e_integration.py",
         "models/inkling2_small/serving/waves_16_18_e2e_harness.py",
+        "models/inkling2_small/serving/waves_19_20_e2e_harness.py",
     )
 
     targets = list(pkg_inits)

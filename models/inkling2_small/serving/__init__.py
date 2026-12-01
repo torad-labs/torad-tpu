@@ -479,6 +479,26 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "DeterministicToolCallHealerV3",
         "ToolCallAuditOutcome",
     ),
+    "models.inkling2_small.serving.anthropic_count_tokens_endpoint": (
+        "AnthropicCountTokensPlannerV3",
+        "CountTokensResultV3",
+        "normalize_count_tokens_body",
+    ),
+    "models.inkling2_small.serving.spot_preemption_live_evacuator": (
+        "EvacuableSessionCandidate",
+        "EvacuationPlanV3",
+        "SpotPreemptionEvacuatorV3",
+    ),
+    "models.inkling2_small.serving.streaming_stop_sequence_holdback": (
+        "StopHoldbackResult",
+        "StreamingStopSequenceHoldbackV3",
+    ),
+    "models.inkling2_small.serving.waves_19_20_e2e_harness": (
+        "Wave20PhaseResult",
+        "Waves19To20RuntimeHarnessV3",
+        "Waves19To20VerificationReportV3",
+        "format_waves_19_20_markdown",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

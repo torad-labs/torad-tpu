@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
+from models.inkling2_small.serving.anthropic_count_tokens_endpoint import AnthropicCountTokensPlannerV3
 from models.inkling2_small.serving.anthropic_prompt_cache_breakpoints import AnthropicCacheBreakpointPlannerV3
 from models.inkling2_small.serving.batch_sampling_entropy_governor import parse_request_sampling_params
 from models.inkling2_small.serving.chat_format import (
@@ -105,8 +106,10 @@ from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
 from models.inkling2_small.serving.speculative_tool_prefetch import SpeculativeTurnPrefetchCoordinatorV3
 from models.inkling2_small.serving.spot_fleet_autoscaler import SpotFleetAutoscalerV3
+from models.inkling2_small.serving.spot_preemption_live_evacuator import SpotPreemptionEvacuatorV3
 from models.inkling2_small.serving.sse_responses_event_streamer import ResponsesStreamAssemblerV3
 from models.inkling2_small.serving.streaming_backpressure_mux import merge_stream_delta_dicts
+from models.inkling2_small.serving.streaming_stop_sequence_holdback import StreamingStopSequenceHoldbackV3
 from models.inkling2_small.serving.tenant_qos_shaper import TenantQoSShaperV3, classify_qos_tier
 from models.inkling2_small.serving.tool_call_schema_healer import DeterministicToolCallHealerV3
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
@@ -725,6 +728,10 @@ def build_v3_app(
     kv_digest_epoch_box = [0]
     anthropic_cache_planner = AnthropicCacheBreakpointPlannerV3()
     app.state.anthropic_cache_planner = anthropic_cache_planner
+    count_tokens_planner = AnthropicCountTokensPlannerV3(clock=clock_fn)
+    app.state.count_tokens_planner = count_tokens_planner
+    spot_evacuator = SpotPreemptionEvacuatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
+    app.state.spot_evacuator = spot_evacuator
     tool_call_healer = DeterministicToolCallHealerV3()
     app.state.tool_call_healer = tool_call_healer
     _tok_vocab_n = 0
@@ -893,6 +900,8 @@ def build_v3_app(
         out_metrics["offline_batches"] = offline_batch_spooler.stats()
         out_metrics["responses_bridge"] = responses_bridge.stats()
         out_metrics["kv_page_directory"] = kv_page_directory.stats()
+        out_metrics["count_tokens_planner"] = count_tokens_planner.stats()
+        out_metrics["spot_evacuator"] = spot_evacuator.stats()
         out_metrics["tool_call_healer"] = tool_call_healer.stats()
         draft_arb = getattr(eng, "draft_arbitrator", None)
         if draft_arb is not None:
@@ -2076,6 +2085,42 @@ def build_v3_app(
             )
         return {"id": response_id, "object": "response.deleted", "deleted": True}
 
+    @app.post("/v1/messages/count_tokens")
+    async def anthropic_count_tokens(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        body, body_err = await _parse_json_body(request, anthropic=True)
+        if body_err is not None or body is None:
+            return body_err
+
+        def _encode_count(
+            msgs_c: list[dict[str, Any]],
+            tools_c: Optional[list[dict[str, Any]]],
+            effort_c: Optional[str],
+        ) -> int:
+            rendered_c = render_inkling2_prompt(msgs_c, tools=tools_c, reasoning_effort=effort_c)
+            return len(tokenizer.encode(rendered_c, add_special_tokens=False).ids)
+
+        try:
+            res_c = await asyncio.to_thread(
+                count_tokens_planner.count_tokens,
+                body,
+                encode_fn=_encode_count,
+                max_context=max_context,
+                advertised_context=eff_advertised_context,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+        return JSONResponse(
+            status_code=200,
+            content=res_c.to_anthropic_response(),
+            headers=res_c.to_extended_headers(),
+        )
+
     @app.post("/v1/messages")
     async def anthropic_messages(request: Request):
         auth_err = _check_api_key(request, api_key)
@@ -2207,6 +2252,8 @@ def build_v3_app(
                     s_content_a: list[str] = []
                     s_tcs_a: list[dict[str, Any]] = []
                     stop_reason = "end_turn"
+                    matched_stop_a: Optional[str] = None
+                    stop_holdback_a = StreamingStopSequenceHoldbackV3(stop_strings)
                     comp_n = 0
 
                     def _close_open() -> Optional[bytes]:
@@ -2278,21 +2325,28 @@ def build_v3_app(
                                 {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": item["reasoning"]}},
                             )
                         if item.get("content"):
-                            s_content_a.append(item["content"])
-                            if cur_type != "text":
-                                c = _close_open()
-                                if c:
-                                    yield c
-                                blk_idx += 1
-                                cur_type = "text"
+                            hold_res = stop_holdback_a.push(item["content"])
+                            if hold_res.safe_to_emit:
+                                s_content_a.append(hold_res.safe_to_emit)
+                                if cur_type != "text":
+                                    c = _close_open()
+                                    if c:
+                                        yield c
+                                    blk_idx += 1
+                                    cur_type = "text"
+                                    yield _sse_event(
+                                        "content_block_start",
+                                        {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "text", "text": ""}},
+                                    )
                                 yield _sse_event(
-                                    "content_block_start",
-                                    {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "text", "text": ""}},
+                                    "content_block_delta",
+                                    {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": hold_res.safe_to_emit}},
                                 )
-                            yield _sse_event(
-                                "content_block_delta",
-                                {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": item["content"]}},
-                            )
+                            if hold_res.stopped:
+                                matched_stop_a = hold_res.matched_stop_sequence
+                                stop_reason = "stop_sequence"
+                                cancel_ev.set()
+                                break
                         # Stream tool_use blocks incrementally token-by-token (fixes 15-25s silent pause on large tool calls!)
                         for tcd in item.get("tool_call_deltas") or []:
                             t_idx = int(tcd.get("index", 0))
@@ -2364,6 +2418,23 @@ def build_v3_app(
                                 )
                                 yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
 
+                    tail_hold = stop_holdback_a.flush_final()
+                    if tail_hold.safe_to_emit:
+                        s_content_a.append(tail_hold.safe_to_emit)
+                        if cur_type != "text":
+                            c = _close_open()
+                            if c:
+                                yield c
+                            blk_idx += 1
+                            cur_type = "text"
+                            yield _sse_event(
+                                "content_block_start",
+                                {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "text", "text": ""}},
+                            )
+                        yield _sse_event(
+                            "content_block_delta",
+                            {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": tail_hold.safe_to_emit}},
+                        )
                     c = _close_open()
                     if c:
                         yield c
@@ -2371,7 +2442,10 @@ def build_v3_app(
                         "message_delta",
                         {
                             "type": "message_delta",
-                            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                            "delta": {
+                                "stop_reason": ("stop_sequence" if matched_stop_a is not None else stop_reason),
+                                "stop_sequence": matched_stop_a,
+                            },
                             "usage": {"output_tokens": comp_n},
                         },
                     )
