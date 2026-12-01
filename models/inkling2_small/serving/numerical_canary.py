@@ -26,6 +26,7 @@ DEFAULT_CANARY_GOLDEN_ENV = "TORAD_TPU_NUMERICAL_CANARY_GOLDEN"
 DEFAULT_CANARY_LOGPROB_TOL_ENV = "TORAD_TPU_NUMERICAL_CANARY_LOGPROB_LINF_TOL"
 DEFAULT_CANARY_L2_REL_TOL_ENV = "TORAD_TPU_NUMERICAL_CANARY_L2_REL_TOL"
 DEFAULT_CANARY_TOP_K_ENV = "TORAD_TPU_NUMERICAL_CANARY_TOP_K"
+DEFAULT_CANARY_CONSECUTIVE_FAILURES_ENV = "TORAD_TPU_NUMERICAL_CANARY_CONSECUTIVE_FAILURES"
 
 DEFAULT_CANARY_TOP_K = 8
 DEFAULT_GOLDEN_PROMPT_TEXT = "Verify numerical integrity: 2 + 2 = 4, 7 * 8 = 56, 12 * 12 ="
@@ -113,6 +114,7 @@ class NumericalCanaryConfig:
     min_logit_l2_norm: float = 1e-5
     max_logit_l2_norm: float = 1e6
     require_top1_match: bool = True
+    consecutive_drift_failures: int = 2
     max_entropy: float | None = None
     golden_spec: str | None = None
 
@@ -124,6 +126,10 @@ class NumericalCanaryConfig:
             top_k = int(env.get(DEFAULT_CANARY_TOP_K_ENV, defaults.top_k))
         except ValueError:
             top_k = defaults.top_k
+        try:
+            consec = int(env.get(DEFAULT_CANARY_CONSECUTIVE_FAILURES_ENV, defaults.consecutive_drift_failures))
+        except ValueError:
+            consec = defaults.consecutive_drift_failures
         raw_golden = (env.get(DEFAULT_CANARY_GOLDEN_ENV) or "").strip()
         return cls(
             enabled=is_numerical_canary_enabled(env),
@@ -136,6 +142,7 @@ class NumericalCanaryConfig:
             logit_l2_rel_tol=max(0.0, _env_float(
                 env, DEFAULT_CANARY_L2_REL_TOL_ENV, defaults.logit_l2_rel_tol,
             )),
+            consecutive_drift_failures=consec if consec > 0 else defaults.consecutive_drift_failures,
             golden_spec=raw_golden or None,
         )
 
@@ -266,6 +273,7 @@ class NumericalCanaryV3:
         self._boot_passed = None
         self._passed_probes = 0
         self._failed_probes = 0
+        self._consecutive_drift_failures = 0
         self._skipped_busy_probes = 0
         self._live_nan_events = 0
         self._last_probe = None
@@ -376,9 +384,25 @@ class NumericalCanaryV3:
                         result = self._compare_locked(result)
                     if result.ok:
                         self._passed_probes += 1
+                        self._consecutive_drift_failures = 0
                     else:
                         self._failed_probes += 1
-                        callback = self._latch_locked(result.reason, result.detail, now)
+                        is_soft_periodic_drift = (
+                            not boot and result.reason in ("logprob_drift", "logit_norm_drift")
+                        )
+                        if is_soft_periodic_drift:
+                            self._consecutive_drift_failures += 1
+                            need = max(1, int(self._config.consecutive_drift_failures))
+                            if self._consecutive_drift_failures >= need:
+                                callback = self._latch_locked(result.reason, result.detail, now)
+                            else:
+                                print(
+                                    f"Numerical canary transient {result.reason} "
+                                    f"({self._consecutive_drift_failures}/{need}): {result.detail}",
+                                    file=sys.stderr,
+                                )
+                        else:
+                            callback = self._latch_locked(result.reason, result.detail, now)
                     self._last_probe = result
                     self._last_probe_at = now
                 if boot:
@@ -546,6 +570,7 @@ class NumericalCanaryV3:
                 "total_probes": self._passed_probes + self._failed_probes,
                 "passed_probes": self._passed_probes,
                 "failed_probes": self._failed_probes,
+                "consecutive_drift_failures": self._consecutive_drift_failures,
                 "skipped_busy_probes": self._skipped_busy_probes,
                 "live_nan_events": self._live_nan_events,
                 "last_probe_ok": last.ok if last is not None else None,

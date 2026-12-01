@@ -5286,11 +5286,24 @@ class LiveTPUv3Engine:
                     pb = self._choose_page_bucket([sess], override_pages=processed_pages)
                     is_last = n_valid == rem
                     if is_last:
-                        padded_chunk = min(
-                            (q for q in self.PREFILL_CHUNKS if q >= rem
-                             and (q > 1, 1, q, pb, "last", True) in self._prefill_compiled),
-                            default=padded_chunk,
-                        )
+                        # Pin the final chunk bucket chosen at boot so periodic idle probes always
+                        # execute the exact same compiled XLA/Pallas tile shape as the boot baseline
+                        # (e.g. Q=256 both at boot and after background warmup compiles Q=64).
+                        pinned_chunks = getattr(self, "_canary_last_chunks", None)
+                        if pinned_chunks is None:
+                            pinned_chunks = {}
+                            self._canary_last_chunks = pinned_chunks
+                        pin_key = (total, pb)
+                        pinned_q = pinned_chunks.get(pin_key)
+                        if pinned_q is not None:
+                            padded_chunk = pinned_q
+                        else:
+                            padded_chunk = min(
+                                (q for q in self.PREFILL_CHUNKS if q >= rem
+                                 and (q > 1, 1, q, pb, "last", True) in self._prefill_compiled),
+                                default=padded_chunk,
+                            )
+                            pinned_chunks[pin_key] = padded_chunk
 
                     batch = build_padded_prefill_batch(
                         tokens, pos, n_valid, padded_chunk, sess.page_table, page_size=BLOCKSPEC_PAGE_SIZE,

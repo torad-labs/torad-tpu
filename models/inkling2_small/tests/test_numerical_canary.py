@@ -122,7 +122,10 @@ def test_numerical_canary_captures_boot_once_then_compares_by_token_id():
 )
 def test_numerical_canary_latches_on_fingerprint_drift(observation, reason, drift, distance):
     observations = iter((_CANARY_GOOD, observation))
-    canary = NumericalCanaryV3(lambda *_: next(observations), config=NumericalCanaryConfig())
+    canary = NumericalCanaryV3(
+        lambda *_: next(observations),
+        config=NumericalCanaryConfig(consecutive_drift_failures=1),
+    )
     assert canary.run_boot_probe().ok
     result = canary.run_probe_once()
     assert not result.ok and result.reason == reason
@@ -490,7 +493,9 @@ def test_http_periodic_probe_skips_scheduler_backlog_and_open_requests(min_idle_
         observed.append(skip_if_busy)
         return (*_CANARY_GOOD[:3], 40.0) if skip_if_busy else _CANARY_GOOD
 
-    canary = NumericalCanaryV3(probe, config=NumericalCanaryConfig(min_idle_s=min_idle_s))
+    canary = NumericalCanaryV3(
+        probe, config=NumericalCanaryConfig(min_idle_s=min_idle_s, consecutive_drift_failures=1),
+    )
     assert canary.run_boot_probe().ok
     scheduler = _canary_http_scheduler(SimpleNamespace(num_chips=4, devices=[]))
     app = build_v3_app(
@@ -623,3 +628,28 @@ def test_numerical_canary_tolerates_far_tail_bf16_jitter_but_catches_real_drift(
     assert canary2.run_boot_probe().ok
     top1_res = canary2.run_probe_once()
     assert not top1_res.ok and top1_res.reason == "logprob_drift"
+
+
+def test_numerical_canary_requires_consecutive_periodic_drift_failures_but_latches_hard_faults_once():
+    drift = ((11, 22, 33), (-0.5, -1.5, -2.5), False, 24.0)
+    seq = iter((_CANARY_GOOD, drift, _CANARY_GOOD, drift, drift))
+    canary = NumericalCanaryV3(lambda *_: next(seq), config=NumericalCanaryConfig())
+    assert canary.run_boot_probe().ok
+    # Single transient drift does not latch 503 and resets on next clean probe.
+    r1 = canary.run_probe_once()
+    assert not r1.ok and r1.reason == "logit_norm_drift"
+    assert canary.healthy and canary.status()["consecutive_drift_failures"] == 1
+    assert canary.run_probe_once().ok
+    assert canary.healthy and canary.status()["consecutive_drift_failures"] == 0
+    # Two consecutive drift probes latch unhealthy.
+    assert not canary.run_probe_once().ok and canary.healthy
+    assert not canary.run_probe_once().ok and not canary.healthy
+    assert canary.status()["failure_reason"] == "logit_norm_drift"
+
+    # Hard faults (top1_mismatch) still latch on strike 1.
+    top1_flip = ((22, 11, 33), (-0.5, -1.5, -2.5), False, 20.0)
+    seq_hard = iter((_CANARY_GOOD, top1_flip))
+    hard = NumericalCanaryV3(lambda *_: next(seq_hard), config=NumericalCanaryConfig())
+    assert hard.run_boot_probe().ok
+    assert not hard.run_probe_once().ok and not hard.healthy
+    assert hard.status()["failure_reason"] == "top1_mismatch"

@@ -92,6 +92,23 @@ def test_probe_reuses_smallest_warmed_bucket_and_reclaims_slot_and_pages(engine,
     assert (set(engine._free_slots), set(engine._free_pages), engine.peak_resident) == before
 
 
+def test_probe_pins_boot_chunk_bucket_after_smaller_background_bucket_compiles(engine):
+    seen_q = []
+
+    def make_exec(q):
+        def _exec(gkv, slots, tokens, *rest):
+            seen_q.append(tokens.shape[1])
+            return gkv, slots, *_forward_outputs(1)
+        return _exec
+
+    engine._prefill_compiled[(True, 1, 256, 4, "last", True)] = make_exec(256)
+    assert engine.run_numerical_canary_probe([1] * 43)[0] == (2, 4)
+    # Background warmup later compiles Q=64; periodic probe MUST stay pinned on Q=256.
+    engine._prefill_compiled[(True, 1, 64, 4, "last", True)] = make_exec(64)
+    assert engine.run_numerical_canary_probe([1] * 43)[0] == (2, 4)
+    assert seen_q == [256, 256]
+
+
 def test_probe_runs_uncached_chunks_and_uses_only_final_logits(engine, monkeypatch):
     calls = []
 
