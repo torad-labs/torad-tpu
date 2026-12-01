@@ -124,6 +124,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/tiered_kv_manager.py",
         "models/inkling2_small/serving/tree_spec_bridge.py",
         "models/inkling2_small/serving/turn_continuity.py",
+        "models/inkling2_small/serving/warmup_planner.py",
     )
 
     targets = list(pkg_inits)

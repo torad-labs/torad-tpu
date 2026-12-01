@@ -1,6 +1,9 @@
+import io
+import sys
 from pathlib import Path
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace
+import urllib.request
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,7 +19,6 @@ def server(monkeypatch, tmp_path):
     """Run the real startup and FastAPI app without TPU, GCS, or a listening socket."""
     import jax
     import tokenizers
-    import uvicorn
 
     cache = tmp_path / "compile"
     cache.mkdir()
@@ -28,14 +30,13 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(prefill_ici, "ensure_v5p_libtpu_flags", lambda: None)
     monkeypatch.setattr(sharded_checkpoint, "is_sharded_checkpoint_source", lambda _: True)
 
-    def restore(_source, directory):
-        (directory / "restored-cache").touch()
+    def fake_load(_source, *, compile_cache_dir=None, cache_tag=None, **_kwargs):
+        assert cache_tag == "ctx8192-int8-d0"
+        if compile_cache_dir is not None:
+            (Path(compile_cache_dir) / "restored-cache").touch()
+        return (None, None, tmp_path / "tokenizer.json", {})
 
-    monkeypatch.setattr(sharded_checkpoint, "maybe_restore_compile_cache_from_checkpoint", restore)
-    monkeypatch.setattr(
-        sharded_checkpoint, "load_sharded_checkpoint",
-        lambda *_args, **_kwargs: (None, None, tmp_path / "tokenizer.json", {}),
-    )
+    monkeypatch.setattr(sharded_checkpoint, "load_sharded_checkpoint", fake_load)
     monkeypatch.setattr(
         tokenizers, "Tokenizer",
         SimpleNamespace(from_file=lambda _: SimpleNamespace(get_vocab=lambda: {})),
@@ -57,7 +58,7 @@ def server(monkeypatch, tmp_path):
                 num_chips=4, devices=[], warmup_shapes=warmup_shapes,
             ),
         )
-        monkeypatch.setattr(uvicorn, "run", run_uvicorn)
+        monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=run_uvicorn))
         monkeypatch.setattr(sharded_checkpoint, "upload_compile_cache_to_checkpoint", upload)
         assert http_app.run_v3_gguf_server(
             model_source=source, tokenizer_source=None, dspark_source=None,
@@ -85,8 +86,9 @@ def test_health_serves_during_secondary_and_uploads_each_dirty_tier(server):
             assert release.wait(10)
             (cache / "secondary-cache").touch()
 
-    def upload(directory, prefix):
+    def upload(directory, prefix, *, cache_tag=None, **_kwargs):
         assert get_ident() != main_thread
+        assert cache_tag == "ctx8192-int8-d0"
         uploads.append((prefix, {p.name for p in directory.iterdir()}))
 
     def run_uvicorn(app, **_kwargs):
@@ -151,7 +153,7 @@ def test_secondary_error_does_not_take_http_out_of_service(server):
         assert warmup["background_done"] is True
         assert warmup["cache_uploads"] == 1
 
-    run(warmup_shapes, run_uvicorn, lambda _directory, prefix: uploads.append(prefix))
+    run(warmup_shapes, run_uvicorn, lambda _directory, prefix, **_kw: uploads.append(prefix))
     assert uploads == ["gs://test-bucket/checkpoint"]
 
 
@@ -169,7 +171,7 @@ def test_legacy_engine_blocks_once_and_upload_errors_are_nonfatal(server, write_
             (cache / "restored-cache").unlink()
             (cache / "fresh-cache").touch()
 
-    def upload(_directory, prefix):
+    def upload(_directory, prefix, **_kwargs):
         assert get_ident() != main_thread
         uploads.append(prefix)
         raise PermissionError("read-only checkpoint")
@@ -199,7 +201,7 @@ def test_opt_out_runs_all_before_uvicorn_and_uploads_both_destinations(server, m
         assert tier == "all" and run_dummy_exec and get_ident() == main_thread
         (cache / "compiled-cache").touch()
 
-    def upload(_directory, prefix):
+    def upload(_directory, prefix, **_kwargs):
         uploads.append(prefix)
         if prefix.startswith("gs://"):
             raise PermissionError("read-only source")
@@ -284,3 +286,25 @@ def test_metrics_reports_exact_warmup_timings_and_upload_count(tmp_path: Path):
         "cache_entries_before": 0,
         "cache_entries_after": 2,
     }
+
+
+@pytest.mark.parametrize(
+    ("preempted_body", "maintenance_body", "expected"),
+    [
+        (b"TRUE", b"NONE", True),
+        (b"FALSE", b"TERMINATE_ON_HOST_MAINTENANCE", True),
+        (b"FALSE", b"NONE", False),
+    ],
+)
+def test_probe_gcp_preempted_metadata_handles_preempted_and_maintenance(
+    monkeypatch, preempted_body, maintenance_body, expected
+):
+    def fake_urlopen(req, timeout=0.5):
+        if req.full_url == http_app._GCP_PREEMPTED_URL:
+            return io.BytesIO(preempted_body)
+        if req.full_url == http_app._GCP_MAINTENANCE_URL:
+            return io.BytesIO(maintenance_body)
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert http_app._probe_gcp_preempted_metadata(timeout_s=0.1) is expected

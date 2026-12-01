@@ -217,6 +217,7 @@ def _sse_event(event_name: str, data: dict[str, Any]) -> bytes:
 # FastAPI App (OpenAI + Anthropic + Health/Metrics)
 # ---------------------------------------------------------------------------
 _GCP_PREEMPTED_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/preempted"
+_GCP_MAINTENANCE_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/maintenance-event"
 
 
 class _ActivityTracker:
@@ -313,8 +314,8 @@ def _probe_gcp_preempted_metadata(timeout_s: float = 0.5) -> Optional[bool]:
     """Query GCE/TPU metadata server once.
 
     Returns:
-      - `True` if GCP signaled Spot preemption (`TRUE`)
-      - `False` if running on GCP and not preempted (`FALSE`)
+      - `True` if GCP signaled Spot preemption (`preempted=TRUE`) or host termination (`TERMINATE_ON_HOST_MAINTENANCE`)
+      - `False` if running on GCP and healthy
       - `None` if metadata server is unreachable (off-GCP host / unit test)
     """
     req = urllib.request.Request(
@@ -324,9 +325,22 @@ def _probe_gcp_preempted_metadata(timeout_s: float = 0.5) -> Optional[bool]:
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             body = resp.read(32).decode("utf-8", errors="ignore").strip().upper()
-            return body == "TRUE"
+            if body == "TRUE":
+                return True
     except (urllib.error.URLError, OSError, ValueError):
         return None
+    mreq = urllib.request.Request(
+        _GCP_MAINTENANCE_URL,
+        headers={"Metadata-Flavor": "Google"},
+    )
+    try:
+        with urllib.request.urlopen(mreq, timeout=timeout_s) as resp:
+            mbody = resp.read(64).decode("utf-8", errors="ignore").strip().upper()
+            if mbody == "TERMINATE_ON_HOST_MAINTENANCE":
+                return True
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    return False
 
 
 class _GCPPreemptionWatcher:
@@ -1397,7 +1411,6 @@ def run_v3_gguf_server(
     from models.inkling2_small.loader.sharded_checkpoint import (
         is_sharded_checkpoint_source,
         load_sharded_checkpoint,
-        maybe_restore_compile_cache_from_checkpoint,
         save_sharded_checkpoint,
         upload_compile_cache_to_checkpoint,
     )
@@ -1406,14 +1419,15 @@ def run_v3_gguf_server(
     cache_dir = Path(os.environ.get("TORAD_TPU_WEIGHTS_DIR", str(Path.home() / "weights"))).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
+    compile_cache_tag = f"ctx{max_context}-{kv_mode}-d{draft_depth}"
     sharded_source = is_sharded_checkpoint_source(model_source)
     if sharded_source:
-        if compile_cache_path is not None:
-            maybe_restore_compile_cache_from_checkpoint(model_source, compile_cache_path)
         weights, dspark_w, ckpt_tok_path, _ = load_sharded_checkpoint(
             model_source,
             load_dspark=(draft_depth > 0),
             tokenizer_dst=(None if tokenizer_source else (cache_dir / "tokenizer.json")),
+            compile_cache_dir=compile_cache_path,
+            cache_tag=compile_cache_tag,
         )
         if dspark_source and dspark_w is None and draft_depth > 0:
             dspark_w = load_tuned_dspark_v3(dspark_source, cache_path=cache_dir / "dspark_tuned.gguf")
@@ -1518,7 +1532,9 @@ def run_v3_gguf_server(
         uploaded = 0
         for prefix in checkpoint_prefixes:
             try:
-                upload_compile_cache_to_checkpoint(compile_cache_path, prefix)
+                upload_compile_cache_to_checkpoint(
+                    compile_cache_path, prefix, cache_tag=compile_cache_tag
+                )
             except Exception as exc:
                 logging.getLogger(__name__).warning("Could not upload the JAX compile cache: %s", exc)
             else:
