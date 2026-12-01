@@ -18,13 +18,18 @@ from models.inkling2_small.kernels.moe_w4a8 import (
     W4A8_G128,
     W4A8_TILE_ROWS,
     W4A8ExpertWeights,
+    W4A8TP4ExpertWeights,
     choose_moe_max_tiles,
     dynamic_quantize_activations_i8,
     moe_ep4_w4a8_forward,
+    moe_tp4_w4a8_forward,
+    moe_tp4_w4a8_ref,
     pack_ep_ragged_tiles,
     pack_ep_ragged_tiles_with_inv,
+    pack_tp4_gu_weights_jax,
     pad_w4a8_scales_to_8,
     quantize_w4a8_jax,
+    w4a16_moe_tp4_small_dedup_pallas,
     w4a8_moe_down_rw_pallas,
     w4a8_moe_down_rw_ref,
     w4a8_moe_gate_up_situ_pallas,
@@ -409,3 +414,285 @@ def test_mse_clip_search_improves_heavy_tailed_w4a8_reconstruction(group_size: i
     )
     assert _cosine_sim(y_mse, y_ref) > _cosine_sim(y_naive, y_ref)
     assert pad_w4a8_scales_to_8(sc_mse).shape == sc_mse.shape
+
+
+def _make_tp4_weights(
+    rng: np.random.Generator,
+    *,
+    n_experts: int,
+    k_dim: int = 384,
+    i_loc: int = 192,
+    d_dim: int = 256,
+    group_size: int = W4A8_DEFAULT_GROUP_SIZE,
+    num_layers: int | None = None,
+) -> W4A8TP4ExpertWeights:
+    lead = (num_layers, n_experts) if num_layers is not None else (n_experts,)
+    wg_f = jnp.asarray(rng.normal(0.0, 0.05, lead + (k_dim, i_loc)), dtype=jnp.float32)
+    wu_f = jnp.asarray(rng.normal(0.0, 0.05, lead + (k_dim, i_loc)), dtype=jnp.float32)
+    wd_f = jnp.asarray(rng.normal(0.0, 0.05, lead + (i_loc, d_dim)), dtype=jnp.float32)
+
+    wg_i4, wg_sc = quantize_w4a8_jax(wg_f, group_size=group_size, pad_scales_to_8=True)
+    wu_i4, wu_sc = quantize_w4a8_jax(wu_f, group_size=group_size, pad_scales_to_8=True)
+    wd_i4, wd_sc = quantize_w4a8_jax(wd_f, group_size=group_size, pad_scales_to_8=True)
+    return W4A8TP4ExpertWeights(
+        w_gu_i4=pack_tp4_gu_weights_jax(wg_i4, wu_i4),
+        w_gu_sc=pack_tp4_gu_weights_jax(wg_sc, wu_sc),
+        w_dn_i4=wd_i4,
+        w_dn_sc=wd_sc,
+    )
+
+
+@pytest.mark.parametrize("n_tok", [1, 2, 4, 8])
+@pytest.mark.parametrize("is_4d", [False, True])
+def test_tp4_small_dedup_smem_interpret_parity_token_counts(n_tok: int, is_4d: bool):
+    """Verify in-kernel SMEM route dedup parity across `n_tok in (1, 2, 4, 8)` on 3D & 4D weights."""
+    rng = np.random.default_rng(3000 + n_tok * 17 + int(is_4d))
+    n_experts, k_dim, i_loc, d_dim, k_top = 24, 384, 192, 256, 8
+    weights = _make_tp4_weights(
+        rng,
+        n_experts=n_experts,
+        k_dim=k_dim,
+        i_loc=i_loc,
+        d_dim=d_dim,
+        num_layers=2 if is_4d else None,
+    )
+    layer_idx = 1 if is_4d else None
+
+    x = jnp.asarray(rng.normal(0.0, 0.5, (n_tok, k_dim)), dtype=jnp.bfloat16)
+    topk_ids = jnp.asarray(rng.integers(0, n_experts, (n_tok, k_top)), dtype=jnp.int32)
+    topk_w = jnp.asarray(rng.uniform(0.05, 0.8, (n_tok, k_top)), dtype=jnp.float32)
+
+    interp = check_interpret(
+        lambda x_in, ids_in, rw_in, wts: w4a16_moe_tp4_small_dedup_pallas(
+            x_in, ids_in, rw_in, wts, layer_idx=layer_idx, group_size=W4A8_DEFAULT_GROUP_SIZE
+        ),
+        lambda x_in, ids_in, rw_in, wts: moe_tp4_w4a8_ref(
+            x_in,
+            ids_in,
+            rw_in,
+            wts,
+            layer_idx=layer_idx,
+            group_size=W4A8_DEFAULT_GROUP_SIZE,
+            axis_name=None,
+            w4a16=False,
+        ),
+        (x, topk_ids, topk_w, weights),
+        rtol=2e-2,
+        atol=2e-2,
+        detect_races=True,
+        out_of_bounds_reads="raise",
+    )
+    assert interp.passed, f"n_tok={n_tok}, is_4d={is_4d}: {interp.summary()}"
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "heavy_collisions_and_intra_token_dups",
+        "n_uniq_0_invalid_and_zero_weights",
+        "n_uniq_1_odd_tc0_only",
+        "n_uniq_5_odd_gt_1",
+        "n_uniq_64_all_distinct",
+        "non_pow2_k_top_6",
+    ],
+)
+def test_tp4_small_dedup_smem_interpret_edge_cases(case_name: str):
+    """Verify SMEM dedup edge cases: collisions/intra-token dups, n_uniq=0, 1 (odd), 5 (odd), 64 (all distinct), k_top=6."""
+    rng = np.random.default_rng(4000 + sum(ord(c) for c in case_name))
+    n_experts, k_dim, i_loc, d_dim = 72, 384, 192, 256
+    n_tok = 4 if case_name == "non_pow2_k_top_6" else 8
+    k_top = 6 if case_name == "non_pow2_k_top_6" else 8
+    weights = _make_tp4_weights(rng, n_experts=n_experts, k_dim=k_dim, i_loc=i_loc, d_dim=d_dim)
+    x = jnp.asarray(rng.normal(0.0, 0.5, (n_tok, k_dim)), dtype=jnp.bfloat16)
+
+    if case_name == "heavy_collisions_and_intra_token_dups":
+        # All 8 tokens share only 3 experts (2, 7, 15) WITH duplicate expert IDs within each token
+        # plus mixed invalid IDs (-1, n_experts) and zero/negative weights!
+        ids_np = np.array(
+            [
+                [2, 2, 7, 15, -1, 7, 2, 72],
+                [7, 7, 7, 2, 15, 15, 0, -5],
+                [15, 2, 2, 2, 7, 7, 15, 15],
+                [2, 7, 15, 2, 7, 15, 2, 7],
+                [2, 2, 2, 2, 2, 2, 2, 2],
+                [7, 15, 7, 15, 7, 15, 7, 15],
+                [15, 15, 2, 2, -1, 72, 7, 7],
+                [2, 7, 15, 15, 7, 2, 2, 7],
+            ],
+            dtype=np.int32,
+        )
+        rw_np = rng.uniform(0.05, 0.5, (n_tok, k_top)).astype(np.float32)
+        rw_np[1, 6] = 0.0   # valid id=0 masked out by zero weight
+        rw_np[0, 3] = -0.2  # valid id=15 masked out by negative weight
+    elif case_name == "n_uniq_0_invalid_and_zero_weights":
+        ids_np = np.full((n_tok, k_top), -1, dtype=np.int32)
+        ids_np[0, 0] = n_experts
+        ids_np[1, 1] = 5
+        ids_np[2, 2] = 10
+        rw_np = np.zeros((n_tok, k_top), dtype=np.float32)
+        rw_np[0, 0] = 0.5    # out-of-range eid == n_experts
+        rw_np[0, 1] = 0.5    # negative eid == -1
+        rw_np[1, 1] = 0.0    # valid eid, zero weight
+        rw_np[2, 2] = -0.3   # valid eid, negative weight
+    elif case_name == "n_uniq_1_odd_tc0_only":
+        # Exactly 1 unique valid expert (id=37) -> TC 0 runs 1 step, TC 1 runs 0 steps!
+        ids_np = np.full((n_tok, k_top), -1, dtype=np.int32)
+        rw_np = np.zeros((n_tok, k_top), dtype=np.float32)
+        ids_np[:, 0] = 37
+        rw_np[:, 0] = rng.uniform(0.1, 0.9, (n_tok,)).astype(np.float32)
+        # Also test duplicate entry for expert 37 on token 3
+        ids_np[3, 4] = 37
+        rw_np[3, 4] = 0.25
+    elif case_name == "n_uniq_5_odd_gt_1":
+        # Exactly 5 unique experts (TC 0 gets 3 steps: slots 0,2,4; TC 1 gets 2 steps: slots 1,3)
+        pool = np.array([3, 19, 41, 58, 71], dtype=np.int32)
+        ids_np = pool[rng.integers(0, len(pool), (n_tok, k_top))]
+        # Guarantee all 5 experts appear with positive weight
+        ids_np[0, :5] = pool
+        rw_np = rng.uniform(0.05, 0.5, (n_tok, k_top)).astype(np.float32)
+    elif case_name == "non_pow2_k_top_6":
+        ids_np = rng.integers(0, 12, (n_tok, k_top)).astype(np.int32)
+        rw_np = rng.uniform(0.05, 0.5, (n_tok, k_top)).astype(np.float32)
+    else:  # n_uniq_64_all_distinct
+        ids_np = np.arange(n_tok * k_top, dtype=np.int32).reshape(n_tok, k_top) + 3
+        rw_np = rng.uniform(0.05, 0.5, (n_tok, k_top)).astype(np.float32)
+
+    topk_ids = jnp.asarray(ids_np, dtype=jnp.int32)
+    topk_w = jnp.asarray(rw_np, dtype=jnp.float32)
+
+    def _pallas_fn(x_in, ids_in, rw_in, wts):
+        if case_name == "n_uniq_5_odd_gt_1":
+            return moe_tp4_w4a8_forward(
+                x_in, ids_in, rw_in, wts,
+                group_size=W4A8_DEFAULT_GROUP_SIZE,
+                axis_name=None,
+                use_pallas=True,
+            )
+        return w4a16_moe_tp4_small_dedup_pallas(
+            x_in, ids_in, rw_in, wts, group_size=W4A8_DEFAULT_GROUP_SIZE
+        )
+
+    def _ref_fn(x_in, ids_in, rw_in, wts):
+        return moe_tp4_w4a8_ref(
+            x_in,
+            ids_in,
+            rw_in,
+            wts,
+            group_size=W4A8_DEFAULT_GROUP_SIZE,
+            axis_name=None,
+            w4a16=False,
+        )
+
+    interp = check_interpret(
+        _pallas_fn,
+        _ref_fn,
+        (x, topk_ids, topk_w, weights),
+        rtol=2e-2,
+        atol=2e-2,
+        detect_races=True,
+        out_of_bounds_reads="raise",
+    )
+    assert interp.passed, f"{case_name}: {interp.summary()}"
+
+    ref_out = _ref_fn(x, topk_ids, topk_w, weights)
+    params = jax.experimental.pallas.tpu.InterpretParams(
+        detect_races=True,
+        out_of_bounds_reads="raise",
+    )
+    try:
+        with jax.experimental.pallas.tpu.force_tpu_interpret_mode(params):
+            got_out = _pallas_fn(x, topk_ids, topk_w, weights)
+    finally:
+        jax.experimental.pallas.tpu.reset_tpu_interpret_mode_state()
+
+    if case_name == "n_uniq_0_invalid_and_zero_weights":
+        np.testing.assert_array_equal(np.asarray(got_out, dtype=np.float32), 0.0)
+    else:
+        cos = _cosine_sim(got_out, ref_out)
+        assert cos > 0.999, f"{case_name}: cosine similarity too low: {cos}"
+
+
+def test_tp4_small_dedup_smem_tpu_lowering_no_xla_sort():
+    """Verify Mosaic TPU lowering on real Inkling 2 TP=4 shapes emits ZERO XLA sort/scatter/broadcast."""
+    e_total, k_dim, i_loc, d_dim, num_layers = 384, 4608, 576, 4608, 2
+    two_i = 2 * i_loc
+    k_groups_pad = w4a8_padded_num_groups(k_dim, W4A8_DEFAULT_GROUP_SIZE)
+    i_groups_pad = w4a8_padded_num_groups(i_loc, W4A8_DEFAULT_GROUP_SIZE)
+
+    w4d = W4A8TP4ExpertWeights(
+        w_gu_i4=jax.ShapeDtypeStruct((num_layers, e_total, k_dim, two_i), jnp.int4),
+        w_gu_sc=jax.ShapeDtypeStruct((num_layers, e_total, k_groups_pad, two_i), jnp.bfloat16),
+        w_dn_i4=jax.ShapeDtypeStruct((num_layers, e_total, i_loc, d_dim), jnp.int4),
+        w_dn_sc=jax.ShapeDtypeStruct((num_layers, e_total, i_groups_pad, d_dim), jnp.bfloat16),
+    )
+
+    def _fn(x_in, ids_in, rw_in, l_in, wts):
+        return w4a16_moe_tp4_small_dedup_pallas(
+            x_in, ids_in, rw_in, wts, layer_idx=l_in, group_size=W4A8_DEFAULT_GROUP_SIZE
+        )
+
+    abstract_inputs = (
+        jax.ShapeDtypeStruct((8, k_dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8, 8), jnp.int32),
+        jax.ShapeDtypeStruct((8, 8), jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.int32),
+        w4d,
+    )
+    hlo = jax.jit(_fn).trace(*abstract_inputs).lower(lowering_platforms=("tpu",)).as_text("hlo")
+    assert 'custom_call_target="tpu_custom_call"' in hlo
+    for line in hlo.splitlines():
+        assert "sort(" not in line, f"Unexpected XLA sort in TP4 small dedup HLO: {line}"
+        assert "scatter(" not in line, f"Unexpected XLA scatter in TP4 small dedup HLO: {line}"
+        assert "f32[64,8,8]" not in line and "pred[64,8,8]" not in line, (
+            f"Unexpected 3D broadcast match tensor in TP4 small dedup HLO: {line}"
+        )
+
+
+def test_v5p_aot_tp4_small_dedup_smem_real_inkling2_shapes():
+    """AOT-compile (`target='v5p'`) in-kernel SMEM dedup on real Inkling 2 TP=4 3D & 4D shapes."""
+    e_total, k_dim, i_loc, d_dim, num_layers = 384, 4608, 576, 4608, 2
+    two_i = 2 * i_loc
+    k_groups_pad = w4a8_padded_num_groups(k_dim, W4A8_DEFAULT_GROUP_SIZE)
+    i_groups_pad = w4a8_padded_num_groups(i_loc, W4A8_DEFAULT_GROUP_SIZE)
+
+    w3d = W4A8TP4ExpertWeights(
+        w_gu_i4=jax.ShapeDtypeStruct((e_total, k_dim, two_i), jnp.int4),
+        w_gu_sc=jax.ShapeDtypeStruct((e_total, k_groups_pad, two_i), jnp.bfloat16),
+        w_dn_i4=jax.ShapeDtypeStruct((e_total, i_loc, d_dim), jnp.int4),
+        w_dn_sc=jax.ShapeDtypeStruct((e_total, i_groups_pad, d_dim), jnp.bfloat16),
+    )
+    w4d = W4A8TP4ExpertWeights(
+        w_gu_i4=jax.ShapeDtypeStruct((num_layers, e_total, k_dim, two_i), jnp.int4),
+        w_gu_sc=jax.ShapeDtypeStruct((num_layers, e_total, k_groups_pad, two_i), jnp.bfloat16),
+        w_dn_i4=jax.ShapeDtypeStruct((num_layers, e_total, i_loc, d_dim), jnp.int4),
+        w_dn_sc=jax.ShapeDtypeStruct((num_layers, e_total, i_groups_pad, d_dim), jnp.bfloat16),
+    )
+
+    aot_3d = check_aot(
+        lambda x_in, ids_in, rw_in, wts: w4a16_moe_tp4_small_dedup_pallas(
+            x_in, ids_in, rw_in, wts, group_size=W4A8_DEFAULT_GROUP_SIZE
+        ),
+        (
+            jax.ShapeDtypeStruct((8, k_dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8, 8), jnp.int32),
+            jax.ShapeDtypeStruct((8, 8), jnp.float32),
+            w3d,
+        ),
+        target="v5p",
+    )
+    assert aot_3d.generated_code_bytes > 0
+
+    aot_4d = check_aot(
+        lambda x_in, ids_in, rw_in, l_in, wts: w4a16_moe_tp4_small_dedup_pallas(
+            x_in, ids_in, rw_in, wts, layer_idx=l_in, group_size=W4A8_DEFAULT_GROUP_SIZE
+        ),
+        (
+            jax.ShapeDtypeStruct((8, k_dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8, 8), jnp.int32),
+            jax.ShapeDtypeStruct((8, 8), jnp.float32),
+            jax.ShapeDtypeStruct((), jnp.int32),
+            w4d,
+        ),
+        target="v5p",
+    )
+    assert aot_4d.generated_code_bytes > 0

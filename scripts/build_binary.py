@@ -96,6 +96,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         # Serving runtime
         "models/inkling2_small/serving/adaptive_spec.py",
         "models/inkling2_small/serving/admission.py",
+        "models/inkling2_small/serving/async_decode_pipeline.py",
         "models/inkling2_small/serving/batched_prefill_driver.py",
         "models/inkling2_small/serving/chat_format.py",
         "models/inkling2_small/serving/cli.py",

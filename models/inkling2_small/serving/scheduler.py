@@ -61,6 +61,10 @@ from models.inkling2_small.serving.admission import (
     engine_tracks_kv_pages_v3,
     partition_batch_by_sampling_regime_v3,
 )
+from models.inkling2_small.serving.async_decode_pipeline import (
+    AsyncDecodePipelineController,
+    MaterializedDecodeStep,
+)
 from models.inkling2_small.spec import HEAD_DIM, HIDDEN_SIZE
 
 SWA_RING_SIZE_DEFAULT: int = 1024
@@ -526,6 +530,24 @@ class AsyncLiveTPUv3Scheduler:
                 )
             except (TypeError, ValueError):
                 self._close_accepts_commit_turn = False
+        self._supports_async_pipeline: bool = all(
+            callable(getattr(engine, attr, None))
+            for attr in (
+                "submit_plain_step",
+                "submit_plain_step_from_meta",
+                "commit_plain_materialized",
+                "submit_dspark_step",
+                "submit_dspark_step_from_meta",
+                "commit_dspark_materialized",
+            )
+        )
+        self._engine_stop_token_ids: frozenset[int] = frozenset(
+            int(t) for t in (getattr(engine, "stop_token_ids", ()) or ())
+        )
+        self._pipeline = AsyncDecodePipelineController(
+            page_size=BLOCKSPEC_PAGE_SIZE,
+            close_session_fn=self._close_engine_session,
+        )
         self.decode_steps_dispatched: int = 0
         self.last_host_post_step_us: float = 0.0
 
@@ -1146,12 +1168,24 @@ class AsyncLiveTPUv3Scheduler:
         raw_tokens: Sequence[int],
         max_ctx: int,
         detok_entries: list[PackedDetokEntry],
+        *,
+        defer_close_if_inflight: bool = False,
     ) -> bool:
         """O(1)-per-token integer scan on TPU thread. Returns `True` if `act` remains active."""
         if act.async_stopped:
             act.finished = True
             act.finish_reason = "stop"
-            self._close_engine_session(act.session_id, commit_turn=False)
+            if defer_close_if_inflight and self._pipeline.has_in_flight:
+                deferred = self._pipeline.mark_finished_after_inflight(
+                    act.session_id,
+                    reason="async_stopped",
+                    committed_token_count=self._session_len(act.session_id),
+                    commit_turn=False,
+                )
+                if not deferred:
+                    self._close_engine_session(act.session_id, commit_turn=False)
+            else:
+                self._close_engine_session(act.session_id, commit_turn=False)
             detok_entries.append(
                 PackedDetokEntry(act=act, token_ids=(), finalize=True, finish_reason="stop")
             )
@@ -1191,10 +1225,27 @@ class AsyncLiveTPUv3Scheduler:
                 p_len = len(act.req.prompt_tokens)
                 if sess is not None and len(sess.token_ids) >= p_len:
                     gen_before_eos = tuple(int(x) for x in sess.token_ids[p_len:])
-            # Park turn iff `s.token_ids` had no post-stop spec-decode overshoot
-            self._close_engine_session(
-                act.session_id, commit_turn=(len(kept) == len(raw_tokens))
-            )
+            # Park turn iff `s.token_ids` had no post-stop spec-decode overshoot.
+            # When a pipelined step `t+1` is already in flight on TPU, defer closing until
+            # step `t+1` completes; keep `commit_turn=True` ONLY when the stop token was masked
+            # on-device (`valid_batch=0` for step `t+1`), else `commit_turn=False`!
+            can_commit_turn = len(kept) == len(raw_tokens)
+            if defer_close_if_inflight and self._pipeline.has_in_flight:
+                on_device_masked = (
+                    clean_eos
+                    and (hit_stop_tid is not None)
+                    and (hit_stop_tid in self._engine_stop_token_ids)
+                )
+                deferred = self._pipeline.mark_finished_after_inflight(
+                    act.session_id,
+                    reason=("eos_on_device_masked" if on_device_masked else "eos_overshoot"),
+                    committed_token_count=self._session_len(act.session_id),
+                    commit_turn=bool(can_commit_turn and on_device_masked),
+                )
+                if not deferred:
+                    self._close_engine_session(act.session_id, commit_turn=can_commit_turn)
+            else:
+                self._close_engine_session(act.session_id, commit_turn=can_commit_turn)
             self._vtc.complete_request(act.req.tenant_id)
             detok_entries.append(
                 PackedDetokEntry(
@@ -1211,8 +1262,107 @@ class AsyncLiveTPUv3Scheduler:
         detok_entries.append(PackedDetokEntry(act=act, token_ids=tuple(kept)))
         return True
 
+    def _is_prefill_interleave_due(self) -> bool:
+        """Return True if admission or a prefill slice should run after the current decode step."""
+        if self._pending or (not self._inbox.empty()):
+            return True
+        if self._prefilling:
+            n_wait = len(self._prefilling)
+            eff_steps = (
+                max(1, self.active_decode_steps_per_prefill // 2)
+                if n_wait >= 2
+                else self.active_decode_steps_per_prefill
+            )
+            if (self._decode_steps_since_prefill + 1) >= eff_steps:
+                return True
+        return False
+
+    def _process_materialized_pipeline_step(
+        self,
+        mat: MaterializedDecodeStep,
+        acts: Tuple[_ActiveDecode, ...],
+        max_ctx: int,
+        detok_entries: list[PackedDetokEntry],
+    ) -> list[_ActiveDecode]:
+        """Commit a materialized async step to engine state and scan stop tokens."""
+        sig = mat.signature
+        if sig.mode == "dspark":
+            self.engine.commit_dspark_materialized(
+                sig.session_ids, mat.input_tokens, mat.emitted_tokens
+            )
+            draft_k_cur = max(1, int(getattr(self.engine, "draft_depth", 7) or 7))
+            live_rows = [toks for toks in mat.emitted_tokens if toks]
+            if live_rows:
+                acc_drafts = sum(max(0, len(toks) - 1) for toks in live_rows)
+                self._draft_ctrl.update_acceptance(acc_drafts, len(live_rows) * draft_k_cur)
+        else:
+            self.engine.commit_plain_materialized(
+                sig.session_ids, mat.input_tokens, mat.emitted_tokens
+            )
+
+        survivors: list[_ActiveDecode] = []
+        defer_close = self._pipeline.has_in_flight
+        for act, toks in zip(acts, mat.emitted_tokens):
+            if not toks:
+                continue
+            if self._scan_emitted_tokens_o1(
+                act,
+                toks,
+                max_ctx,
+                detok_entries,
+                defer_close_if_inflight=defer_close,
+            ):
+                survivors.append(act)
+        self.decode_steps_dispatched += 1
+        return survivors
+
+    def _flush_pipeline_if_active(
+        self, max_ctx: int, detok_entries: list[PackedDetokEntry]
+    ) -> None:
+        """Drain any in-flight async decode step before prefill, admission, or batch change."""
+        cur = self._pipeline.in_flight
+        if cur is None:
+            return
+        acts: Tuple[_ActiveDecode, ...] = cur.user_context
+        sig = cur.signature
+        try:
+            mat = self._pipeline.flush()
+            if mat is None:
+                return
+            survivors = self._process_materialized_pipeline_step(
+                mat, acts, max_ctx, detok_entries
+            )
+            in_batch_ids = set(sig.session_ids)
+            other_acts = [a for a in self._active if a.session_id not in in_batch_ids]
+            self._active = other_acts + survivors
+        except Exception as exc:
+            err_msg = str(exc)
+            print(
+                f"[tpu-v3-scheduler] Async pipeline flush error: {err_msg}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._pipeline = AsyncDecodePipelineController(
+                page_size=BLOCKSPEC_PAGE_SIZE,
+                close_session_fn=self._close_engine_session,
+            )
+            in_batch_ids = set(sig.session_ids)
+            for act in acts:
+                if not act.finished:
+                    try:
+                        self._close_engine_session(act.session_id, commit_turn=False)
+                    except Exception:
+                        pass
+                    detok_entries.append(
+                        PackedDetokEntry(act=act, token_ids=(), error_message=err_msg)
+                    )
+            self._active = [a for a in self._active if a.session_id not in in_batch_ids]
+
     def _cleanup_on_stop(self) -> None:
         detok_entries: list[PackedDetokEntry] = []
+        if self._pipeline.has_in_flight:
+            max_ctx = int(getattr(self.engine, "max_context", 294_912))
+            self._flush_pipeline_if_active(max_ctx, detok_entries)
         for act in self._active:
             try:
                 self.engine.close_session(act.session_id)
@@ -1240,7 +1390,12 @@ class AsyncLiveTPUv3Scheduler:
         try:
             while not self._stop_ev.is_set():
                 try:
-                    if not self._active and not self._prefilling and not self._pending:
+                    if (
+                        not self._active
+                        and not self._prefilling
+                        and not self._pending
+                        and not self._pipeline.has_in_flight
+                    ):
                         try:
                             first = self._inbox.get(timeout=0.05)
                         except queue.Empty:
@@ -1253,135 +1408,398 @@ class AsyncLiveTPUv3Scheduler:
                             # submissions enter `_pending` together before first TPU dispatch.
                             time.sleep(0.00005)
 
-                    self._admit_pending()
+                    max_ctx = int(getattr(self.engine, "max_context", 294_912))
 
-                    # 1. Run ONE batched decode step across all active streams with < 50 us host post-step
-                    if self._active:
-                        max_ctx = int(getattr(self.engine, "max_context", 294_912))
+                    # 0. Warm 1-step async host<->TPU decode pipeline steady-state fast path:
+                    #    Dispatch step `t+1` from on-device `next_meta` BEFORE blocking to
+                    #    materialize step `t`, eliminating the ~0.9-1.16 ms inter-step host bubble!
+                    if self._pipeline.has_in_flight:
+                        self._drain_inbox()
                         detok_entries: list[PackedDetokEntry] = []
-                        dspark_meta, plain_meta = self._pack_decode_step(max_ctx, detok_entries)
-
-                        still_active: list[_ActiveDecode] = []
-
-                        if dspark_meta.acts and len(dspark_meta.acts) >= 16:
+                        in_flight = self._pipeline.in_flight
+                        assert in_flight is not None
+                        sig = in_flight.signature
+                        acts: Tuple[_ActiveDecode, ...] = in_flight.user_context
+                        prefill_due = self._is_prefill_interleave_due()
+                        batch_unchanged = (
+                            len(self._active) == len(acts)
+                            and all(
+                                a.session_id == sid
+                                for a, sid in zip(self._active, sig.session_ids)
+                            )
+                        )
+                        draft_switched_off = False
+                        if batch_unchanged and sig.mode == "dspark" and len(acts) >= 16:
                             max_sl = max(
-                                (self._session_len(sid) for sid in dspark_meta.session_ids),
+                                (self._session_len(sid) for sid in sig.session_ids),
                                 default=1024,
                             )
-                            if self._draft_ctrl.select(len(dspark_meta.acts), max(max_sl, 1)) == 0:
-                                plain_meta = PackedDecodeStepMeta(
-                                    acts=plain_meta.acts + dspark_meta.acts,
-                                    session_ids=plain_meta.session_ids + dspark_meta.session_ids,
-                                    input_tokens=plain_meta.input_tokens + dspark_meta.input_tokens,
-                                    temperatures=plain_meta.temperatures + dspark_meta.temperatures,
-                                    top_ps=plain_meta.top_ps + dspark_meta.top_ps,
-                                    has_stochastic=(plain_meta.has_stochastic or dspark_meta.has_stochastic),
-                                )
-                                dspark_meta = PackedDecodeStepMeta.empty()
+                            if self._draft_ctrl.select(len(acts), max(max_sl, 1)) == 0:
+                                draft_switched_off = True
 
-                        if dspark_meta.acts:
-                            ds_partition = partition_batch_by_sampling_regime_v3(dspark_meta.acts)
-                            t_post0 = time.perf_counter()
-                            draft_k_cur = max(1, int(getattr(self.engine, "draft_depth", 7) or 7))
-                            for grp in ds_partition.groups:
-                                grp_acts = grp.items
-                                grp_sids = [a.session_id for a in grp_acts]
-                                grp_toks = [a.next_input_token for a in grp_acts]
-                                try:
-                                    if grp.stochastic_mode != "greedy":
-                                        emitted_lists = self.engine.decode_step_dspark(
-                                            grp_sids,
-                                            grp_toks,
-                                            temperatures=list(grp.temperatures),
-                                            top_ps=list(grp.top_ps),
-                                        )
-                                    else:
-                                        emitted_lists = self.engine.decode_step_dspark(
-                                            grp_sids,
-                                            grp_toks,
-                                        )
-                                    t_post0 = time.perf_counter()
-                                    acc_drafts = sum(max(0, len(toks) - 1) for toks in emitted_lists)
-                                    self._draft_ctrl.update_acceptance(
-                                        acc_drafts, len(emitted_lists) * draft_k_cur
-                                    )
-                                    for act, toks in zip(grp_acts, emitted_lists):
-                                        if self._scan_emitted_tokens_o1(act, toks, max_ctx, detok_entries):
-                                            still_active.append(act)
-                                    self.decode_steps_dispatched += 1
-                                except Exception as exc:
-                                    t_post0 = time.perf_counter()
-                                    err_msg = str(exc)
-                                    print(
-                                        f"[tpu-v3-scheduler] DSpark decode batch error: {err_msg}",
-                                        file=sys.stderr,
-                                        flush=True,
-                                    )
-                                    for act in grp_acts:
-                                        self.engine.close_session(act.session_id)
-                                        detok_entries.append(
-                                            PackedDetokEntry(act=act, token_ids=(), error_message=err_msg)
-                                        )
-                        else:
-                            t_post0 = time.perf_counter()
-
-                        if plain_meta.acts:
+                        sessions_map = getattr(self.engine, "sessions", {})
+                        can_chain = (
+                            batch_unchanged
+                            and (not draft_switched_off)
+                            and self._pipeline.can_pipeline_step(
+                                mode=sig.mode,
+                                session_ids=sig.session_ids,
+                                sessions=sessions_map,
+                                temperatures=sig.temperatures,
+                                top_ps=sig.top_ps,
+                                shared_p=sig.shared_p,
+                                b_pad=sig.b_pad,
+                                pb=sig.pb,
+                                step_max_tokens=sig.step_max_tokens,
+                                max_context=max_ctx,
+                                prefill_due=prefill_due,
+                                active_decodes=acts,
+                                stochastic_mode=sig.stochastic_mode,
+                                use_adaptive=sig.use_adaptive,
+                            )
+                        )
+                        if can_chain:
                             try:
-                                next_toks = self.engine.decode_step_plain(
-                                    plain_meta.session_ids,
-                                    plain_meta.input_tokens,
-                                    temperatures=plain_meta.temperatures,
-                                    top_ps=plain_meta.top_ps,
+                                if sig.mode == "dspark":
+                                    prev_h, _ = self._pipeline.enqueue_lookahead(
+                                        lambda nm, _s=sig: self.engine.submit_dspark_step_from_meta(_s, nm),
+                                        user_context=acts,
+                                    )
+                                else:
+                                    prev_h, _ = self._pipeline.enqueue_lookahead(
+                                        lambda nm, _s=sig: self.engine.submit_plain_step_from_meta(_s, nm),
+                                        user_context=acts,
+                                    )
+                                mat = self._pipeline.materialize(prev_h)
+                                t_post0 = time.perf_counter()
+                                survivors = self._process_materialized_pipeline_step(
+                                    mat, acts, max_ctx, detok_entries
                                 )
-                                t_post0 = time.perf_counter()
-                                for act, nxt in zip(plain_meta.acts, next_toks):
-                                    if self._scan_emitted_tokens_o1(act, (nxt,), max_ctx, detok_entries):
-                                        still_active.append(act)
-                                self.decode_steps_dispatched += 1
+                                self._active = survivors
+                                if detok_entries:
+                                    self._detok_queue.put(
+                                        PackedDetokBatch(entries=tuple(detok_entries))
+                                    )
+                                self.last_host_post_step_us = (
+                                    time.perf_counter() - t_post0
+                                ) * 1e6
+                                if self._prefilling:
+                                    self._decode_steps_since_prefill += 1
+                                else:
+                                    self._decode_steps_since_prefill = 0
+                                continue
                             except Exception as exc:
-                                t_post0 = time.perf_counter()
                                 err_msg = str(exc)
                                 print(
-                                    f"[tpu-v3-scheduler] Plain decode batch error: {err_msg}",
+                                    f"[tpu-v3-scheduler] Async pipelined decode error: {err_msg}",
                                     file=sys.stderr,
                                     flush=True,
                                 )
-                                for act in plain_meta.acts:
-                                    self.engine.close_session(act.session_id)
-                                    detok_entries.append(
-                                        PackedDetokEntry(act=act, token_ids=(), error_message=err_msg)
-                                    )
-
-                        self._active = still_active
-                        if detok_entries:
-                            self._detok_queue.put(PackedDetokBatch(entries=tuple(detok_entries)))
-                        self.last_host_post_step_us = (time.perf_counter() - t_post0) * 1e6
-
-                    # 2. Admit newly arrived requests & interleave prefill with decode-priority pacing
-                    self._admit_pending()
-                    if self._prefilling:
-                        if self._active:
-                            self._decode_steps_since_prefill += 1
-                            n_wait = len(self._prefilling)
-                            eff_steps = (
-                                max(1, self.active_decode_steps_per_prefill // 2)
-                                if n_wait >= 2
-                                else self.active_decode_steps_per_prefill
-                            )
-                            if self._decode_steps_since_prefill >= eff_steps:
-                                self._decode_steps_since_prefill = 0
-                                eff_budget = (
-                                    min(
-                                        self.idle_prefill_token_budget,
-                                        self.active_prefill_token_budget * min(4, n_wait),
-                                    )
-                                    if n_wait >= 2
-                                    else self.active_prefill_token_budget
+                                self._pipeline = AsyncDecodePipelineController(
+                                    page_size=BLOCKSPEC_PAGE_SIZE,
+                                    close_session_fn=self._close_engine_session,
                                 )
-                                self._step_prefill_chunk(eff_budget)
+                                for act in acts:
+                                    if not act.finished:
+                                        try:
+                                            self._close_engine_session(
+                                                act.session_id, commit_turn=False
+                                            )
+                                        except Exception:
+                                            pass
+                                        detok_entries.append(
+                                            PackedDetokEntry(
+                                                act=act,
+                                                token_ids=(),
+                                                error_message=err_msg,
+                                            )
+                                        )
+                                self._active = []
+                                if detok_entries:
+                                    self._detok_queue.put(
+                                        PackedDetokBatch(entries=tuple(detok_entries))
+                                    )
+                                continue
+
+                        # Drain in-flight step cleanly before prefill, admission, or batch/regime change
+                        self._flush_pipeline_if_active(max_ctx, detok_entries)
+                        if detok_entries:
+                            self._detok_queue.put(
+                                PackedDetokBatch(entries=tuple(detok_entries))
+                            )
+                    else:
+                        self._admit_pending()
+
+                        # 1. Run ONE batched decode step across all active streams with < 50 us host post-step
+                        if self._active:
+                            detok_entries = []
+                            dspark_meta, plain_meta = self._pack_decode_step(max_ctx, detok_entries)
+
+                            still_active: list[_ActiveDecode] = []
+
+                            if dspark_meta.acts and len(dspark_meta.acts) >= 16:
+                                max_sl = max(
+                                    (self._session_len(sid) for sid in dspark_meta.session_ids),
+                                    default=1024,
+                                )
+                                if self._draft_ctrl.select(len(dspark_meta.acts), max(max_sl, 1)) == 0:
+                                    plain_meta = PackedDecodeStepMeta(
+                                        acts=plain_meta.acts + dspark_meta.acts,
+                                        session_ids=plain_meta.session_ids + dspark_meta.session_ids,
+                                        input_tokens=plain_meta.input_tokens + dspark_meta.input_tokens,
+                                        temperatures=plain_meta.temperatures + dspark_meta.temperatures,
+                                        top_ps=plain_meta.top_ps + dspark_meta.top_ps,
+                                        has_stochastic=(plain_meta.has_stochastic or dspark_meta.has_stochastic),
+                                    )
+                                    dspark_meta = PackedDecodeStepMeta.empty()
+
+                            ds_groups = (
+                                partition_batch_by_sampling_regime_v3(dspark_meta.acts).groups
+                                if dspark_meta.acts
+                                else ()
+                            )
+                            can_use_async_cold = (
+                                self._supports_async_pipeline
+                                and (
+                                    (len(ds_groups) == 1 and not plain_meta.acts)
+                                    or (not ds_groups and bool(plain_meta.acts))
+                                )
+                            )
+
+                            if can_use_async_cold:
+                                sessions_map = getattr(self.engine, "sessions", {})
+                                prefill_due = self._is_prefill_interleave_due()
+                                if ds_groups:
+                                    grp = ds_groups[0]
+                                    grp_acts_t = tuple(grp.items)
+                                    grp_sids = [a.session_id for a in grp_acts_t]
+                                    grp_toks = [a.next_input_token for a in grp_acts_t]
+                                    grp_temps = list(grp.temperatures) if grp.stochastic_mode != "greedy" else None
+                                    grp_tps = list(grp.top_ps) if grp.stochastic_mode != "greedy" else None
+                                    try:
+                                        sig, emitted_dev, n_acc_dev, next_meta_dev = self.engine.submit_dspark_step(
+                                            grp_sids,
+                                            grp_toks,
+                                            temperatures=grp_temps,
+                                            top_ps=grp_tps,
+                                        )
+                                        h0 = self._pipeline.submit_initial(
+                                            sig,
+                                            emitted_dev,
+                                            n_acc_dev,
+                                            next_meta_dev,
+                                            input_tokens=grp_toks,
+                                            user_context=grp_acts_t,
+                                        )
+                                        if self._pipeline.can_pipeline_step(
+                                            mode=sig.mode,
+                                            session_ids=sig.session_ids,
+                                            sessions=sessions_map,
+                                            temperatures=sig.temperatures,
+                                            top_ps=sig.top_ps,
+                                            shared_p=sig.shared_p,
+                                            b_pad=sig.b_pad,
+                                            pb=sig.pb,
+                                            step_max_tokens=sig.step_max_tokens,
+                                            max_context=max_ctx,
+                                            prefill_due=prefill_due,
+                                            active_decodes=grp_acts_t,
+                                            stochastic_mode=sig.stochastic_mode,
+                                            use_adaptive=sig.use_adaptive,
+                                        ):
+                                            h0, _ = self._pipeline.enqueue_lookahead(
+                                                lambda nm, _s=sig: self.engine.submit_dspark_step_from_meta(_s, nm),
+                                                user_context=grp_acts_t,
+                                            )
+                                        mat = self._pipeline.materialize(h0)
+                                        t_post0 = time.perf_counter()
+                                        still_active = self._process_materialized_pipeline_step(
+                                            mat, grp_acts_t, max_ctx, detok_entries
+                                        )
+                                    except Exception as exc:
+                                        t_post0 = time.perf_counter()
+                                        err_msg = str(exc)
+                                        print(
+                                            f"[tpu-v3-scheduler] DSpark async decode batch error: {err_msg}",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                        self._pipeline = AsyncDecodePipelineController(
+                                            page_size=BLOCKSPEC_PAGE_SIZE,
+                                            close_session_fn=self._close_engine_session,
+                                        )
+                                        for act in grp_acts_t:
+                                            self.engine.close_session(act.session_id)
+                                            detok_entries.append(
+                                                PackedDetokEntry(act=act, token_ids=(), error_message=err_msg)
+                                            )
+                                else:
+                                    pl_acts_t = tuple(plain_meta.acts)
+                                    try:
+                                        sig, tok_dev, next_meta_dev = self.engine.submit_plain_step(
+                                            plain_meta.session_ids,
+                                            plain_meta.input_tokens,
+                                            temperatures=plain_meta.temperatures,
+                                            top_ps=plain_meta.top_ps,
+                                        )
+                                        h0 = self._pipeline.submit_initial(
+                                            sig,
+                                            tok_dev,
+                                            None,
+                                            next_meta_dev,
+                                            input_tokens=plain_meta.input_tokens,
+                                            user_context=pl_acts_t,
+                                        )
+                                        if self._pipeline.can_pipeline_step(
+                                            mode=sig.mode,
+                                            session_ids=sig.session_ids,
+                                            sessions=sessions_map,
+                                            temperatures=sig.temperatures,
+                                            top_ps=sig.top_ps,
+                                            shared_p=sig.shared_p,
+                                            b_pad=sig.b_pad,
+                                            pb=sig.pb,
+                                            step_max_tokens=sig.step_max_tokens,
+                                            max_context=max_ctx,
+                                            prefill_due=prefill_due,
+                                            active_decodes=pl_acts_t,
+                                            stochastic_mode=sig.stochastic_mode,
+                                            use_adaptive=False,
+                                        ):
+                                            h0, _ = self._pipeline.enqueue_lookahead(
+                                                lambda nm, _s=sig: self.engine.submit_plain_step_from_meta(_s, nm),
+                                                user_context=pl_acts_t,
+                                            )
+                                        mat = self._pipeline.materialize(h0)
+                                        t_post0 = time.perf_counter()
+                                        still_active = self._process_materialized_pipeline_step(
+                                            mat, pl_acts_t, max_ctx, detok_entries
+                                        )
+                                    except Exception as exc:
+                                        t_post0 = time.perf_counter()
+                                        err_msg = str(exc)
+                                        print(
+                                            f"[tpu-v3-scheduler] Plain async decode batch error: {err_msg}",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                        self._pipeline = AsyncDecodePipelineController(
+                                            page_size=BLOCKSPEC_PAGE_SIZE,
+                                            close_session_fn=self._close_engine_session,
+                                        )
+                                        for act in pl_acts_t:
+                                            self.engine.close_session(act.session_id)
+                                            detok_entries.append(
+                                                PackedDetokEntry(act=act, token_ids=(), error_message=err_msg)
+                                            )
+                            else:
+                                if ds_groups:
+                                    t_post0 = time.perf_counter()
+                                    draft_k_cur = max(1, int(getattr(self.engine, "draft_depth", 7) or 7))
+                                    for grp in ds_groups:
+                                        grp_acts = grp.items
+                                        grp_sids = [a.session_id for a in grp_acts]
+                                        grp_toks = [a.next_input_token for a in grp_acts]
+                                        try:
+                                            if grp.stochastic_mode != "greedy":
+                                                emitted_lists = self.engine.decode_step_dspark(
+                                                    grp_sids,
+                                                    grp_toks,
+                                                    temperatures=list(grp.temperatures),
+                                                    top_ps=list(grp.top_ps),
+                                                )
+                                            else:
+                                                emitted_lists = self.engine.decode_step_dspark(
+                                                    grp_sids,
+                                                    grp_toks,
+                                                )
+                                            t_post0 = time.perf_counter()
+                                            acc_drafts = sum(max(0, len(toks) - 1) for toks in emitted_lists)
+                                            self._draft_ctrl.update_acceptance(
+                                                acc_drafts, len(emitted_lists) * draft_k_cur
+                                            )
+                                            for act, toks in zip(grp_acts, emitted_lists):
+                                                if self._scan_emitted_tokens_o1(act, toks, max_ctx, detok_entries):
+                                                    still_active.append(act)
+                                            self.decode_steps_dispatched += 1
+                                        except Exception as exc:
+                                            t_post0 = time.perf_counter()
+                                            err_msg = str(exc)
+                                            print(
+                                                f"[tpu-v3-scheduler] DSpark decode batch error: {err_msg}",
+                                                file=sys.stderr,
+                                                flush=True,
+                                            )
+                                            for act in grp_acts:
+                                                self.engine.close_session(act.session_id)
+                                                detok_entries.append(
+                                                    PackedDetokEntry(act=act, token_ids=(), error_message=err_msg)
+                                                )
+                                else:
+                                    t_post0 = time.perf_counter()
+
+                                if plain_meta.acts:
+                                    try:
+                                        next_toks = self.engine.decode_step_plain(
+                                            plain_meta.session_ids,
+                                            plain_meta.input_tokens,
+                                            temperatures=plain_meta.temperatures,
+                                            top_ps=plain_meta.top_ps,
+                                        )
+                                        t_post0 = time.perf_counter()
+                                        for act, nxt in zip(plain_meta.acts, next_toks):
+                                            if self._scan_emitted_tokens_o1(act, (nxt,), max_ctx, detok_entries):
+                                                still_active.append(act)
+                                        self.decode_steps_dispatched += 1
+                                    except Exception as exc:
+                                        t_post0 = time.perf_counter()
+                                        err_msg = str(exc)
+                                        print(
+                                            f"[tpu-v3-scheduler] Plain decode batch error: {err_msg}",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                        for act in plain_meta.acts:
+                                            self.engine.close_session(act.session_id)
+                                            detok_entries.append(
+                                                PackedDetokEntry(act=act, token_ids=(), error_message=err_msg)
+                                            )
+
+                            self._active = still_active
+                            if detok_entries:
+                                self._detok_queue.put(PackedDetokBatch(entries=tuple(detok_entries)))
+                            self.last_host_post_step_us = (time.perf_counter() - t_post0) * 1e6
+
+                    # 2. Admit newly arrived requests & interleave prefill ONLY when pipeline is idle!
+                    if not self._pipeline.has_in_flight:
+                        self._admit_pending()
+                        if self._prefilling:
+                            if self._active:
+                                self._decode_steps_since_prefill += 1
+                                n_wait = len(self._prefilling)
+                                eff_steps = (
+                                    max(1, self.active_decode_steps_per_prefill // 2)
+                                    if n_wait >= 2
+                                    else self.active_decode_steps_per_prefill
+                                )
+                                if self._decode_steps_since_prefill >= eff_steps:
+                                    self._decode_steps_since_prefill = 0
+                                    eff_budget = (
+                                        min(
+                                            self.idle_prefill_token_budget,
+                                            self.active_prefill_token_budget * min(4, n_wait),
+                                        )
+                                        if n_wait >= 2
+                                        else self.active_prefill_token_budget
+                                    )
+                                    self._step_prefill_chunk(eff_budget)
+                            else:
+                                self._decode_steps_since_prefill = 0
+                                self._step_prefill_chunk(self.idle_prefill_token_budget)
                         else:
                             self._decode_steps_since_prefill = 0
-                            self._step_prefill_chunk(self.idle_prefill_token_budget)
+                    elif self._prefilling:
+                        self._decode_steps_since_prefill += 1
                     else:
                         self._decode_steps_since_prefill = 0
                 except Exception as exc:

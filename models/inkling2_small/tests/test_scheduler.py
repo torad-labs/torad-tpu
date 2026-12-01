@@ -713,3 +713,281 @@ def test_srtf_prefill_priority_starvation_guard_and_cached_tokens():
         sched.stop()
 
 
+def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn():
+    """Scheduler pipelines 1 step ahead via submit_dspark_step_from_meta and preserves commit_turn on device EOS."""
+    import numpy as np
+    from models.inkling2_small.serving.async_decode_pipeline import (
+        dspark_meta_layout,
+        make_batch_signature,
+    )
+
+    class _AsyncPipelinedEngine(_ScriptedEngine):
+        def __init__(self, *, stop_tid: int = 99) -> None:
+            super().__init__(max_slots=8, default_burst=[2, 3])
+            self.stop_token_ids = (stop_tid,)
+            self.draft_depth = 7
+            self.supports_stochastic_dspark = True
+            self.chained_calls = 0
+            self.initial_calls = 0
+            self.closed_commits: list[tuple[str, bool]] = []
+            self._step_counter: dict[str, int] = {}
+
+        def begin_prefill(self, sid: str, prompt_tokens: list[int]) -> _FakeSession:
+            sess = super().begin_prefill(sid, prompt_tokens)
+            sess.page_table = [0, 1]  # 2048 tokens of pre-allocated page headroom
+            return sess
+
+        def close_session(self, sid: str, *, commit_turn: bool = True) -> None:
+            self.closed_commits.append((sid, bool(commit_turn)))
+            super().close_session(sid)
+
+        def _make_step_outputs(self, sids: Sequence[str]):
+            b = len(sids)
+            emitted = np.zeros((b, 8), dtype=np.int32)
+            n_acc = np.zeros((b,), dtype=np.int32)
+            for i, sid in enumerate(sids):
+                step_i = self._step_counter.get(sid, 0)
+                self._step_counter[sid] = step_i + 1
+                if step_i < 3:
+                    emitted[i, 0] = 2
+                    emitted[i, 1] = 3
+                    n_acc[i] = 2
+                else:
+                    emitted[i, 0] = 2
+                    emitted[i, 1] = self.stop_token_ids[0]
+                    n_acc[i] = 2
+            _, hdr = dspark_meta_layout(8)
+            return emitted, n_acc, np.zeros((b, hdr + 2), dtype=np.int32)
+
+        def submit_dspark_step(self, session_ids, anchor_tokens, *, temperatures=None, top_ps=None, top_p=0.95):
+            self.initial_calls += 1
+            n = len(session_ids)
+            temps = list(temperatures) if temperatures is not None else [0.0] * n
+            tps = list(top_ps) if top_ps is not None else [top_p] * n
+            sig = make_batch_signature(
+                mode="dspark",
+                session_ids=session_ids,
+                temperatures=temps,
+                top_ps=tps,
+                shared_p=0,
+                b_pad=n,
+                pb=2,
+                verify_q=8,
+            )
+            em, na, nm = self._make_step_outputs(session_ids)
+            return sig, em, na, nm
+
+        def submit_dspark_step_from_meta(self, sig, meta_dev):
+            self.chained_calls += 1
+            return self._make_step_outputs(sig.session_ids)
+
+        def commit_dspark_materialized(self, session_ids, anchor_tokens, emitted_tokens):
+            for i, sid in enumerate(session_ids):
+                em = emitted_tokens[i]
+                if not em:
+                    continue
+                s = self.sessions.get(sid)
+                if s is not None:
+                    s.token_ids.append(int(anchor_tokens[i]))
+                    if len(em) > 1:
+                        s.token_ids.extend(int(t) for t in em[:-1])
+
+        def submit_plain_step(self, session_ids, input_tokens, *, temperatures=None, top_ps=None, top_p=0.95):
+            n = len(session_ids)
+            temps = list(temperatures) if temperatures is not None else [0.0] * n
+            tps = list(top_ps) if top_ps is not None else [top_p] * n
+            sig = make_batch_signature(
+                mode="plain",
+                session_ids=session_ids,
+                temperatures=temps,
+                top_ps=tps,
+                shared_p=0,
+                b_pad=n,
+                pb=2,
+            )
+            return sig, np.full((n,), 2, dtype=np.int32), np.zeros((n, 13), dtype=np.int32)
+
+        def submit_plain_step_from_meta(self, sig, meta_dev):
+            n = len(sig.session_ids)
+            return np.full((n,), 2, dtype=np.int32), np.zeros((n, 13), dtype=np.int32)
+
+        def commit_plain_materialized(self, session_ids, input_tokens, emitted_tokens):
+            for i, sid in enumerate(session_ids):
+                if not emitted_tokens[i]:
+                    continue
+                s = self.sessions.get(sid)
+                if s is not None:
+                    s.token_ids.append(int(input_tokens[i]))
+
+    eng = _AsyncPipelinedEngine(stop_tid=99)
+    tok = _CountingVocabTokenizer(
+        pieces={
+            1: "<|message_model|><|content_text|>",
+            2: "hi ",
+            3: "ok ",
+            99: "<|content_model_end_sampling|>",
+        },
+        stop_id=99,
+    )
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=True, max_batch_size=8)
+    try:
+        assert sched._supports_async_pipeline is True
+        _, q = sched.submit([1, 2], max_tokens=64, temperature=1.0, top_p=1.0)
+        chunks: list[str] = []
+        done_item = None
+        while True:
+            item = q.get(timeout=3.0)
+            if item is None:
+                break
+            if item.get("content"):
+                chunks.append(item["content"])
+            if item.get("done"):
+                done_item = item
+        assert done_item is not None
+        assert done_item["finish_reason"] == "stop"
+        assert "".join(chunks) == "hi ok hi ok hi ok hi "
+        # Must have chained multiple steps via submit_dspark_step_from_meta!
+        assert eng.initial_calls == 1, f"pipeline stats={sched._pipeline.stats()} chained={eng.chained_calls}"
+        assert eng.chained_calls >= 3, f"pipeline stats={sched._pipeline.stats()}"
+        # Give scheduler thread a beat to flush deferred close after EOS
+        deadline = time.monotonic() + 2.0
+        while not eng.closed_commits and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(eng.closed_commits) == 1
+        assert eng.closed_commits[0][1] is True  # on-device masked EOS keeps commit_turn=True!
+        assert sched._pipeline.has_in_flight is False
+    finally:
+        sched.stop()
+
+
+def test_http_health_idle_telemetry_and_gcp_preemption_draining():
+    """Verify /health exposes inflight_requests, idle_seconds, and flips to 503 draining on GCP preemption."""
+    from fastapi.testclient import TestClient
+    from models.inkling2_small.serving.http_app import build_v3_app
+
+    eng = _ScriptedEngine(max_slots=4, default_burst=[2, 99])
+    eng.num_chips = 4
+    eng.devices = []
+    tok = _CountingVocabTokenizer(
+        pieces={1: "<|message_model|><|content_text|>", 2: "hello", 99: "<|content_model_end_sampling|>"}
+    )
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=4)
+    fake_now = [1000.0]
+    preempt_flag = [False]
+    try:
+        app = build_v3_app(
+            sched,
+            tok,
+            model_id="Inkling-2-Small-Test",
+            max_context=8192,
+            enable_preemption_watcher=False,
+            clock_fn=lambda: fake_now[0],
+        )
+        client = TestClient(app)
+        r0 = client.get("/health")
+        assert r0.status_code == 200
+        d0 = r0.json()
+        assert d0["status"] == "ok"
+        assert d0["inflight_requests"] == 0
+        assert d0["idle_seconds"] == 0.0
+        assert d0["draining"] is False
+        assert d0["preempted"] is False
+
+        # Advance virtual clock by 125.5s with no requests -> idle_seconds tracks cleanly,
+        # and polling /health, /metrics, /v1/models NEVER resets idle_seconds!
+        fake_now[0] += 125.5
+        assert client.get("/v1/models").status_code == 200
+        assert client.get("/metrics").status_code == 200
+        r1 = client.get("/health")
+        assert r1.status_code == 200
+        assert r1.json()["idle_seconds"] == 125.5
+
+        # Simulate GCP Spot 30-second preemption notice
+        app.state.preemption_watcher.mark_draining(preempted=True)
+        r2 = client.get("/health")
+        assert r2.status_code == 503
+        d2 = r2.json()
+        assert d2["status"] == "draining"
+        assert d2["draining"] is True
+        assert d2["preempted"] is True
+
+        # Brand-new inference POSTs get 503 immediately while draining
+        r3 = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4},
+        )
+        assert r3.status_code == 503
+        assert r3.json()["error"]["code"] == "preempting_draining"
+    finally:
+        sched.stop()
+
+
+def test_http_context_overflow_payload_matches_splice_and_openai_parsers():
+    """Verify 400 overflow payloads carry structured n_prompt_tokens/n_ctx + OpenAI/Anthropic parseable text."""
+    import re
+    from fastapi.testclient import TestClient
+    from models.inkling2_small.serving.http_app import build_v3_app
+
+    eng = _ScriptedEngine(max_slots=4, default_burst=[2, 99])
+    tok = _CountingVocabTokenizer(
+        pieces={1: "<|message_model|><|content_text|>", 2: "ok", 99: "<|content_model_end_sampling|>"}
+    )
+
+    class _EncResult:
+        def __init__(self, ids: list[int]) -> None:
+            self.ids = ids
+
+    tok.encode = lambda text, add_special_tokens=False: _EncResult(  # type: ignore[attr-defined]
+        [2] * max(1, len(str(text).split()))
+    )
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=4)
+    try:
+        # Small max_context so any prompt overflows cleanly.
+        app = build_v3_app(
+            sched,
+            tok,
+            model_id="Inkling-2-Small-Test",
+            max_context=4,
+            enable_preemption_watcher=False,
+        )
+        client = TestClient(app)
+
+        # OpenAI / LocalRuntimeReplies shape
+        r_oa = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "one two three four five six"}], "max_tokens": 4},
+        )
+        assert r_oa.status_code == 400
+        err_oa = r_oa.json()["error"]
+        assert err_oa["type"] == "exceed_context_size_error"
+        assert err_oa["code"] == "context_length_exceeded"
+        assert err_oa["n_ctx"] == 4
+        assert err_oa["n_prompt_tokens"] >= 4
+        msg_oa = err_oa["message"]
+        # Matches Splice OpenAiReplies.kt CONTEXT_LIMIT + INPUT_SIZE regexes
+        assert re.search(r"(?i)maximum context length is\s*([\d,]{1,12})", msg_oa).group(1) == "4"
+        assert int(re.search(r"(?i)messages resulted in\s+([\d,]{1,12})\s+tokens?", msg_oa).group(1)) == err_oa["n_prompt_tokens"]
+        # Also matches Anthropic / Claude Code `N tokens > M` regex (strict `>`, never `>=`)
+        m_gt = re.search(r"(?i)([\d,]{1,12})\s+tokens?\s*>\s*([\d,]{1,12})", msg_oa)
+        assert m_gt is not None
+        assert int(m_gt.group(1)) == err_oa["n_prompt_tokens"]
+        assert int(m_gt.group(2)) == 3
+
+        # Anthropic /v1/messages shape
+        r_an = client.post(
+            "/v1/messages",
+            json={"messages": [{"role": "user", "content": "one two three four five six"}], "max_tokens": 4},
+        )
+        assert r_an.status_code == 400
+        err_an = r_an.json()["error"]
+        assert err_an["type"] == "invalid_request_error"
+        m_an = re.search(r"(?i)([\d,]{1,12})\s+tokens?\s*>\s*([\d,]{1,12})", err_an["message"])
+        assert m_an is not None
+        assert int(m_an.group(1)) >= 4
+        assert int(m_an.group(2)) == 3
+    finally:
+        sched.stop()
+
+
+
+

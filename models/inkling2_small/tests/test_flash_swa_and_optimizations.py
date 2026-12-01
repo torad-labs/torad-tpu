@@ -60,7 +60,6 @@ from models.inkling2_small.serving.engine import (
     _sharded_zero_z_gumbel_argmax,
 )
 from models.inkling2_small.serving.cli import parse_server_args
-from models.inkling2_small.serving.http_app import V3_DIRECT_GGUF_KV_MODES
 from models.inkling2_small.spec import HIDDEN_SIZE
 
 
@@ -670,6 +669,7 @@ def test_wave3_move5_hybrid_int4_global_kv_and_cli_modes():
         fwht_rotate_128,
         quantize_kv_fwht_native_int4_v3,
     )
+    from models.inkling2_small.serving.http_app import V3_DIRECT_GGUF_KV_MODES
     from models.inkling2_small.serving.scheduler import compute_v3_hbm_kv_budget
 
     assert "hybrid_int4" in V3_DIRECT_GGUF_KV_MODES
@@ -885,3 +885,396 @@ def test_gather_global_kv_pages_pallas_int8_and_int4_interpret_parity():
         )
         for a, b in zip(out_p, out_r):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+# ---------------------------------------------------------------------------
+# Wave D-4: End-to-End Dual-TC VMEM-Fused `Q=8` SWA Verify (`swa_fused_q8_pallas_v3`)
+# ---------------------------------------------------------------------------
+def _build_wave_d4_swa_fixture(
+    rng: np.random.Generator,
+    bsz: int,
+    q0_list: list[int],
+    slot_list: list[int],
+    *,
+    n_swa: int = 10,
+    n_all: int = 12,
+    max_slots: int = 8,
+    swa_idx: int = 7,
+    layer_idx: int = 8,
+):
+    """Build realistic multi-layer, multi-slot SWA verify-8 test tensors."""
+    h_q, h_kv, hd, d_rel, w_len = 12, 2, 128, 16, 1024
+    assert len(q0_list) == bsz and len(slot_list) == bsz
+
+    # Raw packed qkvgrs (B, 8, 3840) bf16 — larger magnitudes to actively exercise L2-clipping!
+    qkvgrs_np = rng.normal(0.0, 2.2, (bsz, 8, 3840)).astype(np.float32)
+    qkvgrs_np[:, :, 3776:3788] = rng.normal(0.0, 0.5, (bsz, 8, 12)).astype(np.float32)
+    qkvgrs_np[:, :, 3788:3800] = rng.normal(0.0, 0.05, (bsz, 8, 12)).astype(np.float32)
+    qkvgrs_np[:, :, 3800:3840] = 0.0
+    qkvgrs = jnp.asarray(qkvgrs_np, dtype=jnp.bfloat16)
+
+    # Hoisted 3-tap K/V conv past (L_all, B, 3, 256) & padded (L_all, B, 8, 256)
+    past_k_3 = jnp.asarray(rng.normal(0.0, 1.5, (n_all, bsz, 3, 256)), dtype=jnp.bfloat16)
+    past_v_3 = jnp.asarray(rng.normal(0.0, 1.5, (n_all, bsz, 3, 256)), dtype=jnp.bfloat16)
+    past_k_8 = jnp.pad(past_k_3, ((0, 0), (0, 0), (0, 5), (0, 0)))
+    past_v_8 = jnp.pad(past_v_3, ((0, 0), (0, 0), (0, 5), (0, 0)))
+
+    # Static K/V conv weights: both (L_swa, 256, 4) and packed (L_swa, 8, 256)
+    kc_c4 = jnp.asarray(rng.normal(0.0, 0.25, (n_swa, 256, 4)), dtype=jnp.float32)
+    vc_c4 = jnp.asarray(rng.normal(0.0, 0.25, (n_swa, 256, 4)), dtype=jnp.float32)
+    kc_8 = jnp.pad(jnp.swapaxes(kc_c4, 1, 2), ((0, 0), (0, 4), (0, 0)))
+    vc_8 = jnp.pad(jnp.swapaxes(vc_c4, 1, 2), ((0, 0), (0, 4), (0, 0)))
+
+    # Non-unit learned clip weights that actively trigger L2 clipping on Q and R
+    q_clip_raw = jnp.asarray(rng.uniform(0.5, 2.5, (n_swa, h_q, hd)), dtype=jnp.float32)
+    rel_clip_raw = jnp.asarray(rng.uniform(0.5, 2.5, (n_swa, h_q, d_rel)), dtype=jnp.float32)
+    q_clip_8 = jnp.pad(q_clip_raw.reshape(n_swa, h_kv, 6, hd), ((0, 0), (0, 0), (0, 2), (0, 0)))
+    rel_clip_8 = jnp.pad(
+        rel_clip_raw.reshape(n_swa, h_kv, 6, d_rel), ((0, 0), (0, 0), (0, 2), (0, hd - d_rel))
+    )
+
+    # Relative bias table (L_swa, 1024, 16) bf16 & reversed-transposed (L_swa, 16, 1024) bf16
+    rel_bias_all = jnp.asarray(rng.normal(0.0, 0.15, (n_swa, w_len, d_rel)), dtype=jnp.bfloat16)
+    rel_bias_rev_t_all = jnp.swapaxes(rel_bias_all[:, ::-1, :], 1, 2)  # (L_swa, 16, 1024) bf16
+
+    # 5D read-only SWA rings & 4D/5D scales across max_slots
+    kr_np = rng.integers(-60, 60, (n_swa, max_slots, h_kv, w_len, hd), dtype=np.int8)
+    vr_np = rng.integers(-60, 60, (n_swa, max_slots, h_kv, w_len, hd), dtype=np.int8)
+    ks_np = rng.uniform(0.005, 0.03, (n_swa, max_slots, h_kv, w_len)).astype(np.float32)
+    vs_np = rng.uniform(0.005, 0.03, (n_swa, max_slots, h_kv, w_len)).astype(np.float32)
+    rp_all_np = np.full((max_slots, w_len), -1, dtype=np.int32)
+    q_pos_np = np.zeros((bsz, 8), dtype=np.int32)
+
+    for b, (q0, sl) in enumerate(zip(q0_list, slot_list)):
+        q_pos_np[b] = q0 + np.arange(8, dtype=np.int32)
+        for p in range(max(0, q0 - w_len), q0):
+            s = p & (w_len - 1)
+            rp_all_np[sl, s] = p
+            kr_np[swa_idx, sl, :, s, :] = rng.integers(-90, 90, (h_kv, hd), dtype=np.int8)
+            vr_np[swa_idx, sl, :, s, :] = rng.integers(-90, 90, (h_kv, hd), dtype=np.int8)
+            ks_np[swa_idx, sl, :, s] = rng.uniform(0.004, 0.025, (h_kv,))
+            vs_np[swa_idx, sl, :, s] = rng.uniform(0.004, 0.025, (h_kv,))
+
+    swa_kr_ro = jnp.asarray(kr_np, dtype=jnp.int8)
+    swa_vr_ro = jnp.asarray(vr_np, dtype=jnp.int8)
+    swa_ks_4d = jnp.asarray(ks_np, dtype=jnp.bfloat16)
+    swa_vs_4d = jnp.asarray(vs_np, dtype=jnp.bfloat16)
+    swa_ks_5d = jnp.broadcast_to(swa_ks_4d[:, :, :, None, :], (n_swa, max_slots, h_kv, 8, w_len))
+    swa_vs_5d = jnp.broadcast_to(swa_vs_4d[:, :, :, None, :], (n_swa, max_slots, h_kv, 8, w_len))
+    ring_pos_all = jnp.asarray(rp_all_np, dtype=jnp.int32)
+    q_positions = jnp.asarray(q_pos_np, dtype=jnp.int32)
+    slot_ids = jnp.asarray(slot_list, dtype=jnp.int32)
+
+    return {
+        "qkvgrs": qkvgrs,
+        "past_k_3": past_k_3,
+        "past_v_3": past_v_3,
+        "past_k_8": past_k_8,
+        "past_v_8": past_v_8,
+        "kc_c4": kc_c4,
+        "vc_c4": vc_c4,
+        "kc_8": kc_8,
+        "vc_8": vc_8,
+        "q_clip_raw": q_clip_raw,
+        "rel_clip_raw": rel_clip_raw,
+        "q_clip_8": q_clip_8,
+        "rel_clip_8": rel_clip_8,
+        "rel_bias_all": rel_bias_all,
+        "rel_bias_rev_t_all": rel_bias_rev_t_all,
+        "swa_kr_ro": swa_kr_ro,
+        "swa_vr_ro": swa_vr_ro,
+        "swa_ks_4d": swa_ks_4d,
+        "swa_vs_4d": swa_vs_4d,
+        "swa_ks_5d": swa_ks_5d,
+        "swa_vs_5d": swa_vs_5d,
+        "ring_pos_all": ring_pos_all,
+        "q_positions": q_positions,
+        "slot_ids": slot_ids,
+        "swa_idx": swa_idx,
+        "layer_idx": layer_idx,
+    }
+
+
+def _unfused_engine_swa_q8_ref(fx: dict, *, qk_clip: float, rel_clip_thr: float, rms_norm_eps: float):
+    """Exact unfused `engine.py` SWA verify-8 path (`split -> ShortConv -> clip/norm -> quant -> flash`)."""
+    from models.inkling2_small.kernels.flash_swa_prefill import swa_ring_verify_flash_pallas_v3
+    from models.inkling2_small.kernels.fused_ops import split_swa_qkvgrs
+    from models.inkling2_small.serving.engine import _l2_clip, _rms_norm, _short_conv_1d
+    from models.inkling2_small.serving.scan_pipeline import extract_verify_conv_new_tokens_v3
+
+    qkvgrs = fx["qkvgrs"]
+    bsz = int(qkvgrs.shape[0])
+    swa_i = fx["swa_idx"]
+    il = fx["layer_idx"]
+    slot_ids = fx["slot_ids"]
+
+    q_p, g_p, k_p, v_p, r_p, sinks = split_swa_qkvgrs(qkvgrs)
+    k_c, k_win = _short_conv_1d(k_p, fx["past_k_3"][il], fx["kc_8"][swa_i], None)
+    v_c, v_win = _short_conv_1d(v_p, fx["past_v_3"][il], fx["vc_8"][swa_i], None)
+
+    q_h = _l2_clip(q_p.reshape(bsz, 8, 12, 128), fx["q_clip_raw"][swa_i], qk_clip)
+    k_h = _l2_clip(k_c.reshape(bsz, 8, 2, 128), None, qk_clip)
+    v_h = _rms_norm(v_c.reshape(bsz, 8, 2, 128), None, rms_norm_eps)
+    r_h = _l2_clip(r_p.reshape(bsz, 8, 12, 16), fx["rel_clip_raw"][swa_i], rel_clip_thr)
+
+    kq, ksc, vq, vsc = quantize_kv_tokens(k_h, v_h, dtype=jnp.int8)
+    k_new_q = kq.astype(jnp.bfloat16) * ksc.astype(jnp.bfloat16)[..., None]
+    v_new_q = vq.astype(jnp.bfloat16) * vsc.astype(jnp.bfloat16)[..., None]
+
+    kr_cur = fx["swa_kr_ro"][swa_i, slot_ids]
+    vr_cur = fx["swa_vr_ro"][swa_i, slot_ids]
+    ks_cur = fx["swa_ks_4d"][swa_i, slot_ids]
+    vs_cur = fx["swa_vs_4d"][swa_i, slot_ids]
+    cur_rp = fx["ring_pos_all"][slot_ids]
+
+    attn_out = swa_ring_verify_flash_pallas_v3(
+        q_h, r_h, sinks, fx["rel_bias_all"][swa_i],
+        kr_cur, vr_cur, ks_cur, vs_cur, cur_rp, fx["q_positions"],
+        k_new=k_new_q, v_new=v_new_q, gate=g_p, interpret=True,
+    )
+    gated_ref = attn_out.reshape(bsz, 8, 1536)
+
+    # Independent dense FP32 attention check on the same prologue outputs
+    k_prior_f32 = (kr_cur.astype(jnp.bfloat16) * ks_cur[..., None]).transpose(0, 2, 1, 3).astype(jnp.float32)
+    v_prior_f32 = (vr_cur.astype(jnp.bfloat16) * vs_cur[..., None]).transpose(0, 2, 1, 3).astype(jnp.float32)
+    dense_ref = _dense_attn_ref(
+        q_h,
+        r_h,
+        sinks,
+        fx["rel_bias_all"][swa_i],
+        jnp.concatenate([k_prior_f32, k_new_q.astype(jnp.float32)], axis=1),
+        jnp.concatenate([v_prior_f32, v_new_q.astype(jnp.float32)], axis=1),
+        fx["q_positions"],
+        jnp.concatenate([cur_rp, fx["q_positions"]], axis=1),
+        sliding_window=1024,
+        gate=g_p,
+    ).reshape(bsz, 8, 1536)
+
+    return (
+        gated_ref,
+        dense_ref,
+        kq.transpose(0, 2, 1, 3),
+        vq.transpose(0, 2, 1, 3),
+        ksc.transpose(0, 2, 1),
+        vsc.transpose(0, 2, 1),
+        extract_verify_conv_new_tokens_v3(k_win),
+        extract_verify_conv_new_tokens_v3(v_win),
+    )
+
+
+@pytest.mark.parametrize(
+    "case_name,q0_list,slot_list",
+    [
+        ("b1_wrap_1024", [1020], [5]),
+        ("b1_empty_ring", [0], [3]),
+        ("b1_over_200k", [201_724], [6]),
+        ("b2_lt1024_and_1023_boundary", [37, 1023], [6, 2]),
+        ("b4_mixed_regimes", [0, 37, 1020, 200_005], [7, 1, 4, 2]),
+    ],
+)
+def test_wave_d4_swa_fused_q8_end_to_end_interpret_parity(
+    case_name: str, q0_list: list[int], slot_list: list[int]
+):
+    """End-to-end Dual-TC VMEM-fused Q=8 SWA verify parity across B in (1, 2, 4) and all pos regimes."""
+    from jax.experimental.pallas import tpu as pltpu
+    from models.inkling2_small.kernels.flash_swa_prefill import (
+        build_swa_q8_ring_mask_v3,
+        swa_fused_q8_pallas_v3,
+    )
+
+    seed = 900 + len(q0_list) * 17 + sum(q0_list) % 97
+    rng = np.random.default_rng(seed)
+    bsz = len(q0_list)
+    qk_clip = 22.627416997969522
+    rel_clip_thr = 8.0
+    rms_norm_eps = 1e-6
+
+    fx = _build_wave_d4_swa_fixture(rng, bsz, q0_list, slot_list)
+    valid_8_bf16, qp0_mod_w = build_swa_q8_ring_mask_v3(
+        fx["ring_pos_all"], fx["q_positions"], slot_ids=fx["slot_ids"]
+    )
+
+    (
+        gated_ref,
+        dense_ref,
+        kq_ref,
+        vq_ref,
+        ks_ref,
+        vs_ref,
+        k_conv_ref,
+        v_conv_ref,
+    ) = _unfused_engine_swa_q8_ref(
+        fx, qk_clip=qk_clip, rel_clip_thr=rel_clip_thr, rms_norm_eps=rms_norm_eps
+    )
+
+    # Run inside explicit TPU interpret mode with strict race & OOB read checks!
+    params = pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")
+    try:
+        with pltpu.force_tpu_interpret_mode(params):
+            gated_got, kq_got, vq_got, ks_got, vs_got = swa_fused_q8_pallas_v3(
+                fx["qkvgrs"],
+                fx["past_k_8"],
+                fx["past_v_8"],
+                fx["kc_8"],
+                fx["vc_8"],
+                fx["q_clip_8"],
+                fx["rel_clip_8"],
+                fx["rel_bias_rev_t_all"],
+                fx["swa_kr_ro"],
+                fx["swa_vr_ro"],
+                fx["swa_ks_5d"],
+                fx["swa_vs_5d"],
+                valid_8_bf16,
+                fx["slot_ids"],
+                qp0_mod_w,
+                swa_idx=fx["swa_idx"],
+                layer_idx=fx["layer_idx"],
+                qk_clip=qk_clip,
+                rel_clip_thr=rel_clip_thr,
+                rms_norm_eps=rms_norm_eps,
+                ks_indexed_by_slot=True,
+                interpret=True,
+            )
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()
+
+    assert gated_got.shape == (bsz, 8, 1536) and gated_got.dtype == jnp.bfloat16
+    assert kq_got.shape == (bsz, 2, 8, 128) and kq_got.dtype == jnp.int8
+    assert vq_got.shape == (bsz, 2, 8, 128) and vq_got.dtype == jnp.int8
+    assert ks_got.shape == (bsz, 2, 8) and ks_got.dtype == jnp.bfloat16
+    assert vs_got.shape == (bsz, 2, 8) and vs_got.dtype == jnp.bfloat16
+
+    # Exact KV quantization parity (scales bit-exact; int8 within <= 1 for tie-rounding / exact!)
+    np.testing.assert_array_equal(np.asarray(ks_got), np.asarray(ks_ref))
+    np.testing.assert_array_equal(np.asarray(vs_got), np.asarray(vs_ref))
+    np.testing.assert_array_equal(np.asarray(kq_got), np.asarray(kq_ref))
+    np.testing.assert_array_equal(np.asarray(vq_got), np.asarray(vq_ref))
+
+    # Verify raw ShortConv new-token slices equal extract_verify_conv_new_tokens_v3 bit-for-bit
+    np.testing.assert_array_equal(np.asarray(fx["qkvgrs"][:, :, 3072:3328]), np.asarray(k_conv_ref))
+    np.testing.assert_array_equal(np.asarray(fx["qkvgrs"][:, :, 3328:3584]), np.asarray(v_conv_ref))
+
+    # Gated output parity against BOTH unfused engine.py path AND independent FP32 dense reference!
+    err_vs_engine = float(jnp.max(jnp.abs(gated_got.astype(jnp.float32) - gated_ref.astype(jnp.float32))))
+    err_vs_dense = float(jnp.max(jnp.abs(gated_got.astype(jnp.float32) - dense_ref.astype(jnp.float32))))
+    assert not bool(jnp.any(jnp.isnan(gated_got))), f"{case_name}: NaN in gated output!"
+    assert err_vs_engine < 1.5e-2, f"{case_name}: err_vs_engine={err_vs_engine:.3e}"
+    assert err_vs_dense < 1.5e-2, f"{case_name}: err_vs_dense={err_vs_dense:.3e}"
+
+
+def test_wave_d4_swa_fused_q8_input_layout_variants_and_stale_slot_mask():
+    """Verify 4D/5D scale layouts, unpadded clip/conv fallbacks, and strict `ring_pos < q0` masking."""
+    from models.inkling2_small.kernels.flash_swa_prefill import (
+        build_swa_q8_ring_mask_v3,
+        swa_fused_q8_pallas_v3,
+    )
+
+    rng = np.random.default_rng(1442)
+    fx = _build_wave_d4_swa_fixture(rng, 2, [1021, 200_010], [5, 3])
+    qk_clip = 22.627416997969522
+    rel_clip_thr = 8.0
+
+    # Inject a stale rolled-back ring_pos == q0 entry to confirm `build_swa_q8_ring_mask_v3` excludes it!
+    stale_slot = 1021 & 1023
+    rp_stale = fx["ring_pos_all"].at[5, stale_slot].set(jnp.int32(1021))
+    valid_8_bf16, qp0_mod_w = build_swa_q8_ring_mask_v3(
+        rp_stale, fx["q_positions"], slot_ids=fx["slot_ids"]
+    )
+    assert float(jnp.max(valid_8_bf16[0, :, stale_slot])) == 0.0
+
+    # Baseline: hoisted 5D slot-indexed scales + pre-padded clips/past/conv
+    base = swa_fused_q8_pallas_v3(
+        fx["qkvgrs"], fx["past_k_8"], fx["past_v_8"], fx["kc_8"], fx["vc_8"],
+        fx["q_clip_8"], fx["rel_clip_8"], fx["rel_bias_rev_t_all"],
+        fx["swa_kr_ro"], fx["swa_vr_ro"], fx["swa_ks_5d"], fx["swa_vs_5d"],
+        valid_8_bf16, fx["slot_ids"], qp0_mod_w,
+        swa_idx=fx["swa_idx"], layer_idx=fx["layer_idx"],
+        qk_clip=qk_clip, rel_clip_thr=rel_clip_thr,
+        ks_indexed_by_slot=True, interpret=True,
+    )
+
+    # Variant A: hoisted batch-indexed 5D scales (L_swa, B, 2, 8, 1024) with ks_indexed_by_slot=False
+    ks_batch_5d = fx["swa_ks_5d"][:, fx["slot_ids"]]
+    vs_batch_5d = fx["swa_vs_5d"][:, fx["slot_ids"]]
+    var_a = swa_fused_q8_pallas_v3(
+        fx["qkvgrs"], fx["past_k_8"], fx["past_v_8"], fx["kc_8"], fx["vc_8"],
+        fx["q_clip_8"], fx["rel_clip_8"], fx["rel_bias_rev_t_all"],
+        fx["swa_kr_ro"], fx["swa_vr_ro"], ks_batch_5d, vs_batch_5d,
+        valid_8_bf16, fx["slot_ids"], qp0_mod_w,
+        swa_idx=fx["swa_idx"], layer_idx=fx["layer_idx"],
+        qk_clip=qk_clip, rel_clip_thr=rel_clip_thr,
+        ks_indexed_by_slot=False, interpret=True,
+    )
+
+    # Variant B: raw 4D engine scales (L_swa, max_slots, 2, 1024) + unpadded past_3, conv (256,4), raw clips
+    var_b = swa_fused_q8_pallas_v3(
+        fx["qkvgrs"], fx["past_k_3"], fx["past_v_3"], fx["kc_c4"], fx["vc_c4"],
+        fx["q_clip_raw"], fx["rel_clip_raw"], fx["rel_bias_rev_t_all"],
+        fx["swa_kr_ro"], fx["swa_vr_ro"], fx["swa_ks_4d"], fx["swa_vs_4d"],
+        valid_8_bf16, fx["slot_ids"], qp0_mod_w,
+        swa_idx=fx["swa_idx"], layer_idx=fx["layer_idx"],
+        qk_clip=qk_clip, rel_clip_thr=rel_clip_thr,
+        interpret=True,
+    )
+
+    for variant in (var_a, var_b):
+        for a, b in zip(base, variant):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_wave_d4_swa_fused_q8_jit_scan_traced_layer_indices():
+    """Verify `swa_fused_q8_pallas_v3` traces cleanly under `jax.jit` + `jax.lax.scan` with dynamic indices."""
+    from jax.experimental.pallas import tpu as pltpu
+    from models.inkling2_small.kernels.flash_swa_prefill import (
+        build_swa_q8_ring_mask_v3,
+        swa_fused_q8_pallas_v3,
+    )
+
+    rng = np.random.default_rng(2026)
+    n_swa, n_all, bsz = 5, 6, 2
+    fx = _build_wave_d4_swa_fixture(
+        rng, bsz, [1020, 200_005], [4, 1], n_swa=n_swa, n_all=n_all, swa_idx=2, layer_idx=2
+    )
+    qk_clip = 22.627416997969522
+    rel_clip_thr = 8.0
+    valid_8_bf16, qp0_mod_w = build_swa_q8_ring_mask_v3(
+        fx["ring_pos_all"], fx["q_positions"], slot_ids=fx["slot_ids"]
+    )
+
+    @jax.jit
+    def _scan_5_swa_layers(qkvgrs, pk, pv, kc, vc, qc, rc, rbw, kr, vr, ks, vs, val, sl, qp0):
+        def _body(_, sub_idx):
+            gated, kq, vq, ks_o, vs_o = swa_fused_q8_pallas_v3(
+                qkvgrs, pk, pv, kc, vc, qc, rc, rbw, kr, vr, ks, vs, val, sl, qp0,
+                swa_idx=sub_idx, layer_idx=sub_idx,
+                qk_clip=qk_clip, rel_clip_thr=rel_clip_thr,
+                ks_indexed_by_slot=True,
+            )
+            return None, (gated, kq, vq, ks_o, vs_o)
+
+        _, outs = jax.lax.scan(_body, None, jnp.arange(n_swa, dtype=jnp.int32))
+        return outs
+
+    params = pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")
+    try:
+        with pltpu.force_tpu_interpret_mode(params):
+            gated_all, kq_all, vq_all, ks_all, vs_all = _scan_5_swa_layers(
+                fx["qkvgrs"], fx["past_k_8"], fx["past_v_8"], fx["kc_8"], fx["vc_8"],
+                fx["q_clip_8"], fx["rel_clip_8"], fx["rel_bias_rev_t_all"],
+                fx["swa_kr_ro"], fx["swa_vr_ro"], fx["swa_ks_5d"], fx["swa_vs_5d"],
+                valid_8_bf16, fx["slot_ids"], qp0_mod_w,
+            )
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()
+
+    assert gated_all.shape == (n_swa, bsz, 8, 1536)
+    # Check layer 2 against the unfused engine reference!
+    gated_ref, _, kq_ref, vq_ref, ks_ref, vs_ref, _, _ = _unfused_engine_swa_q8_ref(
+        fx, qk_clip=qk_clip, rel_clip_thr=rel_clip_thr, rms_norm_eps=1e-6
+    )
+    np.testing.assert_array_equal(np.asarray(kq_all[2]), np.asarray(kq_ref))
+    np.testing.assert_array_equal(np.asarray(vq_all[2]), np.asarray(vq_ref))
+    np.testing.assert_array_equal(np.asarray(ks_all[2]), np.asarray(ks_ref))
+    np.testing.assert_array_equal(np.asarray(vs_all[2]), np.asarray(vs_ref))
+    err_l2 = float(jnp.max(jnp.abs(gated_all[2].astype(jnp.float32) - gated_ref.astype(jnp.float32))))
+    assert err_l2 < 1.5e-2, f"jit+scan layer 2 err={err_l2:.3e}"

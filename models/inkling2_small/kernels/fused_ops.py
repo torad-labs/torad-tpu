@@ -98,6 +98,7 @@ __all__ = [
     "pack_glob_qgrs_np",
     "pack_swa_qkvgrs_np",
     "post_conv_res_m1_pallas_v3",
+    "post_conv_res_q8_pallas_v3",
     "quantize_dspark_ctx_kv_i8",
     "split_glob_kv_dyn",
     "split_glob_qgrs",
@@ -1730,3 +1731,189 @@ def post_conv_res_m1_pallas_v3(
         cost_estimate=cost_est,
         name=f"inkling2_v5p_post_conv_res_m1_{'add' if add_residual else 'set'}",
     )(il_arr, wi_arr, res_8, x_8, past_all_8, w_all)
+
+
+def _short_conv_q8_vmem(
+    x_ref,                # (1, 8, bc) bf16 VMEM ref for current 8 tokens [x0..x7]
+    past_ref,             # (1, 8, bc) bf16 VMEM ref for past 3 tokens in rows 0..2 ([t-3, t-2, t-1])
+    w_ref,                # (8, bc) f32 VMEM ref with static taps in rows 0..3 ([w0..w3])
+    row_iota: jax.Array,  # (8, bc) int32 broadcasted row index 0..7
+    bc: int,
+    past_out_ref=None,    # optional (1, 8, bc) bf16 VMEM ref for next 3-tap past [x5, x6, x7]
+) -> jax.Array:
+    """Exact `Q=8` 4-tap causal depthwise ShortConv in VMEM (`(8, bc) bf16`).
+
+    Streams `x_ref[0]` and `past_ref[0]` from VMEM tap-by-tap in exact `_short_conv_1d` FP32
+    order (`lag3*w0 + lag2*w1 + lag1*w2 + lag0*w3`, then `(x_f + out) * (1 / sqrt(5))`, then BF16
+    round) so peak live VREGs stay <= 27 at `bc=1152` (9 VREGs/tensor, zero spills on TPU v5p)
+    and `x_r3` writes `past_out_ref[0]` directly with zero extra VPU roll.
+    """
+    x_r3 = pltpu.roll(x_ref[0].astype(jnp.float32), 3, axis=0)
+    if past_out_ref is not None:
+        z = jnp.zeros((8, bc), dtype=jnp.float32)
+        past_out_ref[0] = jnp.where(row_iota < 3, x_r3, z).astype(jnp.bfloat16)
+
+    lag3 = jnp.where(row_iota < 3, past_ref[0].astype(jnp.float32), x_r3)
+    w0 = jnp.broadcast_to(w_ref[0:1, :].astype(jnp.float32), (8, bc))
+    conv_acc = lag3 * w0
+
+    lag2 = jnp.where(
+        row_iota < 2,
+        pltpu.roll(past_ref[0].astype(jnp.float32), 7, axis=0),
+        pltpu.roll(x_ref[0].astype(jnp.float32), 2, axis=0),
+    )
+    w1 = jnp.broadcast_to(w_ref[1:2, :].astype(jnp.float32), (8, bc))
+    conv_acc = conv_acc + lag2 * w1
+
+    lag1 = jnp.where(
+        row_iota == 0,
+        pltpu.roll(past_ref[0].astype(jnp.float32), 6, axis=0),
+        pltpu.roll(x_ref[0].astype(jnp.float32), 1, axis=0),
+    )
+    w2 = jnp.broadcast_to(w_ref[2:3, :].astype(jnp.float32), (8, bc))
+    conv_acc = conv_acc + lag1 * w2
+
+    x_f = x_ref[0].astype(jnp.float32)
+    w3 = jnp.broadcast_to(w_ref[3:4, :].astype(jnp.float32), (8, bc))
+    conv_acc = conv_acc + x_f * w3
+
+    return ((x_f + conv_acc) * jnp.float32(1.0 / math.sqrt(5.0))).astype(jnp.bfloat16)
+
+
+def _post_conv_res_q8_core(x_ref, past_ref, w_ref, res_ref, cur_out_ref, past_out_ref, bc: int):
+    row_iota = jax.lax.broadcasted_iota(jnp.int32, (8, bc), 0)
+    conv_bf16 = _short_conv_q8_vmem(
+        x_ref, past_ref, w_ref, row_iota, bc, past_out_ref=past_out_ref
+    )
+    if res_ref is not None:
+        cur_out_ref[0] = (
+            res_ref[0].astype(jnp.float32) + conv_bf16.astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+    else:
+        cur_out_ref[0] = conv_bf16
+
+
+def _post_conv_res_q8_add_past_kernel(
+    il_s, wi_s, res_ref, x_ref, past_ref, w_ref, cur_out_ref, past_out_ref, *, bc: int
+):
+    _post_conv_res_q8_core(x_ref, past_ref, w_ref, res_ref, cur_out_ref, past_out_ref, bc)
+
+
+def _post_conv_res_q8_add_kernel(
+    il_s, wi_s, res_ref, x_ref, past_ref, w_ref, cur_out_ref, *, bc: int
+):
+    _post_conv_res_q8_core(x_ref, past_ref, w_ref, res_ref, cur_out_ref, None, bc)
+
+
+def _post_conv_res_q8_set_past_kernel(
+    il_s, wi_s, x_ref, past_ref, w_ref, cur_out_ref, past_out_ref, *, bc: int
+):
+    _post_conv_res_q8_core(x_ref, past_ref, w_ref, None, cur_out_ref, past_out_ref, bc)
+
+
+def _post_conv_res_q8_set_kernel(
+    il_s, wi_s, x_ref, past_ref, w_ref, cur_out_ref, *, bc: int
+):
+    _post_conv_res_q8_core(x_ref, past_ref, w_ref, None, cur_out_ref, None, bc)
+
+
+def post_conv_res_q8_pallas_v3(
+    res: jax.Array,           # (B, 8, D) bf16 residual stream
+    x: jax.Array,             # (B, 8, D) bf16 attention/MoE output after TP psum
+    past_all_8: jax.Array,    # (L_all, B, 8, D) bf16 hoisted 3-tap conv past (rows 0..2 = [t-3, t-2, t-1])
+    w_all: jax.Array,         # (L_w, 8, D) f32 static post-conv weights (rows 0..3 = [w0, w1, w2, w3])
+    *,
+    layer_idx: jax.Array | int,
+    w_idx: jax.Array | int,
+    add_residual: bool = True,
+    return_past_out: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """Fused Dual-TC VMEM Post-ShortConv + Residual Add for `Q=8` (`B=1..32` Verify-8).
+
+    Eliminates all 96 per-step `(B, 11, D)` ShortConv `jnp.concatenate` + 4-tap mul-add +
+    residual-add HBM round-trips with ONE Dual-TC parallel Pallas launch (`grid=(B, D // bc)`,
+    `bc=1152` on `D=4608` -> 4 parallel tiles even at `B=1`, scaling linearly to `B=24`/`B=32`).
+    """
+    if x.ndim != 3:
+        raise ValueError(f"Expected x with shape (B, 8, D), got {x.shape}")
+    bsz, q_len, d_dim = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+    if q_len != 8:
+        raise ValueError(f"post_conv_res_q8_pallas_v3 requires Q=8, got x.shape={x.shape}")
+    if res.shape != (bsz, 8, d_dim):
+        raise ValueError(f"Expected res shape {(bsz, 8, d_dim)}, got {res.shape}")
+    if past_all_8.ndim != 4 or past_all_8.shape[1:] != (bsz, 8, d_dim):
+        raise ValueError(
+            f"Expected past_all_8 shape (L_all, {bsz}, 8, {d_dim}), got {past_all_8.shape}"
+        )
+    if w_all.ndim != 3 or w_all.shape[1:] != (8, d_dim):
+        raise ValueError(f"Expected w_all shape (L_w, 8, {d_dim}), got {w_all.shape}")
+
+    bc = (
+        1152
+        if (d_dim % 1152 == 0)
+        else (512 if (d_dim % 512 == 0) else (128 if (d_dim % 128 == 0) else d_dim))
+    )
+    n_c = d_dim // bc
+
+    res_in = res if res.dtype == jnp.bfloat16 else res.astype(jnp.bfloat16)
+    x_in = x if x.dtype == jnp.bfloat16 else x.astype(jnp.bfloat16)
+    past_in = past_all_8 if past_all_8.dtype == jnp.bfloat16 else past_all_8.astype(jnp.bfloat16)
+    w_in = w_all if w_all.dtype == jnp.float32 else w_all.astype(jnp.float32)
+
+    il_arr = jnp.asarray(layer_idx, dtype=jnp.int32).reshape((1,))
+    wi_arr = jnp.asarray(w_idx, dtype=jnp.int32).reshape((1,))
+
+    add_res = bool(add_residual)
+    emit_past = bool(return_past_out)
+
+    if add_res and emit_past:
+        kfn = functools.partial(_post_conv_res_q8_add_past_kernel, bc=bc)
+    elif add_res:
+        kfn = functools.partial(_post_conv_res_q8_add_kernel, bc=bc)
+    elif emit_past:
+        kfn = functools.partial(_post_conv_res_q8_set_past_kernel, bc=bc)
+    else:
+        kfn = functools.partial(_post_conv_res_q8_set_kernel, bc=bc)
+
+    x_spec = pl.BlockSpec((1, 8, bc), lambda b, c, il, wi: (b, 0, c))
+    past_spec = pl.BlockSpec((None, 1, 8, bc), lambda b, c, il, wi: (il[0], b, 0, c))
+    w_spec = pl.BlockSpec((None, 8, bc), lambda b, c, il, wi: (wi[0], 0, c))
+
+    if add_res:
+        in_specs = [x_spec, x_spec, past_spec, w_spec]
+        vmem_args = (res_in, x_in, past_in, w_in)
+    else:
+        in_specs = [x_spec, past_spec, w_spec]
+        vmem_args = (x_in, past_in, w_in)
+
+    out_s = jax.ShapeDtypeStruct((bsz, 8, d_dim), jnp.bfloat16)
+    if emit_past:
+        out_shape: Any = [out_s, out_s]
+        out_specs: Any = [x_spec, x_spec]
+    else:
+        out_shape = out_s
+        out_specs = x_spec
+
+    bytes_per_elem = 6 + (2 if add_res else 0) + (2 if emit_past else 0)
+    cost_est = pl.CostEstimate(
+        flops=int((10 if add_res else 9) * bsz * 8 * d_dim),
+        transcendentals=0,
+        bytes_accessed=int(bsz * 8 * d_dim * bytes_per_elem + 8 * d_dim * 4),
+    )
+
+    out = pl.pallas_call(
+        kfn,
+        out_shape=out_shape,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(bsz, n_c),
+            in_specs=in_specs,
+            out_specs=out_specs,
+        ),
+        compiler_params=_mosaic_cparams(("parallel", "parallel")),
+        cost_estimate=cost_est,
+        name=f"inkling2_v5p_post_conv_res_q8_{'add' if add_res else 'set'}{'_past' if emit_past else ''}",
+    )(il_arr, wi_arr, *vmem_args)
+    if emit_past:
+        return (out[0], out[1])
+    return out

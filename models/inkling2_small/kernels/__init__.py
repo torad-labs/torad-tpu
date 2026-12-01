@@ -11,9 +11,15 @@ from models.inkling2_small.kernels.attention import (
     swa_ring_attention_v3,
 )
 from models.inkling2_small.kernels.flash_swa_prefill import (
+    build_swa_q8_ring_mask_v3,
     gather_global_kv_pages_pallas_v3,
     prefill_flash_band_pallas_v3,
+    swa_fused_q8_pallas_v3,
     swa_ring_verify_flash_pallas_v3,
+)
+from models.inkling2_small.kernels.fused_ops import (
+    post_conv_res_m1_pallas_v3,
+    post_conv_res_q8_pallas_v3,
 )
 from models.inkling2_small.kernels.moe_w4a8 import (
     W4A8_DEFAULT_GROUP_SIZE,
@@ -46,6 +52,7 @@ __all__ = [
     "W4A8TP4ExpertWeights",
     "W8A8DenseWeight",
     "blockspec_far_splitk_pallas",
+    "build_swa_q8_ring_mask_v3",
     "choose_moe_max_tiles",
     "chunked_prefill_attention_v3",
     "dynamic_quantize_activations_i8",
@@ -56,6 +63,8 @@ __all__ = [
     "moe_tp4_w4a8_ref",
     "pack_ep_ragged_tiles",
     "pack_tp4_gu_weights_jax",
+    "post_conv_res_m1_pallas_v3",
+    "post_conv_res_q8_pallas_v3",
     "prefill_flash_band_pallas_v3",
     "quantize_kv_tokens",
     "quantize_w4a8_jax",
@@ -63,6 +72,7 @@ __all__ = [
     "scatter_global_kv_pages",
     "situ_activation",
     "swa_fused_m1_pallas_v3",
+    "swa_fused_q8_pallas_v3",
     "swa_ring_attention_v3",
     "swa_ring_verify_flash_pallas_v3",
     "unpack_tp4_gu_weights_jax",

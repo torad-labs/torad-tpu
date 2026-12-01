@@ -23,7 +23,9 @@ import queue
 import sys
 import threading
 import time
-from typing import Any, AsyncIterator, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Callable, Optional, Sequence, Tuple
+import urllib.error
+import urllib.request
 import uuid
 
 from fastapi import FastAPI, Request
@@ -202,6 +204,131 @@ def _sse_event(event_name: str, data: dict[str, Any]) -> bytes:
 # ---------------------------------------------------------------------------
 # FastAPI App (OpenAI + Anthropic + Health/Metrics)
 # ---------------------------------------------------------------------------
+_GCP_PREEMPTED_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/preempted"
+
+
+class _ActivityTracker:
+    """Thread-safe in-flight request counter & idle clock for scale-to-zero telemetry."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._inflight: int = 0
+        self._last_activity: float = float(clock())
+
+    def enter(self) -> None:
+        with self._lock:
+            self._inflight += 1
+            self._last_activity = float(self._clock())
+
+    def exit(self) -> None:
+        with self._lock:
+            self._inflight = max(0, self._inflight - 1)
+            self._last_activity = float(self._clock())
+
+    def snapshot(self, *, scheduler_busy: bool = False) -> Tuple[int, float]:
+        with self._lock:
+            inflight = self._inflight
+            if inflight > 0 or scheduler_busy:
+                return inflight, 0.0
+            idle = max(0.0, float(self._clock()) - self._last_activity)
+            return 0, round(idle, 2)
+
+
+def _probe_gcp_preempted_metadata(timeout_s: float = 0.5) -> Optional[bool]:
+    """Query GCE/TPU metadata server once.
+
+    Returns:
+      - `True` if GCP signaled Spot preemption (`TRUE`)
+      - `False` if running on GCP and not preempted (`FALSE`)
+      - `None` if metadata server is unreachable (off-GCP host / unit test)
+    """
+    req = urllib.request.Request(
+        _GCP_PREEMPTED_URL,
+        headers={"Metadata-Flavor": "Google"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = resp.read(32).decode("utf-8", errors="ignore").strip().upper()
+            return body == "TRUE"
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+class _GCPPreemptionWatcher:
+    """Lightweight 1s daemon polling GCP's 30-second Spot preemption notice.
+
+    Auto-disables cleanly on the very first unreachable probe when running off-GCP
+    so local dev/tests incur zero background polling overhead or error logs.
+    """
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        poll_interval_s: float = 1.0,
+        probe_fn: Callable[[], Optional[bool]] = _probe_gcp_preempted_metadata,
+    ) -> None:
+        self._probe_fn = probe_fn
+        self._poll_interval_s = max(0.05, float(poll_interval_s))
+        self._stop_ev = threading.Event()
+        self._lock = threading.Lock()
+        self._preempted: bool = False
+        self._draining: bool = False
+        self._on_gcp: Optional[bool] = None
+        self._thread: Optional[threading.Thread] = None
+        if enabled:
+            self._thread = threading.Thread(
+                target=self._run, name="torad-tpu-gcp-preempt", daemon=True
+            )
+            self._thread.start()
+
+    @property
+    def preempted(self) -> bool:
+        with self._lock:
+            return self._preempted
+
+    @property
+    def draining(self) -> bool:
+        with self._lock:
+            return self._draining
+
+    def mark_draining(self, *, preempted: bool = False) -> None:
+        with self._lock:
+            self._draining = True
+            if preempted:
+                self._preempted = True
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+
+    def _run(self) -> None:
+        consecutive_misses = 0
+        while not self._stop_ev.is_set():
+            res = self._probe_fn()
+            if res is None:
+                if self._on_gcp is None:
+                    # Off-GCP machine (Mac/Linux dev box or test): stop polling immediately.
+                    self._on_gcp = False
+                    return
+                consecutive_misses += 1
+                if consecutive_misses >= 10:
+                    return
+            else:
+                self._on_gcp = True
+                consecutive_misses = 0
+                if res:
+                    self.mark_draining(preempted=True)
+                    print(
+                        "[torad-tpu-serve] GCP Spot preemption notice received! "
+                        "Marking /health=503 draining while finishing in-flight requests.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return
+            self._stop_ev.wait(self._poll_interval_s)
+
+
 def build_v3_app(
     scheduler: LiveTPUv3Scheduler,
     tokenizer: Any,
@@ -212,8 +339,18 @@ def build_v3_app(
     boot_bench: Optional[dict[str, Any]] = None,
     default_temperature: float = V3_DEFAULT_TEMPERATURE,
     default_top_p: float = V3_DEFAULT_TOP_P,
+    enable_preemption_watcher: bool = True,
+    preemption_probe_fn: Optional[Callable[[], Optional[bool]]] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)")
+    activity = _ActivityTracker(clock=clock_fn)
+    preempt_watcher = _GCPPreemptionWatcher(
+        enabled=enable_preemption_watcher,
+        probe_fn=(preemption_probe_fn if preemption_probe_fn is not None else _probe_gcp_preempted_metadata),
+    )
+    app.state.activity_tracker = activity
+    app.state.preemption_watcher = preempt_watcher
 
     @app.get("/health")
     async def health():
@@ -223,8 +360,16 @@ def build_v3_app(
             m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
         except Exception:
             m_gib = 0.0
-        return {
-            "status": "ok",
+        n_active = len(scheduler._active)
+        n_prefill = len(scheduler._prefilling)
+        n_pending = len(scheduler._pending)
+        inflight, idle_s = activity.snapshot(
+            scheduler_busy=(n_active > 0 or n_prefill > 0 or n_pending > 0)
+        )
+        draining = preempt_watcher.draining
+        preempted = preempt_watcher.preempted
+        payload = {
+            "status": "draining" if draining else "ok",
             "mode": "tpu_v5p_direct_gguf_v3",
             "model_id": model_id,
             "num_chips": eng.num_chips,
@@ -232,13 +377,20 @@ def build_v3_app(
             "stochastic_dspark": bool(getattr(eng, "supports_stochastic_dspark", False)),
             "default_temperature": default_temperature,
             "default_top_p": default_top_p,
-            "active_decode_sessions": len(scheduler._active),
-            "prefilling_sessions": len(scheduler._prefilling),
-            "pending_requests": len(scheduler._pending),
+            "active_decode_sessions": n_active,
+            "prefilling_sessions": n_prefill,
+            "pending_requests": n_pending,
+            "inflight_requests": inflight,
+            "idle_seconds": idle_s,
+            "draining": draining,
+            "preempted": preempted,
             "scheduler_alive": scheduler._thread.is_alive(),
             "max_context": max_context,
             "chip0_hbm_gib": round(m_gib, 2),
         }
+        if draining:
+            return JSONResponse(status_code=503, content=payload)
+        return payload
 
     turn_token_cache = TurnTranscriptTokenCache()
     _end_sampling_tid: Optional[int] = None
@@ -254,19 +406,31 @@ def build_v3_app(
     @app.get("/metrics")
     async def metrics():
         eng = scheduler.engine
-        avg_acc = (eng.dspark_accepted_total / eng.dspark_steps) if eng.dspark_steps > 0 else 0.0
+        ds_steps = int(getattr(eng, "dspark_steps", 0))
+        ds_acc = int(getattr(eng, "dspark_accepted_total", 0))
+        avg_acc = (ds_acc / ds_steps) if ds_steps > 0 else 0.0
         pc_stats = eng.prefix_cache_stats() if hasattr(eng, "prefix_cache_stats") else {"enabled": False}
+        n_active = len(scheduler._active)
+        n_prefill = len(scheduler._prefilling)
+        n_pending = len(scheduler._pending)
+        inflight, idle_s = activity.snapshot(
+            scheduler_busy=(n_active > 0 or n_prefill > 0 or n_pending > 0)
+        )
         return {
             "model_id": model_id,
-            "total_prefill_tokens": eng.total_prefill_tokens,
-            "total_decode_tokens": eng.total_decode_tokens,
-            "dspark_steps": eng.dspark_steps,
+            "total_prefill_tokens": int(getattr(eng, "total_prefill_tokens", 0)),
+            "total_decode_tokens": int(getattr(eng, "total_decode_tokens", 0)),
+            "dspark_steps": ds_steps,
             "dspark_avg_accepted_per_step": round(avg_acc, 3),
             "prefix_cache": pc_stats,
             "turn_token_cache": turn_token_cache.stats(),
-            "active_decode_sessions": len(scheduler._active),
-            "prefilling_sessions": len(scheduler._prefilling),
-            "pending_requests": len(scheduler._pending),
+            "active_decode_sessions": n_active,
+            "prefilling_sessions": n_prefill,
+            "pending_requests": n_pending,
+            "inflight_requests": inflight,
+            "idle_seconds": idle_s,
+            "draining": preempt_watcher.draining,
+            "preempted": preempt_watcher.preempted,
             "boot_benchmark": boot_bench or {},
         }
 
@@ -372,6 +536,17 @@ def build_v3_app(
         auth_err = _check_api_key(request, api_key)
         if auth_err is not None:
             return auth_err
+        if preempt_watcher.draining:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "type": "server_error",
+                        "code": "preempting_draining",
+                        "message": "TPU node received Spot preemption notice and is draining; retry on replacement.",
+                    }
+                },
+            )
         body, body_err = await _parse_json_body(request, anthropic=False)
         if body_err is not None or body is None:
             return body_err
@@ -397,13 +572,20 @@ def build_v3_app(
         # never stall concurrent SSE token streams under 20-30 active sessions.
         prompt_tokens = await asyncio.to_thread(_render_and_encode, messages, tools, reasoning_effort)
         if len(prompt_tokens) >= max_context:
+            max_prompt = max(1, max_context - 1)
             return JSONResponse(
                 status_code=400,
                 content={
                     "error": {
-                        "type": "invalid_request_error",
+                        "type": "exceed_context_size_error",
                         "code": "context_length_exceeded",
-                        "message": f"prompt is too long: {len(prompt_tokens)} tokens >= {max_context} maximum",
+                        "n_prompt_tokens": len(prompt_tokens),
+                        "n_ctx": max_context,
+                        "message": (
+                            f"This model's maximum context length is {max_context} tokens. "
+                            f"However, your messages resulted in {len(prompt_tokens)} tokens "
+                            f"(prompt is too long: {len(prompt_tokens)} tokens > {max_prompt} maximum)."
+                        ),
                     }
                 },
             )
@@ -416,6 +598,7 @@ def build_v3_app(
             or str((body.get("metadata") or {}).get("user_id") or "")
             or "default"
         )
+        activity.enter()
         req_id, out_q = scheduler.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -518,6 +701,7 @@ def build_v3_app(
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
                     cancel_ev.set()
+                    activity.exit()
 
             return StreamingResponse(_sse_gen(), media_type="text/event-stream")
 
@@ -529,26 +713,31 @@ def build_v3_app(
         cached_n = 0
         comp_n = 0
         gen_before_eos: Any = None
-        while True:
-            item = await aget_stream_item(out_q, loop)
-            if item is None:
-                break
-            if "error" in item:
-                return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
-            if item.get("done"):
-                finish_reason = item["finish_reason"]
-                prompt_n = item["prompt_tokens"]
-                cached_n = int(item.get("cached_tokens", 0))
-                comp_n = item["completion_tokens"]
-                gen_before_eos = item.get("generated_tokens_before_eos")
-                stopped_tid_c = item.get("stopped_token_id")
-                continue
-            if item.get("reasoning"):
-                reason_parts.append(item["reasoning"])
-            if item.get("content"):
-                content_parts.append(item["content"])
-            if item.get("tool_calls"):
-                tool_calls.extend(item["tool_calls"])
+        stopped_tid_c: Optional[int] = None
+        try:
+            while True:
+                item = await aget_stream_item(out_q, loop)
+                if item is None:
+                    break
+                if "error" in item:
+                    return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
+                if item.get("done"):
+                    finish_reason = item["finish_reason"]
+                    prompt_n = item["prompt_tokens"]
+                    cached_n = int(item.get("cached_tokens", 0))
+                    comp_n = item["completion_tokens"]
+                    gen_before_eos = item.get("generated_tokens_before_eos")
+                    stopped_tid_c = item.get("stopped_token_id")
+                    continue
+                if item.get("reasoning"):
+                    reason_parts.append(item["reasoning"])
+                if item.get("content"):
+                    content_parts.append(item["content"])
+                if item.get("tool_calls"):
+                    tool_calls.extend(item["tool_calls"])
+        finally:
+            cancel_ev.set()
+            activity.exit()
 
         _maybe_record_turn_tokens(
             messages,
@@ -560,7 +749,7 @@ def build_v3_app(
             tool_calls,
             finish_reason,
             gen_before_eos,
-            stopped_tid_c if "stopped_tid_c" in locals() else None,
+            stopped_tid_c,
         )
 
         msg: dict[str, Any] = {
@@ -591,6 +780,16 @@ def build_v3_app(
         auth_err = _check_api_key(request, api_key)
         if auth_err is not None:
             return auth_err
+        if preempt_watcher.draining:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": "TPU node received Spot preemption notice and is draining; retry on replacement.",
+                    }
+                },
+            )
         body, body_err = await _parse_json_body(request, anthropic=True)
         if body_err is not None or body is None:
             return body_err
@@ -606,12 +805,13 @@ def build_v3_app(
 
         prompt_tokens = await asyncio.to_thread(_render_and_encode, messages, tools, reasoning_effort)
         if len(prompt_tokens) >= max_context:
+            max_prompt = max(1, max_context - 1)
             return JSONResponse(
                 status_code=400,
                 content={
                     "error": {
                         "type": "invalid_request_error",
-                        "message": f"prompt is too long: {len(prompt_tokens)} tokens >= {max_context} maximum",
+                        "message": f"prompt is too long: {len(prompt_tokens)} tokens > {max_prompt} maximum",
                     }
                 },
             )
@@ -624,6 +824,7 @@ def build_v3_app(
             or str((body.get("metadata") or {}).get("user_id") or "")
             or "default"
         )
+        activity.enter()
         req_id, out_q = scheduler.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -828,6 +1029,7 @@ def build_v3_app(
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
                     cancel_ev.set()
+                    activity.exit()
 
             return StreamingResponse(_anth_sse(), media_type="text/event-stream")
 
@@ -838,25 +1040,30 @@ def build_v3_app(
         prompt_n = len(prompt_tokens)
         comp_n = 0
         gen_before_eos_a: Any = None
-        while True:
-            item = await aget_stream_item(out_q, loop)
-            if item is None:
-                break
-            if "error" in item:
-                return JSONResponse(status_code=500, content={"error": {"type": "api_error", "message": item["error"]}})
-            if item.get("done"):
-                finish_reason = item["finish_reason"]
-                prompt_n = item["prompt_tokens"]
-                comp_n = item["completion_tokens"]
-                gen_before_eos_a = item.get("generated_tokens_before_eos")
-                stopped_tid_a = item.get("stopped_token_id")
-                continue
-            if item.get("reasoning"):
-                reason_parts.append(item["reasoning"])
-            if item.get("content"):
-                content_parts.append(item["content"])
-            if item.get("tool_calls"):
-                tool_calls.extend(item["tool_calls"])
+        stopped_tid_a: Optional[int] = None
+        try:
+            while True:
+                item = await aget_stream_item(out_q, loop)
+                if item is None:
+                    break
+                if "error" in item:
+                    return JSONResponse(status_code=500, content={"error": {"type": "api_error", "message": item["error"]}})
+                if item.get("done"):
+                    finish_reason = item["finish_reason"]
+                    prompt_n = item["prompt_tokens"]
+                    comp_n = item["completion_tokens"]
+                    gen_before_eos_a = item.get("generated_tokens_before_eos")
+                    stopped_tid_a = item.get("stopped_token_id")
+                    continue
+                if item.get("reasoning"):
+                    reason_parts.append(item["reasoning"])
+                if item.get("content"):
+                    content_parts.append(item["content"])
+                if item.get("tool_calls"):
+                    tool_calls.extend(item["tool_calls"])
+        finally:
+            cancel_ev.set()
+            activity.exit()
 
         _maybe_record_turn_tokens(
             messages,
@@ -868,7 +1075,7 @@ def build_v3_app(
             tool_calls,
             finish_reason,
             gen_before_eos_a,
-            stopped_tid_a if "stopped_tid_a" in locals() else None,
+            stopped_tid_a,
         )
 
         blocks: list[dict[str, Any]] = []

@@ -43,6 +43,10 @@ from models.inkling2_small.kernels.attention import (
     swa_ring_attention_v3,
     swa_ring_m1_pallas_v3,
 )
+from models.inkling2_small.kernels.flash_swa_prefill import (
+    build_swa_q8_ring_mask_v3,
+    swa_fused_q8_pallas_v3,
+)
 from models.inkling2_small.kernels.moe_w4a8 import (
     W4A8_DEFAULT_GROUP_SIZE,
     W4A8TP4ExpertWeights,
@@ -63,6 +67,7 @@ from models.inkling2_small.kernels.fused_ops import (
     dspark_rms_rope_v3,
     dspark_two_way_attn_v3,
     post_conv_res_m1_pallas_v3,
+    post_conv_res_q8_pallas_v3,
     split_glob_kv_dyn,
     split_glob_qgrs,
     split_swa_qkvgrs,
@@ -98,6 +103,12 @@ from models.inkling2_small.serving.adaptive_spec import (
 from models.inkling2_small.serving.admission import (
     plan_prefix_replay_and_snapshot_targets,
     should_capture_boundary_snapshot_v3,
+)
+from models.inkling2_small.serving.async_decode_pipeline import (
+    PipelineBatchSignature,
+    advance_dspark_meta_on_device,
+    advance_plain_meta_on_device,
+    make_batch_signature,
 )
 from models.inkling2_small.serving.prefill_ici import (
     PADDED_PREFILL_BUCKETS,
@@ -710,6 +721,19 @@ def _target_forward_core(
         and (swa_w.v_conv.ndim == 3 and swa_w.v_conv.shape[-2] == 8 and swa_w.v_conv.shape[-1] == 256)
         and (swa_valid_f32_hoisted is not None)
     )
+    use_fused_swa_q8 = bool(
+        (not pad_m1_to_8)
+        and (not is_prefill)
+        and (q_len == 8)
+        and save_conv_win
+        and (jax.default_backend() == "tpu")
+        and (swa_w.w_qkvgr_i8.shape[-1] == SWA_QKVGRS_PADDED_COLS)
+        and (swa_kr_ro.shape[-2] == SLIDING_WINDOW_SIZE)
+        and (swa_w.rel_bias.shape[1] == SLIDING_WINDOW_SIZE)
+        and (swa_rev_t_all is not None)
+        and (swa_w.k_conv.ndim == 3 and swa_w.k_conv.shape[-2] == 8 and swa_w.k_conv.shape[-1] == 256)
+        and (swa_w.v_conv.ndim == 3 and swa_w.v_conv.shape[-2] == 8 and swa_w.v_conv.shape[-1] == 256)
+    )
     if use_fused_swa_m1:
         ck_b_8: jax.Array | None = jnp.pad(ck_b[:, 0], ((0, 0), (0, 5), (0, 0)))
         cv_b_8: jax.Array | None = jnp.pad(cv_b[:, 0], ((0, 0), (0, 5), (0, 0)))
@@ -725,8 +749,29 @@ def _target_forward_core(
         swa_vs_slot_8: jax.Array | None = jnp.broadcast_to(
             swa_vs_ro[:, slot_ids[0], :, None, :], (n_swa_layers_init, 2, 8, SWA_RING_SIZE)
         )
+        swa_valid_8_bf16: jax.Array | None = None
+        swa_qp0_mod_w: jax.Array | None = None
+    elif use_fused_swa_q8:
+        ck_b_8 = jnp.pad(ck_b, ((0, 0), (0, 0), (0, 5), (0, 0)))
+        cv_b_8 = jnp.pad(cv_b, ((0, 0), (0, 0), (0, 5), (0, 0)))
+        swa_q_clip_8 = jnp.pad(
+            swa_w.q_clip.reshape(n_swa_layers_init, 2, 6, HEAD_DIM), ((0, 0), (0, 0), (0, 2), (0, 0))
+        )
+        swa_rel_clip_8 = jnp.pad(
+            swa_w.rel_clip.reshape(n_swa_layers_init, 2, 6, D_REL), ((0, 0), (0, 0), (0, 2), (0, 128 - D_REL))
+        )
+        swa_ks_slot_8 = jnp.broadcast_to(
+            swa_ks_ro[:, slot_ids, :, None, :], (n_swa_layers_init, bsz, 2, 8, SWA_RING_SIZE)
+        )
+        swa_vs_slot_8 = jnp.broadcast_to(
+            swa_vs_ro[:, slot_ids, :, None, :], (n_swa_layers_init, bsz, 2, 8, SWA_RING_SIZE)
+        )
+        swa_valid_8_bf16, swa_qp0_mod_w = build_swa_q8_ring_mask_v3(
+            cur_ring_pos, q_positions, sliding_window=SLIDING_WINDOW_SIZE
+        )
     else:
         ck_b_8 = cv_b_8 = swa_q_clip_8 = swa_rel_clip_8 = swa_ks_slot_8 = swa_vs_slot_8 = None
+        swa_valid_8_bf16 = swa_qp0_mod_w = None
 
     use_fused_post_conv_m1 = bool(
         pad_m1_to_8
@@ -737,9 +782,24 @@ def _target_forward_core(
         and (glob_w.attn_post_conv.ndim == 3 and glob_w.attn_post_conv.shape[-2] == 8 and glob_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
         and (glob_w.ffn_post_conv.ndim == 3 and glob_w.ffn_post_conv.shape[-2] == 8 and glob_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
     )
+    use_fused_post_conv_q8 = bool(
+        (not pad_m1_to_8)
+        and (not is_prefill)
+        and (q_len == 8)
+        and save_conv_win
+        and (not post_conv_is_sharded)
+        and (jax.default_backend() == "tpu")
+        and (swa_w.attn_post_conv.ndim == 3 and swa_w.attn_post_conv.shape[-2] == 8 and swa_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
+        and (swa_w.ffn_post_conv.ndim == 3 and swa_w.ffn_post_conv.shape[-2] == 8 and swa_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
+        and (glob_w.attn_post_conv.ndim == 3 and glob_w.attn_post_conv.shape[-2] == 8 and glob_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
+        and (glob_w.ffn_post_conv.ndim == 3 and glob_w.ffn_post_conv.shape[-2] == 8 and glob_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
+    )
     if use_fused_post_conv_m1:
         cap_b_8: jax.Array | None = jnp.pad(cap_b[:, 0], ((0, 0), (0, 5), (0, 0)))
         cfp_b_8: jax.Array | None = jnp.pad(cfp_b[:, 0], ((0, 0), (0, 5), (0, 0)))
+    elif use_fused_post_conv_q8:
+        cap_b_8 = jnp.pad(cap_b, ((0, 0), (0, 0), (0, 5), (0, 0)))
+        cfp_b_8 = jnp.pad(cfp_b, ((0, 0), (0, 0), (0, 5), (0, 0)))
     else:
         cap_b_8 = cfp_b_8 = None
 
@@ -853,6 +913,23 @@ def _target_forward_core(
             )
             return cur_next, fp_win_8[0:3][None, :, :]
 
+        if use_fused_post_conv_q8:
+            assert cfp_b_8 is not None
+            if moe_axis is None:
+                moe_raw = _psum_tp(moe_raw)
+            moe_out = moe_raw.reshape(bsz, q_len, HIDDEN_SIZE).astype(jnp.bfloat16)
+            cur_next = post_conv_res_q8_pallas_v3(
+                res_ffn,
+                moe_out,
+                cfp_b_8,
+                ffn_pconv_stack,
+                layer_idx=jnp.int32(il),
+                w_idx=jnp.int32(router_l_idx),
+                add_residual=True,
+                return_past_out=False,
+            )
+            return cur_next, moe_out
+
         ffn_pconv_w = ffn_pconv_stack[router_l_idx]
         past_fp = cfp_b[il]  # (B, 3, c_post) hoisted before loop!
         if post_conv_is_sharded:
@@ -943,6 +1020,41 @@ def _target_forward_core(
             v_conv_delta = v_win_8[0:3][None, :, :]  # (1, 3, 256) bf16
             o_loc_raw = w8a8_dense_pallas_v3(gated, swa_w.w_o_i8, swa_w.w_o_sc, layer_idx=swa_i_arr)  # (8, D)
             o_loc = o_loc_raw[0:1].reshape(1, 1, HIDDEN_SIZE) if (not use_fused_post_conv_m1) else o_loc_raw
+        elif use_fused_swa_q8:
+            # End-to-end Dual-TC VMEM-fused SWA Verify-8 (`w_qkvgr -> w_o` with 0 XLA prologue/gather glue!)
+            assert (
+                ck_b_8 is not None and cv_b_8 is not None
+                and swa_q_clip_8 is not None and swa_rel_clip_8 is not None
+                and swa_rev_t_all is not None
+                and swa_ks_slot_8 is not None and swa_vs_slot_8 is not None
+                and swa_valid_8_bf16 is not None and swa_qp0_mod_w is not None
+            )
+            gated, kq_t, vq_t, ks_t, vs_t = swa_fused_q8_pallas_v3(
+                qkvgr_raw,
+                ck_b_8,
+                cv_b_8,
+                swa_w.k_conv,
+                swa_w.v_conv,
+                swa_q_clip_8,
+                swa_rel_clip_8,
+                swa_rev_t_all,
+                swa_kr_ro,
+                swa_vr_ro,
+                swa_ks_slot_8,
+                swa_vs_slot_8,
+                swa_valid_8_bf16,
+                slot_ids,
+                swa_qp0_mod_w,
+                swa_idx=swa_i_arr,
+                layer_idx=jnp.int32(il),
+                qk_clip=qk_clip,
+                rel_clip_thr=rel_clip_thr,
+                rms_norm_eps=RMS_NORM_EPS,
+                ks_indexed_by_slot=False,
+            )
+            k_conv_delta = qkvgr_raw[:, :, 3072:3328].astype(jnp.bfloat16)
+            v_conv_delta = qkvgr_raw[:, :, 3328:3584].astype(jnp.bfloat16)
+            o_loc = w8a8_dense_pallas_v3(gated, swa_w.w_o_i8, swa_w.w_o_sc, layer_idx=swa_i_arr)
         else:
             qkvgr = qkvgr_raw[0:1].reshape(1, 1, -1) if pad_m1_to_8 else qkvgr_raw
             if swa_w.w_qkvgr_i8.shape[-1] == SWA_QKVGRS_PADDED_COLS:
@@ -1029,6 +1141,45 @@ def _target_forward_core(
                 add_residual=(sub_idx != 0),
             )
             ap_conv_delta = ap_win_8[0:3][None, :, :]
+        elif use_fused_post_conv_q8:
+            assert cap_b_8 is not None
+            o_sum = _psum_tp(o_loc).astype(jnp.bfloat16)
+            ap_conv_delta = o_sum
+            if is_static_sub:
+                if sub_idx == 0:
+                    res_norm = _rms_norm(res, None, RMS_NORM_EPS)
+                    blocks_n = blocks_n.at[blk_idx].set(res_norm)
+                    n_blks = n_blks + 1
+                cur_after_attn = post_conv_res_q8_pallas_v3(
+                    res,
+                    o_sum,
+                    cap_b_8,
+                    swa_w.attn_post_conv,
+                    layer_idx=jnp.int32(il),
+                    w_idx=swa_i_arr,
+                    add_residual=(sub_idx != 0),
+                    return_past_out=False,
+                )
+            else:
+                is_block_start = (sub_idx == 0)
+                res_norm = _rms_norm(res, None, RMS_NORM_EPS)
+                blocks_n = jnp.where(is_block_start, blocks_n.at[blk_idx].set(res_norm), blocks_n)
+                n_blks = jnp.where(is_block_start, n_blks + 1, n_blks)
+                o_conv = post_conv_res_q8_pallas_v3(
+                    res,
+                    o_sum,
+                    cap_b_8,
+                    swa_w.attn_post_conv,
+                    layer_idx=jnp.int32(il),
+                    w_idx=swa_i_arr,
+                    add_residual=False,
+                    return_past_out=False,
+                )
+                cur_after_attn = jnp.where(
+                    is_block_start,
+                    o_conv,
+                    (res.astype(jnp.float32) + o_conv.astype(jnp.float32)).astype(jnp.bfloat16),
+                )
         else:
             past_ap = cap_b[il]
             if post_conv_is_sharded:
@@ -1343,6 +1494,21 @@ def _target_forward_core(
                 add_residual=True,
             )
             g_ap_delta = ap_win_8[0:3][None, :, :]
+        elif use_fused_post_conv_q8:
+            assert cap_b_8 is not None
+            o_loc = w8a8_dense_pallas_v3(gated, glob_w.w_o_i8, glob_w.w_o_sc, layer_idx=blk_idx_arr)
+            o_sum = _psum_tp(o_loc).astype(jnp.bfloat16)
+            cur_after_attn = post_conv_res_q8_pallas_v3(
+                res,
+                o_sum,
+                cap_b_8,
+                glob_w.attn_post_conv,
+                layer_idx=jnp.int32(il),
+                w_idx=blk_idx_arr,
+                add_residual=True,
+                return_past_out=False,
+            )
+            g_ap_delta = o_sum
         else:
             o_loc = w8a8_dense_pallas_v3(gated, glob_w.w_o_i8, glob_w.w_o_sc, layer_idx=blk_idx_arr)
 
@@ -2002,6 +2168,7 @@ def _make_plain_decode_step_fn(
     stochastic_mode: str = "greedy",
     enable_shared_prefix: bool = False,
     ici_wire_mode: str = "bf16",
+    stop_token_ids: tuple[int, ...] = (),
     quest_top_k_pages: int | None = None,
 ):
     """Single-dispatch compiled 4-chip plain decode step: target Q=1 (+ fused DSpark commit + sampling).
@@ -2130,6 +2297,20 @@ def _make_plain_decode_step_fn(
                 jax.random.key(rng_seed, impl="rbg"),
             )
 
+        if stop_token_ids:
+            plain_hit_stop = jnp.zeros_like(next_tokens, dtype=jnp.bool_)
+            for _stid in stop_token_ids:
+                plain_hit_stop = plain_hit_stop | (next_tokens == jnp.int32(_stid))
+        else:
+            plain_hit_stop = None
+        next_meta = advance_plain_meta_on_device(
+            packed_meta,
+            next_tokens,
+            page_size=BLOCKSPEC_PAGE_SIZE,
+            meta_hdr=_PLAIN_META_HDR,
+            hit_stop=plain_hit_stop,
+        )
+
         if has_dspark:
             assert dw is not None and dkv is not None
             dw_c = jax.tree.map(lambda a: a[0], dw)
@@ -2148,11 +2329,13 @@ def _make_plain_decode_step_fn(
                 jax.tree.map(lambda a: a[None, ...], new_slots),
                 jax.tree.map(lambda a: a[None, ...], new_dkv),
                 next_tokens,
+                next_meta,
             )
         return (
             jax.tree.map(lambda a: a[None, ...], new_gkv),
             jax.tree.map(lambda a: a[None, ...], new_slots),
             next_tokens,
+            next_meta,
         )
 
     sh = P("tp")
@@ -2170,7 +2353,7 @@ def _make_plain_decode_step_fn(
 
         in_specs = (sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, rep)
         return jax.jit(
-            jax.shard_map(_body_d, mesh=mesh, in_specs=in_specs, out_specs=(sh, sh, sh, rep), check_vma=False),
+            jax.shard_map(_body_d, mesh=mesh, in_specs=in_specs, out_specs=(sh, sh, sh, rep, rep), check_vma=False),
             donate_argnums=(9, 10, 12),
         )
 
@@ -2186,7 +2369,7 @@ def _make_plain_decode_step_fn(
 
     in_specs = (sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, rep)
     return jax.jit(
-        jax.shard_map(_body_p, mesh=mesh, in_specs=in_specs, out_specs=(sh, sh, rep), check_vma=False),
+        jax.shard_map(_body_p, mesh=mesh, in_specs=in_specs, out_specs=(sh, sh, rep, rep), check_vma=False),
         donate_argnums=(9, 10),
     )
 
@@ -2894,6 +3077,12 @@ def _make_fused_dspark_step_fn(
                 jnp.minimum(n_accepts, first_stop_plus1),
                 jnp.int32(1),
             )
+            dspark_hit_stop = jnp.any(
+                is_stop & (j_idx < n_accepts[:, None]),
+                axis=1,
+            )
+        else:
+            dspark_hit_stop = None
 
         # 5. Post-accept ONLY SWA 1024-slot ring scatter (+ optional 2048-slot Global Near INT8 ring) &
         #    compact ShortConv `[n_accepts : n_accepts + 3]` selection (`-986.6 MB` cluster peak HBM!)
@@ -2988,18 +3177,29 @@ def _make_fused_dspark_step_fn(
             dw, dkv, taps8, qpos8, slot_ids, accept_mask, rope_freq_base=dspark_rope_freq_base
         )
 
+        # 7. On-device next-step metadata advance (<2 us, masks any EOS row to valid_batch=0!)
+        next_meta = advance_dspark_meta_on_device(
+            packed_meta,
+            emitted8,
+            n_accepts,
+            verify_q=verify_q,
+            page_size=BLOCKSPEC_PAGE_SIZE,
+            hit_stop=dspark_hit_stop,
+        )
+
         return (
             jax.tree.map(lambda a: a[None, ...], new_gkv),
             jax.tree.map(lambda a: a[None, ...], final_slots),
             jax.tree.map(lambda a: a[None, ...], final_dkv),
             emitted8,
             n_accepts,
+            next_meta,
         )
 
     sh = P("tp")
     rep = P()
     in_specs = (sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, rep)
-    out_specs = (sh, sh, sh, rep, rep)
+    out_specs = (sh, sh, sh, rep, rep, rep)
     return jax.jit(
         jax.shard_map(_run_fused, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
         donate_argnums=(9, 10, 12),
@@ -4020,6 +4220,7 @@ class LiveTPUv3Engine:
                 stochastic_mode=stochastic_mode,
                 enable_shared_prefix=enable_shared_prefix,
                 ici_wire_mode=self.ici_wire_mode,
+                stop_token_ids=self.stop_token_ids,
                 quest_top_k_pages=self.quest_top_k_pages,
             )
         return self._plain_decode_fns[key]
@@ -5080,20 +5281,20 @@ class LiveTPUv3Engine:
                         if use_aot:
                             comp_p = fn_p.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_p_j).compile()
                             self._plain_decode_compiled[ck] = comp_p
-                            self.gkv, self.slots, self.dkv, _ = comp_p(
+                            self.gkv, self.slots, self.dkv, _, _ = comp_p(
                                 *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_p_j
                             )
                         else:
-                            self.gkv, self.slots, self.dkv, _ = fn_p(
+                            self.gkv, self.slots, self.dkv, _, _ = fn_p(
                                 *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_p_j
                             )
                     else:
                         if use_aot:
                             comp_p = fn_p.lower(*self._w_common, self.gkv, self.slots, meta_p_j).compile()
                             self._plain_decode_compiled[ck] = comp_p
-                            self.gkv, self.slots, _ = comp_p(*self._w_common, self.gkv, self.slots, meta_p_j)
+                            self.gkv, self.slots, _, _ = comp_p(*self._w_common, self.gkv, self.slots, meta_p_j)
                         else:
-                            self.gkv, self.slots, _ = fn_p(*self._w_common, self.gkv, self.slots, meta_p_j)
+                            self.gkv, self.slots, _, _ = fn_p(*self._w_common, self.gkv, self.slots, meta_p_j)
             if has_dspark and self.draft_depth > 0:
                 use_adaptive = (b >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
                 c_base = self._dspark_meta_c_base
@@ -5125,11 +5326,11 @@ class LiveTPUv3Engine:
                         if use_aot:
                             comp_d = fn_d.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_d_j).compile()
                             self._fused_dspark_compiled[ck] = comp_d
-                            self.gkv, self.slots, self.dkv, _, _ = comp_d(
+                            self.gkv, self.slots, self.dkv, _, _, _ = comp_d(
                                 *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_d_j
                             )
                         else:
-                            self.gkv, self.slots, self.dkv, _, _ = fn_d(
+                            self.gkv, self.slots, self.dkv, _, _, _ = fn_d(
                                 *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_d_j
                             )
             print(
@@ -5170,7 +5371,57 @@ class LiveTPUv3Engine:
             if first_tok is not None:
                 return first_tok
 
-    def decode_step_plain(
+    def _dispatch_plain_meta(
+        self,
+        b_pad: int,
+        pb: int,
+        stochastic_mode: str,
+        use_shared_prefix: bool,
+        meta_j: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Dispatch one compiled Plain decode step asynchronously on TPU without blocking."""
+        has_dspark = (
+            self.dspark_weights is not None
+            and self.dkv is not None
+            and self._dspark_arrs is not None
+        )
+        fn = self._get_plain_decode_fn(
+            b_pad,
+            pb,
+            stochastic_mode=stochastic_mode,
+            enable_shared_prefix=use_shared_prefix,
+        )
+        c_key = (b_pad, pb, stochastic_mode, use_shared_prefix, has_dspark)
+        use_aot = bool(self.devices and self.devices[0].platform == "tpu")
+        if has_dspark:
+            if use_aot:
+                compiled = self._plain_decode_compiled.get(c_key)
+                if compiled is None:
+                    compiled = fn.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j).compile()
+                    self._plain_decode_compiled[c_key] = compiled
+                self.gkv, self.slots, self.dkv, next_tokens, next_meta = compiled(
+                    *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
+                )
+            else:
+                self.gkv, self.slots, self.dkv, next_tokens, next_meta = fn(
+                    *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
+                )
+        else:
+            if use_aot:
+                compiled = self._plain_decode_compiled.get(c_key)
+                if compiled is None:
+                    compiled = fn.lower(*self._w_common, self.gkv, self.slots, meta_j).compile()
+                    self._plain_decode_compiled[c_key] = compiled
+                self.gkv, self.slots, next_tokens, next_meta = compiled(
+                    *self._w_common, self.gkv, self.slots, meta_j,
+                )
+            else:
+                self.gkv, self.slots, next_tokens, next_meta = fn(
+                    *self._w_common, self.gkv, self.slots, meta_j,
+                )
+        return next_tokens, next_meta
+
+    def submit_plain_step(
         self,
         session_ids: list[str],
         input_tokens: list[int],
@@ -5178,8 +5429,9 @@ class LiveTPUv3Engine:
         temperatures: list[float] | None = None,
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
-    ) -> list[int]:
-        """Single-dispatch batched 1-token decode across `B` sessions (1 packed host->TPU transfer!)."""
+        preallocate_lookahead: bool = True,
+    ) -> tuple[PipelineBatchSignature, jax.Array, jax.Array]:
+        """Pack metadata and dispatch a Plain decode step asynchronously (returns device futures)."""
         n_act = len(session_ids)
         b_pad = next((b for b in self.BATCH_BUCKETS if b >= n_act), ((n_act + 7) // 8) * 8)
         temps = list(temperatures) if temperatures is not None else [0.0] * n_act
@@ -5190,6 +5442,11 @@ class LiveTPUv3Engine:
         for i in range(n_act):
             s = active_sess[i]
             self._ensure_pages(s, len(s.token_ids) + 1)
+            if preallocate_lookahead and len(self._free_pages) > 0:
+                la_target = len(s.token_ids) + 2
+                la_need = (la_target + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+                if la_target <= self.max_context and la_need <= self.max_pages_per_seq and len(s.page_table) < la_need:
+                    self._ensure_pages(s, la_target)
 
         pb = self._choose_page_bucket(sess_list)
         meta = np.zeros((b_pad, _PLAIN_META_HDR + pb), dtype=np.int32)
@@ -5236,58 +5493,250 @@ class LiveTPUv3Engine:
             meta[0, 9] = int(np.uint32(rng_seed).view(np.int32))
         meta[0, 10] = int(shared_p)
 
+        sig = make_batch_signature(
+            mode="plain",
+            session_ids=session_ids,
+            temperatures=temps,
+            top_ps=tps,
+            shared_p=shared_p,
+            b_pad=b_pad,
+            pb=pb,
+            verify_q=1,
+            stochastic_mode=stochastic_mode,
+            use_adaptive=False,
+        )
+        meta_j = jax.device_put(meta, self._sharding_rep)
+        next_tokens, next_meta = self._dispatch_plain_meta(
+            b_pad, pb, stochastic_mode, use_shared_prefix, meta_j
+        )
+        return sig, next_tokens, next_meta
+
+    def submit_plain_step_from_meta(
+        self,
+        sig: PipelineBatchSignature,
+        meta_dev: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Dispatch a chained Plain decode step directly from on-device `next_meta` (zero H2D!)."""
+        return self._dispatch_plain_meta(
+            sig.b_pad,
+            sig.pb,
+            sig.stochastic_mode,
+            sig.shared_p > 0,
+            meta_dev,
+        )
+
+    def commit_plain_materialized(
+        self,
+        session_ids: tuple[str, ...] | list[str],
+        input_tokens: tuple[int, ...] | list[int],
+        emitted_tokens: tuple[tuple[int, ...], ...] | list[tuple[int, ...]],
+    ) -> None:
+        """Commit host `token_ids` & counters for a materialized Plain decode step."""
         has_dspark = (
             self.dspark_weights is not None
             and self.dkv is not None
             and self._dspark_arrs is not None
         )
-        fn = self._get_plain_decode_fn(
+        for i, sid in enumerate(session_ids):
+            if not emitted_tokens[i]:
+                continue
+            s = self.sessions.get(sid)
+            if s is not None:
+                s.token_ids.append(int(input_tokens[i]))
+                if has_dspark:
+                    s.dspark_pos = len(s.token_ids)
+            self.total_decode_tokens += 1
+
+    def decode_step_plain(
+        self,
+        session_ids: list[str],
+        input_tokens: list[int],
+        *,
+        temperatures: list[float] | None = None,
+        top_ps: list[float] | None = None,
+        top_p: float = 0.95,
+    ) -> list[int]:
+        """Single-dispatch batched 1-token decode across `B` sessions (1 packed host->TPU transfer!)."""
+        n_act = len(session_ids)
+        _, next_tokens, _ = self.submit_plain_step(
+            session_ids,
+            input_tokens,
+            temperatures=temperatures,
+            top_ps=top_ps,
+            top_p=top_p,
+            preallocate_lookahead=False,
+        )
+        # Single tiny host sync: (b_pad,) int32 (4 bytes at B=1!)
+        next_np = np.asarray(next_tokens)
+        out_tokens = [int(next_np[i]) for i in range(n_act)]
+        self.commit_plain_materialized(
+            session_ids,
+            input_tokens,
+            [(tok,) for tok in out_tokens],
+        )
+        return out_tokens
+
+    def _dispatch_dspark_meta(
+        self,
+        b_pad: int,
+        pb: int,
+        stochastic_mode: str,
+        use_adaptive: bool,
+        use_shared_prefix: bool,
+        meta_j: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Dispatch one compiled DSpark step asynchronously on TPU without blocking."""
+        fn = self._get_fused_dspark_fn(
             b_pad,
             pb,
             stochastic_mode=stochastic_mode,
+            enable_adaptive_verify=use_adaptive,
             enable_shared_prefix=use_shared_prefix,
         )
-        c_key = (b_pad, pb, stochastic_mode, use_shared_prefix, has_dspark)
-        meta_j = jax.device_put(meta, self._sharding_rep)
-        use_aot = bool(self.devices and self.devices[0].platform == "tpu")
-        if has_dspark:
-            if use_aot:
-                compiled = self._plain_decode_compiled.get(c_key)
-                if compiled is None:
-                    compiled = fn.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j).compile()
-                    self._plain_decode_compiled[c_key] = compiled
-                self.gkv, self.slots, self.dkv, next_tokens = compiled(
-                    *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
-                )
-            else:
-                self.gkv, self.slots, self.dkv, next_tokens = fn(
-                    *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
-                )
+        c_key = (b_pad, pb, stochastic_mode, use_adaptive, use_shared_prefix)
+        if self.devices and self.devices[0].platform == "tpu":
+            compiled = self._fused_dspark_compiled.get(c_key)
+            if compiled is None:
+                compiled = fn.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j).compile()
+                self._fused_dspark_compiled[c_key] = compiled
+            self.gkv, self.slots, self.dkv, emitted8, n_accepts, next_meta = compiled(
+                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
+            )
         else:
-            if use_aot:
-                compiled = self._plain_decode_compiled.get(c_key)
-                if compiled is None:
-                    compiled = fn.lower(*self._w_common, self.gkv, self.slots, meta_j).compile()
-                    self._plain_decode_compiled[c_key] = compiled
-                self.gkv, self.slots, next_tokens = compiled(
-                    *self._w_common, self.gkv, self.slots, meta_j,
-                )
-            else:
-                self.gkv, self.slots, next_tokens = fn(
-                    *self._w_common, self.gkv, self.slots, meta_j,
-                )
+            self.gkv, self.slots, self.dkv, emitted8, n_accepts, next_meta = fn(
+                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
+            )
+        return emitted8, n_accepts, next_meta
 
-        # Single tiny host sync: (b_pad,) int32 (4 bytes at B=1!)
-        next_np = np.asarray(next_tokens)
-        out_tokens: list[int] = []
+    def submit_dspark_step(
+        self,
+        session_ids: list[str],
+        anchor_tokens: list[int],
+        *,
+        temperatures: list[float] | None = None,
+        top_ps: list[float] | None = None,
+        top_p: float = 0.95,
+        preallocate_lookahead: bool = True,
+    ) -> tuple[PipelineBatchSignature, jax.Array, jax.Array, jax.Array]:
+        """Pack metadata and dispatch a DSpark step asynchronously (all sessions must have verify_q headroom)."""
+        verify_q = self._verify_q
+        c_base = self._dspark_meta_c_base
+        meta_hdr = self._dspark_meta_hdr
+        n_act = len(session_ids)
+        temps = list(temperatures) if temperatures is not None else [0.0] * n_act
+        tps = list(top_ps) if top_ps is not None else [top_p] * n_act
+
+        b_pad = next((b for b in self.BATCH_BUCKETS if b >= n_act), ((n_act + 7) // 8) * 8)
+        active_sess = [self.sessions[sid] for sid in session_ids]
+        sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
         for i in range(n_act):
             s = active_sess[i]
-            s.token_ids.append(int(input_tokens[i]))
-            if has_dspark:
+            self._ensure_pages(s, len(s.token_ids) + verify_q)
+            if preallocate_lookahead and len(self._free_pages) > 0:
+                la_target = len(s.token_ids) + 2 * verify_q
+                la_need = (la_target + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+                if la_target <= self.max_context and la_need <= self.max_pages_per_seq and len(s.page_table) < la_need:
+                    self._ensure_pages(s, la_target)
+
+        pb = self._choose_page_bucket(sess_list)
+        meta = np.zeros((b_pad, meta_hdr + pb), dtype=np.int32)
+        meta[:, c_base + 1] = int(np.float32(1.0).view(np.int32))  # default top_ps = 1.0
+
+        for i in range(n_act):
+            s = active_sess[i]
+            p0 = len(s.token_ids)
+            meta[i, 0] = int(anchor_tokens[i])
+            meta[i, 1] = p0
+            meta[i, 2] = s.slot_id
+            meta[i, 3] = 1
+            for j in range(verify_q):
+                pj = p0 + j
+                meta[i, 4 + j] = s.page_table[pj // BLOCKSPEC_PAGE_SIZE]
+                meta[i, 4 + verify_q + j] = pj % BLOCKSPEC_PAGE_SIZE
+            meta[i, c_base + 0] = int(np.float32(temps[i]).view(np.int32))
+            meta[i, c_base + 1] = int(np.float32(tps[i]).view(np.int32))
+            n_pt = min(len(s.page_table), pb)
+            if n_pt:
+                meta[i, meta_hdr : meta_hdr + n_pt] = s.page_table[:n_pt]
+
+        shared_p = self._compute_shared_far_pages(active_sess)
+        use_shared_prefix = shared_p > 0
+        if use_shared_prefix and b_pad > n_act:
+            pad_pos = (shared_p + 1) * BLOCKSPEC_PAGE_SIZE
+            for i in range(n_act, b_pad):
+                meta[i, meta_hdr : meta_hdr + shared_p] = meta[
+                    0, meta_hdr : meta_hdr + shared_p
+                ]
+                meta[i, 1] = pad_pos
+
+        if not any(t > 1e-5 for t in temps):
+            stochastic_mode = "greedy"
+        elif all(tp >= 1.0 - 1e-6 for tp, t in zip(tps, temps) if t > 1e-5):
+            stochastic_mode = "full_vocab"
+        else:
+            stochastic_mode = "top_p"
+
+        if stochastic_mode != "greedy":
+            rng_seed = int(self._rng.integers(0, 2**31 - 1))
+            meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
+        use_adaptive = (b_pad >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
+        meta[0, c_base + 3] = int(np.float32(self.adaptive_min_survival).view(np.int32))
+        meta[0, c_base + 4] = int(shared_p)
+
+        sig = make_batch_signature(
+            mode="dspark",
+            session_ids=session_ids,
+            temperatures=temps,
+            top_ps=tps,
+            shared_p=shared_p,
+            b_pad=b_pad,
+            pb=pb,
+            verify_q=verify_q,
+            stochastic_mode=stochastic_mode,
+            use_adaptive=use_adaptive,
+        )
+        meta_j = jax.device_put(meta, self._sharding_rep)
+        emitted8, n_accepts, next_meta = self._dispatch_dspark_meta(
+            b_pad, pb, stochastic_mode, use_adaptive, use_shared_prefix, meta_j
+        )
+        return sig, emitted8, n_accepts, next_meta
+
+    def submit_dspark_step_from_meta(
+        self,
+        sig: PipelineBatchSignature,
+        meta_dev: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Dispatch a chained DSpark decode step directly from on-device `next_meta` (zero H2D!)."""
+        return self._dispatch_dspark_meta(
+            sig.b_pad,
+            sig.pb,
+            sig.stochastic_mode,
+            sig.use_adaptive,
+            sig.shared_p > 0,
+            meta_dev,
+        )
+
+    def commit_dspark_materialized(
+        self,
+        session_ids: tuple[str, ...] | list[str],
+        anchor_tokens: tuple[int, ...] | list[int],
+        emitted_tokens: tuple[tuple[int, ...], ...] | list[tuple[int, ...]],
+    ) -> None:
+        """Commit host `token_ids` & counters for a materialized DSpark decode step."""
+        for i, sid in enumerate(session_ids):
+            emitted = emitted_tokens[i]
+            if not emitted:
+                continue
+            s = self.sessions.get(sid)
+            n_acc = len(emitted)
+            if s is not None:
+                s.token_ids.append(int(anchor_tokens[i]))
+                if n_acc > 1:
+                    s.token_ids.extend(int(t) for t in emitted[:-1])
                 s.dspark_pos = len(s.token_ids)
-            out_tokens.append(int(next_np[i]))
-        self.total_decode_tokens += n_act
-        return out_tokens
+            self.dspark_steps += 1
+            self.dspark_accepted_total += n_acc
+            self.total_decode_tokens += n_acc
 
     def decode_step_dspark(
         self,
@@ -5326,8 +5775,6 @@ class LiveTPUv3Engine:
             ]
 
         verify_q = self._verify_q
-        c_base = self._dspark_meta_c_base
-        meta_hdr = self._dspark_meta_hdr
 
         # Guard against context-limit overrun: any session with `< verify_q` tokens of headroom falls back to plain Q=1!
         spec_indices: list[int] = []
@@ -5351,100 +5798,29 @@ class LiveTPUv3Engine:
         if not spec_indices:
             return results
 
-        n_act = len(spec_indices)
-        b_pad = next((b for b in self.BATCH_BUCKETS if b >= n_act), ((n_act + 7) // 8) * 8)
-        active_sess = [self.sessions[session_ids[i]] for i in spec_indices]
-        sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
-        for i in range(n_act):
-            s = active_sess[i]
-            self._ensure_pages(s, len(s.token_ids) + verify_q)
-
-        pb = self._choose_page_bucket(sess_list)
-        meta = np.zeros((b_pad, meta_hdr + pb), dtype=np.int32)
-        meta[:, c_base + 1] = int(np.float32(1.0).view(np.int32))  # default top_ps = 1.0
-
-        for i, orig_idx in enumerate(spec_indices):
-            s = active_sess[i]
-            p0 = len(s.token_ids)
-            meta[i, 0] = int(anchor_tokens[orig_idx])
-            meta[i, 1] = p0
-            meta[i, 2] = s.slot_id
-            meta[i, 3] = 1
-            for j in range(verify_q):
-                pj = p0 + j
-                meta[i, 4 + j] = s.page_table[pj // BLOCKSPEC_PAGE_SIZE]
-                meta[i, 4 + verify_q + j] = pj % BLOCKSPEC_PAGE_SIZE
-            meta[i, c_base + 0] = int(np.float32(temps[orig_idx]).view(np.int32))
-            meta[i, c_base + 1] = int(np.float32(tps[orig_idx]).view(np.int32))
-            n_pt = min(len(s.page_table), pb)
-            if n_pt:
-                meta[i, meta_hdr : meta_hdr + n_pt] = s.page_table[:n_pt]
-
-        shared_p = self._compute_shared_far_pages(active_sess)
-        use_shared_prefix = shared_p > 0
-        if use_shared_prefix and b_pad > n_act:
-            pad_pos = (shared_p + 1) * BLOCKSPEC_PAGE_SIZE
-            for i in range(n_act, b_pad):
-                meta[i, meta_hdr : meta_hdr + shared_p] = meta[
-                    0, meta_hdr : meta_hdr + shared_p
-                ]
-                meta[i, 1] = pad_pos
-
-        spec_temps = [temps[orig_idx] for orig_idx in spec_indices]
-        spec_tps = [tps[orig_idx] for orig_idx in spec_indices]
-        if not any(t > 1e-5 for t in spec_temps):
-            stochastic_mode = "greedy"
-        elif all(tp >= 1.0 - 1e-6 for tp, t in zip(spec_tps, spec_temps) if t > 1e-5):
-            stochastic_mode = "full_vocab"
-        else:
-            stochastic_mode = "top_p"
-
-        if stochastic_mode != "greedy":
-            rng_seed = int(self._rng.integers(0, 2**31 - 1))
-            meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
-        use_adaptive = (b_pad >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
-        meta[0, c_base + 3] = int(np.float32(self.adaptive_min_survival).view(np.int32))
-        meta[0, c_base + 4] = int(shared_p)
-
-        fn = self._get_fused_dspark_fn(
-            b_pad,
-            pb,
-            stochastic_mode=stochastic_mode,
-            enable_adaptive_verify=use_adaptive,
-            enable_shared_prefix=use_shared_prefix,
+        spec_sids = [session_ids[i] for i in spec_indices]
+        spec_ancs = [anchor_tokens[i] for i in spec_indices]
+        spec_temps = [temps[i] for i in spec_indices]
+        spec_tps = [tps[i] for i in spec_indices]
+        _, emitted8, n_accepts, _ = self.submit_dspark_step(
+            spec_sids,
+            spec_ancs,
+            temperatures=spec_temps,
+            top_ps=spec_tps,
+            top_p=top_p,
+            preallocate_lookahead=False,
         )
-        c_key = (b_pad, pb, stochastic_mode, use_adaptive, use_shared_prefix)
-        meta_j = jax.device_put(meta, self._sharding_rep)
-        if self.devices and self.devices[0].platform == "tpu":
-            compiled = self._fused_dspark_compiled.get(c_key)
-            if compiled is None:
-                compiled = fn.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j).compile()
-                self._fused_dspark_compiled[c_key] = compiled
-            self.gkv, self.slots, self.dkv, emitted8, n_accepts = compiled(
-                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
-            )
-        else:
-            self.gkv, self.slots, self.dkv, emitted8, n_accepts = fn(
-                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
-            )
 
-        # Single tiny host transfer: (b_pad, 8) + (b_pad,) int32 (36 bytes/request!)
+        # Single tiny host transfer: (b_pad, verify_q) + (b_pad,) int32 (36 bytes/request!)
         emitted8_np = np.asarray(emitted8)
         n_acc_np = np.asarray(n_accepts)
 
+        emitted_tuples: list[tuple[int, ...]] = []
         for i, orig_idx in enumerate(spec_indices):
-            s = active_sess[i]
             n_acc = int(n_acc_np[i])
             emitted = [int(x) for x in emitted8_np[i, :n_acc]]
-            # Commit [anchor, accepted_drafts...] into session history; emitted[-1] is next step's anchor!
-            s.token_ids.append(int(anchor_tokens[orig_idx]))
-            if n_acc > 1:
-                s.token_ids.extend(emitted[:-1])
-            s.dspark_pos = len(s.token_ids)
+            emitted_tuples.append(tuple(emitted))
             results[orig_idx] = emitted
 
-            self.dspark_steps += 1
-            self.dspark_accepted_total += n_acc
-            self.total_decode_tokens += n_acc
-
+        self.commit_dspark_materialized(spec_sids, spec_ancs, emitted_tuples)
         return results

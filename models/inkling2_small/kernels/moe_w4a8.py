@@ -2972,7 +2972,7 @@ def w4a16_moe_tp4_m1_pallas(
 
 
 def w4a16_moe_tp4_small_dedup_pallas(
-    x_bf16: jax.Array,       # (n_tok, K) bf16, 2 <= n_tok <= 8
+    x_bf16: jax.Array,       # (n_tok, K) bf16, 1 <= n_tok <= 8
     topk_ids: jax.Array,     # (n_tok, K_top) i32
     topk_weights: jax.Array, # (n_tok, K_top) f32
     weights: W4A8TP4ExpertWeights,
@@ -2982,11 +2982,13 @@ def w4a16_moe_tp4_small_dedup_pallas(
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
 ) -> jax.Array:
-    """Deduped zero-scatter 5-stage fused-W4A8 TP=4 MoE for `2 <= n_tok <= 8` (`B=1` DSpark verify-8 & `B=2..8` plain!).
+    """Deduped zero-scatter 5-stage fused-W4A8 TP=4 MoE for `1 <= n_tok <= 8` (`B=1` DSpark verify-8 & `B=2..8` plain!).
 
     All `<= 8` tokens share ONE `(8, K)` INT8 VMEM tile while each unique active expert streams once
     through the 5-stage double-buffered async DMA pipeline (`192`-row int4->int8 + `bn_sub=1152` Down,
-    zero VMEM spill, zero `y_tiles` HBM writes!).
+    zero VMEM spill, zero `y_tiles` HBM writes!). In the 2-stage contiguous path, route deduplication
+    runs directly in SMEM inside the kernel prologue (`O(E + M_r)` direct table), eliminating all XLA
+    sort/cumsum/scatter/3D-broadcast overhead.
     """
     is_4d = weights.w_gu_i4.ndim == 4
     w_gu_i4, w_gu_sc, w_dn_i4, w_dn_sc = weights
@@ -3003,40 +3005,10 @@ def w4a16_moe_tp4_small_dedup_pallas(
     tail_cols = i_loc - main_cols
 
     n_tok = int(x_bf16.shape[0])
+    k_top = int(topk_ids.shape[1])
+    n_routes = n_tok * k_top
     pad_t = 8 - n_tok
     x8 = jnp.pad(x_bf16.astype(jnp.bfloat16), ((0, pad_t), (0, 0))) if pad_t > 0 else x_bf16.astype(jnp.bfloat16)
-
-    valid_r = (topk_ids >= 0) & (topk_ids < n_experts) & (topk_weights > 0.0)
-    safe_ids = jnp.where(valid_r, topk_ids.astype(jnp.int32), jnp.int32(0))
-    safe_rw = jnp.where(valid_r, topk_weights.astype(jnp.float32), jnp.float32(0.0))
-
-    # Deduplicate valid expert IDs across all `n_tok * k_top` routes (even length for 2-TC split)
-    e_key = jnp.where(valid_r.reshape(-1), safe_ids.reshape(-1), jnp.int32(n_experts))
-    if e_key.shape[0] % 2 != 0:
-        e_key = jnp.concatenate([e_key, jnp.asarray([n_experts], dtype=jnp.int32)], axis=0)
-    order = jnp.argsort(e_key)
-    e_s = e_key[order]
-    is_valid_s = e_s < n_experts
-    is_new = is_valid_s & jnp.concatenate([jnp.ones((1,), dtype=jnp.bool_), e_s[1:] != e_s[:-1]])
-    m_r = int(e_s.shape[0])
-    pos = jnp.cumsum(is_new.astype(jnp.int32)) - jnp.int32(1)
-    n_uniq = jnp.sum(is_new.astype(jnp.int32))
-    dst = jnp.where(is_new, pos, jnp.int32(m_r))
-    u_exp = jnp.zeros((m_r + 1,), dtype=jnp.int32).at[dst].set(jnp.where(is_new, e_s, jnp.int32(0)))[:m_r]
-    u_valid = jnp.arange(m_r, dtype=jnp.int32) < n_uniq
-
-    if pad_t > 0:
-        safe_ids_8 = jnp.pad(safe_ids, ((0, pad_t), (0, 0)))
-        safe_rw_8 = jnp.pad(safe_rw, ((0, pad_t), (0, 0)))
-        valid_r_8 = jnp.pad(valid_r, ((0, pad_t), (0, 0)))
-    else:
-        safe_ids_8, safe_rw_8, valid_r_8 = safe_ids, safe_rw, valid_r
-    match = (safe_ids_8[None, :, :] == u_exp[:, None, None]) & valid_r_8[None, :, :] & u_valid[:, None, None]
-    u_rw = jnp.sum(jnp.where(match, safe_rw_8[None, :, :], jnp.float32(0.0)), axis=2)  # (M_r, 8) f32
-
-    steps_per_tc = jnp.maximum((n_uniq + 1) // 2, jnp.int32(1))
-    u_rw_1d = u_rw.reshape(-1)
-    l_arr = jnp.asarray([0 if layer_idx is None else layer_idx, steps_per_tc], dtype=jnp.int32)
     is_interp = _is_tpu_interpret_mode(False)
 
     use_2stage_contig = (
@@ -3047,7 +3019,7 @@ def w4a16_moe_tp4_small_dedup_pallas(
         and (two_i % 128 == 0)
         and (d_dim % 128 == 0)
     )
-    est_uniq = min(n_experts, n_tok * int(topk_ids.shape[1]))
+    est_uniq = min(n_experts, n_routes)
     expert_bytes = (k_dim * two_i // 2) + (n_groups_k * two_i * 2) + (i_loc * d_dim // 2) + (n_groups_i * d_dim * 2)
     cost_est = pl.CostEstimate(
         flops=2 * 8 * est_uniq * (k_dim * two_i + i_loc * d_dim),
@@ -3058,18 +3030,68 @@ def w4a16_moe_tp4_small_dedup_pallas(
     if use_2stage_contig:
         dn_sub = 1152 if (d_dim % 1152 == 0) else (512 if (d_dim % 512 == 0) else d_dim)
         n_dn_sub = d_dim // dn_sub
+        m_r = max(2, ((min(n_routes, n_experts) + 1) // 2) * 2)
+        k_is_pow2 = (k_top & (k_top - 1)) == 0
+        k_shift = k_top.bit_length() - 1
+
+        raw_ids_flat = topk_ids.astype(jnp.int32).reshape(-1)
+        raw_rw_flat = topk_weights.astype(jnp.float32).reshape(-1)
+        l_arr = jnp.asarray([0 if layer_idx is None else layer_idx], dtype=jnp.int32)
 
         def _kfn_dedup_2stage(
-            rw_s, ep_s, ly_s, xr,
+            raw_ids_s, raw_rw_s, ly_s, xr,
             w_gu_hbm, w_gus_hbm, w_dn_hbm, w_dns_hbm,
             orf,
             gu_w_vmem, gu_s_vmem, dn_w_vmem, dn_s_vmem,
             x_i8_vmem, x_sc_vmem, acc_out_vmem,
+            slot_map_s, u_exp_s, u_rw_s, n_uniq_s,
             sem_gu_w, sem_gu_s, sem_dn_w, sem_dn_s,
         ):
             tc = pl.program_id(0)
             l_idx = ly_s[0]
-            sptc = ly_s[1]
+
+            # O(E + M_r) direct-table route deduplication in SMEM (zero XLA sort/cumsum/scatter/3D-broadcast!)
+            def _init_slot_map(i, _):
+                slot_map_s[i] = jnp.int32(-1)
+                return None
+
+            jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_experts), _init_slot_map, None)
+            n_uniq_s[0] = jnp.int32(0)
+
+            def _dedup_route(idx, _):
+                tok = (idx >> jnp.int32(k_shift)) if k_is_pow2 else jax.lax.div(idx, jnp.int32(k_top))
+                eid = raw_ids_s[idx]
+                rw = raw_rw_s[idx]
+                is_valid = (
+                    (eid >= jnp.int32(0))
+                    & (eid < jnp.int32(n_experts))
+                    & (rw > jnp.float32(0.0))
+                )
+
+                @pl.when(is_valid)
+                def _handle_valid():
+                    slot = slot_map_s[eid]
+                    cur = n_uniq_s[0]
+                    is_new = slot < jnp.int32(0)
+
+                    @pl.when(is_new)
+                    def _alloc_slot():
+                        slot_map_s[eid] = cur
+                        u_exp_s[cur] = eid
+                        cbase = cur * jnp.int32(8)
+                        for r in range(8):
+                            u_rw_s[cbase + jnp.int32(r)] = jnp.float32(0.0)
+                        n_uniq_s[0] = cur + jnp.int32(1)
+
+                    eff_slot = jnp.where(is_new, cur, slot)
+                    rw_idx = eff_slot * jnp.int32(8) + tok
+                    u_rw_s[rw_idx] = u_rw_s[rw_idx] + rw
+
+                return None
+
+            jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_routes), _dedup_route, None)
+            n_uniq = n_uniq_s[0]
+            my_steps = (n_uniq + jnp.int32(1) - tc) >> jnp.int32(1)
 
             def _gu_src(eid):
                 if is_4d:
@@ -3101,66 +3123,72 @@ def w4a16_moe_tp4_small_dedup_pallas(
                 pltpu.make_async_copy(ws, dn_w_vmem.at[slot], sem_dn_w.at[slot]).wait()
                 pltpu.make_async_copy(ss, dn_s_vmem.at[slot], sem_dn_s.at[slot]).wait()
 
-            _start_gu(0, ep_s[tc])
-            xi8, xsc = _tp4_quantize_vmem_i8(xr[...].astype(jnp.float32))
-            x_i8_vmem[...] = xi8
-            x_sc_vmem[...] = jnp.broadcast_to(xsc, (8, 128))
-            acc_out_vmem[...] = jnp.zeros((8, d_dim), dtype=jnp.float32)
+            @pl.when(my_steps > jnp.int32(0))
+            def _run_active():
+                _start_gu(0, u_exp_s[tc])
+                xi8, xsc = _tp4_quantize_vmem_i8(xr[...].astype(jnp.float32))
+                x_i8_vmem[...] = xi8
+                x_sc_vmem[...] = jnp.broadcast_to(xsc, (8, 128))
+                acc_out_vmem[...] = jnp.zeros((8, d_dim), dtype=jnp.float32)
 
-            def _step_body(st, _):
-                u_idx = st * 2 + tc
-                eid = ep_s[u_idx]
-                sl = st & 1
-                nsl = (st + 1) & 1
-                x_i8_reg = x_i8_vmem[...]
-                x_sc_reg = x_sc_vmem[:, 0:1]
+                def _step_body(st, _):
+                    u_idx = st * jnp.int32(2) + tc
+                    eid = u_exp_s[u_idx]
+                    sl = st & jnp.int32(1)
+                    nsl = (st + jnp.int32(1)) & jnp.int32(1)
+                    x_i8_reg = x_i8_vmem[...]
+                    x_sc_reg = x_sc_vmem[:, 0:1]
 
-                _start_dn(sl, eid)
-                _wait_gu(sl, eid)
-                acc_gu = _tp4_accum_gu_w4a8_spillfree(
-                    jnp.zeros((8, two_i), dtype=jnp.float32),
-                    x_i8_reg,
-                    gu_w_vmem.at[sl],
-                    gu_s_vmem.at[sl],
-                    n_groups=n_groups_k,
-                    group_size=group_size,
-                    k_offset=0,
-                )
-                hf = _tp4_situ_from_packed_gu(
-                    acc_gu * x_sc_reg,
-                    bm=8,
-                    main_cols=main_cols,
-                    tail_cols=tail_cols,
-                    situ_beta=situ_beta,
-                    situ_linear_beta=situ_linear_beta,
-                )
-                hi8, hsc = _tp4_quantize_vmem_i8(hf)
-                base = u_idx * 8
-                row_rw = jnp.stack([rw_s[base + r] for r in range(8)], axis=0)[:, None]
-                srw = hsc * row_rw
-
-                @pl.when(st + 1 < sptc)
-                def _pref_next():
-                    _start_gu(nsl, ep_s[(st + 1) * 2 + tc])
-
-                _wait_dn(sl, eid)
-                for sub in range(n_dn_sub):
-                    c0 = sub * dn_sub
-                    dc = _tp4_accum_dn_w4a8_chunk(
-                        hi8,
-                        dn_w_vmem.at[sl],
-                        dn_s_vmem.at[sl],
-                        bm=8,
-                        col_start=c0,
-                        col_width=dn_sub,
-                        n_groups_i=n_groups_i,
+                    _start_dn(sl, eid)
+                    _wait_gu(sl, eid)
+                    acc_gu = _tp4_accum_gu_w4a8_spillfree(
+                        jnp.zeros((8, two_i), dtype=jnp.float32),
+                        x_i8_reg,
+                        gu_w_vmem.at[sl],
+                        gu_s_vmem.at[sl],
+                        n_groups=n_groups_k,
                         group_size=group_size,
+                        k_offset=0,
                     )
-                    acc_out_vmem[:, pl.ds(c0, dn_sub)] = acc_out_vmem[:, pl.ds(c0, dn_sub)] + dc * srw
-                return None
+                    hf = _tp4_situ_from_packed_gu(
+                        acc_gu * x_sc_reg,
+                        bm=8,
+                        main_cols=main_cols,
+                        tail_cols=tail_cols,
+                        situ_beta=situ_beta,
+                        situ_linear_beta=situ_linear_beta,
+                    )
+                    hi8, hsc = _tp4_quantize_vmem_i8(hf)
+                    base = u_idx * jnp.int32(8)
+                    row_rw = jnp.stack([u_rw_s[base + jnp.int32(r)] for r in range(8)], axis=0)[:, None]
+                    srw = hsc * row_rw
 
-            jax.lax.fori_loop(jnp.int32(0), sptc, _step_body, None)
-            orf[0] = acc_out_vmem[...].astype(jnp.bfloat16)
+                    @pl.when(st + jnp.int32(1) < my_steps)
+                    def _pref_next():
+                        _start_gu(nsl, u_exp_s[(st + jnp.int32(1)) * jnp.int32(2) + tc])
+
+                    _wait_dn(sl, eid)
+                    for sub in range(n_dn_sub):
+                        c0 = sub * dn_sub
+                        dc = _tp4_accum_dn_w4a8_chunk(
+                            hi8,
+                            dn_w_vmem.at[sl],
+                            dn_s_vmem.at[sl],
+                            bm=8,
+                            col_start=c0,
+                            col_width=dn_sub,
+                            n_groups_i=n_groups_i,
+                            group_size=group_size,
+                        )
+                        acc_out_vmem[:, pl.ds(c0, dn_sub)] = acc_out_vmem[:, pl.ds(c0, dn_sub)] + dc * srw
+                    return None
+
+                jax.lax.fori_loop(jnp.int32(0), my_steps, _step_body, None)
+                orf[0] = acc_out_vmem[...].astype(jnp.bfloat16)
+
+            @pl.when(my_steps == jnp.int32(0))
+            def _run_empty():
+                orf[0] = jnp.zeros((8, d_dim), dtype=jnp.bfloat16)
 
         cparams_kw: dict[str, Any] = {
             "dimension_semantics": ("parallel",),
@@ -3192,6 +3220,10 @@ def w4a16_moe_tp4_small_dedup_pallas(
                         pltpu.VMEM((8, k_dim), jnp.int8),
                         pltpu.VMEM((8, 128), jnp.float32),
                         pltpu.VMEM((8, d_dim), jnp.float32),
+                        pltpu.SMEM((n_experts,), jnp.int32),
+                        pltpu.SMEM((m_r,), jnp.int32),
+                        pltpu.SMEM((m_r * 8,), jnp.float32),
+                        pltpu.SMEM((1,), jnp.int32),
                         pltpu.SemaphoreType.DMA((2,)),
                         pltpu.SemaphoreType.DMA((2,)),
                         pltpu.SemaphoreType.DMA((2,)),
@@ -3200,8 +3232,39 @@ def w4a16_moe_tp4_small_dedup_pallas(
                 ),
                 compiler_params=pltpu.CompilerParams(**cparams_kw),
                 cost_estimate=cost_est,
-            )(u_rw_1d, u_exp, l_arr, x8, w_gu_i4, w_gu_sc, w_dn_i4, w_dn_sc)
+            )(raw_ids_flat, raw_rw_flat, l_arr, x8, w_gu_i4, w_gu_sc, w_dn_i4, w_dn_sc)
     else:
+        valid_r = (topk_ids >= 0) & (topk_ids < n_experts) & (topk_weights > 0.0)
+        safe_ids = jnp.where(valid_r, topk_ids.astype(jnp.int32), jnp.int32(0))
+        safe_rw = jnp.where(valid_r, topk_weights.astype(jnp.float32), jnp.float32(0.0))
+
+        # Deduplicate valid expert IDs across all `n_tok * k_top` routes (even length for 2-TC split)
+        e_key = jnp.where(valid_r.reshape(-1), safe_ids.reshape(-1), jnp.int32(n_experts))
+        if e_key.shape[0] % 2 != 0:
+            e_key = jnp.concatenate([e_key, jnp.asarray([n_experts], dtype=jnp.int32)], axis=0)
+        order = jnp.argsort(e_key)
+        e_s = e_key[order]
+        is_valid_s = e_s < n_experts
+        is_new = is_valid_s & jnp.concatenate([jnp.ones((1,), dtype=jnp.bool_), e_s[1:] != e_s[:-1]])
+        m_r = int(e_s.shape[0])
+        pos = jnp.cumsum(is_new.astype(jnp.int32)) - jnp.int32(1)
+        n_uniq = jnp.sum(is_new.astype(jnp.int32))
+        dst = jnp.where(is_new, pos, jnp.int32(m_r))
+        u_exp = jnp.zeros((m_r + 1,), dtype=jnp.int32).at[dst].set(jnp.where(is_new, e_s, jnp.int32(0)))[:m_r]
+        u_valid = jnp.arange(m_r, dtype=jnp.int32) < n_uniq
+
+        if pad_t > 0:
+            safe_ids_8 = jnp.pad(safe_ids, ((0, pad_t), (0, 0)))
+            safe_rw_8 = jnp.pad(safe_rw, ((0, pad_t), (0, 0)))
+            valid_r_8 = jnp.pad(valid_r, ((0, pad_t), (0, 0)))
+        else:
+            safe_ids_8, safe_rw_8, valid_r_8 = safe_ids, safe_rw, valid_r
+        match = (safe_ids_8[None, :, :] == u_exp[:, None, None]) & valid_r_8[None, :, :] & u_valid[:, None, None]
+        u_rw = jnp.sum(jnp.where(match, safe_rw_8[None, :, :], jnp.float32(0.0)), axis=2)  # (M_r, 8) f32
+
+        steps_per_tc = jnp.maximum((n_uniq + 1) // 2, jnp.int32(1))
+        u_rw_1d = u_rw.reshape(-1)
+        l_arr = jnp.asarray([0 if layer_idx is None else layer_idx, steps_per_tc], dtype=jnp.int32)
         dn_bn = 1152 if (d_dim % 1152 == 0) else (512 if (d_dim % 512 == 0) else d_dim)
         n_dn_chunks = d_dim // dn_bn
 

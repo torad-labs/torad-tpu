@@ -44,11 +44,13 @@ from models.inkling2_small.kernels.fused_ops import (
     pack_glob_kv_dyn_np,
     pack_glob_qgrs_np,
     pack_swa_qkvgrs_np,
+    post_conv_res_q8_pallas_v3,
     quantize_dspark_ctx_kv_i8,
     split_glob_kv_dyn,
     split_glob_qgrs,
     split_swa_qkvgrs,
 )
+from models.inkling2_small.serving.engine import _short_conv_1d
 from models.inkling2_small.spec import HEAD_DIM, HIDDEN_SIZE, RMS_NORM_EPS
 
 
@@ -651,3 +653,191 @@ def test_dspark_two_way_attn_v3_bf16_and_int8_parity_and_aot(empty_ctx_first_bat
         print(f"[dspark_two_way_attn_v3 INT8 ctx=4096] {aot_i8.summary()}")
         assert aot_bf16.generated_code_bytes > 0
         assert aot_i8.generated_code_bytes > 0
+
+
+# ===========================================================================
+# 4. Tests for `post_conv_res_q8_pallas_v3` (Wave D-3: Q=8 Verify-8 PostConv + Residual)
+# ===========================================================================
+def _runner_post_conv_res_q8_ref(
+    res: jax.Array,
+    x: jax.Array,
+    past_all_8: jax.Array,
+    w_all: jax.Array,
+    *,
+    layer_idx: jax.Array | int,
+    w_idx: jax.Array | int,
+    add_residual: bool = True,
+    return_past_out: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """Exact unfused `_short_conv_1d` + residual add reference from `engine.py`."""
+    past_3 = past_all_8[layer_idx, :, 0:3, :]  # (B, 3, D) bf16
+    w_static = w_all[w_idx]                    # (8, D) f32 (rows 0..3 active)
+    conv_bf16, x_win = _short_conv_1d(x, past_3, w_static, None)
+    if add_residual:
+        cur_out = (res.astype(jnp.float32) + conv_bf16.astype(jnp.float32)).astype(jnp.bfloat16)
+    else:
+        cur_out = conv_bf16
+    if return_past_out:
+        past_next_3 = x_win[:, 8:11, :]  # (B, 3, D) = [x5, x6, x7]
+        past_out = jnp.pad(past_next_3, ((0, 0), (0, 5), (0, 0)))
+        return cur_out, past_out
+    return cur_out
+
+
+def _make_post_conv_q8_case(
+    bsz: int,
+    d_dim: int,
+    *,
+    l_all: int = 6,
+    l_w: int = 5,
+    seed: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    rng = np.random.default_rng(seed)
+    res = jnp.asarray(rng.normal(0.0, 1.1, (bsz, 8, d_dim)), dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.normal(0.0, 0.9, (bsz, 8, d_dim)), dtype=jnp.bfloat16)
+
+    # Populate padding rows 3..7 of past_all_8 and rows 4..7 of w_all with sentinel garbage
+    # so any out-of-range row/tap leakage immediately fails parity!
+    past_np = rng.normal(0.0, 0.8, (l_all, bsz, 8, d_dim)).astype(np.float32)
+    past_np[:, :, 3:8, :] = 1234.0
+    past_all_8 = jnp.asarray(past_np, dtype=jnp.bfloat16)
+
+    w_np = rng.normal(0.0, 0.35, (l_w, 8, d_dim)).astype(np.float32)
+    w_np[:, 4:8, :] = -999.0
+    w_all = jnp.asarray(w_np, dtype=jnp.float32)
+    return res, x, past_all_8, w_all
+
+
+@pytest.mark.parametrize("bsz", [1, 2, 4, 24])
+@pytest.mark.parametrize("d_dim", [256, 4608])
+@pytest.mark.parametrize("add_residual", [True, False])
+@pytest.mark.parametrize("return_past_out", [True, False])
+def test_post_conv_res_q8_pallas_v3_interpret_parity(
+    bsz: int,
+    d_dim: int,
+    add_residual: bool,
+    return_past_out: bool,
+):
+    """Bit-exact Pallas TPU interpret parity (`detect_races=True`, `OOB=raise`) vs `_short_conv_1d`."""
+    seed = 700 + bsz * 31 + d_dim + int(add_residual) * 3 + int(return_past_out) * 7
+    res, x, past_all_8, w_all = _make_post_conv_q8_case(bsz, d_dim, seed=seed)
+    if not add_residual:
+        # Sentinel residual proves `res` is never read or leaked when `add_residual=False`!
+        res = jnp.full_like(res, jnp.bfloat16(9999.0))
+    layer_idx = 3
+    w_idx = 2
+
+    # JIT the reference so both ref and Pallas interpret run under identical XLA FP32 FMA rules
+    # (matching production `@jax.jit` / `shard_map` execution -> bit-exact `max_abs_err == 0.0`!).
+    ref_jit = jax.jit(
+        lambda r, xi, pa, wa: _runner_post_conv_res_q8_ref(
+            r,
+            xi,
+            pa,
+            wa,
+            layer_idx=layer_idx,
+            w_idx=w_idx,
+            add_residual=add_residual,
+            return_past_out=return_past_out,
+        )
+    )
+
+    result = check_interpret(
+        lambda r, xi, pa, wa: post_conv_res_q8_pallas_v3(
+            r,
+            xi,
+            pa,
+            wa,
+            layer_idx=layer_idx,
+            w_idx=w_idx,
+            add_residual=add_residual,
+            return_past_out=return_past_out,
+        ),
+        ref_jit,
+        (res, x, past_all_8, w_all),
+        rtol=0.0,
+        atol=0.0,
+        detect_races=True,
+        out_of_bounds_reads="raise",
+    )
+    assert result.passed and result.max_abs_err == 0.0, result.summary()
+
+
+@pytest.mark.parametrize("d_dim", [128, 512, 1152])
+def test_post_conv_res_q8_pallas_v3_dynamic_indices_and_tiling(d_dim: int):
+    """Verify traced `jax.Array` `layer_idx`/`w_idx`, `bc in {128, 512, 1152}`, and zero-pad rows."""
+    res, x, past_all_8, w_all = _make_post_conv_q8_case(bsz=2, d_dim=d_dim, seed=900 + d_dim)
+    il = jnp.int32(4)
+    wi = jnp.int32(3)
+
+    @jax.jit
+    def _run_kernel(r, xi, pa, wa, il_i, wi_i):
+        return post_conv_res_q8_pallas_v3(
+            r,
+            xi,
+            pa,
+            wa,
+            layer_idx=il_i,
+            w_idx=wi_i,
+            add_residual=True,
+            return_past_out=True,
+        )
+
+    @jax.jit
+    def _run_ref(r, xi, pa, wa, il_i, wi_i):
+        return _runner_post_conv_res_q8_ref(
+            r,
+            xi,
+            pa,
+            wa,
+            layer_idx=il_i,
+            w_idx=wi_i,
+            add_residual=True,
+            return_past_out=True,
+        )
+
+    result = check_interpret(
+        _run_kernel,
+        _run_ref,
+        (res, x, past_all_8, w_all, il, wi),
+        rtol=0.0,
+        atol=0.0,
+        detect_races=True,
+        out_of_bounds_reads="raise",
+    )
+    assert result.passed and result.max_abs_err == 0.0, result.summary()
+
+
+def test_post_conv_res_q8_pallas_v5p_aot():
+    """Mosaic `v5p` AOT compile check at `B=1` & `B=24`, `Q=8`, `D=4608` (`temp_bytes == 0`)."""
+    d_dim = HIDDEN_SIZE
+    for bsz in (1, 24):
+        for add_residual in (True, False):
+            for return_past_out in (False, True):
+                aot = check_aot(
+                    lambda r, xi, pa, wa, il, wi, ar=add_residual, rp=return_past_out: post_conv_res_q8_pallas_v3(
+                        r,
+                        xi,
+                        pa,
+                        wa,
+                        layer_idx=il,
+                        w_idx=wi,
+                        add_residual=ar,
+                        return_past_out=rp,
+                    ),
+                    (
+                        jax.ShapeDtypeStruct((bsz, 8, d_dim), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((bsz, 8, d_dim), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((48, bsz, 8, d_dim), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((40, 8, d_dim), jnp.float32),
+                        jax.ShapeDtypeStruct((), jnp.int32),
+                        jax.ShapeDtypeStruct((), jnp.int32),
+                    ),
+                    target="v5p",
+                )
+                print(
+                    f"\n[post_conv_res_q8_pallas_v3 B={bsz} D={d_dim} "
+                    f"add={add_residual} past={return_past_out}] {aot.summary()}"
+                )
+                assert aot.generated_code_bytes > 0
+                assert aot.temp_bytes == 0
