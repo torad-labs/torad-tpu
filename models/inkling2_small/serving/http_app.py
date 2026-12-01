@@ -14,9 +14,13 @@ Endpoints:
 
 import asyncio
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 import hmac
+import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -32,6 +36,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
+from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 from models.inkling2_small.serving.chat_format import (
     END_SAMPLING,
     ENDOFTEXT,
@@ -412,8 +417,17 @@ def build_v3_app(
     enable_preemption_watcher: bool = True,
     preemption_probe_fn: Optional[Callable[[], Optional[bool]]] = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    background_warmer: Optional[BackgroundShapeWarmer] = None,
 ) -> FastAPI:
-    app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if background_warmer is not None:
+                await asyncio.to_thread(background_warmer.stop)
+
+    app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)", lifespan=lifespan)
     eff_advertised_context = resolve_advertised_context(max_context, advertised_context)
     compaction_self_heals_box = [0]
     activity = _ActivityTracker(clock=clock_fn)
@@ -462,6 +476,8 @@ def build_v3_app(
             "max_context": max_context,
             "chip0_hbm_gib": round(m_gib, 2),
         }
+        if background_warmer is not None:
+            payload["warmup_stage"] = background_warmer.status()["stage"]
         if draining:
             return JSONResponse(status_code=503, content=payload)
         return payload
@@ -518,6 +534,8 @@ def build_v3_app(
             "preempted": preempt_watcher.preempted,
             "boot_benchmark": boot_bench or {},
         }
+        if background_warmer is not None:
+            out_metrics["warmup"] = background_warmer.status()
         preempt_fn = getattr(scheduler, "preemption_stats", None)
         if callable(preempt_fn):
             out_metrics["live_preemption"] = preempt_fn()
@@ -1359,6 +1377,7 @@ def run_v3_gguf_server(
     compile_cache_raw = os.environ.get(
         "TORAD_TPU_COMPILE_CACHE_DIR", str(Path.home() / ".cache" / "torad-tpu-jax-cache")
     ).strip()
+    compile_cache_path = None
     if compile_cache_raw and compile_cache_raw.lower() != "none":
         compile_cache_path = Path(compile_cache_raw).expanduser()
         compile_cache_path.mkdir(parents=True, exist_ok=True)
@@ -1387,9 +1406,10 @@ def run_v3_gguf_server(
     cache_dir = Path(os.environ.get("TORAD_TPU_WEIGHTS_DIR", str(Path.home() / "weights"))).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    if is_sharded_checkpoint_source(model_source):
-        if compile_cache_raw and compile_cache_raw.lower() != "none":
-            maybe_restore_compile_cache_from_checkpoint(model_source, Path(compile_cache_raw).expanduser())
+    sharded_source = is_sharded_checkpoint_source(model_source)
+    if sharded_source:
+        if compile_cache_path is not None:
+            maybe_restore_compile_cache_from_checkpoint(model_source, compile_cache_path)
         weights, dspark_w, ckpt_tok_path, _ = load_sharded_checkpoint(
             model_source,
             load_dspark=(draft_depth > 0),
@@ -1460,22 +1480,57 @@ def run_v3_gguf_server(
         stop_token_ids=tuple(sorted(resolve_stop_token_ids(tokenizer))),
         quest_top_k_pages=(quest_topk_pages if quest_topk_pages > 0 else None),
     )
-    engine.warmup_shapes(
+    warmup = partial(
+        engine.warmup_shapes,
         decode_batches=tuple(b for b in (1, 2, 4, 8, 12, 16, 24, 32) if b <= max_batch_size),
         include_stochastic=True,
         include_top_p=True,
         include_greedy=True,
         include_shared_prefix=True,
     )
-    if export_checkpoint and compile_cache_raw and compile_cache_raw.lower() != "none":
-        import threading
-        _cdir = Path(compile_cache_raw).expanduser()
-        _exp = export_checkpoint
-        threading.Thread(
-            target=lambda: upload_compile_cache_to_checkpoint(_cdir, _exp),
-            name="upload-compile-cache",
-            daemon=True,
-        ).start()
+    try:
+        warmup_params = inspect.signature(engine.warmup_shapes).parameters
+    except (TypeError, ValueError):
+        warmup_params = {}
+    keyword_params = {
+        name for name, param in warmup_params.items()
+        if param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    }
+    # Only stage an engine that can compile secondary shapes without dummy execution
+    # on live buffers. For the legacy signature, call once with its original arguments.
+    staged = (
+        os.environ.get("TORAD_TPU_STAGED_WARMUP", "1").strip() != "0"
+        and {"tier", "run_dummy_exec"} <= keyword_params
+    )
+    foreground = partial(warmup, tier="essential" if staged else "all") if "tier" in keyword_params else warmup
+    if "run_dummy_exec" in keyword_params:
+        foreground = partial(foreground, run_dummy_exec=True)
+    secondary = partial(warmup, tier="secondary", run_dummy_exec=False) if staged else None
+
+    checkpoint_prefixes = dict.fromkeys(
+        prefix.rstrip("/") or prefix
+        for prefix in (model_source if sharded_source and model_source.startswith("gs://") else None,
+                       export_checkpoint)
+        if prefix
+    )
+
+    def upload_compile_cache() -> int:
+        uploaded = 0
+        for prefix in checkpoint_prefixes:
+            try:
+                upload_compile_cache_to_checkpoint(compile_cache_path, prefix)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Could not upload the JAX compile cache: %s", exc)
+            else:
+                uploaded += 1
+        return uploaded
+
+    background_warmer = BackgroundShapeWarmer(
+        secondary_fn=secondary,
+        compile_cache_dir=compile_cache_path,
+        on_cache_dirty_fn=upload_compile_cache if checkpoint_prefixes and compile_cache_path is not None else None,
+    )
+    background_warmer.warm_essential(foreground)
     if system_prefix_file:
         sys_txt = Path(system_prefix_file).read_text(encoding="utf-8")
         if sys_txt:
@@ -1496,6 +1551,7 @@ def run_v3_gguf_server(
         max_context=max_context,
         advertised_context=advertised_context,
         api_key=api_key,
+        background_warmer=background_warmer,
     )
     print(
         f"[torad-tpu-serve] Direct-GGUF v3 listening on http://{host}:{port} "
@@ -1503,6 +1559,7 @@ def run_v3_gguf_server(
         f"draft_depth={draft_depth}, default_temp={V3_DEFAULT_TEMPERATURE}, default_top_p={V3_DEFAULT_TOP_P})",
         flush=True,
     )
+    background_warmer.start()
     uvicorn.run(app, host=host, port=port, log_level=log_level)
     return 0
 

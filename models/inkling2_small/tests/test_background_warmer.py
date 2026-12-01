@@ -1,0 +1,286 @@
+from pathlib import Path
+from threading import Event, Thread, get_ident
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from models.inkling2_small.loader import sharded_checkpoint
+from models.inkling2_small.serving import http_app
+from models.inkling2_small.serving import prefill_ici
+from models.inkling2_small.serving import engine as engine_module
+
+
+@pytest.fixture
+def server(monkeypatch, tmp_path):
+    """Run the real startup and FastAPI app without TPU, GCS, or a listening socket."""
+    import jax
+    import tokenizers
+    import uvicorn
+
+    cache = tmp_path / "compile"
+    cache.mkdir()
+    main_thread = get_ident()
+    monkeypatch.setenv("TORAD_TPU_COMPILE_CACHE_DIR", str(cache))
+    monkeypatch.setenv("TORAD_TPU_WEIGHTS_DIR", str(tmp_path / "weights"))
+    monkeypatch.delenv("TORAD_TPU_STAGED_WARMUP", raising=False)
+    monkeypatch.setattr(jax, "config", SimpleNamespace(update=lambda *_: None))
+    monkeypatch.setattr(prefill_ici, "ensure_v5p_libtpu_flags", lambda: None)
+    monkeypatch.setattr(sharded_checkpoint, "is_sharded_checkpoint_source", lambda _: True)
+
+    def restore(_source, directory):
+        (directory / "restored-cache").touch()
+
+    monkeypatch.setattr(sharded_checkpoint, "maybe_restore_compile_cache_from_checkpoint", restore)
+    monkeypatch.setattr(
+        sharded_checkpoint, "load_sharded_checkpoint",
+        lambda *_args, **_kwargs: (None, None, tmp_path / "tokenizer.json", {}),
+    )
+    monkeypatch.setattr(
+        tokenizers, "Tokenizer",
+        SimpleNamespace(from_file=lambda _: SimpleNamespace(get_vocab=lambda: {})),
+    )
+
+    def make_scheduler(engine, _tokenizer, **_kwargs):
+        return SimpleNamespace(
+            engine=engine, use_dspark=False, _active=[], _prefilling=[], _pending=[],
+            _thread=Thread(),
+        )
+
+    monkeypatch.setattr(http_app, "LiveTPUv3Scheduler", make_scheduler)
+    monkeypatch.setattr(http_app, "_probe_gcp_preempted_metadata", lambda: None)
+
+    def run(warmup_shapes, run_uvicorn, upload, *, source="gs://test-bucket/checkpoint", export=None):
+        monkeypatch.setattr(
+            engine_module, "LiveTPUv3Engine",
+            lambda *_args, **_kwargs: SimpleNamespace(
+                num_chips=4, devices=[], warmup_shapes=warmup_shapes,
+            ),
+        )
+        monkeypatch.setattr(uvicorn, "run", run_uvicorn)
+        monkeypatch.setattr(sharded_checkpoint, "upload_compile_cache_to_checkpoint", upload)
+        assert http_app.run_v3_gguf_server(
+            model_source=source, tokenizer_source=None, dspark_source=None,
+            host="127.0.0.1", port=8090, model_id="test", max_context=8192,
+            max_batch_size=4, global_kv_pages=32, kv_mode="int8", api_key=None,
+            log_level="info", draft_depth=0, export_checkpoint=export,
+        ) == 0
+
+    return run, cache, main_thread
+
+
+def test_health_serves_during_secondary_and_uploads_each_dirty_tier(server):
+    run, cache, main_thread = server
+    compiling = Event()
+    release = Event()
+    uploads = []
+
+    def warmup_shapes(*, tier, run_dummy_exec=True, **_kwargs):
+        if tier == "essential":
+            assert run_dummy_exec and get_ident() == main_thread
+            (cache / "essential-cache").touch()
+        else:
+            assert tier == "secondary" and not run_dummy_exec and get_ident() != main_thread
+            compiling.set()
+            assert release.wait(10)
+            (cache / "secondary-cache").touch()
+
+    def upload(directory, prefix):
+        assert get_ident() != main_thread
+        uploads.append((prefix, {p.name for p in directory.iterdir()}))
+
+    def run_uvicorn(app, **_kwargs):
+        client = TestClient(app)
+        with client:
+            try:
+                assert compiling.wait(10)
+                health = client.get("/health")
+                assert health.status_code == 200
+                assert health.json()["warmup_stage"] == "ready_background_warming"
+                assert client.get("/v1/models").json()["data"][0]["id"] == "test"
+                warmup = client.get("/metrics").json()["warmup"]
+                assert warmup["cache_uploads"] == 1
+                assert warmup["cache_entries_before"] == 1
+                assert warmup["cache_entries_after"] == 2
+                assert warmup["background_done"] is False
+            finally:
+                release.set()
+
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["warmup_stage"] == "complete"
+        warmup = client.get("/metrics").json()["warmup"]
+        assert warmup["background_done"] is True
+        assert warmup["cache_entries_after"] == 3
+        assert warmup["cache_uploads"] == 2
+
+    run(warmup_shapes, run_uvicorn, upload)
+    assert uploads == [
+        ("gs://test-bucket/checkpoint", {"restored-cache", "essential-cache"}),
+        ("gs://test-bucket/checkpoint", {"restored-cache", "essential-cache", "secondary-cache"}),
+    ]
+
+
+def test_secondary_error_does_not_take_http_out_of_service(server):
+    run, cache, _ = server
+    compiling = Event()
+    release = Event()
+    uploads = []
+
+    def warmup_shapes(*, tier, run_dummy_exec=True, **_kwargs):
+        if tier == "secondary":
+            compiling.set()
+            assert release.wait(10)
+            (cache / "partial-cache").touch()
+            raise RuntimeError("secondary compile failed")
+
+    def run_uvicorn(app, **_kwargs):
+        client = TestClient(app)
+        with client:
+            try:
+                assert compiling.wait(10)
+                assert client.get("/health").status_code == 200
+            finally:
+                release.set()
+
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["warmup_stage"] == "failed"
+        warmup = client.get("/metrics").json()["warmup"]
+        assert warmup["error"] == "secondary compile failed"
+        assert warmup["background_done"] is True
+        assert warmup["cache_uploads"] == 1
+
+    run(warmup_shapes, run_uvicorn, lambda _directory, prefix: uploads.append(prefix))
+    assert uploads == ["gs://test-bucket/checkpoint"]
+
+
+@pytest.mark.parametrize("write_new_file", [False, True])
+def test_legacy_engine_blocks_once_and_upload_errors_are_nonfatal(server, write_new_file):
+    run, cache, main_thread = server
+    calls = []
+    uploads = []
+
+    def warmup_shapes(*, decode_batches, include_stochastic, include_top_p,
+                      include_greedy, include_shared_prefix):
+        calls.append((get_ident(), decode_batches))
+        if write_new_file:
+            # A fresh file still makes the cache dirty if an old entry was evicted.
+            (cache / "restored-cache").unlink()
+            (cache / "fresh-cache").touch()
+
+    def upload(_directory, prefix):
+        assert get_ident() != main_thread
+        uploads.append(prefix)
+        raise PermissionError("read-only checkpoint")
+
+    def run_uvicorn(app, **_kwargs):
+        assert calls == [(main_thread, (1, 2, 4))]
+        client = TestClient(app)
+        with client:
+            assert client.get("/health").status_code == 200
+        warmup = client.get("/metrics").json()["warmup"]
+        assert warmup["stage"] == "complete"
+        assert warmup["error"] is None
+        assert warmup["cache_uploads"] == 0
+        assert warmup["cache_entries_before"] == warmup["cache_entries_after"] == 1
+
+    run(warmup_shapes, run_uvicorn, upload)
+    assert calls == [(main_thread, (1, 2, 4))]
+    assert uploads == (["gs://test-bucket/checkpoint"] if write_new_file else [])
+
+
+def test_opt_out_runs_all_before_uvicorn_and_uploads_both_destinations(server, monkeypatch):
+    run, cache, main_thread = server
+    monkeypatch.setenv("TORAD_TPU_STAGED_WARMUP", "0")
+    uploads = []
+
+    def warmup_shapes(*, tier, run_dummy_exec=True, **_kwargs):
+        assert tier == "all" and run_dummy_exec and get_ident() == main_thread
+        (cache / "compiled-cache").touch()
+
+    def upload(_directory, prefix):
+        uploads.append(prefix)
+        if prefix.startswith("gs://"):
+            raise PermissionError("read-only source")
+
+    def run_uvicorn(app, **_kwargs):
+        assert (cache / "compiled-cache").is_file()
+        client = TestClient(app)
+        with client:
+            assert client.get("/health").status_code == 200
+        assert client.get("/metrics").json()["warmup"]["cache_uploads"] == 1
+
+    run(warmup_shapes, run_uvicorn, upload, export=str(cache.parent / "export"))
+    assert set(uploads) == {"gs://test-bucket/checkpoint", str(cache.parent / "export")}
+
+
+def test_stop_does_not_start_secondary_after_pending_upload(tmp_path: Path):
+    from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
+
+    uploading = Event()
+    release = Event()
+    compiled = Event()
+
+    def upload():
+        uploading.set()
+        assert release.wait(10)
+
+    warmer = BackgroundShapeWarmer(
+        secondary_fn=compiled.set, compile_cache_dir=tmp_path, on_cache_dirty_fn=upload,
+    )
+    # The coordinator can also accept timing from foreground work done by the caller.
+    (tmp_path / "essential-cache").touch()
+    warmer.start(essential_elapsed_s=1.25)
+    try:
+        assert uploading.wait(10)
+        assert warmer.status()["essential_elapsed_s"] == 1.25
+        warmer.stop(timeout_s=0)
+        assert warmer.status()["background_done"] is False
+    finally:
+        release.set()
+        warmer.stop(timeout_s=10)
+    assert warmer.status()["background_done"] is True
+    assert warmer.status()["cache_uploads"] == 1
+    assert not compiled.is_set()
+
+
+def test_metrics_reports_exact_warmup_timings_and_upload_count(tmp_path: Path):
+    from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
+
+    times = iter([100.0, 101.25, 200.0, 202.5])
+    compiling = Event()
+
+    def secondary():
+        (tmp_path / "secondary-cache").touch()
+        compiling.set()
+
+    warmer = BackgroundShapeWarmer(
+        secondary_fn=secondary,
+        compile_cache_dir=tmp_path,
+        on_cache_dirty_fn=lambda: None,
+        clock_fn=lambda: next(times),
+    )
+    warmer.warm_essential(lambda: (tmp_path / "essential-cache").touch())
+    scheduler = SimpleNamespace(
+        engine=SimpleNamespace(num_chips=4, devices=[]), use_dspark=False,
+        _active=[], _prefilling=[], _pending=[], _thread=Thread(),
+    )
+    app = http_app.build_v3_app(
+        scheduler, object(), model_id="test", max_context=8192,
+        enable_preemption_watcher=False, background_warmer=warmer,
+    )
+    warmer.start()
+    client = TestClient(app)
+    with client:
+        assert compiling.wait(10)
+    assert client.get("/metrics").json()["warmup"] == {
+        "stage": "complete",
+        "essential_elapsed_s": 1.25,
+        "background_elapsed_s": 2.5,
+        "background_done": True,
+        "error": None,
+        "cache_uploads": 2,
+        "cache_entries_before": 0,
+        "cache_entries_after": 2,
+    }
