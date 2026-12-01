@@ -450,15 +450,15 @@ class PendingTurnParkJob:
     device_tail_tuple: Optional[tuple[Any, ...]]
     tail_phys_page: Optional[int]
     submitted_at: float
-    device_mirror_pages: tuple[tuple[int, Any], ...] = ()
+    host_mirror_pages: tuple[tuple[int, Any], ...] = ()
 
 
 class AsyncTurnParker:
     """Off-loads `close_session()` D2H snapshot materialization & prefix-cache commit off the TPU thread.
 
-    - `submit(...)` runs on the TPU scheduler thread in `< 0.2 ms`: calls `.copy_to_host_async()` on
-      each already-sliced device array and enqueues a `PendingTurnParkJob` while keeping `slot_id` and
-      `page_table` leased so active decode steps never overwrite them before DMA finishes.
+    - `submit(...)` starts D2H for the already-sliced boundary and tail, then enqueues a job.
+      Full-page mirrors arrive on host; queued jobs do not retain their device buffers.
+      The slot and page table stay leased until the worker commits the turn.
     - A dedicated daemon thread materializes host NumPy arrays, commits the turn into
       `TurnAwarePrefixCacheV3` (+ optional `TieredKVManagerV3` host mirror), and pushes
       `(slot_id, reclaimed_pages)` onto a lock-free reclaim queue drained by the engine.
@@ -511,8 +511,6 @@ class AsyncTurnParker:
     def submit(self, job: PendingTurnParkJob) -> None:
         self._kick_async_d2h(job.device_boundary_tuple)
         self._kick_async_d2h(job.device_tail_tuple)
-        for _, device_page in job.device_mirror_pages:
-            self._kick_async_d2h(device_page)
         with self._cond:
             if self._closed:
                 raise RuntimeError("AsyncTurnParker is closed")
@@ -672,6 +670,8 @@ class AsyncTurnParker:
                 with self._cond:
                     self._errors += 1
             finally:
+                # Do not keep device snapshots alive while waiting for the next job.
+                del item, job
                 with self._cond:
                     self._inflight_jobs.pop(job_id, None)
                     self._pending_count -= 1

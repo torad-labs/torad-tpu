@@ -54,6 +54,11 @@ def _scheduler_alive(scheduler: Any) -> Optional[bool]:
     return bool(is_alive()) if callable(is_alive) else None
 
 
+def _detok_alive(scheduler: Any) -> Optional[bool]:
+    is_alive = getattr(getattr(scheduler, "_detok_thread", None), "is_alive", None)
+    return bool(is_alive()) if callable(is_alive) else None
+
+
 def _engine_compiling(scheduler: Any) -> bool:
     """Return True if the engine has an in-flight XLA `.compile()` (host CPU compile, not ICI hang)."""
     eng = getattr(scheduler, "engine", None)
@@ -219,13 +224,17 @@ class SchedulerHangWatchdogV3:
         stall_s = max(0.0, now - max(self._last_progress_ts, self._last_idle_ts))
         return active_work, stall_s, threshold
 
-    def _detokenizer_alive(self) -> Optional[bool]:
-        if self._detok_alive_fn is None:
-            return None
+    def _detokenizer_alive(self, scheduler: Any = None) -> Optional[bool]:
+        if self._detok_alive_fn is not None:
+            try:
+                return bool(self._detok_alive_fn())
+            except Exception:
+                # Unavailable liveness telemetry is not evidence that the worker died.
+                return None
+        sched = self._scheduler if scheduler is None else scheduler
         try:
-            return bool(self._detok_alive_fn())
+            return _detok_alive(sched)
         except Exception:
-            # Unavailable liveness telemetry is not evidence that the worker died.
             return None
 
     def check_once(self) -> bool:
@@ -235,7 +244,7 @@ class SchedulerHangWatchdogV3:
         with self._lock:
             scheduler = self._scheduler
         alive = _scheduler_alive(scheduler)
-        detok_alive = self._detokenizer_alive()
+        detok_alive = self._detokenizer_alive(scheduler)
         queue_work = _queue_work(scheduler)
         compiling = _engine_compiling(scheduler)
         now = float(self._clock_fn())
@@ -383,7 +392,7 @@ class SchedulerHangWatchdogV3:
             stalled = self._stall_reason is not None
         return not stalled and (
             not self._enabled or _scheduler_stopping(scheduler)
-            or (_scheduler_alive(scheduler) is not False and self._detokenizer_alive() is not False)
+            or (_scheduler_alive(scheduler) is not False and self._detokenizer_alive(scheduler) is not False)
         )
 
     @property
@@ -420,7 +429,7 @@ class SchedulerHangWatchdogV3:
             scheduler, thread = self._scheduler, self._thread
         running = thread is not None and thread.is_alive()
         alive = _scheduler_alive(scheduler)
-        detok_alive = self._detokenizer_alive()
+        detok_alive = self._detokenizer_alive(scheduler)
         stopping = _scheduler_stopping(scheduler)
         queue_work = _queue_work(scheduler)
         compiling = _engine_compiling(scheduler)

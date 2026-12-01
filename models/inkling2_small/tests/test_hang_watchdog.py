@@ -422,3 +422,23 @@ def test_active_xla_compile_uses_warmup_threshold_without_false_decode_stall():
     assert watchdog.status()["threshold_seconds"] == 30.0
     assert watchdog.check_once()
     assert watchdog.stall_reason == "phase_decode_stalled"
+
+
+def test_watchdog_auto_detects_dead_scheduler_detok_thread():
+    clock = _Clock()
+    scheduler = SimpleNamespace(
+        _thread=SimpleNamespace(is_alive=lambda: True),
+        _detok_thread=SimpleNamespace(is_alive=lambda: False),
+        _active=[],
+        _inbox=Queue(),
+    )
+    watchdog = SchedulerHangWatchdogV3(
+        scheduler,
+        environ={},
+        clock_fn=clock,
+        dump_stream=io.StringIO(),
+    )
+    assert watchdog.status()["detokenizer_alive"] is False
+    assert watchdog.healthy is False
+    assert watchdog.check_once() is True
+    assert watchdog.stall_reason == "detokenizer_thread_dead"

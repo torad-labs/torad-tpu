@@ -283,27 +283,26 @@ def test_pinned_subpage_estimate_does_not_record_a_hit():
     assert cache.stats() == stats
 
 
-def test_turn_parker_starts_page_dma_before_background_commit():
-    from threading import Event
+def test_idle_turn_parker_releases_completed_job_device_arrays():
+    from weakref import ref
 
     from models.inkling2_small.serving.turn_continuity import AsyncTurnParker, PendingTurnParkJob
 
-    copy_started = Event()
-    observed = []
+    class DeviceArray:
+        pass
 
-    def commit(job):
-        observed.append(copy_started.is_set())
-        return job.slot_id, []
-
-    parker = AsyncTurnParker(commit)
+    parker = AsyncTurnParker(lambda job: (job.slot_id, []))
     try:
+        buf = DeviceArray()
+        live = ref(buf)
         parker.submit(PendingTurnParkJob(
             session_id="s", slot_id=1, token_ids=[], page_table=[], cached_page_hashes=[],
-            device_boundary_tuple=(), device_tail_tuple=None, tail_phys_page=None,
-            submitted_at=0.0, device_mirror_pages=((0, SimpleNamespace(copy_to_host_async=copy_started.set)),),
+            device_boundary_tuple=(buf,), device_tail_tuple=None, tail_phys_page=None,
+            submitted_at=0.0,
         ))
+        del buf
         assert parker.flush(timeout=5)
-        assert observed == [True]
+        assert live() is None
     finally:
         parker.close()
 
@@ -401,3 +400,128 @@ def test_system_pin_releases_temp_session_under_one_execution_lock():
     with pytest.raises(RuntimeError, match="prefill failed"):
         engine.pin_system_prompt_tokens([1, 2])
     assert not opened
+
+
+def _engine_for_close(runtime, tier):
+    engine = LiveTPUv3Engine.__new__(LiveTPUv3Engine)
+    engine._exec_lock = RLock()
+    engine._numerical_canary_probe_sid = None
+    engine._async_turn_parker = engine._async_snapshotter = None
+    engine.enable_turn_parking = True
+    engine.prefix_cache = runtime.TurnAwarePrefixCacheV3(page_size=runtime.BLOCKSPEC_PAGE_SIZE)
+    engine._free_slots = []
+    engine._free_pages = []
+    engine.slots = engine.dkv = engine.gkv = object()
+    engine.tiered_kv = tier
+    engine.sessions = {}
+    return engine
+
+
+def test_queued_closes_bound_live_device_copies_and_preserve_the_full_prefix(monkeypatch):
+    from threading import Event
+    from weakref import WeakSet
+
+    from models.inkling2_small.serving import engine as runtime
+    from models.inkling2_small.serving.turn_continuity import AsyncTurnParker
+    from models.inkling2_small.tests.test_tiered_kv_manager import make_manager, make_page
+
+    monkeypatch.setenv("TORAD_TPU_MAX_MIRROR_PAGES_PER_CLOSE", "2")
+    live = WeakSet()
+    peak = 0
+    started, unblock = Event(), Event()
+
+    class DevicePage:
+        def __init__(self, phys):
+            page = make_page(phys)
+            self.payload = (page.k, page.v, page.k_scales, page.v_scales)
+
+    def extract(gkv, phys):
+        nonlocal peak
+        buf = DevicePage(int(phys))
+        live.add(buf)
+        peak = max(peak, len(live))
+        return buf
+
+    def device_get(tree):
+        return runtime.jax.tree.map(
+            lambda x: x.payload if isinstance(x, DevicePage) else x, tree
+        )
+
+    monkeypatch.setattr(runtime.jax, "device_get", device_get)
+    size = runtime.BLOCKSPEC_PAGE_SIZE
+    with make_manager(use_pinned_host=False) as tier:
+        engine = _engine_for_close(runtime, tier)
+        engine._snap_extract_fn = lambda *args: ((), (), None)
+        engine._extract_gkv_page_fn = extract
+        hashes = []
+
+        def commit(job):
+            started.set()
+            if not unblock.wait(5):
+                raise TimeoutError("test did not release the parker")
+            return engine._materialize_and_commit_turn_park(job)
+
+        parker = engine._async_turn_parker = AsyncTurnParker(commit)
+        try:
+            for i in range(2):
+                tokens = [i + 1] * (5 * size)
+                sess = runtime.LiveSession(
+                    session_id=str(i), slot_id=i, token_ids=tokens,
+                    page_table=list(range(i * 5 + 1, i * 5 + 6)),
+                )
+                hashes.append(engine.prefix_cache.compute_page_hashes(tokens))
+                engine.sessions[sess.session_id] = sess
+                engine.close_session(sess.session_id)
+                assert started.wait(5)
+            assert parker.pending_count == 2
+            assert peak <= 2
+            assert not live
+            unblock.set()
+            assert parker.flush(timeout=5)
+            assert engine.prefix_cache.evict_pages(10)
+            for chain in hashes:
+                assert all(engine.prefix_cache.get_entry(h) is None for h in chain)
+                assert all(tier.get_restore_page(h) is not None for h in chain)
+                _, snapshot = tier.get_restore_page(chain[-1])
+                assert snapshot.boundary_tokens == 5 * size
+        finally:
+            unblock.set()
+            parker.close()
+
+
+@pytest.mark.parametrize("limit", [0, 2])
+def test_sync_close_refreshes_resident_pages_and_only_extracts_when_enabled(monkeypatch, limit):
+    from models.inkling2_small.serving import engine as runtime
+    from models.inkling2_small.tests.test_tiered_kv_manager import make_manager, make_page
+
+    monkeypatch.setenv("TORAD_TPU_MAX_MIRROR_PAGES_PER_CLOSE", str(limit))
+    size = runtime.BLOCKSPEC_PAGE_SIZE
+    with make_manager(use_pinned_host=False) as tier:
+        engine = _engine_for_close(runtime, tier)
+        engine.enable_turn_parking = False
+        tokens = [1] * (4 * size)
+        hashes = engine.prefix_cache.compute_page_hashes(tokens)
+        for idx, h in enumerate(hashes):
+            engine.prefix_cache.insert_or_pin_page(hashes[idx - 1] if idx else None, h, idx + 1)
+        snapshot = runtime.BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=size)
+        engine.prefix_cache.set_snapshot(hashes[0], snapshot)
+        tier.insert_page(hashes[0], make_page(0))
+        if limit == 0:
+            # A positive presence sample is stale by the time the refresh sees the other hashes.
+            monkeypatch.setattr(tier, "has_page", lambda _: True)
+        extracted = []
+
+        def extract(gkv, phys):
+            extracted.append(int(phys))
+            page = make_page(int(phys))
+            return page.k, page.v, page.k_scales, page.v_scales
+
+        engine._extract_gkv_page_fn = extract
+        engine.sessions["s"] = runtime.LiveSession(
+            session_id="s", slot_id=0, token_ids=tokens,
+            page_table=[1, 2, 3, 4], cached_page_hashes=list(hashes),
+        )
+        engine.close_session("s")
+        assert extracted == ([2, 3, 4] if limit else [])
+        assert tier.get_restore_page(hashes[0])[1] is snapshot
+        assert (tier.get_restore_page(hashes[-1]) is not None) == bool(limit)

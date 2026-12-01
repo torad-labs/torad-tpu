@@ -4095,27 +4095,28 @@ class LiveTPUv3Engine:
         snapshot: BoundarySnapshot | None = None,
         boundary_tokens: int = 0,
         pinned: bool = False,
+        allow_extract: bool = True,
     ) -> None:
         tier = self.tiered_kv
         if tier is None or tier.refresh_resident_page(
             page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
-        ):
+        ) or not allow_extract:
             return
         self._store_host_mirror(
-            page_hash, self._extract_gkv_page_fn(self.gkv, jnp.int32(phys_page)),
+            page_hash, jax.device_get(self._extract_gkv_page_fn(self.gkv, jnp.int32(phys_page))),
             snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned,
         )
 
     def _store_host_mirror(
-        self, page_hash: bytes, device_page: Any, *, snapshot: BoundarySnapshot | None,
+        self, page_hash: bytes, host_page: Any, *, snapshot: BoundarySnapshot | None,
         boundary_tokens: int, pinned: bool = False,
     ) -> None:
         tier = self.tiered_kv
         if tier is None or tier.refresh_resident_page(
             page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
-        ) or device_page is None:
+        ) or host_page is None:
             return
-        kp, vp, ks, vs = jax.device_get(device_page)
+        kp, vp, ks, vs = host_page
         page = tier.normalize_page(KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs))
         scrubber = getattr(self, "kv_page_scrubber", None)
         if scrubber is not None:
@@ -4789,7 +4790,7 @@ class LiveTPUv3Engine:
             aligned_boundary_snapshot=aligned_snap_existing,
             release_caller_pins=True,
         )
-        for p_idx, device_page in job.device_mirror_pages:
+        for p_idx, host_page in job.host_mirror_pages:
             try:
                 h = all_h[p_idx]
                 ent = self.prefix_cache.get_entry(h)
@@ -4801,7 +4802,7 @@ class LiveTPUv3Engine:
                     ent.snapshot if ent is not None else None
                 )
                 self._store_host_mirror(
-                    h, device_page, snapshot=snapshot, boundary_tokens=boundary_tokens,
+                    h, host_page, snapshot=snapshot, boundary_tokens=boundary_tokens,
                 )
             except Exception as exc:
                 print(f"[kv mirror] post-park mirror failed: {exc}", file=sys.stderr)
@@ -4816,6 +4817,46 @@ class LiveTPUv3Engine:
             freed_all.extend(z_reclaimed)
         return job.slot_id, freed_all
 
+    @staticmethod
+    def _close_mirror_batch_size() -> int:
+        try:
+            return max(0, int(os.environ.get("TORAD_TPU_MAX_MIRROR_PAGES_PER_CLOSE", "16")))
+        except ValueError:
+            return 16
+
+    def _capture_turn_mirrors(self, sess: LiveSession) -> tuple[tuple[int, Any], ...]:
+        tier = self.tiered_kv
+        if tier is None:
+            return ()
+        # Extract under the execution lock: decode can donate the live GKV after close.
+        # Drain each device batch to host before extracting the next or enqueuing the job.
+        batch_size = self._close_mirror_batch_size()
+        batch: list[tuple[int, Any]] = []
+        mirrors: list[tuple[int, Any]] = []
+
+        def drain_batch() -> None:
+            try:
+                mirrors.extend(jax.device_get(batch))
+            except Exception as exc:
+                print(f"[kv mirror] close batch transfer failed: {exc}", file=sys.stderr)
+            finally:
+                batch.clear()
+
+        for idx, h in enumerate(self.prefix_cache.compute_page_hashes(sess.token_ids)):
+            phys = sess.page_table[idx]
+            entry = self.prefix_cache.get_entry(h)
+            if entry is not None and entry.phys_page != phys:
+                continue
+            if tier.refresh_resident_page(h, snapshot=None, boundary_tokens=0):
+                mirrors.append((idx, None))
+            elif batch_size:
+                batch.append((idx, self._extract_gkv_page_fn(self.gkv, jnp.int32(phys))))
+                if len(batch) == batch_size:
+                    drain_batch()
+        if batch:
+            drain_batch()
+        return tuple(mirrors)
+
     def _mirror_closed_pages(self, sess: LiveSession, *, end_snapshot: BoundarySnapshot | None = None) -> None:
         """Best-effort mirror while close still owns the session's device pages."""
         if self.tiered_kv is None or self.prefix_cache is None:
@@ -4824,6 +4865,7 @@ class LiveTPUv3Engine:
             hashes = self.prefix_cache.compute_page_hashes(sess.token_ids)
             if self._async_snapshotter is not None:
                 self._async_snapshotter.wait_for_hashes(hashes)
+            allow_extract = self._close_mirror_batch_size() > 0
             for idx, h in enumerate(hashes):
                 ent = self.prefix_cache.get_entry(h)
                 if ent is None or ent.phys_page != sess.page_table[idx]:
@@ -4835,6 +4877,7 @@ class LiveTPUv3Engine:
                 try:
                     self._mirror_page_to_host_tier(
                         h, ent.phys_page, snapshot=snapshot, boundary_tokens=boundary_tokens,
+                        allow_extract=allow_extract,
                     )
                 except Exception as exc:
                     print(f"[kv mirror] post-close page mirror failed: {exc}", file=sys.stderr)
@@ -4879,17 +4922,6 @@ class LiveTPUv3Engine:
                         self._extract_gkv_page_fn(self.gkv, jnp.int32(tail_phys))
                         if tail_phys is not None else None
                     )
-                    mirror_devs: list[tuple[int, Any]] = []
-                    if self.tiered_kv is not None:
-                        for idx, h in enumerate(self.prefix_cache.compute_page_hashes(sess.token_ids)):
-                            phys = sess.page_table[idx]
-                            entry = self.prefix_cache.get_entry(h)
-                            if entry is not None and entry.phys_page != phys:
-                                continue
-                            dev = None if self.tiered_kv.has_page(h) else self._extract_gkv_page_fn(
-                                self.gkv, jnp.int32(phys)
-                            )
-                            mirror_devs.append((idx, dev))
                     self._async_turn_parker.submit(PendingTurnParkJob(
                         session_id=session_id, slot_id=sess.slot_id,
                         token_ids=list(sess.token_ids), page_table=list(sess.page_table),
@@ -4897,7 +4929,7 @@ class LiveTPUv3Engine:
                         device_boundary_tuple=dev_boundary,
                         device_tail_tuple=tail_dev,
                         tail_phys_page=tail_phys, submitted_at=time.monotonic(),
-                        device_mirror_pages=tuple(mirror_devs),
+                        host_mirror_pages=self._capture_turn_mirrors(sess),
                     ))
                     handed_off = True
                     return
