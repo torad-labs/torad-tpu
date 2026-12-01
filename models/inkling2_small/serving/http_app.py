@@ -37,6 +37,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
+from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
 from models.inkling2_small.serving.chat_format import (
     END_SAMPLING,
     ENDOFTEXT,
@@ -69,6 +70,9 @@ from models.inkling2_small.serving.kv_cache_topology_inspector import (
     format_topology_markdown,
 )
 from models.inkling2_small.serving.multi_tenant_quota_ledger import TenantCostLedgerV3
+from models.inkling2_small.serving.multi_turn_session_affinity_predictor import (
+    AgentThinkTimePredictorV3,
+)
 from models.inkling2_small.serving.numerical_canary import (
     NumericalCanaryConfig,
     NumericalCanaryV3,
@@ -690,6 +694,10 @@ def build_v3_app(
     app.state.kv_topology_inspector = kv_topology_inspector
     pretokenization_guard = PreTokenizationContextGuardV3(max_context=max_context)
     app.state.pretokenization_guard = pretokenization_guard
+    tool_loop_breaker = AgentToolLoopBreakerV3()
+    app.state.tool_loop_breaker = tool_loop_breaker
+    think_time_predictor = AgentThinkTimePredictorV3(clock=clock_fn)
+    app.state.think_time_predictor = think_time_predictor
     _tok_vocab_n = 0
     try:
         _vs_fn = getattr(tokenizer, "get_vocab_size", None)
@@ -851,6 +859,8 @@ def build_v3_app(
         out_metrics["quota_ledger"] = quota_ledger.stats()
         out_metrics["prompt_cache_savings"] = prompt_cache_savings.stats()
         out_metrics["pretokenization_guard"] = pretokenization_guard.stats()
+        out_metrics["tool_loop_breaker"] = tool_loop_breaker.stats()
+        out_metrics["think_time_predictor"] = think_time_predictor.stats()
         kv_scrub = getattr(eng, "kv_page_scrubber", None)
         if kv_scrub is not None:
             out_metrics["kv_page_scrubber"] = kv_scrub.stats()

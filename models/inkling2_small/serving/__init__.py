@@ -242,6 +242,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "PrefillDispatchPlanV3",
         "RooflineChunkedPrefillPlannerV3",
     ),
+    "models.inkling2_small.serving.agent_loop_circuit_breaker": (
+        "AgentToolLoopBreakerV3",
+        "ToolLoopVerdictV3",
+        "ToolTurnFingerprint",
+        "extract_tool_turn_fingerprints",
+    ),
     "models.inkling2_small.serving.fleet_proxy_gateway": (
         "FleetGatewayStateV3",
         "UpstreamResponse",
@@ -331,6 +337,26 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "ScrubTickSummaryV3",
         "ScrubVerificationResult",
         "compute_kv_arrays_fingerprint",
+    ),
+    "models.inkling2_small.serving.kv_nvme_compaction_gc": (
+        "MAGIC_KVPACK",
+        "NVMeKVStorageCompactorV3",
+        "OrphanSweepResultV3",
+        "SlabCompactionResultV3",
+        "SlabEntryRef",
+    ),
+    "models.inkling2_small.serving.logprobs_calibration_streamer": (
+        "EmittedTokenLogprobEntry",
+        "SequenceConfidenceSummaryV3",
+        "StreamingLogprobsAssemblerV3",
+        "TopTokenLogprob",
+        "compute_topk_logprobs_from_logits",
+    ),
+    "models.inkling2_small.serving.multi_turn_session_affinity_predictor": (
+        "AgentThinkTimePredictorV3",
+        "ParkedSessionWatchEntry",
+        "PrePromotionRecommendation",
+        "classify_turn_pause_category",
     ),
     "models.inkling2_small.serving.prompt_cache_savings_reporter": (
         "PromptCacheHitAttribution",
