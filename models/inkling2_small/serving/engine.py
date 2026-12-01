@@ -113,6 +113,7 @@ from models.inkling2_small.serving.compile_cache_manifest import (
     XLAShapeDescriptor,
 )
 from models.inkling2_small.serving.dspark_calibration_monitor import DSparkNetSpeedupGuardV3
+from models.inkling2_small.serving.ici_link_straggler_detector import ICIStragglerAndJitterMonitorV3
 from models.inkling2_small.serving.kv_fragmentation_defrag import (
     IdleKVDefragPlannerV3,
     measure_page_table_contiguity,
@@ -3738,6 +3739,7 @@ class LiveTPUv3Engine:
             num_layers=self.num_layers,
             num_chips=self.num_chips,
         )
+        self.ici_straggler_monitor = ICIStragglerAndJitterMonitorV3(num_chips=self.num_chips)
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0

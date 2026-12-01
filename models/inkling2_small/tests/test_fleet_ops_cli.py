@@ -233,6 +233,20 @@ def test_warm_state_accepts_unsigned_bundle_without_a_key(tmp_path):
     assert "total_tokens_restored: 0" in out
 
 
+def test_e2e_check_governance_suite_runs_and_emits_json_and_markdown():
+    code, out, err = _run("e2e-check", "--suite", "governance", "--json")
+    assert (code, err) == (0, ""), out
+    payload = json.loads(out)
+    assert payload["passed"] is True
+    assert set(payload["suites"]) == {"governance"}
+    assert len(payload["suites"]["governance"]["phases"]) == 4
+
+    code_md, out_md, err_md = _run("e2e-check", "--suite", "governance")
+    assert (code_md, err_md) == (0, ""), out_md
+    assert "# Waves 11–17 governance verification" in out_md
+    assert "**PASS**" in out_md
+
+
 def test_cython_translates_fleet_ops_cli(tmp_path):
     cython = pytest.importorskip("Cython")
     output = tmp_path / "fleet_ops_cli.c"

@@ -101,6 +101,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/agent_loop_circuit_breaker.py",
         "models/inkling2_small/serving/async_decode_pipeline.py",
         "models/inkling2_small/serving/background_warmer.py",
+        "models/inkling2_small/serving/batch_sampling_entropy_governor.py",
         "models/inkling2_small/serving/batched_prefill_driver.py",
         "models/inkling2_small/serving/canary_shadow_gate.py",
         "models/inkling2_small/serving/chat_format.py",
@@ -115,6 +116,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/dspark_calibration_monitor.py",
         "models/inkling2_small/serving/engine.py",
         "models/inkling2_small/serving/fair_batch_prefill.py",
+        "models/inkling2_small/serving/fleet_capacity_replay_simulator.py",
         "models/inkling2_small/serving/fleet_ops_cli.py",
         "models/inkling2_small/serving/fleet_proxy_gateway.py",
         "models/inkling2_small/serving/flight_recorder.py",
@@ -124,6 +126,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/gguf_checkpoint_integrity.py",
         "models/inkling2_small/serving/hang_watchdog.py",
         "models/inkling2_small/serving/http_app.py",
+        "models/inkling2_small/serving/ici_link_straggler_detector.py",
         "models/inkling2_small/serving/kv_ab_evaluator.py",
         "models/inkling2_small/serving/kv_cache_topology_inspector.py",
         "models/inkling2_small/serving/kv_fragmentation_defrag.py",
@@ -139,6 +142,9 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/multi_wave_e2e_harness.py",
         "models/inkling2_small/serving/numerical_canary.py",
         "models/inkling2_small/serving/nvme_kv_tier.py",
+        "models/inkling2_small/serving/offline_batch_idle_filler.py",
+        "models/inkling2_small/serving/openai_responses_stateful_bridge.py",
+        "models/inkling2_small/serving/parallel_fork_beam_planner.py",
         "models/inkling2_small/serving/prefill_ici.py",
         "models/inkling2_small/serving/prefill_storm_guard.py",
         "models/inkling2_small/serving/prefix_cache.py",
@@ -171,6 +177,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/tree_spec_bridge.py",
         "models/inkling2_small/serving/turn_continuity.py",
         "models/inkling2_small/serving/warmup_planner.py",
+        "models/inkling2_small/serving/waves_11_17_e2e_integration.py",
     )
 
     targets = list(pkg_inits)

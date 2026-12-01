@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
+from models.inkling2_small.serving.batch_sampling_entropy_governor import parse_request_sampling_params
 from models.inkling2_small.serving.chat_format import (
     END_SAMPLING,
     ENDOFTEXT,
@@ -78,6 +79,9 @@ from models.inkling2_small.serving.numerical_canary import (
     NumericalCanaryV3,
     is_numerical_canary_enabled,
 )
+from models.inkling2_small.serving.offline_batch_idle_filler import OfflineBatchIdleSpoolerV3
+from models.inkling2_small.serving.openai_responses_stateful_bridge import StatefulResponsesBridgeV3
+from models.inkling2_small.serving.parallel_fork_beam_planner import ParallelSampleForkCoordinatorV3
 from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
 from models.inkling2_small.serving.prometheus_fleet_exporter import (
     StatefulFleetAlertEvaluatorV3,
@@ -590,6 +594,11 @@ def build_v3_app(
         except (AttributeError, TypeError):
             pass
 
+    offline_batch_spooler = OfflineBatchIdleSpoolerV3(
+        spool_dir=(os.environ.get("TORAD_TPU_BATCH_SPOOL_DIR") or None),
+        clock=clock_fn,
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         try:
@@ -601,6 +610,7 @@ def build_v3_app(
                 await asyncio.to_thread(numerical_canary.stop)
             if background_warmer is not None:
                 await asyncio.to_thread(background_warmer.stop)
+            await asyncio.to_thread(offline_batch_spooler.close)
 
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)", lifespan=lifespan)
     app.state.hang_watchdog = hang_watchdog
@@ -698,6 +708,11 @@ def build_v3_app(
     app.state.tool_loop_breaker = tool_loop_breaker
     think_time_predictor = AgentThinkTimePredictorV3(clock=clock_fn)
     app.state.think_time_predictor = think_time_predictor
+    app.state.offline_batch_spooler = offline_batch_spooler
+    fork_coordinator = ParallelSampleForkCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
+    app.state.fork_coordinator = fork_coordinator
+    responses_bridge = StatefulResponsesBridgeV3(clock=clock_fn)
+    app.state.responses_bridge = responses_bridge
     _tok_vocab_n = 0
     try:
         _vs_fn = getattr(tokenizer, "get_vocab_size", None)
@@ -861,6 +876,11 @@ def build_v3_app(
         out_metrics["pretokenization_guard"] = pretokenization_guard.stats()
         out_metrics["tool_loop_breaker"] = tool_loop_breaker.stats()
         out_metrics["think_time_predictor"] = think_time_predictor.stats()
+        out_metrics["offline_batches"] = offline_batch_spooler.stats()
+        out_metrics["responses_bridge"] = responses_bridge.stats()
+        ici_mon = getattr(eng, "ici_straggler_monitor", None)
+        if ici_mon is not None:
+            out_metrics["ici_straggler"] = ici_mon.stats()
         kv_scrub = getattr(eng, "kv_page_scrubber", None)
         if kv_scrub is not None:
             out_metrics["kv_page_scrubber"] = kv_scrub.stats()
@@ -1030,6 +1050,69 @@ def build_v3_app(
         if request.query_params.get("format") == "markdown":
             return PlainTextResponse(format_topology_markdown(report))
         return asdict(report)
+
+    @app.post("/v1/batches")
+    async def create_offline_batch(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        ctype = (request.headers.get("content-type") or "").lower()
+        batch_id: Optional[str] = None
+        if "application/json" in ctype and "jsonl" not in ctype:
+            body, body_err = await _parse_json_body(request, anthropic=False)
+            if body_err is not None or body is None:
+                return body_err
+            raw_jsonl = body.get("jsonl")
+            if not isinstance(raw_jsonl, str):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"type": "invalid_request_error", "message": "jsonl field must be a string"}},
+                )
+            raw_bid = body.get("batch_id")
+            if raw_bid is not None:
+                batch_id = str(raw_bid)
+        else:
+            raw_bytes = await request.body()
+            raw_jsonl = raw_bytes.decode("utf-8", errors="replace")
+            batch_id = request.query_params.get("batch_id")
+        try:
+            summary = await asyncio.to_thread(
+                offline_batch_spooler.submit_jsonl_batch, raw_jsonl, batch_id=batch_id
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+        return asdict(summary)
+
+    @app.post("/v1/batches/{batch_id}/cancel")
+    async def cancel_offline_batch(batch_id: str, request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        try:
+            summary = await asyncio.to_thread(offline_batch_spooler.cancel_batch, batch_id)
+        except KeyError:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "not_found_error", "message": f"Batch {batch_id!r} not found"}},
+            )
+        return asdict(summary)
+
+    @app.get("/v1/batches/{batch_id}/results")
+    async def export_offline_batch_results(batch_id: str, request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        try:
+            jsonl_out = await asyncio.to_thread(offline_batch_spooler.export_results_jsonl, batch_id)
+        except KeyError:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "not_found_error", "message": f"Batch {batch_id!r} not found"}},
+            )
+        return PlainTextResponse(jsonl_out, media_type="application/x-ndjson")
 
     @app.post("/internal/kv-handoff/negotiate")
     async def kv_handoff_negotiate(request: Request):
@@ -1352,10 +1435,20 @@ def build_v3_app(
         reasoning_effort = body.get("reasoning_effort") or (body.get("thinking") or {}).get("effort")
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
-        temperature = float(
-            body["temperature"] if body.get("temperature") is not None else default_temperature
-        )
-        top_p = float(body["top_p"] if body.get("top_p") is not None else default_top_p)
+        try:
+            parsed_sampling = parse_request_sampling_params(
+                body,
+                default_temperature=default_temperature,
+                default_top_p=default_top_p,
+                vocab_size=max(_tok_vocab_n, 201_088),
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+        temperature = parsed_sampling.temperature
+        top_p = parsed_sampling.top_p
         raw_stop = body.get("stop")
         stop_strings = (
             (raw_stop,)
@@ -1619,6 +1712,199 @@ def build_v3_app(
                 "prompt_tokens_details": {"cached_tokens": cached_n},
             },
         }
+
+    @app.post("/v1/responses")
+    async def openai_responses(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        if preempt_watcher.draining:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "type": "server_error",
+                        "code": "preempting_draining",
+                        "message": "TPU node received Spot preemption notice and is draining; retry on replacement.",
+                    }
+                },
+            )
+        if numerical_canary is not None and not numerical_canary.healthy:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "type": "server_error",
+                        "code": "numerical_canary_unhealthy",
+                        "message": "TPU node failed its numerical integrity check; retry on a healthy node.",
+                    }
+                },
+            )
+        body, body_err = await _parse_json_body(request, anthropic=False)
+        if body_err is not None or body is None:
+            return body_err
+        if body.get("stream"):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "Streaming /v1/responses not enabled on this endpoint yet"}},
+            )
+        try:
+            resolved = responses_bridge.resolve_request(body)
+        except KeyError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "not_found_error", "message": f"Previous response {exc.args[0]!r} not found"}},
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+
+        messages_r, prompt_tokens_r = await asyncio.to_thread(
+            _render_and_encode_guarded, resolved.messages, resolved.tools, resolved.reasoning_effort
+        )
+        if len(prompt_tokens_r) >= max_context:
+            max_prompt = max(1, max_context - 1)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "exceed_context_size_error",
+                        "code": "context_length_exceeded",
+                        "message": f"prompt is too long: {len(prompt_tokens_r)} tokens > {max_prompt} maximum",
+                    }
+                },
+            )
+
+        temp_r = resolved.temperature if resolved.temperature is not None else default_temperature
+        top_p_r = resolved.top_p if resolved.top_p is not None else default_top_p
+        loop_r = asyncio.get_running_loop()
+        cancel_ev_r = threading.Event()
+        tenant_r, qos_r = classify_qos_tier(request.headers, body)
+        activity.enter()
+        slo_span_r = _SLOSpan(
+            tenant_r,
+            slo_recorder,
+            clock_fn,
+            flight_recorder=flight_recorder,
+            qos_shaper=qos_shaper,
+            quota_ledger=quota_ledger,
+            prompt_cache_savings=prompt_cache_savings,
+            qos_tier=qos_r,
+        )
+        req_id_r, out_q_r = scheduler.submit(
+            prompt_tokens_r,
+            max_tokens=resolved.max_tokens,
+            temperature=temp_r,
+            top_p=top_p_r,
+            loop=loop_r,
+            cancelled=cancel_ev_r,
+            tenant_id=tenant_r,
+        )
+        slo_span_r.bind_request(req_id_r, len(prompt_tokens_r))
+        r_reason: list[str] = []
+        r_content: list[str] = []
+        r_tools: list[dict[str, Any]] = []
+        r_finish = "stop"
+        r_prompt_n = len(prompt_tokens_r)
+        r_cached_n = 0
+        r_comp_n = 0
+        r_gen_before_eos: Any = None
+        r_stopped_tid: Optional[int] = None
+        try:
+            while True:
+                item = await aget_stream_item(out_q_r, loop_r)
+                if item is None:
+                    break
+                if "error" in item:
+                    return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
+                if item.get("done"):
+                    r_finish = item["finish_reason"]
+                    r_prompt_n = item["prompt_tokens"]
+                    r_cached_n = int(item.get("cached_tokens", 0))
+                    r_comp_n = item["completion_tokens"]
+                    r_gen_before_eos = item.get("generated_tokens_before_eos")
+                    r_stopped_tid = item.get("stopped_token_id")
+                    slo_span_r.finish(
+                        prompt_tokens=r_prompt_n,
+                        cached_tokens=r_cached_n,
+                        completion_tokens=r_comp_n,
+                        finish_reason=r_finish,
+                    )
+                    continue
+                slo_span_r.on_chunk()
+                if item.get("reasoning"):
+                    r_reason.append(item["reasoning"])
+                if item.get("content"):
+                    r_content.append(item["content"])
+                if item.get("tool_calls"):
+                    r_tools.extend(item["tool_calls"])
+        finally:
+            cancel_ev_r.set()
+            slo_span_r.release()
+            activity.exit()
+
+        _maybe_record_turn_tokens(
+            messages_r,
+            resolved.tools,
+            resolved.reasoning_effort,
+            prompt_tokens_r,
+            r_reason,
+            r_content,
+            r_tools,
+            r_finish,
+            r_gen_before_eos,
+            r_stopped_tid,
+        )
+        committed_ids: Optional[Tuple[int, ...]] = None
+        if r_gen_before_eos is not None and _end_sampling_tid is not None and r_stopped_tid == _end_sampling_tid:
+            committed_ids = tuple(int(t) for t in prompt_tokens_r) + tuple(int(t) for t in r_gen_before_eos) + (int(_end_sampling_tid),)
+
+        return responses_bridge.build_and_store_response(
+            model=str(body.get("model") or model_id),
+            resolved=resolved,
+            content="".join(r_content),
+            reasoning_content="".join(r_reason),
+            tool_calls=r_tools,
+            finish_reason=r_finish,
+            prompt_tokens=r_prompt_n,
+            cached_tokens=r_cached_n,
+            completion_tokens=r_comp_n,
+            committed_token_ids=committed_ids,
+        )
+
+    @app.get("/v1/responses/{response_id}")
+    async def get_openai_response(response_id: str, request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        rec = responses_bridge.get_stored(response_id)
+        if rec is None:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "not_found_error", "message": f"Response {response_id!r} not found"}},
+            )
+        return {
+            "id": rec.response_id,
+            "object": "response",
+            "created_at": int(rec.created_at),
+            "model": rec.model,
+            "status": "completed",
+            "messages": list(rec.full_messages),
+        }
+
+    @app.delete("/v1/responses/{response_id}")
+    async def delete_openai_response(response_id: str, request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        if not responses_bridge.delete_stored(response_id):
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"type": "not_found_error", "message": f"Response {response_id!r} not found"}},
+            )
+        return {"id": response_id, "object": "response.deleted", "deleted": True}
 
     @app.post("/v1/messages")
     async def anthropic_messages(request: Request):

@@ -400,6 +400,46 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "TokenBudgetReasoningGovernorV3",
         "detect_trailing_token_loop",
     ),
+    "models.inkling2_small.serving.batch_sampling_entropy_governor": (
+        "AdaptiveSamplingFilterV3",
+        "SamplingParamsV3",
+        "apply_penalties_and_filters_topk",
+        "parse_request_sampling_params",
+    ),
+    "models.inkling2_small.serving.offline_batch_idle_filler": (
+        "BatchItemSpec",
+        "BatchJobSummaryV3",
+        "OfflineBatchIdleSpoolerV3",
+        "compute_batch_prefix_group_key",
+    ),
+    "models.inkling2_small.serving.parallel_fork_beam_planner": (
+        "CandidateBranchOutcome",
+        "ForkExecutionPlanV3",
+        "ParallelSampleForkCoordinatorV3",
+    ),
+    "models.inkling2_small.serving.waves_11_17_e2e_integration": (
+        "ExtendedFleetGovernanceHarnessV3",
+        "ExtendedGovernanceReportV3",
+        "GovernancePhaseResult",
+        "format_governance_e2e_markdown",
+    ),
+    "models.inkling2_small.serving.fleet_capacity_replay_simulator": (
+        "DiscreteEventFleetSimulatorV3",
+        "FleetTopologyConfigV3",
+        "SimulatedRequestSpec",
+        "SimulationReportV3",
+        "format_simulation_comparison_markdown",
+    ),
+    "models.inkling2_small.serving.ici_link_straggler_detector": (
+        "GrayFailureVerdictV3",
+        "ICIStragglerAndJitterMonitorV3",
+        "ShapeStepSample",
+    ),
+    "models.inkling2_small.serving.openai_responses_stateful_bridge": (
+        "ResolvedResponsesTurnV3",
+        "StatefulResponsesBridgeV3",
+        "StoredResponseRecord",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {
