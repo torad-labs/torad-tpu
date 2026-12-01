@@ -10,7 +10,8 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import os
-from typing import Mapping, Optional, Sequence, Tuple
+import shutil
+from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 from models.inkling2_small.serving.compaction_guard import (
     DEFAULT_ADVERTISED_CONTEXT,
@@ -304,20 +305,77 @@ def parse_server_args(
     )
 
 
+def _resolve_multiprocessing_python(
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+    sys_executable: Optional[str] = None,
+    is_frozen: Optional[bool] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> Optional[str]:
+    """Resolve a real Python interpreter for `multiprocessing.set_executable`.
+
+    When launched via our standalone embedded ELF (`torad-tpu-serve`), `sys.executable`
+    points to the ELF binary rather than Python, causing `multiprocessing.resource_tracker`
+    to re-exec `torad-tpu-serve -B -I -c ...`. Checks `$VIRTUAL_ENV/bin/python3` (and
+    `python`), then `sys.prefix` / `shutil.which("python3")` when frozen, or preserves
+    `sys.executable` when already running under a real Python interpreter.
+    """
+    from pathlib import Path
+    import sys
+
+    env = os.environ if environ is None else environ
+    exe = sys.executable if sys_executable is None else str(sys_executable)
+    exe_name = Path(exe).name.lower() if exe else ""
+    frozen = (
+        bool(is_frozen)
+        if is_frozen is not None
+        else (bool(getattr(sys, "frozen", False)) or not exe_name.startswith(("python", "pypy")))
+    )
+    which = shutil.which if which_fn is None else which_fn
+
+    venv_dir = (env.get("VIRTUAL_ENV") or "").strip()
+    if venv_dir:
+        for cand_name in ("python3", "python"):
+            venv_py = Path(venv_dir) / "bin" / cand_name
+            if venv_py.is_file():
+                return str(venv_py)
+
+    if not frozen and exe:
+        return exe
+
+    if sys_executable is None:
+        for prefix_attr in ("prefix", "base_prefix"):
+            pref = getattr(sys, prefix_attr, None)
+            if pref:
+                for cand_name in ("python3", "python"):
+                    pref_py = Path(pref) / "bin" / cand_name
+                    if pref_py.is_file():
+                        return str(pref_py)
+
+    for cand_name in ("python3", "python"):
+        found = which(cand_name)
+        if found:
+            try:
+                if exe and Path(found).resolve() == Path(exe).resolve():
+                    continue
+            except OSError:
+                pass
+            return str(found)
+
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI & native ELF launcher entrypoint for `torad-tpu-serve`."""
     import multiprocessing
-    from pathlib import Path
     import sys
 
     # When launched via our embedded ELF binary (`torad-tpu-serve`), `sys.executable` points to
     # the ELF binary rather than `python`, causing `multiprocessing.resource_tracker` to re-exec
-    # `torad-tpu-serve -B -I -c ...`. Point multiprocessing at `$VIRTUAL_ENV/bin/python` when present.
-    venv_dir = os.environ.get("VIRTUAL_ENV", "").strip()
-    if venv_dir:
-        venv_py = Path(venv_dir) / "bin" / "python"
-        if venv_py.is_file() and Path(sys.executable).name != venv_py.name:
-            multiprocessing.set_executable(str(venv_py))
+    # `torad-tpu-serve -B -I -c ...`. Resolve a real Python interpreter even when VIRTUAL_ENV is unset.
+    mp_py = _resolve_multiprocessing_python()
+    if mp_py and mp_py != sys.executable:
+        multiprocessing.set_executable(mp_py)
 
     eff_argv = list(sys.argv[1:]) if argv is None else list(argv)
     from models.inkling2_small.serving.fleet_ops_cli import (

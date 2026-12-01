@@ -797,12 +797,12 @@ class TestCanPipelineStepInvariants:
         assert elig.reason == "insufficient_context_headroom"
         assert elig.failing_session_id == "s1"
 
-        # max_tokens headroom boundary: remaining > step_max_tokens (9 > 8 True; 8 <= 8 False!)
+        # max_tokens headroom boundary: enough output budget for both steps
         kw = self._base_kwargs()
         kw["active_decodes"][1].req.max_tokens = 20
-        kw["active_decodes"][1].tpu_emitted_tokens = 11  # remaining = 9 > 8
+        kw["active_decodes"][1].tpu_emitted_tokens = 4  # remaining = 16 (two 8-token steps)
         assert can_pipeline_step(**kw) is True
-        kw["active_decodes"][1].tpu_emitted_tokens = 12  # remaining = 8 <= 8
+        kw["active_decodes"][1].tpu_emitted_tokens = 5  # remaining = 15 (one token short)
         elig = check_pipeline_eligibility(**kw)
         assert elig.eligible is False
         assert elig.reason == "insufficient_max_tokens_headroom"

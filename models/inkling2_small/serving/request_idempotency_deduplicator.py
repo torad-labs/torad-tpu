@@ -35,14 +35,16 @@ class _Entry:
     is_stream: bool
     ready: Event = field(default_factory=Event)
     response: _CachePayload | None = None
+    inflight_expires_at: float = 0.0
 
 
 class _AcquiredKey(str):
     """A hexadecimal scope hash with a local reference to this execution."""
 
-    def __new__(cls, value: str, entry: _Entry):
+    def __new__(cls, value: str, entry: _Entry, *, is_leader: bool = False):
         key = str.__new__(cls, value)
         key._entry = entry
+        key._is_leader = is_leader
         return key
 
     def __reduce__(self):
@@ -88,9 +90,9 @@ class IdempotencySingleflightRegistryV3:
     """Coalesce non-streaming work within an authenticated tenant scope.
 
     Keep the returned scoped_key_hash object for local wait/complete/abort
-    calls. Its string value is stable, while the original object also binds
-    to the acquired generation even after a retry replaces it. A bare hash
-    string looks up the current generation only.
+    calls. Its string value is stable, while the original object binds to the
+    acquired generation and leader/follower role even after a retry replaces it.
+    Bare hash strings cannot mutate or await an active generation.
 
     Limits and TTL apply to completed replays. Outstanding leaders remain
     registered until their owner completes or aborts; scheduler admission
@@ -103,13 +105,17 @@ class IdempotencySingleflightRegistryV3:
         max_entries: int = 512,
         max_total_bytes: int = 32 * 1024 * 1024,
         ttl_seconds: float = 300.0,
+        inflight_timeout_s: float = 600.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._max_entries = index(max_entries)
         self._max_bytes = index(max_total_bytes)
         self._ttl = float(ttl_seconds)
+        self._inflight_timeout = float(inflight_timeout_s)
         if min(self._max_entries, self._max_bytes) < 0 or not isfinite(self._ttl) or self._ttl < 0:
             raise ValueError("idempotency cache limits must be finite and non-negative")
+        if not isfinite(self._inflight_timeout) or self._inflight_timeout <= 0:
+            raise ValueError("inflight_timeout_s must be finite and positive")
         self._clock = clock
         self._lock = Lock()
         self._owner = object()
@@ -121,7 +127,7 @@ class IdempotencySingleflightRegistryV3:
         self._cached_bytes = 0
         self._counts = dict.fromkeys((
             "leaders_started", "replayed_hits", "followers_coalesced", "payload_conflicts",
-            "stream_conflicts", "evictions",
+            "stream_conflicts", "evictions", "inflight_expired",
         ), 0)
 
     @staticmethod
@@ -154,6 +160,14 @@ class IdempotencySingleflightRegistryV3:
             if deadline > now:
                 break
             self._remove_cached(scope)
+        expired_inflight = [
+            scope for scope, entry in self._inflight.items()
+            if entry.inflight_expires_at <= now
+        ]
+        for scope in expired_inflight:
+            stale = self._inflight.pop(scope)
+            stale.ready.set()
+            self._counts["inflight_expired"] += 1
 
     def begin(
         self,
@@ -170,13 +184,17 @@ class IdempotencySingleflightRegistryV3:
         scope = _keyed_digest((tenant_id, key), b"torad-idem-key").hex()
         fingerprint = self.compute_request_fingerprint(endpoint, body)
         with self._lock:
-            self._expire(self._clock())
+            now = self._clock()
+            self._expire(now)
             cached = self._cache.get(scope)
             entry = cached if cached is not None else self._inflight.get(scope)
             if entry is None:
-                entry = self._inflight[scope] = _Entry(self._owner, fingerprint, is_stream)
+                entry = self._inflight[scope] = _Entry(
+                    self._owner, fingerprint, is_stream,
+                    inflight_expires_at=now + self._inflight_timeout,
+                )
                 self._counts["leaders_started"] += 1
-                return IdempotencyAcquireResultV3("leader_execute", _AcquiredKey(scope, entry))
+                return IdempotencyAcquireResultV3("leader_execute", _AcquiredKey(scope, entry, is_leader=True))
             if entry.fingerprint != fingerprint:
                 self._counts["payload_conflicts"] += 1
                 return IdempotencyAcquireResultV3("conflict_payload_mismatch", scope)
@@ -188,14 +206,14 @@ class IdempotencySingleflightRegistryV3:
                 self._counts["stream_conflicts"] += 1
                 return IdempotencyAcquireResultV3("conflict_stream_in_flight", scope)
             self._counts["followers_coalesced"] += 1
-            return IdempotencyAcquireResultV3("follower_await", _AcquiredKey(scope, entry))
+            return IdempotencyAcquireResultV3("follower_await", _AcquiredKey(scope, entry, is_leader=False))
 
     def _take_leader(self, scoped_key_hash: str) -> _Entry | None:
-        """Remove the active entry only if it is the named generation."""
+        """Remove the active entry only if the caller holds its leader lease."""
+        if not isinstance(scoped_key_hash, _AcquiredKey) or not scoped_key_hash._is_leader:
+            return None
         active = self._inflight.get(scoped_key_hash)
-        if active is None or (
-            isinstance(scoped_key_hash, _AcquiredKey) and scoped_key_hash._entry is not active
-        ):
+        if active is None or active.owner is not self._owner or scoped_key_hash._entry is not active:
             return None
         del self._inflight[scoped_key_hash]
         return active
@@ -212,16 +230,18 @@ class IdempotencySingleflightRegistryV3:
         status = index(status_code)
         if not isinstance(response_bytes, bytes):
             raise TypeError("response_bytes must be bytes")
+        if not scoped_key_hash or not isinstance(scoped_key_hash, str):
+            return
         payload = (status, response_bytes, content_type)
         with self._lock:
+            now = self._clock()
+            self._expire(now)
             entry = self._take_leader(scoped_key_hash)
             if entry is None:
                 return
             entry.response = payload
             size = len(response_bytes)
             if 200 <= status < 300 and size <= self._max_bytes and self._max_entries and self._ttl:
-                now = self._clock()
-                self._expire(now)
                 while self._cache and (
                     len(self._cache) >= self._max_entries or size + self._cached_bytes > self._max_bytes
                 ):
@@ -233,9 +253,12 @@ class IdempotencySingleflightRegistryV3:
                 self._cached_bytes += size
             entry.ready.set()
 
-    def abort_inflight(self, scoped_key_hash: str, *, error_message: str = "leader_aborted") -> None:
+    def abort_inflight(self, scoped_key_hash: str | None, *, error_message: str = "leader_aborted") -> None:
         """Release the lease and wake waiters without retaining caller error text."""
+        if not scoped_key_hash or not isinstance(scoped_key_hash, str):
+            return
         with self._lock:
+            self._expire(self._clock())
             entry = self._take_leader(scoped_key_hash)
             if entry is not None:
                 entry.ready.set()
@@ -243,19 +266,31 @@ class IdempotencySingleflightRegistryV3:
     def wait_for_leader(
         self, scoped_key_hash: str, *, timeout_s: float = 60.0
     ) -> IdempotencyAcquireResultV3 | None:
-        """Wait without the registry lock; timeout/abort return no replay."""
+        """Wait without the registry lock; requires the generation-bound handle."""
         timeout = float(timeout_s)
         if not isfinite(timeout) or timeout < 0:
             raise ValueError("timeout_s must be finite and non-negative")
-        if isinstance(scoped_key_hash, _AcquiredKey):
-            entry = scoped_key_hash._entry
-            if entry.owner is not self._owner:
-                return None
-        else:
+        if not isinstance(scoped_key_hash, _AcquiredKey):
+            return None
+        entry = scoped_key_hash._entry
+        if entry.owner is not self._owner:
+            return None
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            if entry.ready.is_set():
+                wait_budget = 0.0
+            else:
+                remaining = entry.inflight_expires_at - now
+                if remaining <= 0.0:
+                    return None
+                wait_budget = min(timeout, remaining)
+        if not entry.ready.wait(wait_budget):
             with self._lock:
                 self._expire(self._clock())
-                entry = self._inflight.get(scoped_key_hash) or self._cache.get(scoped_key_hash)
-        if entry is None or not entry.ready.wait(timeout) or entry.response is None:
+            if not entry.ready.is_set() or entry.response is None:
+                return None
+        if entry.response is None:
             return None
         return _replay(str(scoped_key_hash), entry.response)
 

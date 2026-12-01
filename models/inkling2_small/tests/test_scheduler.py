@@ -607,9 +607,9 @@ def test_recommend_global_kv_pages_exact_hbm3_byte_accounting():
     assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=1.0) == 3328
     assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=0.5) == 6016
 
-    # Tight HBM clamps cleanly to `>= fallback_pages`
+    # Measured capacity is authoritative; tight telemetry never forces the fallback allocation.
     dev_tight = _MockDevice({"bytes_limit": limit_bytes, "bytes_in_use": int(round(92.0 * gib))})
-    assert recommend_global_kv_pages([dev_tight], fallback_pages=1280) == 1280
+    assert recommend_global_kv_pages([dev_tight], fallback_pages=1280) == 1
 
     # CPU / missing / raising `memory_stats()` cleanly returns `fallback_pages`
     assert recommend_global_kv_pages([], fallback_pages=1280) == 1280

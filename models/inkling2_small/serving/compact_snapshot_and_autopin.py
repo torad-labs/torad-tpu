@@ -37,6 +37,7 @@ Two independent pieces live here:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import threading
 from dataclasses import dataclass
@@ -411,24 +412,28 @@ class AutoSystemPrefixDetectorV3:
         min_prefix_tokens: int = 256,
         min_occurrences: int = 3,
         max_auto_pins: int = 8,
+        max_tracked: int = 256,
     ) -> None:
         self.tokenizer = tokenizer
         self.min_prefix_tokens = int(min_prefix_tokens)
         self.min_occurrences = int(min_occurrences)
         self.max_auto_pins = int(max_auto_pins)
-        self._counts: dict[bytes, int] = {}
-        self._prefix_info: dict[bytes, tuple] = {}  # hash -> (token_ids, prefix_str)
+        self.max_tracked = max(1, int(max_tracked))
+        self._counts: "OrderedDict[bytes, int]" = OrderedDict()
+        self._prefix_info: "OrderedDict[bytes, tuple]" = OrderedDict()  # hash -> (token_ids, prefix_str)
         self._auto_pinned: set[bytes] = set()
         self._lock = threading.Lock()
 
     # -- prefix extraction ---------------------------------------------------
-    def _prefix_token_ids(self, prefix_str: str, prompt_tokens) -> tuple[int, ...] | None:
-        tk = self.tokenizer
-        if tk is not None:
+    def _prefix_token_ids(
+        self, prefix_str: str, prompt_tokens, *, tk: Any = None
+    ) -> tuple[int, ...] | None:
+        eff_tk = self.tokenizer if tk is None else tk
+        if eff_tk is not None:
             try:
-                raw = tk.encode(prefix_str, add_special_tokens=False)
+                raw = eff_tk.encode(prefix_str, add_special_tokens=False)
             except TypeError:
-                raw = tk.encode(prefix_str)
+                raw = eff_tk.encode(prefix_str)
             ids = raw.ids if hasattr(raw, "ids") else raw
             if ids and isinstance(ids[0], list):
                 ids = ids[0]
@@ -438,6 +443,19 @@ class AutoSystemPrefixDetectorV3:
                     raise ValueError("prefix ids are not a prefix of prompt_tokens")
             return ids
         return None
+
+    def _evict_tracked_locked(self) -> None:
+        """Bound `_counts` and `_prefix_info` to `max_tracked` via LRU (preferring non-pinned keys)."""
+        while len(self._counts) > self.max_tracked:
+            victim = None
+            for k in self._counts:
+                if k not in self._auto_pinned:
+                    victim = k
+                    break
+            if victim is None:
+                victim = next(iter(self._counts))
+            self._counts.pop(victim, None)
+            self._prefix_info.pop(victim, None)
 
     def observe(
         self,
@@ -449,33 +467,70 @@ class AutoSystemPrefixDetectorV3:
         prefix_token_len: Optional[int] = None,
         tokenizer: Any = None,
     ) -> Optional[AutoPinCandidate]:
-        """Watch one request; return an `AutoPinCandidate` once thresholds pass."""
+        """Watch one request; return an `AutoPinCandidate` once thresholds pass.
+
+        Computes prefix text, SHA-256 hash, and (on cache miss only) tokenization outside
+        `self._lock` so concurrent requests never serialize on BPE encoding.
+        """
+        prefix_str = build_prefix_text(messages, tools, reasoning_effort)
+        prefix_hash = hashlib.sha256(prefix_str.encode("utf-8")).digest()
+
         with self._lock:
             if tokenizer is not None:
                 self.tokenizer = tokenizer
-            prefix_str = build_prefix_text(messages, tools, reasoning_effort)
-            prefix_ids = self._prefix_token_ids(prefix_str, prompt_tokens)
-            if prefix_ids is not None:
-                effective_len = len(prefix_ids)
-            elif prefix_token_len is not None:
-                effective_len = int(prefix_token_len)
-                if isinstance(prompt_tokens, (list, tuple)):
-                    prefix_ids = tuple(int(t) for t in prompt_tokens[:effective_len])
-            elif isinstance(prompt_tokens, int):
-                effective_len = int(prompt_tokens)
-            else:
-                # cannot determine token count without tokenizer or explicit length
-                return None
-            prefix_hash = hashlib.sha256(prefix_str.encode("utf-8")).digest()
-            if effective_len < self.min_prefix_tokens:
-                return None
-            self._counts[prefix_hash] = self._counts.get(prefix_hash, 0) + 1
-            count = self._counts[prefix_hash]
-            self._prefix_info[prefix_hash] = (
-                prefix_ids if prefix_ids is not None else tuple(range(effective_len)),
-                prefix_str,
-            )
-            if count < self.min_occurrences:
+            tk = self.tokenizer
+            cached_info = self._prefix_info.get(prefix_hash)
+            if cached_info is not None:
+                cached_ids = cached_info[0]
+                effective_len = len(cached_ids)
+                if effective_len < self.min_prefix_tokens:
+                    return None
+                count = self._counts.get(prefix_hash, 0) + 1
+                self._counts[prefix_hash] = count
+                self._counts.move_to_end(prefix_hash)
+                self._prefix_info.move_to_end(prefix_hash)
+                if count < self.min_occurrences:
+                    return None
+                if prefix_hash in self._auto_pinned:
+                    return None
+                if len(self._auto_pinned) >= self.max_auto_pins:
+                    return None
+                self._auto_pinned.add(prefix_hash)
+                return AutoPinCandidate(
+                    prefix_hash=prefix_hash,
+                    name=f"auto-system-{prefix_hash.hex()[:16]}",
+                    token_ids=tuple(cached_ids),
+                    occurrences=count,
+                )
+
+        # Cache miss: tokenize OUTSIDE the lock!
+        prefix_ids = self._prefix_token_ids(prefix_str, prompt_tokens, tk=tk)
+        if prefix_ids is not None:
+            effective_len = len(prefix_ids)
+        elif prefix_token_len is not None:
+            effective_len = int(prefix_token_len)
+            if isinstance(prompt_tokens, (list, tuple)):
+                prefix_ids = tuple(int(t) for t in prompt_tokens[:effective_len])
+        elif isinstance(prompt_tokens, int):
+            effective_len = int(prompt_tokens)
+        else:
+            # cannot determine token count without tokenizer or explicit length
+            return None
+
+        if effective_len < self.min_prefix_tokens:
+            return None
+
+        resolved_ids = prefix_ids if prefix_ids is not None else tuple(range(effective_len))
+
+        with self._lock:
+            count = self._counts.get(prefix_hash, 0) + 1
+            self._counts[prefix_hash] = count
+            self._counts.move_to_end(prefix_hash)
+            # The checkpoint exporter needs text only to validate synthetic range IDs.
+            self._prefix_info[prefix_hash] = (resolved_ids, prefix_str if prefix_ids is None else None)
+            self._prefix_info.move_to_end(prefix_hash)
+            self._evict_tracked_locked()
+            if prefix_hash not in self._prefix_info or count < self.min_occurrences:
                 return None
             if prefix_hash in self._auto_pinned:
                 return None

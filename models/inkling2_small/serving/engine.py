@@ -27,6 +27,7 @@ import hashlib
 import math
 import os
 from threading import Lock, RLock
+import sys
 import time
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 import uuid
@@ -3631,6 +3632,8 @@ class LiveTPUv3Engine:
                 nvme_cache_dir=self.kv_disk_cache_dir,
                 max_nvme_bytes=max(1, int(kv_disk_budget_bytes)),
             )
+            if self.prefix_cache is not None:
+                self.prefix_cache.set_on_snapshot_attached(self.tiered_kv.attach_snapshot)
 
         # Compiled caches:
         #   - `_fwd_fns`: `(is_prefill, B, Q, page_bucket, logits_mode)` (padded prefill chunks)
@@ -3706,7 +3709,10 @@ class LiveTPUv3Engine:
             else None
         )
         self._async_turn_parker: AsyncTurnParker | None = (
-            AsyncTurnParker(self._materialize_and_commit_turn_park)
+            AsyncTurnParker(
+                self._materialize_and_commit_turn_park,
+                on_error_release_pages_fn=self.prefix_cache.release_pages,
+            )
             if (self.enable_turn_parking and isinstance(self.prefix_cache, TurnAwarePrefixCacheV3) and async_turn_parking)
             else None
         )
@@ -4090,26 +4096,38 @@ class LiveTPUv3Engine:
         boundary_tokens: int = 0,
         pinned: bool = False,
     ) -> None:
-        if self.tiered_kv is None:
+        tier = self.tiered_kv
+        if tier is None or tier.refresh_resident_page(
+            page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
+        ):
             return
-        kp_d, vp_d, ks_d, vs_d = jax.device_get(
-            self._extract_gkv_page_fn(self.gkv, jnp.int32(phys_page))
+        self._store_host_mirror(
+            page_hash, self._extract_gkv_page_fn(self.gkv, jnp.int32(phys_page)),
+            snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned,
         )
+
+    def _store_host_mirror(
+        self, page_hash: bytes, device_page: Any, *, snapshot: BoundarySnapshot | None,
+        boundary_tokens: int, pinned: bool = False,
+    ) -> None:
+        tier = self.tiered_kv
+        if tier is None or tier.refresh_resident_page(
+            page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
+        ) or device_page is None:
+            return
+        kp, vp, ks, vs = jax.device_get(device_page)
+        page = tier.normalize_page(KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs))
         scrubber = getattr(self, "kv_page_scrubber", None)
         if scrubber is not None:
             try:
-                scrubber.register_page(page_hash, kp_d, vp_d, ks_d, vs_d)
-            except Exception:
-                pass
-        kv_page = KVPage(k=kp_d, v=vp_d, k_scales=ks_d, v_scales=vs_d)
-        self.tiered_kv.insert_page(
-            page_hash,
-            kv_page,
-            snapshot=snapshot,
-            boundary_tokens=boundary_tokens,
-            pinned=pinned,
+                scrubber.register_page(page_hash, page.k, page.v, page.k_scales, page.v_scales)
+            except Exception as exc:
+                print(f"[kv mirror] checksum registration failed: {exc}", file=sys.stderr)
+        tier.insert_page(
+            page_hash, page,
+            snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned,
         )
-        self.tiered_kv.mirror_page_async(page_hash)
+        tier.mirror_page_async(page_hash)
 
     def sweep_idle_offload(self, now: float | None = None) -> dict[str, int]:
         """Offload idle contexts (`>= idle_offload_ttl_s`, e.g. 30 min) to Host DDR5 RAM and reclaim HBM3 pages."""
@@ -4155,7 +4173,7 @@ class LiveTPUv3Engine:
             nvme_tier = getattr(self.tiered_kv, "_nvme_tier", None)
             if nvme_tier is not None:
                 n_stats = nvme_tier.stats()
-                nvme_used = int(n_stats.get("bytes_on_disk", 0) or 0)
+                nvme_used = int(n_stats.get("disk_bytes_used", 0) or 0)
                 nvme_max = int(getattr(nvme_tier, "max_disk_bytes", 0) or 0)
         snap_used = 0
         snap_max = 0
@@ -4201,6 +4219,17 @@ class LiveTPUv3Engine:
                 self.tiered_kv.sweep_ttls(now)
         return directive
 
+    def _verified_tier_restore_page(self, page_hash: bytes) -> tuple[KVPage, BoundarySnapshot | None] | None:
+        tier = self.tiered_kv
+        restored = tier.get_restore_page(page_hash) if tier is not None else None
+        scrubber = getattr(self, "kv_page_scrubber", None)
+        if restored is not None and scrubber is not None:
+            page, _ = restored
+            result = scrubber.verify_page(page_hash, page.k, page.v, page.k_scales, page.v_scales)
+            if not result.ok and (getattr(result, "quarantined", False) or result.reason != "unregistered"):
+                return None
+        return restored
+
     def _restore_host_pages_if_needed(self, prompt_tokens: list[int]) -> int:
         """Transparently restore Tier-2 Host DDR5 KV pages back into HBM3 when an offloaded context resumes."""
         if self.tiered_kv is None or self.prefix_cache is None:
@@ -4217,14 +4246,9 @@ class LiveTPUv3Engine:
         for idx, h in enumerate(cand_hashes):
             if self.prefix_cache.get_entry(h) is not None:
                 continue
-            if self.tiered_kv.host_slot(h) is not None or self.tiered_kv.phys_page(h) is not None:
-                e_t2 = self.tiered_kv._entries.get(h)
-                if e_t2 is not None and e_t2.snapshot is not None:
-                    best_tier2_idx = idx
-                continue
-            if nvme is not None and nvme.has_page(h):
-                idx_meta = nvme._index.get(h)
-                if idx_meta is not None and idx_meta.get("has_snapshot"):
+            in_host, in_hbm, snapshot, _ = self.tiered_kv.get_entry_metadata(h)
+            if in_host or in_hbm or (nvme is not None and nvme.has_page(h)):
+                if snapshot is not None or (nvme is not None and nvme.has_snapshot(h)):
                     best_tier2_idx = idx
                 continue
             break
@@ -4236,83 +4260,21 @@ class LiveTPUv3Engine:
         pending_batch: list[tuple[bytes | None, bytes, int, KVPage, BoundarySnapshot | None]] = []
         is_int4_mode = self.global_kv_mode in ("int4", "hybrid_int4")
 
-        for idx in range(best_tier2_idx + 1):
-            h = cand_hashes[idx]
-            existing = self.prefix_cache.get_entry(h)
-            if existing is not None:
-                parent_h = h
-                continue
-            e_t2 = self.tiered_kv._entries.get(h)
-            snap: BoundarySnapshot | None = e_t2.snapshot if e_t2 is not None else None
-            kv_p: KVPage | None = None
-            if e_t2 is not None:
-                kv_p = self.tiered_kv.get_page(h)
-            elif nvme is not None:
-                got_nvme = nvme.get_page(h)
-                if got_nvme is not None:
-                    kv_p, snap, _bt = got_nvme
-                    self.tiered_kv._nvme_promotions += 1
-            if kv_p is None:
-                break
-            scrubber = getattr(self, "kv_page_scrubber", None)
-            if scrubber is not None:
-                v_res = scrubber.verify_page(h, kv_p.k, kv_p.v, kv_p.k_scales, kv_p.v_scales)
-                if not v_res.ok and v_res.reason != "unregistered":
-                    break
-            if not self._free_pages:
-                self._drain_async_reclaims()
-            if not self._free_pages:
-                reclaimed = self.prefix_cache.evict_pages(1)
-                if reclaimed:
-                    self._free_pages.extend(reclaimed)
-            if not self._free_pages:
-                break
-            new_phys = self._free_pages.pop()
-            pending_batch.append((parent_h, h, new_phys, kv_p, snap))
-            parent_h = h
-
-        # Transfer & scatter up to `H2D_RESTORE_BATCH_PAGES` (`16`) pages per single PJRT + Pallas/XLA dispatch!
-        cap = H2D_RESTORE_BATCH_PAGES
-        for b_start in range(0, len(pending_batch), cap):
-            chunk = pending_batch[b_start : b_start + cap]
-            phys_arr, batch_np = pack_host_pages_for_batch_restore(
-                [it[3] for it in chunk],
-                [it[2] for it in chunk],
-                is_int4_mode=is_int4_mode,
-                batch_cap=cap,
-            )
-            self.gkv = self._batch_restore_gkv_pages_fn(
-                self.gkv,
-                jax.device_put(phys_arr, self._sharding_rep),
-                self._put_sharded_np_tree(batch_np),
-            )
-            for p_parent, p_h, p_phys, _kvp, p_snap in chunk:
-                canon, deduped = self.prefix_cache.insert_or_pin_page(
-                    p_parent, p_h, p_phys, snapshot=p_snap
-                )
-                self.prefix_cache.release_pages([p_h])
-                if deduped and canon != p_phys:
-                    self._free_pages.append(p_phys)
-                restored += 1
-        return restored
-
-    def materialize_handoff_pages(self, hashes: Sequence[bytes]) -> list[int]:
-        """Materialize peer-handoff KV pages from `tiered_kv` into TPU HBM3 `self.gkv`."""
-        if self.tiered_kv is None or self.prefix_cache is None:
-            raise RuntimeError("Tiered KV and prefix cache must be enabled for handoff materialization")
-        phys_ids: list[int] = []
-        allocated: list[int] = []
-        pending_restore: list[tuple[int, KVPage]] = []
-        is_int4_mode = self.global_kv_mode in ("int4", "hybrid_int4")
+        allocated: set[int] = set()
+        pinned_hashes: list[bytes] = []
         try:
-            for h in hashes:
+            for idx in range(best_tier2_idx + 1):
+                h = cand_hashes[idx]
                 existing = self.prefix_cache.get_entry(h)
                 if existing is not None:
-                    phys_ids.append(int(existing.phys_page))
+                    self.prefix_cache.insert_or_pin_page(parent_h, h, existing.phys_page)
+                    pinned_hashes.append(h)
+                    parent_h = h
                     continue
-                kv_p = self.tiered_kv.get_page(h)
-                if kv_p is None:
-                    raise RuntimeError(f"Missing KV page {h.hex()} in Tier-2/3 during handoff materialization")
+                restored_page = self._verified_tier_restore_page(h)
+                if restored_page is None:
+                    break
+                kv_p, snap = restored_page
                 if not self._free_pages:
                     self._drain_async_reclaims()
                 if not self._free_pages:
@@ -4320,18 +4282,19 @@ class LiveTPUv3Engine:
                     if reclaimed:
                         self._free_pages.extend(reclaimed)
                 if not self._free_pages:
-                    raise RuntimeError("No free HBM3 KV pages available for handoff materialization")
+                    break
                 new_phys = self._free_pages.pop()
-                allocated.append(new_phys)
-                phys_ids.append(new_phys)
-                pending_restore.append((new_phys, kv_p))
+                allocated.add(new_phys)
+                pending_batch.append((parent_h, h, new_phys, kv_p, snap))
+                parent_h = h
 
+            # Transfer & scatter up to `H2D_RESTORE_BATCH_PAGES` (`16`) pages per single PJRT + Pallas/XLA dispatch!
             cap = H2D_RESTORE_BATCH_PAGES
-            for b_start in range(0, len(pending_restore), cap):
-                chunk = pending_restore[b_start : b_start + cap]
+            for b_start in range(0, len(pending_batch), cap):
+                chunk = pending_batch[b_start : b_start + cap]
                 phys_arr, batch_np = pack_host_pages_for_batch_restore(
-                    [it[1] for it in chunk],
-                    [it[0] for it in chunk],
+                    [it[3] for it in chunk],
+                    [it[2] for it in chunk],
                     is_int4_mode=is_int4_mode,
                     batch_cap=cap,
                 )
@@ -4340,11 +4303,84 @@ class LiveTPUv3Engine:
                     jax.device_put(phys_arr, self._sharding_rep),
                     self._put_sharded_np_tree(batch_np),
                 )
+                for p_parent, p_h, p_phys, _kvp, p_snap in chunk:
+                    canon, deduped = self.prefix_cache.insert_or_pin_page(
+                        p_parent, p_h, p_phys, snapshot=p_snap
+                    )
+                    pinned_hashes.append(p_h)
+                    allocated.remove(p_phys)
+                    if deduped and canon != p_phys:
+                        self._free_pages.append(p_phys)
+                    restored += 1
+        finally:
+            self.prefix_cache.release_pages(pinned_hashes)
+            self._free_pages.extend(allocated)
+        return restored
+
+    @_serialize_engine_execution
+    def materialize_handoff_pages(
+        self, hashes: Sequence[bytes], *, pin_for_session: bool = False,
+    ) -> list[int]:
+        """Materialize KV into TPU HBM; optionally transfer cache pins to a resumed session."""
+        if self.prefix_cache is None:
+            raise RuntimeError("Prefix cache must be enabled for KV materialization")
+        phys_ids: list[int] = []
+        allocated: set[int] = set()
+        pinned_hashes: list[bytes] = []
+        pending_restore: list[tuple[int, bytes, int, KVPage, BoundarySnapshot | None]] = []
+        is_int4_mode = self.global_kv_mode in ("int4", "hybrid_int4")
+
+        def pin(idx, h, phys, snapshot=None):
+            parent = hashes[idx - 1] if idx else None
+            canon, _ = self.prefix_cache.insert_or_pin_page(parent, h, phys, snapshot=snapshot)
+            pinned_hashes.append(h)
+            return int(canon)
+
+        keep_pins = False
+        try:
+            for idx, h in enumerate(hashes):
+                existing = self.prefix_cache.get_entry(h)
+                if existing is not None:
+                    phys_ids.append(pin(idx, h, existing.phys_page))
+                    continue
+                restored = self._verified_tier_restore_page(h)
+                if restored is None:
+                    raise RuntimeError(f"Missing KV page {h.hex()} during materialization")
+                kv_p, snapshot = restored
+                if not self._free_pages:
+                    self._drain_async_reclaims()
+                if not self._free_pages:
+                    self._free_pages.extend(self.prefix_cache.evict_pages(1))
+                if not self._free_pages:
+                    raise RuntimeError("No free HBM3 KV pages available for materialization")
+                phys = self._free_pages.pop()
+                allocated.add(phys)
+                phys_ids.append(phys)
+                pending_restore.append((idx, h, phys, kv_p, snapshot))
+
+            cap = H2D_RESTORE_BATCH_PAGES
+            for b_start in range(0, len(pending_restore), cap):
+                chunk = pending_restore[b_start : b_start + cap]
+                phys_arr, batch_np = pack_host_pages_for_batch_restore(
+                    [it[3] for it in chunk], [it[2] for it in chunk],
+                    is_int4_mode=is_int4_mode, batch_cap=cap,
+                )
+                self.gkv = self._batch_restore_gkv_pages_fn(
+                    self.gkv, jax.device_put(phys_arr, self._sharding_rep),
+                    self._put_sharded_np_tree(batch_np),
+                )
+                for idx, h, phys, _, snapshot in chunk:
+                    canon = pin(idx, h, phys, snapshot=snapshot)
+                    allocated.remove(phys)
+                    if canon != phys:
+                        self._free_pages.append(phys)
+                        phys_ids[idx] = canon
+            keep_pins = pin_for_session
             return phys_ids
-        except Exception:
-            if allocated:
-                self._free_pages.extend(allocated)
-            raise
+        finally:
+            if not keep_pins:
+                self.prefix_cache.release_pages(pinned_hashes)
+            self._free_pages.extend(allocated)
 
     def _capture_slot_boundary(self, slot_id: int, boundary_tokens: int) -> BoundarySnapshot:
         """Capture detached host-RAM snapshot via 1 fused JIT slice + async D2H + 1 `device_get`."""
@@ -4463,32 +4499,35 @@ class LiveTPUv3Engine:
             if use_padded_prefill
             else (is_prefill, batch_size, q_len, page_bucket, logits_mode, "unpadded")
         )
-        if key not in self._fwd_fns:
-            n_tok = batch_size * q_len
-            # Always use exact worst-case tile bound (zero dropped routes; dynamic Pallas grid
-            # runs ONLY `num_active_tiles` tiles so unused slots cost zero TPU compute!).
-            max_tiles = choose_moe_max_tiles(n_tok, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
-            self._fwd_fns[key] = _make_sharded_forward_fn(
-                self.mesh,
-                num_layers=self.num_layers,
-                group_size=self.weights.group_size,
-                log_scale_floor=self.weights.log_scale_floor,
-                log_scale_alpha=self.weights.log_scale_alpha,
-                situ_beta=self.weights.situ_beta,
-                situ_linear_beta=self.weights.situ_linear_beta,
-                qk_clip=self.weights.qk_clip,
-                rel_clip_thr=self.weights.rel_clip,
-                route_scale=self.weights.route_scale,
-                final_logit_softcapping=self.weights.final_logit_softcapping,
-                unpadded_vocab_size=self.weights.unpadded_vocab_size,
-                moe_max_tiles=max_tiles,
-                is_prefill=is_prefill,
-                global_num_splits=min(16, max(1, page_bucket)),
-                logits_mode=logits_mode,
-                compute_taps=(self.dspark_weights is not None),
-                use_padded_prefill=use_padded_prefill,
-                ici_wire_mode=self.ici_wire_mode,
-            )
+        if key in self._fwd_fns:
+            return self._fwd_fns[key]
+        with self._compile_lock:
+            if key not in self._fwd_fns:
+                n_tok = batch_size * q_len
+                # Always use exact worst-case tile bound (zero dropped routes; dynamic Pallas grid
+                # runs ONLY `num_active_tiles` tiles so unused slots cost zero TPU compute!).
+                max_tiles = choose_moe_max_tiles(n_tok, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
+                self._fwd_fns[key] = _make_sharded_forward_fn(
+                    self.mesh,
+                    num_layers=self.num_layers,
+                    group_size=self.weights.group_size,
+                    log_scale_floor=self.weights.log_scale_floor,
+                    log_scale_alpha=self.weights.log_scale_alpha,
+                    situ_beta=self.weights.situ_beta,
+                    situ_linear_beta=self.weights.situ_linear_beta,
+                    qk_clip=self.weights.qk_clip,
+                    rel_clip_thr=self.weights.rel_clip,
+                    route_scale=self.weights.route_scale,
+                    final_logit_softcapping=self.weights.final_logit_softcapping,
+                    unpadded_vocab_size=self.weights.unpadded_vocab_size,
+                    moe_max_tiles=max_tiles,
+                    is_prefill=is_prefill,
+                    global_num_splits=min(16, max(1, page_bucket)),
+                    logits_mode=logits_mode,
+                    compute_taps=(self.dspark_weights is not None),
+                    use_padded_prefill=use_padded_prefill,
+                    ici_wire_mode=self.ici_wire_mode,
+                )
         return self._fwd_fns[key]
 
     def _get_plain_decode_fn(
@@ -4504,34 +4543,37 @@ class LiveTPUv3Engine:
             if enable_shared_prefix
             else (batch_size, page_bucket, stochastic_mode)
         )
-        if key not in self._plain_decode_fns:
-            max_tiles = choose_moe_max_tiles(batch_size, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
-            has_dspark = self.dspark_weights is not None
-            self._plain_decode_fns[key] = _make_plain_decode_step_fn(
-                self.mesh,
-                num_layers=self.num_layers,
-                group_size=self.weights.group_size,
-                log_scale_floor=self.weights.log_scale_floor,
-                log_scale_alpha=self.weights.log_scale_alpha,
-                situ_beta=self.weights.situ_beta,
-                situ_linear_beta=self.weights.situ_linear_beta,
-                qk_clip=self.weights.qk_clip,
-                rel_clip_thr=self.weights.rel_clip,
-                route_scale=self.weights.route_scale,
-                final_logit_softcapping=self.weights.final_logit_softcapping,
-                unpadded_vocab_size=self.weights.unpadded_vocab_size,
-                moe_max_tiles=max_tiles,
-                global_num_splits=(1 if batch_size == 1 else min(2, max(1, page_bucket))),
-                has_dspark=has_dspark,
-                dspark_rope_freq_base=(
-                    self.dspark_weights.rope_freq_base if self.dspark_weights is not None else 1_000_000.0
-                ),
-                stochastic_mode=stochastic_mode,
-                enable_shared_prefix=enable_shared_prefix,
-                ici_wire_mode=self.ici_wire_mode,
-                stop_token_ids=self.stop_token_ids,
-                quest_top_k_pages=self.quest_top_k_pages,
-            )
+        if key in self._plain_decode_fns:
+            return self._plain_decode_fns[key]
+        with self._compile_lock:
+            if key not in self._plain_decode_fns:
+                max_tiles = choose_moe_max_tiles(batch_size, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
+                has_dspark = self.dspark_weights is not None
+                self._plain_decode_fns[key] = _make_plain_decode_step_fn(
+                    self.mesh,
+                    num_layers=self.num_layers,
+                    group_size=self.weights.group_size,
+                    log_scale_floor=self.weights.log_scale_floor,
+                    log_scale_alpha=self.weights.log_scale_alpha,
+                    situ_beta=self.weights.situ_beta,
+                    situ_linear_beta=self.weights.situ_linear_beta,
+                    qk_clip=self.weights.qk_clip,
+                    rel_clip_thr=self.weights.rel_clip,
+                    route_scale=self.weights.route_scale,
+                    final_logit_softcapping=self.weights.final_logit_softcapping,
+                    unpadded_vocab_size=self.weights.unpadded_vocab_size,
+                    moe_max_tiles=max_tiles,
+                    global_num_splits=(1 if batch_size == 1 else min(2, max(1, page_bucket))),
+                    has_dspark=has_dspark,
+                    dspark_rope_freq_base=(
+                        self.dspark_weights.rope_freq_base if self.dspark_weights is not None else 1_000_000.0
+                    ),
+                    stochastic_mode=stochastic_mode,
+                    enable_shared_prefix=enable_shared_prefix,
+                    ici_wire_mode=self.ici_wire_mode,
+                    stop_token_ids=self.stop_token_ids,
+                    quest_top_k_pages=self.quest_top_k_pages,
+                )
         return self._plain_decode_fns[key]
 
     def _get_fused_dspark_fn(
@@ -4548,48 +4590,52 @@ class LiveTPUv3Engine:
             if (enable_adaptive_verify or enable_shared_prefix)
             else (batch_size, page_bucket, stochastic_mode)
         )
-        if key not in self._fused_dspark_fns:
-            assert self.dspark_weights is not None
-            n_tok = batch_size * self._verify_q
-            max_tiles = choose_moe_max_tiles(n_tok, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
-            self._fused_dspark_fns[key] = _make_fused_dspark_step_fn(
-                self.mesh,
-                num_layers=self.num_layers,
-                group_size=self.weights.group_size,
-                log_scale_floor=self.weights.log_scale_floor,
-                log_scale_alpha=self.weights.log_scale_alpha,
-                situ_beta=self.weights.situ_beta,
-                situ_linear_beta=self.weights.situ_linear_beta,
-                qk_clip=self.weights.qk_clip,
-                rel_clip_thr=self.weights.rel_clip,
-                route_scale=self.weights.route_scale,
-                final_logit_softcapping=self.weights.final_logit_softcapping,
-                unpadded_vocab_size=self.weights.unpadded_vocab_size,
-                moe_max_tiles=max_tiles,
-                dspark_rope_freq_base=self.dspark_weights.rope_freq_base,
-                dspark_final_logit_softcapping=self.dspark_weights.final_logit_softcapping,
-                dspark_unpadded_vocab_size=self.dspark_weights.unpadded_vocab_size,
-                global_num_splits=(1 if batch_size == 1 else min(2, max(1, page_bucket))),
-                stochastic_mode=stochastic_mode,
-                enable_adaptive_verify=enable_adaptive_verify,
-                enable_shared_prefix=enable_shared_prefix,
-                ici_wire_mode=self.ici_wire_mode,
-                draft_depth=self.draft_depth,
-                stop_token_ids=self.stop_token_ids,
-                quest_top_k_pages=self.quest_top_k_pages,
-            )
+        if key in self._fused_dspark_fns:
+            return self._fused_dspark_fns[key]
+        with self._compile_lock:
+            if key not in self._fused_dspark_fns:
+                assert self.dspark_weights is not None
+                n_tok = batch_size * self._verify_q
+                max_tiles = choose_moe_max_tiles(n_tok, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
+                self._fused_dspark_fns[key] = _make_fused_dspark_step_fn(
+                    self.mesh,
+                    num_layers=self.num_layers,
+                    group_size=self.weights.group_size,
+                    log_scale_floor=self.weights.log_scale_floor,
+                    log_scale_alpha=self.weights.log_scale_alpha,
+                    situ_beta=self.weights.situ_beta,
+                    situ_linear_beta=self.weights.situ_linear_beta,
+                    qk_clip=self.weights.qk_clip,
+                    rel_clip_thr=self.weights.rel_clip,
+                    route_scale=self.weights.route_scale,
+                    final_logit_softcapping=self.weights.final_logit_softcapping,
+                    unpadded_vocab_size=self.weights.unpadded_vocab_size,
+                    moe_max_tiles=max_tiles,
+                    dspark_rope_freq_base=self.dspark_weights.rope_freq_base,
+                    dspark_final_logit_softcapping=self.dspark_weights.final_logit_softcapping,
+                    dspark_unpadded_vocab_size=self.dspark_weights.unpadded_vocab_size,
+                    global_num_splits=(1 if batch_size == 1 else min(2, max(1, page_bucket))),
+                    stochastic_mode=stochastic_mode,
+                    enable_adaptive_verify=enable_adaptive_verify,
+                    enable_shared_prefix=enable_shared_prefix,
+                    ici_wire_mode=self.ici_wire_mode,
+                    draft_depth=self.draft_depth,
+                    stop_token_ids=self.stop_token_ids,
+                    quest_top_k_pages=self.quest_top_k_pages,
+                )
         return self._fused_dspark_fns[key]
 
     @_serialize_engine_execution
     def _drain_async_reclaims(self) -> None:
         if self._async_turn_parker is not None:
-            if not self.sessions and self._async_turn_parker.pending_count > 0:
-                self._async_turn_parker.flush()
             freed_slots, freed_pages = self._async_turn_parker.drain_reclaimed()
             if freed_slots:
                 self._free_slots.extend(freed_slots)
             if freed_pages:
                 self._free_pages.extend(freed_pages)
+            hashes = self._async_turn_parker.drain_reclaimed_hashes()
+            if hashes and self.prefix_cache is not None:
+                self.prefix_cache.release_pages(hashes)
         if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
             z_rec = self.prefix_cache.drain_reclaimed_pages()
             if z_rec:
@@ -4607,14 +4653,11 @@ class LiveTPUv3Engine:
         evictable = self.prefix_cache.evictable_page_count if self.prefix_cache is not None else 0
         return len(self._free_pages) + evictable
 
-    def prefix_cache_stats(self) -> dict[str, Any]:
+    def prefix_cache_stats(self, *, flush: bool = False) -> dict[str, Any]:
         if self.prefix_cache is None:
             return {"enabled": False}
-        if self._async_snapshotter is not None and self._async_snapshotter.pending_count > 0:
-            self._async_snapshotter.flush()
-        if self._async_turn_parker is not None and self._async_turn_parker.pending_count > 0:
-            self._async_turn_parker.flush()
-            self._drain_async_reclaims()
+        if flush:
+            self.flush_prefix_snapshots()
         out = dict(self.prefix_cache.stats())
         out["enabled"] = True
         if self._async_snapshotter is not None:
@@ -4625,6 +4668,7 @@ class LiveTPUv3Engine:
             out["tiered_kv"] = self.tiered_kv.stats()
         return out
 
+    @_serialize_engine_execution
     def pin_system_prompt_tokens(self, token_ids: list[int], *, name: str = "system") -> bytes:
         """Prefill a shared system prompt once and permanently pin its full pages + sub-page tail."""
         if not token_ids:
@@ -4632,40 +4676,44 @@ class LiveTPUv3Engine:
         if not isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
             raise RuntimeError("System prompt pinning requires TurnAwarePrefixCacheV3")
         pin_sid = f"__pin_{name}__"
-        self.prefill(pin_sid, list(token_ids), temperature=0.0)
-        sess = self.sessions[pin_sid]
-        if self._async_snapshotter is not None and self._async_snapshotter.pending_count > 0:
-            self._async_snapshotter.flush()
-        total = len(token_ids)
-        full_pages = total // BLOCKSPEC_PAGE_SIZE
-        end_snap = self._capture_slot_boundary(sess.slot_id, boundary_tokens=total)
-        tail_snap: SubPageTailSnapshot | None = None
-        if total % BLOCKSPEC_PAGE_SIZE != 0:
-            tail_snap = self._capture_subpage_tail(sess.page_table[full_pages], token_ids, end_snap)
-        # Ensure all full pages exist in prefix_cache before pinning
-        hashes = self.prefix_cache.compute_page_hashes(token_ids)
-        for p_idx in range(len(sess.cached_page_hashes), full_pages):
-            parent_h = hashes[p_idx - 1] if p_idx > 0 else None
-            snap_p = end_snap if (p_idx == full_pages - 1 and tail_snap is None) else None
-            canon, deduped = self.prefix_cache.insert_or_pin_page(
-                parent_h, hashes[p_idx], sess.page_table[p_idx], snapshot=snap_p
-            )
-            if deduped and canon != sess.page_table[p_idx]:
-                self._free_pages.append(sess.page_table[p_idx])
-                sess.page_table[p_idx] = canon
-            sess.cached_page_hashes.append(hashes[p_idx])
-        pin_key = self.prefix_cache.pin_prefix(token_ids, tail_snapshot=tail_snap, name=name)
-        if self.tiered_kv is not None:
-            for p_idx, h in enumerate(hashes):
-                self._mirror_page_to_host_tier(
-                    h,
-                    sess.page_table[p_idx],
-                    snapshot=end_snap if (p_idx == full_pages - 1 and tail_snap is None) else None,
-                    boundary_tokens=(p_idx + 1) * BLOCKSPEC_PAGE_SIZE,
-                    pinned=True,
+        try:
+            self.prefill(pin_sid, list(token_ids), temperature=0.0)
+            sess = self.sessions[pin_sid]
+            if self._async_snapshotter is not None and self._async_snapshotter.pending_count > 0:
+                self._async_snapshotter.flush()
+            total = len(token_ids)
+            full_pages = total // BLOCKSPEC_PAGE_SIZE
+            end_snap = self._capture_slot_boundary(sess.slot_id, boundary_tokens=total)
+            tail_snap: SubPageTailSnapshot | None = None
+            if total % BLOCKSPEC_PAGE_SIZE != 0:
+                tail_snap = self._capture_subpage_tail(sess.page_table[full_pages], token_ids, end_snap)
+            # Ensure all full pages exist in prefix_cache before pinning
+            hashes = self.prefix_cache.compute_page_hashes(token_ids)
+            for p_idx in range(len(sess.cached_page_hashes), full_pages):
+                parent_h = hashes[p_idx - 1] if p_idx > 0 else None
+                snap_p = end_snap if (p_idx == full_pages - 1 and tail_snap is None) else None
+                canon, deduped = self.prefix_cache.insert_or_pin_page(
+                    parent_h, hashes[p_idx], sess.page_table[p_idx], snapshot=snap_p
                 )
-        self.close_session(pin_sid, commit_turn=False)
-        return pin_key
+                if deduped and canon != sess.page_table[p_idx]:
+                    self._free_pages.append(sess.page_table[p_idx])
+                    sess.page_table[p_idx] = canon
+                sess.cached_page_hashes.append(hashes[p_idx])
+            if full_pages and tail_snap is None:
+                self.prefix_cache.set_snapshot(hashes[-1], end_snap)
+            pin_key = self.prefix_cache.pin_prefix(token_ids, tail_snapshot=tail_snap, name=name)
+            if self.tiered_kv is not None:
+                for p_idx, h in enumerate(hashes):
+                    self._mirror_page_to_host_tier(
+                        h,
+                        sess.page_table[p_idx],
+                        snapshot=end_snap if (p_idx == full_pages - 1 and tail_snap is None) else None,
+                        boundary_tokens=(p_idx + 1) * BLOCKSPEC_PAGE_SIZE,
+                        pinned=True,
+                    )
+            return pin_key
+        finally:
+            self.close_session(pin_sid, commit_turn=False)
 
     @_serialize_engine_execution
     def open_session(self, session_id: str) -> LiveSession:
@@ -4710,23 +4758,20 @@ class LiveTPUv3Engine:
         )
 
         tail_snap: SubPageTailSnapshot | None = None
-        extra_mirror_payloads: list[tuple[int, Any]] = []
         if job.device_tail_tuple is not None:
-            tail_raw, mirror_raw = job.device_tail_tuple
-            if tail_raw is not None:
-                kp_d, vp_d, ks_d, vs_d = jax.device_get(tail_raw)
-                tail_len = total % BLOCKSPEC_PAGE_SIZE
-                tail_snap = SubPageTailSnapshot.from_device(
-                    k_tail=kp_d[..., :tail_len, :],
-                    v_tail=vp_d[..., :tail_len, :],
-                    k_sc_tail=ks_d[..., :tail_len],
-                    v_sc_tail=vs_d[..., :tail_len],
-                    tail_tokens=job.token_ids[total - tail_len :],
-                    total_tokens=total,
-                    boundary_snapshot=end_snap,
-                )
-            if mirror_raw:
-                extra_mirror_payloads = [(p_idx, jax.device_get(dev_p)) for p_idx, dev_p in mirror_raw]
+            kp_d, vp_d, ks_d, vs_d = jax.device_get(job.device_tail_tuple)
+            tail_len = total % BLOCKSPEC_PAGE_SIZE
+            tail_snap = SubPageTailSnapshot.from_device(
+                k_tail=kp_d[..., :tail_len, :],
+                v_tail=vp_d[..., :tail_len, :],
+                k_sc_tail=ks_d[..., :tail_len],
+                v_sc_tail=vs_d[..., :tail_len],
+                tail_tokens=job.token_ids[total - tail_len :],
+                total_tokens=total,
+                boundary_snapshot=end_snap,
+            )
+        if self._async_snapshotter is not None:
+            self._async_snapshotter.wait_for_hashes(job.cached_page_hashes)
 
         aligned_snap_existing: BoundarySnapshot | None = None
         all_h = self.prefix_cache.compute_page_hashes(job.token_ids) if full_pages > 0 else []
@@ -4744,19 +4789,22 @@ class LiveTPUv3Engine:
             aligned_boundary_snapshot=aligned_snap_existing,
             release_caller_pins=True,
         )
-        if self.tiered_kv is not None and extra_mirror_payloads:
-            for p_idx, (kp_m, vp_m, ks_m, vs_m) in extra_mirror_payloads:
-                if p_idx < len(all_h):
-                    h_m = all_h[p_idx]
-                    ent_m = self.prefix_cache.get_entry(h_m)
-                    kv_page = KVPage(k=kp_m, v=vp_m, k_scales=ks_m, v_scales=vs_m)
-                    self.tiered_kv.insert_page(
-                        h_m,
-                        kv_page,
-                        snapshot=ent_m.snapshot if ent_m is not None else None,
-                        boundary_tokens=(p_idx + 1) * BLOCKSPEC_PAGE_SIZE,
-                    )
-                    self.tiered_kv.mirror_page_async(h_m)
+        for p_idx, device_page in job.device_mirror_pages:
+            try:
+                h = all_h[p_idx]
+                ent = self.prefix_cache.get_entry(h)
+                if ent is not None and ent.phys_page != job.page_table[p_idx]:
+                    # Decode computed a duplicate of a cached page.
+                    continue
+                boundary_tokens = (p_idx + 1) * BLOCKSPEC_PAGE_SIZE
+                snapshot = end_snap if boundary_tokens == total else (
+                    ent.snapshot if ent is not None else None
+                )
+                self._store_host_mirror(
+                    h, device_page, snapshot=snapshot, boundary_tokens=boundary_tokens,
+                )
+            except Exception as exc:
+                print(f"[kv mirror] post-park mirror failed: {exc}", file=sys.stderr)
 
         z_reclaimed = self.prefix_cache.drain_reclaimed_pages()
         extra_overalloc = job.page_table[expected_pages:]
@@ -4768,6 +4816,31 @@ class LiveTPUv3Engine:
             freed_all.extend(z_reclaimed)
         return job.slot_id, freed_all
 
+    def _mirror_closed_pages(self, sess: LiveSession, *, end_snapshot: BoundarySnapshot | None = None) -> None:
+        """Best-effort mirror while close still owns the session's device pages."""
+        if self.tiered_kv is None or self.prefix_cache is None:
+            return
+        try:
+            hashes = self.prefix_cache.compute_page_hashes(sess.token_ids)
+            if self._async_snapshotter is not None:
+                self._async_snapshotter.wait_for_hashes(hashes)
+            for idx, h in enumerate(hashes):
+                ent = self.prefix_cache.get_entry(h)
+                if ent is None or ent.phys_page != sess.page_table[idx]:
+                    continue
+                boundary_tokens = (idx + 1) * BLOCKSPEC_PAGE_SIZE
+                snapshot = ent.snapshot
+                if end_snapshot is not None and end_snapshot.boundary_tokens == boundary_tokens:
+                    snapshot = end_snapshot
+                try:
+                    self._mirror_page_to_host_tier(
+                        h, ent.phys_page, snapshot=snapshot, boundary_tokens=boundary_tokens,
+                    )
+                except Exception as exc:
+                    print(f"[kv mirror] post-close page mirror failed: {exc}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[kv mirror] post-close mirror failed: {exc}", file=sys.stderr)
+
     @_serialize_engine_execution
     def close_session(self, session_id: str, *, commit_turn: bool = True) -> None:
         is_probe = session_id == self._numerical_canary_probe_sid
@@ -4776,119 +4849,97 @@ class LiveTPUv3Engine:
         sess = self.sessions.pop(session_id, None)
         if sess is None:
             return
-        if is_probe:
-            self._free_pages.extend(sess.page_table)
-            self._free_slots.append(sess.slot_id)
-            return
-        ds_guard = getattr(self, "dspark_speedup_guard", None)
-        if ds_guard is not None:
-            ds_guard.drop_session(session_id)
-        quest_cal = getattr(self, "quest_budget_calibrator", None)
-        if quest_cal is not None:
-            quest_cal.close_session(session_id)
-        n_cached = len(sess.cached_page_hashes)
-        if (
-            commit_turn
-            and self.enable_turn_parking
-            and isinstance(self.prefix_cache, TurnAwarePrefixCacheV3)
-            and len(sess.token_ids) > 0
-        ):
-            try:
-                if self._async_turn_parker is not None and (
-                    self._async_snapshotter is None or self._async_snapshotter.pending_count == 0
-                ):
-                    total = len(sess.token_ids)
-                    full_pages = total // BLOCKSPEC_PAGE_SIZE
-                    dev_boundary = self._snap_extract_fn(
-                        self.slots, self.dkv, jnp.int32(sess.slot_id)
-                    )
-                    tail_dev = None
-                    tail_phys: int | None = None
-                    if total % BLOCKSPEC_PAGE_SIZE != 0 and len(sess.page_table) > full_pages:
-                        tail_phys = int(sess.page_table[full_pages])
-                        tail_dev = self._extract_gkv_page_fn(self.gkv, jnp.int32(tail_phys))
-                    mirror_devs: list[tuple[int, Any]] = []
-                    if self.tiered_kv is not None and full_pages > n_cached:
-                        for p_idx in range(n_cached, min(full_pages, len(sess.page_table))):
-                            mirror_devs.append(
-                                (p_idx, self._extract_gkv_page_fn(self.gkv, jnp.int32(sess.page_table[p_idx])))
-                            )
-                    dev_tail_pack = (tail_dev, mirror_devs) if (tail_dev is not None or mirror_devs) else None
-                    self._async_turn_parker.submit(
-                        PendingTurnParkJob(
-                            session_id=session_id,
-                            slot_id=sess.slot_id,
-                            token_ids=list(sess.token_ids),
-                            page_table=list(sess.page_table),
-                            cached_page_hashes=list(sess.cached_page_hashes),
-                            device_boundary_tuple=dev_boundary,
-                            device_tail_tuple=dev_tail_pack,
-                            tail_phys_page=tail_phys,
-                            submitted_at=time.monotonic(),
-                        )
-                    )
-                    return
 
-                if self._async_snapshotter is not None and self._async_snapshotter.pending_count > 0:
-                    self._async_snapshotter.flush()
+        caller_pins_released = False
+        handed_off = False
+        n_cached = len(sess.cached_page_hashes)
+        try:
+            if is_probe:
+                return
+            ds_guard = getattr(self, "dspark_speedup_guard", None)
+            if ds_guard is not None:
+                ds_guard.drop_session(session_id)
+            quest_cal = getattr(self, "quest_budget_calibrator", None)
+            if quest_cal is not None:
+                quest_cal.close_session(session_id)
+            if not commit_turn or not sess.token_ids:
+                return
+            if not self.enable_turn_parking or not isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
+                self._mirror_closed_pages(sess)
+                return
+
+            try:
                 total = len(sess.token_ids)
                 full_pages = total // BLOCKSPEC_PAGE_SIZE
                 expected_pages = (total + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
-                end_snap = self._capture_slot_boundary(sess.slot_id, boundary_tokens=total)
-                tail_snap: SubPageTailSnapshot | None = None
-                if total % BLOCKSPEC_PAGE_SIZE != 0 and len(sess.page_table) > full_pages:
-                    tail_snap = self._capture_subpage_tail(
-                        sess.page_table[full_pages], sess.token_ids, end_snap
+                if self._async_turn_parker is not None:
+                    dev_boundary = self._snap_extract_fn(self.slots, self.dkv, jnp.int32(sess.slot_id))
+                    tail_phys = sess.page_table[full_pages] if total % BLOCKSPEC_PAGE_SIZE else None
+                    tail_dev = (
+                        self._extract_gkv_page_fn(self.gkv, jnp.int32(tail_phys))
+                        if tail_phys is not None else None
                     )
-                aligned_snap_existing: BoundarySnapshot | None = None
+                    mirror_devs: list[tuple[int, Any]] = []
+                    if self.tiered_kv is not None:
+                        for idx, h in enumerate(self.prefix_cache.compute_page_hashes(sess.token_ids)):
+                            phys = sess.page_table[idx]
+                            entry = self.prefix_cache.get_entry(h)
+                            if entry is not None and entry.phys_page != phys:
+                                continue
+                            dev = None if self.tiered_kv.has_page(h) else self._extract_gkv_page_fn(
+                                self.gkv, jnp.int32(phys)
+                            )
+                            mirror_devs.append((idx, dev))
+                    self._async_turn_parker.submit(PendingTurnParkJob(
+                        session_id=session_id, slot_id=sess.slot_id,
+                        token_ids=list(sess.token_ids), page_table=list(sess.page_table),
+                        cached_page_hashes=list(sess.cached_page_hashes),
+                        device_boundary_tuple=dev_boundary,
+                        device_tail_tuple=tail_dev,
+                        tail_phys_page=tail_phys, submitted_at=time.monotonic(),
+                        device_mirror_pages=tuple(mirror_devs),
+                    ))
+                    handed_off = True
+                    return
+
+                if self._async_snapshotter is not None:
+                    self._async_snapshotter.wait_for_hashes(sess.cached_page_hashes)
+                end_snap = self._capture_slot_boundary(sess.slot_id, boundary_tokens=total)
+                tail_snap = (
+                    self._capture_subpage_tail(sess.page_table[full_pages], sess.token_ids, end_snap)
+                    if total % BLOCKSPEC_PAGE_SIZE else None
+                )
+                aligned_snap_existing = None
                 if full_pages > 0:
-                    all_h = self.prefix_cache.compute_page_hashes(sess.token_ids)
-                    last_ent = self.prefix_cache.get_entry(all_h[full_pages - 1])
-                    if last_ent is not None and last_ent.snapshot is not None:
+                    last_ent = self.prefix_cache.get_entry(
+                        self.prefix_cache.compute_page_hashes(sess.token_ids)[-1]
+                    )
+                    if last_ent is not None:
                         aligned_snap_existing = last_ent.snapshot
                 reclaimed_dups, private_tail = self.prefix_cache.commit_completed_turn(
-                    sess.token_ids,
-                    sess.page_table[:expected_pages],
+                    sess.token_ids, sess.page_table[:expected_pages],
                     already_cached_hashes=sess.cached_page_hashes,
-                    boundary_snapshot=end_snap,
-                    tail_snapshot=tail_snap,
-                    aligned_boundary_snapshot=aligned_snap_existing,
-                    release_caller_pins=True,
+                    boundary_snapshot=end_snap, tail_snapshot=tail_snap,
+                    aligned_boundary_snapshot=aligned_snap_existing, release_caller_pins=True,
                 )
-                if self.tiered_kv is not None and full_pages > n_cached:
-                    hashes = self.prefix_cache.compute_page_hashes(sess.token_ids)
-                    for p_idx in range(n_cached, full_pages):
-                        ent = self.prefix_cache.get_entry(hashes[p_idx])
-                        if ent is not None:
-                            self._mirror_page_to_host_tier(
-                                hashes[p_idx],
-                                ent.phys_page,
-                                snapshot=ent.snapshot,
-                                boundary_tokens=(p_idx + 1) * BLOCKSPEC_PAGE_SIZE,
-                            )
-                z_reclaimed = self.prefix_cache.drain_reclaimed_pages()
-                extra_overalloc = sess.page_table[expected_pages:]
+                caller_pins_released = True
                 self._free_pages.extend(reclaimed_dups)
                 self._free_pages.extend(private_tail)
-                self._free_pages.extend(extra_overalloc)
-                if z_reclaimed:
-                    self._free_pages.extend(z_reclaimed)
-                self._free_slots.append(sess.slot_id)
-                return
-            except Exception:
-                # Fall through cleanly to standard page release on any unexpected error
-                pass
-
-        if n_cached > 0 and self.prefix_cache is not None:
-            self.prefix_cache.release_pages(sess.cached_page_hashes)
-        # Only return uncached private pages (`page_table[n_cached:]`) to `_free_pages`;
-        # cached prefix pages remain owned by `self.prefix_cache` until LRU eviction!
-        self._free_pages.extend(sess.page_table[n_cached:])
-        if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
-            z_reclaimed = self.prefix_cache.drain_reclaimed_pages()
-            if z_reclaimed:
-                self._free_pages.extend(z_reclaimed)
-        self._free_slots.append(sess.slot_id)
+                self._free_pages.extend(sess.page_table[expected_pages:])
+                self._mirror_closed_pages(sess, end_snapshot=end_snap)
+            except Exception as exc:
+                print(f"[turn parking] close failed for {session_id}: {exc}", file=sys.stderr)
+        finally:
+            if not handed_off:
+                try:
+                    if not caller_pins_released:
+                        if n_cached and self.prefix_cache is not None and not is_probe:
+                            self.prefix_cache.release_pages(sess.cached_page_hashes)
+                        self._free_pages.extend(sess.page_table[n_cached:])
+                    if not is_probe and isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
+                        self._free_pages.extend(self.prefix_cache.drain_reclaimed_pages())
+                finally:
+                    self._free_slots.append(sess.slot_id)
 
     def _ensure_pages(self, sess: LiveSession, total_tokens: int) -> None:
         if total_tokens > self.max_context:
@@ -5263,7 +5314,12 @@ class LiveTPUv3Engine:
     ) -> tuple[tuple[int, ...], tuple[float, ...], bool, float] | None:
         """Run a fresh target-only prefill without publishing any cache entries."""
         with self._exec_lock:
-            if skip_if_busy and self.sessions:
+            if skip_if_busy and (
+                self.sessions or not self._free_slots
+                or any(worker is not None and worker.pending_count for worker in (
+                    self._async_turn_parker, getattr(self, "_async_snapshotter", None),
+                ))
+            ):
                 return None
             tokens = [int(t) for t in prompt_tokens]
             total = len(tokens)
@@ -5375,6 +5431,8 @@ class LiveTPUv3Engine:
                     if pmatch.matched_tokens > 0 and pmatch.boundary_snapshot is not None:
                         sess.page_table = list(pmatch.phys_pages)
                         sess.cached_page_hashes = list(pmatch.page_hashes)
+                        if self.tiered_kv is not None:
+                            self.tiered_kv.touch_pages(sess.cached_page_hashes)
                         self._ensure_pages(sess, len(prompt_tokens))
                         if pmatch.tail_snapshot is not None:
                             tail_page_idx = pmatch.matched_pages
@@ -5393,6 +5451,8 @@ class LiveTPUv3Engine:
                     if match.matched_pages > 0 and match.snapshot is not None:
                         sess.page_table = list(match.phys_pages)
                         sess.cached_page_hashes = list(match.page_hashes)
+                        if self.tiered_kv is not None:
+                            self.tiered_kv.touch_pages(sess.cached_page_hashes)
                         self._restore_slot_boundary(sess.slot_id, match.snapshot)
                         sess.prefill_pos = match.matched_tokens
                         sess.dspark_pos = match.matched_tokens
@@ -5501,58 +5561,7 @@ class LiveTPUv3Engine:
 
         # Register newly completed full 1024-token pages (`1` or `2` pages when `n_valid == 2048`):
         # branch-point policy (`<= 2` snapshots/prompt) + non-blocking async D2H DMA!
-        if self.prefix_cache is not None and (pos % BLOCKSPEC_PAGE_SIZE == 0):
-            full_pages_done = pos // BLOCKSPEC_PAGE_SIZE
-            while len(sess.cached_page_hashes) < full_pages_done:
-                cur_p_idx = len(sess.cached_page_hashes)
-                end_pos = (cur_p_idx + 1) * BLOCKSPEC_PAGE_SIZE
-                parent_hash = sess.cached_page_hashes[-1] if sess.cached_page_hashes else None
-                if cur_p_idx < len(sess.precomputed_page_hashes):
-                    page_hash = sess.precomputed_page_hashes[cur_p_idx]
-                else:
-                    page_tokens = sess.prefill_tokens[end_pos - BLOCKSPEC_PAGE_SIZE : end_pos]
-                    page_hash = hash_page(parent_hash, page_tokens, page_size=BLOCKSPEC_PAGE_SIZE)
-
-                want_snap = (end_pos == pos) and should_capture_boundary_snapshot_v3(
-                    end_pos,
-                    sess.snapshot_target_pages,
-                    page_size=BLOCKSPEC_PAGE_SIZE,
-                )
-                old_phys = sess.page_table[cur_p_idx]
-                if want_snap and self._async_snapshotter is not None:
-                    pending = self._async_snapshotter.submit_boundary_snapshot(
-                        page_hash,
-                        self.slots,
-                        self.dkv,
-                        sess.slot_id,
-                        end_pos,
-                        parent_hash=parent_hash,
-                        phys_page=old_phys,
-                    )
-                    canon_phys = pending.canonical_phys_page
-                    deduped = pending.deduped
-                else:
-                    snap = (
-                        self._capture_slot_boundary(sess.slot_id, boundary_tokens=end_pos)
-                        if want_snap
-                        else None
-                    )
-                    canon_phys, deduped = self.prefix_cache.insert_or_pin_page(
-                        parent_hash, page_hash, old_phys, snapshot=snap
-                    )
-                if deduped and canon_phys is not None and canon_phys != old_phys:
-                    self._free_pages.append(old_phys)
-                    sess.page_table[cur_p_idx] = canon_phys
-                if self.tiered_kv is not None:
-                    eff_phys = int(canon_phys) if canon_phys is not None else int(old_phys)
-                    ent_cur = self.prefix_cache.get_entry(page_hash)
-                    self._mirror_page_to_host_tier(
-                        page_hash,
-                        eff_phys,
-                        snapshot=ent_cur.snapshot if ent_cur is not None else None,
-                        boundary_tokens=end_pos,
-                    )
-                sess.cached_page_hashes.append(page_hash)
+        self._register_completed_prefill_pages(sess, pos)
 
         if pos < total:
             return n_valid, None
@@ -5607,15 +5616,6 @@ class LiveTPUv3Engine:
             if deduped and canon_phys is not None and canon_phys != old_phys:
                 self._free_pages.append(old_phys)
                 sess.page_table[cur_p_idx] = canon_phys
-            if self.tiered_kv is not None:
-                eff_phys = int(canon_phys) if canon_phys is not None else int(old_phys)
-                ent_cur = self.prefix_cache.get_entry(page_hash)
-                self._mirror_page_to_host_tier(
-                    page_hash,
-                    eff_phys,
-                    snapshot=ent_cur.snapshot if ent_cur is not None else None,
-                    boundary_tokens=end_pos,
-                )
             sess.cached_page_hashes.append(page_hash)
 
     @_serialize_engine_execution

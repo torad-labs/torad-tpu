@@ -39,6 +39,8 @@ import threading
 import time
 from typing import Any, Literal, Optional, Sequence
 
+from .prometheus_fleet_exporter import quote_prometheus_label
+
 
 # =========================================================================
 # Helpers
@@ -128,10 +130,10 @@ class RollingSLORecorderV3:
         ts = float(self._clock() if now is None else now)
         rec = {
             "tenant_id": str(tenant_id),
-            "ttft_ms": float(ttft_ms),
-            "tpot_ms": float(tpot_ms),
-            "max_itl_ms": float(max_itl_ms),
-            "e2e_ms": float(e2e_ms),
+            "ttft_ms": max(0.0, float(ttft_ms)),
+            "tpot_ms": max(0.0, float(tpot_ms)),
+            "max_itl_ms": max(0.0, float(max_itl_ms)),
+            "e2e_ms": max(0.0, float(e2e_ms)),
             "prompt_tokens": int(prompt_tokens),
             "cached_tokens": int(cached_tokens),
             "completion_tokens": int(completion_tokens),
@@ -188,7 +190,7 @@ class RollingSLORecorderV3:
         if not self._samples:
             return self.window_s
         oldest = self._samples[0][0]
-        return max(1e-6, min(self.window_s, now - oldest))
+        return max(0.0, min(self.window_s, now - oldest))
 
     def _build_snapshot(
         self, window: list[dict[str, Any]], span_s: float, now: float
@@ -289,14 +291,14 @@ class RollingSLORecorderV3:
                 lines.append(f"# TYPE {name} {mtype}")
                 help_seen.add(name)
             if labels:
-                label_str = ",".join('{}="{}"'.format(k, v) for k, v in labels.items())
+                label_str = ",".join(f'{k}={quote_prometheus_label(v)}' for k, v in labels.items())
                 key = f"{name}{{{label_str}}}"
             else:
                 key = name
             lines.append(f"{key} {value}")
 
         def summary_metrics(prefix: str, help_text: str, s: dict[str, float], tenant: str | None = None) -> None:
-            labels = {"tenant": tenant} if tenant else None
+            labels = {"tenant": tenant} if tenant is not None else None
             for q in ("p50", "p95", "p99"):
                 metric(f"{prefix}_{q}", f"{help_text} ({q})", "gauge", s[q], labels)
             metric(f"{prefix}_mean", f"{help_text} (mean)", "gauge", s["mean"], labels)
@@ -625,8 +627,8 @@ class MultiAgentTraceLoadgenV3:
                                 elif ctype == "message_stop":
                                     pass
                     end = time.perf_counter()
-                    ttft_ms = ((first_byte_ts if first_byte_ts is not None else end) - start) * 1000.0
-                    decode_span_ms = max(end - (first_byte_ts if first_byte_ts is not None else end), 1e-6)
+                    ttft_ms = max(0.0, (first_byte_ts if first_byte_ts is not None else end) - start) * 1000.0
+                    decode_span_ms = max(0.0, end - (first_byte_ts if first_byte_ts is not None else end)) * 1000.0
                     tpot_ms = (decode_span_ms / max(completion_tokens, 1)) if completion_tokens else 0.0
                     rec = {
                         "tenant_id": trace["tenant_id"],
@@ -635,7 +637,7 @@ class MultiAgentTraceLoadgenV3:
                         "ttft_ms": ttft_ms,
                         "tpot_ms": tpot_ms,
                         "max_itl_ms": max_gap,
-                        "e2e_ms": (end - start) * 1000.0,
+                        "e2e_ms": max(0.0, end - start) * 1000.0,
                         "prompt_tokens": input_tokens,
                         "completion_tokens": completion_tokens,
                         "cached_tokens": cached_tokens,

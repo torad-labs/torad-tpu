@@ -29,6 +29,7 @@ class ResolvedResponsesTurnV3:
     prior_token_ids: tuple[int, ...] | None
     # Distinguish a synthesized leading instruction from system input history.
     _has_instructions: bool = field(default=False, repr=False, compare=False)
+    _tenant_id: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class _StoredTurn:
     expires_at: float
     reasoning_effort: str | None
     has_instructions: bool
+    tenant_id: str | None = None
 
 
 def _json_text(value: Any, *, sort_keys: bool = False) -> str:
@@ -203,6 +205,17 @@ def _optional_number(value: Any, field_name: str) -> float | None:
     return float(value)
 
 
+_UNSET: Any = object()
+
+
+def _validate_tenant_id(tenant_id: str | None) -> str | None:
+    if tenant_id is None:
+        return None
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise ValueError("tenant_id must be a nonempty string")
+    return tenant_id
+
+
 class StatefulResponsesBridgeV3:
     """Bounded, in-memory Responses history for a single authorization scope.
 
@@ -224,18 +237,18 @@ class StatefulResponsesBridgeV3:
         self._stored: OrderedDict[str, _StoredTurn] = OrderedDict()
         self._counts = dict.fromkeys(("stored_total", "hits", "misses", "evictions", "expired", "deletions"), 0)
 
-    def _lookup(self, response_id: str) -> _StoredTurn | None:
+    def _lookup(self, response_id: str, tenant_id: str | None = None) -> _StoredTurn | None:
         with self._lock:
             saved = self._stored.get(response_id)
             if saved is not None and self._clock() >= saved.expires_at:
                 del self._stored[response_id]
                 self._counts["expired"] += 1
                 saved = None
-            if saved is None:
+            if saved is None or saved.tenant_id != tenant_id:
                 self._counts["misses"] += 1
-            else:
-                self._stored.move_to_end(response_id)
-                self._counts["hits"] += 1
+                return None
+            self._stored.move_to_end(response_id)
+            self._counts["hits"] += 1
             return saved
 
     def _expire_locked(self, now: float) -> None:
@@ -244,8 +257,9 @@ class StatefulResponsesBridgeV3:
             del self._stored[key]
         self._counts["expired"] += len(expired)
 
-    def resolve_request(self, body: Mapping[str, Any]) -> ResolvedResponsesTurnV3:
+    def resolve_request(self, body: Mapping[str, Any], tenant_id: str | None = None) -> ResolvedResponsesTurnV3:
         """Resolve a Responses input while preserving compatible committed tokens."""
+        tenant_id = _validate_tenant_id(tenant_id)
         if not isinstance(body, Mapping):
             raise ValueError("Responses body must be an object")
         new_messages = _input_messages(body.get("input"))
@@ -254,7 +268,7 @@ class StatefulResponsesBridgeV3:
         if previous_id is not None:
             if not isinstance(previous_id, str):
                 raise ValueError("previous_response_id must be text")
-            previous = self._lookup(previous_id)
+            previous = self._lookup(previous_id, tenant_id=tenant_id)
             if previous is None:
                 raise KeyError(previous_id)
 
@@ -317,6 +331,7 @@ class StatefulResponsesBridgeV3:
             previous_response_id=previous_id,
             prior_token_ids=prior.committed_token_ids if can_reuse else None,
             _has_instructions=has_instructions,
+            _tenant_id=tenant_id,
         )
 
     def build_and_store_response(
@@ -325,12 +340,20 @@ class StatefulResponsesBridgeV3:
         finish_reason: str = "stop", prompt_tokens: int = 0, cached_tokens: int = 0,
         completion_tokens: int = 0, reasoning_tokens: int = 0,
         committed_token_ids: Sequence[int] | None = None,
+        tenant_id: str | None = _UNSET,
     ) -> dict[str, Any]:
         """Build one completed Responses envelope and optionally save its transcript.
 
         Committed token IDs supplied by the caller must describe this same
         model, prompt configuration and assistant turn, not a parallel branch.
         """
+        if tenant_id is _UNSET:
+            owner_tenant = resolved._tenant_id
+        else:
+            tenant_id = _validate_tenant_id(tenant_id)
+            if tenant_id != resolved._tenant_id:
+                raise ValueError("tenant_id does not match resolved turn")
+            owner_tenant = tenant_id
         if response_id is None:
             response_id = f"resp_{uuid4().hex}"
         if not isinstance(response_id, str) or not response_id.startswith("resp_") or len(response_id) == 5:
@@ -384,7 +407,7 @@ class StatefulResponsesBridgeV3:
                 if response_id in self._stored:
                     raise ValueError("response_id is already stored")
                 self._stored[response_id] = _StoredTurn(
-                    record, clock_now + self._ttl, resolved.reasoning_effort, resolved._has_instructions
+                    record, clock_now + self._ttl, resolved.reasoning_effort, resolved._has_instructions, owner_tenant
                 )
                 self._counts["stored_total"] += 1
                 if len(self._stored) > self._capacity:
@@ -404,19 +427,23 @@ class StatefulResponsesBridgeV3:
             },
         }
 
-    def get_stored(self, response_id: str) -> StoredResponseRecord | None:
+    def get_stored(self, response_id: str, tenant_id: str | None = None) -> StoredResponseRecord | None:
         """Refresh LRU order and return a detached view of an unexpired response."""
-        saved = self._lookup(response_id)
+        tenant_id = _validate_tenant_id(tenant_id)
+        saved = self._lookup(response_id, tenant_id=tenant_id)
         if saved is None:
             return None
         record = saved.record
         return replace(record, full_messages=deepcopy(record.full_messages), tools=deepcopy(record.tools))
 
-    def delete_stored(self, response_id: str) -> bool:
+    def delete_stored(self, response_id: str, tenant_id: str | None = None) -> bool:
+        tenant_id = _validate_tenant_id(tenant_id)
         with self._lock:
             self._expire_locked(self._clock())
-            if self._stored.pop(response_id, None) is None:
+            saved = self._stored.get(response_id)
+            if saved is None or saved.tenant_id != tenant_id:
                 return False
+            del self._stored[response_id]
             self._counts["deletions"] += 1
             return True
 

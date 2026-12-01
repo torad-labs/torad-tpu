@@ -45,7 +45,7 @@ def probe_linux_host_memory_and_vmas() -> dict[str, int | None]:
 
     mem_keys = {"MemTotal:": "host_mem_total_bytes", "MemAvailable:": "host_mem_available_bytes"}
     try:
-        with open("/proc/meminfo", encoding="ascii") as meminfo:
+        with open("/proc/meminfo", encoding="ascii", errors="replace") as meminfo:
             for line in meminfo:
                 parts = line.split()
                 if len(parts) == 3 and parts[0] in mem_keys and parts[2] == "kB":
@@ -85,14 +85,18 @@ class GovernorDirectiveV3:
     vma_pressure_warning: bool
 
 
+def _known(value: int | None) -> bool:
+    return value is not None and math.isfinite(value)
+
+
 def _ratio(used: int | None, capacity: int | None) -> float:
-    if used is None or capacity is None or capacity <= 0:
+    if not _known(used) or not _known(capacity) or capacity <= 0:
         return 0.0
     return max(0, used) / capacity
 
 
 def _excess(used: int, capacity: int, target: Fraction) -> int:
-    if capacity <= 0:
+    if not _known(used) or not _known(capacity) or capacity <= 0:
         return 0
     return max(0, used - capacity * target.numerator // target.denominator)
 
@@ -151,8 +155,8 @@ class UnifiedMemoryPressureGovernorV3:
         available = sample.host_mem_available_bytes
         total = sample.host_mem_total_bytes
         host_ram = 0.0
-        if available is not None and available >= 0:
-            if total is not None and total > 0:
+        if _known(available) and available >= 0:
+            if _known(total) and total > 0:
                 host_ram = _ratio(total - available, total)
             if self._reserve_scaled:
                 reserve_pressure = min(1.0, self._reserve_scaled / available) if available else 1.0
@@ -187,12 +191,12 @@ class UnifiedMemoryPressureGovernorV3:
             target = self._targets[level - 2]
             hbm_evict = _excess(sample.hbm_used_pages, sample.hbm_total_pages, target)
             host_demote = _excess(sample.host_kv_used_bytes, sample.host_kv_max_bytes, target)
-            if available is not None and available >= 0:
+            if _known(available) and available >= 0:
                 free_target = self._target_available[level - 2]
-                if total is not None and total > 0:
+                if _known(total) and total > 0:
                     free_target = max(free_target, total - total * target.numerator // target.denominator)
                 # Only movable KV counts here; snapshots use the compaction directive.
-                host_demote = min(max(0, sample.host_kv_used_bytes),
+                host_demote = min(max(0, sample.host_kv_used_bytes) if _known(sample.host_kv_used_bytes) else 0,
                                   max(host_demote, free_target - available))
 
         return GovernorDirectiveV3(

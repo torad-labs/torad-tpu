@@ -125,7 +125,11 @@ def _json_key(value: Any) -> tuple[Any, ...]:
         return ("null",)
     if isinstance(value, bool):
         return ("boolean", value)
-    if isinstance(value, (int, Decimal)):
+    if isinstance(value, int):
+        return ("number", value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("expected a JSON literal")
         return ("number", value)
     if isinstance(value, float) and isfinite(value):
         return ("number", Decimal(str(value)))
@@ -334,6 +338,16 @@ class DeterministicToolCallHealerV3:
     ) -> tuple[dict[str, Any], ToolCallAuditOutcome]:
         """Validate the original verbatim, or repair syntax and revalidate."""
         returned = _detach(call)
+        if not isinstance(returned, dict):
+            sentinel: dict[str, Any] = {
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            }
+            audit = ToolCallAuditOutcome("", "", "invalid_json", False, "", "invalid_call")
+            with self._lock:
+                self._counts["invalid_json"] += 1
+            return sentinel, audit
         nested = returned.get("function")
         target = nested if isinstance(nested, dict) else returned
         identifier = (

@@ -26,6 +26,7 @@ import base64
 import json
 import os
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -330,6 +331,8 @@ class NVMeKVTierV3:
         self.ttl_cold_s = None if ttl_cold_s is None else float(ttl_cold_s)
         self._clock = clock
         self._lock = threading.RLock()
+        # Serialize publication/deletion, not fsync or metadata reads.
+        self._publish_lock = threading.Lock()
         self._index: dict[bytes, dict] = {}
         self._disk_bytes = 0
         self._hits = 0
@@ -405,57 +408,34 @@ class NVMeKVTierV3:
                     h.hex(): dict(entry) for h, entry in self._index.items()
                 },
             }
-            _atomic_write(self.root_dir / "index.json", json.dumps(payload).encode("utf-8"))
+            encoded = json.dumps(payload).encode("utf-8")
+        _atomic_write(self.root_dir / "index.json", encoded)
 
     # ---------------------------------------------------------------- internal
-    def _quarantine(self, path: Path, page_hash: bytes | None = None) -> None:
-        with self._lock:
+    def _quarantine(self, path: Path, page_hash: bytes | None = None, *, observed=None) -> None:
+        with self._publish_lock:
+            with self._lock:
+                if page_hash is not None and self._index.get(page_hash) is not observed:
+                    return  # A writer replaced the file while it was being read.
+                if page_hash is not None:
+                    self._forget_locked(page_hash)
+                self._corrupt += 1
             try:
-                st = path.stat()
-                file_size = st.st_size
-            except OSError:
-                file_size = 0
-            try:
-                path.unlink()
+                path.unlink(missing_ok=True)
             except OSError:
                 pass
-            if page_hash is not None:
-                entry = self._index.pop(page_hash, None)
-                if entry is not None:
-                    self._disk_bytes -= entry["bytes"]
-            self._corrupt += 1
-            _ = file_size
 
     def _touch(self, page_hash: bytes) -> None:
         entry = self._index.get(page_hash)
         if entry is not None:
             entry["last_access"] = float(self._clock())
 
-    def _ensure_capacity(self, incoming_bytes: int, exclude: bytes | None = None) -> None:
-        while self._disk_bytes + incoming_bytes > self.max_disk_bytes:
-            victim = None
-            for h, entry in self._index.items():
-                if exclude is not None and h == exclude:
-                    continue
-                if victim is None or entry["last_access"] < self._index[victim]["last_access"]:
-                    victim = h
-            if victim is None:
-                if self._disk_bytes + incoming_bytes > self.max_disk_bytes:
-                    raise ValueError("page exceeds max_disk_bytes")
-                return
-            self._delete(victim)
-            self._evictions += 1
-
-    def _delete(self, page_hash: bytes) -> bool:
+    def _forget_locked(self, page_hash: bytes) -> bool:
         entry = self._index.pop(page_hash, None)
-        try:
-            self._path(page_hash).unlink()
-        except FileNotFoundError:
-            pass
-        if entry is not None:
-            self._disk_bytes -= entry["bytes"]
-            return True
-        return False
+        if entry is None:
+            return False
+        self._disk_bytes -= entry["bytes"]
+        return True
 
     def _build_file(self, page: KVPage, snapshot: BoundarySnapshot | None, boundary_tokens: int):
         norm = page.as_numpy()
@@ -515,20 +495,52 @@ class NVMeKVTierV3:
         snap_bytes = snap
         return header, bytes(body), snap_bytes
 
-    def _store_file(self, page_hash: bytes, header: dict, body: bytes, snapshot: bytes | None, boundary_tokens: int) -> int:
+    def _store_prepared(
+        self,
+        page_hash: bytes,
+        header: dict,
+        body: bytes,
+        snapshot: bytes | None,
+        boundary_tokens: int,
+    ) -> int:
+        expected_size = _write_file_size(header, body, snapshot)
+        if expected_size > self.max_disk_bytes:
+            raise ValueError("page exceeds max_disk_bytes")
         path = self._path(page_hash)
         path.parent.mkdir(parents=True, exist_ok=True)
-        old = self._index.pop(page_hash, None)
-        if old is not None:
-            self._disk_bytes -= old["bytes"]
-        size = _write_file(path, header, body, snapshot)
-        self._index[page_hash] = {
-            "bytes": size,
-            "last_access": float(self._clock()),
-            "boundary_tokens": int(boundary_tokens),
-            "has_snapshot": bool(header.get("has_snapshot")),
-        }
-        self._disk_bytes += size
+        staged = path.with_suffix(f".stage-{threading.get_native_id()}")
+        try:
+            # Workers can write and fsync independently; the index remains available.
+            size = _write_file(staged, header, body, snapshot)
+            with self._publish_lock:
+                with self._lock:
+                    old = self._index.get(page_hash)
+                    if old is not None and (snapshot is None or old["has_snapshot"]):
+                        self._touch(page_hash)
+                        return int(old["bytes"])
+                os.replace(staged, path)
+                with self._lock:
+                    self._forget_locked(page_hash)
+                    self._index[page_hash] = {
+                        "bytes": size,
+                        "last_access": float(self._clock()),
+                        "boundary_tokens": int(boundary_tokens),
+                        "has_snapshot": bool(header.get("has_snapshot")),
+                    }
+                    self._disk_bytes += size
+                    victims: list[bytes] = []
+                    while self._disk_bytes > self.max_disk_bytes:
+                        victim = min(
+                            (h for h in self._index if h != page_hash),
+                            key=lambda h: self._index[h]["last_access"],
+                        )
+                        self._forget_locked(victim)
+                        victims.append(victim)
+                    self._evictions += len(victims)
+                for victim in victims:
+                    self._path(victim).unlink(missing_ok=True)
+        finally:
+            staged.unlink(missing_ok=True)
         return size
 
     # -------------------------------------------------------------------- public
@@ -554,10 +566,8 @@ class NVMeKVTierV3:
             if existing is not None and (snap is None or existing.get("has_snapshot")):
                 self._touch(h)
                 return int(existing["bytes"])
-            header, body, snap_bytes = self._build_file(page, snap, boundary_tokens)
-            size = _write_file_size(header, body, snap_bytes)
-            self._ensure_capacity(size, exclude=h)
-            return self._store_file(h, header, body, snap_bytes, boundary_tokens)
+        header, body, snap_bytes = self._build_file(page, snap, boundary_tokens)
+        return self._store_prepared(h, header, body, snap_bytes, boundary_tokens)
 
     def put_page_async(
         self,
@@ -599,9 +609,13 @@ class NVMeKVTierV3:
                 job = self._pending.pop(0)
             h, header, body, snap_bytes, boundary_tokens = job
             try:
-                with self._lock:
-                    self._ensure_capacity(_write_file_size(header, body, snap_bytes), exclude=h)
-                    self._store_file(h, header, body, snap_bytes, boundary_tokens)
+                self._store_prepared(h, header, body, snap_bytes, boundary_tokens)
+            except Exception as exc:
+                print(
+                    f"[nvme_kv] async write failed for {h.hex()[:16]}: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
             finally:
                 with self._async_cv:
                     self._async_pending -= 1
@@ -644,30 +658,40 @@ class NVMeKVTierV3:
         truncated or fails its CRC32 check.
         """
         h = _check_hash(page_hash)
+        path = self._path(h)
         with self._lock:
-            path = self._path(h)
             index_entry = self._index.get(h)
-            if index_entry is None and not path.exists():
+        if index_entry is None and not path.exists():
+            with self._lock:
                 self._misses += 1
-                return None
-            try:
-                header, tensor_region, snap_bytes = _read_file(path)
-            except Exception:
-                self._quarantine(path, h)
+            return None
+        try:
+            header, tensor_region, snap_bytes = _read_file(path)
+        except FileNotFoundError:
+            with self._lock:
+                if self._index.get(h) is index_entry:
+                    self._forget_locked(h)
                 self._misses += 1
-                return None
-            tensors = {t["name"]: t for t in header.get("tensors", [])}
-            if set(tensors) != {"k", "v", "k_scales", "v_scales"}:
-                self._quarantine(path, h)
+            return None
+        except Exception:
+            self._quarantine(path, h, observed=index_entry)
+            with self._lock:
                 self._misses += 1
-                return None
+            return None
+        tensors = {t["name"]: t for t in header.get("tensors", [])}
+        if set(tensors) != {"k", "v", "k_scales", "v_scales"}:
+            self._quarantine(path, h, observed=index_entry)
+            with self._lock:
+                self._misses += 1
+            return None
 
-            def _restore(name: str) -> np.ndarray:
-                t = tensors[name]
-                dtype = _dtype_from_name(t["dtype"])
-                off, n = int(t["offset"]), int(t["nbytes"])
-                return np.frombuffer(tensor_region[off : off + n], dtype=dtype).reshape(tuple(t["shape"])).copy()
+        def _restore(name: str) -> np.ndarray:
+            t = tensors[name]
+            dtype = _dtype_from_name(t["dtype"])
+            off, n = int(t["offset"]), int(t["nbytes"])
+            return np.frombuffer(tensor_region[off : off + n], dtype=dtype).reshape(tuple(t["shape"])).copy()
 
+        try:
             k = _restore("k")
             v = _restore("v")
             if header.get("k_dtype") == "int4":
@@ -677,32 +701,50 @@ class NVMeKVTierV3:
             v_scales = _restore("v_scales")
             snapshot = _parse_json_blob(snap_bytes) if snap_bytes else None
             snapshot = snapshot if isinstance(snapshot, BoundarySnapshot) else None
+        except Exception:
+            self._quarantine(path, h, observed=index_entry)
+            with self._lock:
+                self._misses += 1
+            return None
+
+        with self._lock:
             self._touch(h)
             self._hits += 1
-            page = KVPage(k=k, v=v, k_scales=k_scales, v_scales=v_scales)
-            return page, snapshot, int(header.get("boundary_tokens", 0))
+        page = KVPage(k=k, v=v, k_scales=k_scales, v_scales=v_scales)
+        return page, snapshot, int(header.get("boundary_tokens", 0))
 
     def has_page(self, page_hash: bytes) -> bool:
         with self._lock:
             h = _check_hash(page_hash)
             return h in self._index
 
-    def delete_page(self, page_hash: bytes) -> bool:
+    def has_snapshot(self, page_hash: bytes) -> bool:
+        """Thread-safe check whether an on-disk page includes a serialized BoundarySnapshot."""
+        h = _check_hash(page_hash)
         with self._lock:
-            h = _check_hash(page_hash)
-            return self._delete(h)
+            entry = self._index.get(h)
+            return bool(entry is not None and entry.get("has_snapshot"))
+
+    def delete_page(self, page_hash: bytes) -> bool:
+        h = _check_hash(page_hash)
+        with self._publish_lock:
+            with self._lock:
+                deleted = self._forget_locked(h)
+            self._path(h).unlink(missing_ok=True)
+            return deleted
 
     def sweep_ttl(self, now: float | None = None) -> list[bytes]:
         if self.ttl_cold_s is None:
             return []
         now = float(self._clock()) if now is None else float(now)
-        removed: list[bytes] = []
-        with self._lock:
-            for h, entry in list(self._index.items()):
-                if now - entry["last_access"] > self.ttl_cold_s:
-                    self._delete(h)
-                    removed.append(h)
-            self._ttl_evictions += len(removed)
+        with self._publish_lock:
+            with self._lock:
+                removed = [h for h, e in self._index.items() if now - e["last_access"] > self.ttl_cold_s]
+                for h in removed:
+                    self._forget_locked(h)
+                self._ttl_evictions += len(removed)
+            for h in removed:
+                self._path(h).unlink(missing_ok=True)
         return removed
 
     def stats(self) -> dict[str, Any]:

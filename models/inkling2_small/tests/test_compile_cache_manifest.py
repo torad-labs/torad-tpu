@@ -75,7 +75,6 @@ def test_matrix_matches_serving_buckets_and_draft_shape(abi):
     ) in matrix
     assert XLAShapeDescriptor(
         "dspark_decode", 8, 8, 320, stochastic_mode="full_vocab", adaptive_verify=True,
-        tier="background",
     ) in matrix
     assert XLAShapeDescriptor("prefill_commit", 1, 256, 0, logits_mode="none") in matrix
 

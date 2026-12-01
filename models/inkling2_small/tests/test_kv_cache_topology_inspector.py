@@ -93,7 +93,7 @@ def test_radix_path_digests_do_not_change_on_compressed_edge_split_but_do_change
 
 
 def test_attached_radix_is_selected_once_and_empty_attached_radix_falls_back_to_pages():
-    cache = TurnAwarePrefixCacheV3(page_size=4)
+    cache = TurnAwarePrefixCacheV3(page_size=4, enable_radix_subpage=True)
     cache.commit_completed_turn([1, 2, 3, 4], [19], release_caller_pins=True)
     report = Inspector().inspect(prefix_cache=cache)
     assert report.max_prefix_depth_tokens == 4 and report.radix_node_count == 1

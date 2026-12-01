@@ -126,6 +126,9 @@ class FakePrefixCache:
         self.entries[page_hash] = SimpleNamespace(phys_page=phys, snapshot=snapshot)
         return page_hash, False
 
+    def release_pages(self, hashes):
+        pass
+
     def get_entry(self, page_hash):
         return self.entries.get(page_hash)
 
@@ -213,6 +216,19 @@ class FakeEngine:
         need = (total + self.page_size - 1) // self.page_size
         while len(sess.page_table) < need:
             sess.page_table.append(self._alloc_page())
+
+    def materialize_handoff_pages(self, hashes, *, pin_for_session=False):
+        out = []
+        for h in hashes:
+            existing = self.prefix_cache.get_entry(h)
+            if existing is None:
+                assert self.tiered_kv.get_page(h) is not None
+                phys = self._alloc_page()
+                self.prefix_cache.insert_or_pin_page(None, h, phys)
+            else:
+                phys = existing.phys_page
+            out.append(phys)
+        return out
 
     def _mirror_page_to_host_tier(self, page_hash, phys, *, snapshot=None, boundary_tokens=0):
         self.tiered_kv.insert_page(

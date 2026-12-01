@@ -23,13 +23,14 @@ Anti-thrash guards:
 
 from __future__ import annotations
 
-import hashlib
+from contextlib import nullcontext
 import time
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence, Tuple
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.fair_batch_prefill import PreemptionCandidate
+from models.inkling2_small.serving.prefix_cache import compute_page_hashes
 from models.inkling2_small.serving.scheduler import _ActiveDecode
 
 
@@ -48,11 +49,7 @@ def _page_size_of(engine: Any, override: Optional[int]) -> int:
 
 
 def _hash_full_pages(committed: Sequence[int], full_pages: int, page_size: int) -> Tuple[bytes, ...]:
-    out: list[bytes] = []
-    for i in range(full_pages):
-        chunk = bytes(int(t) & 0xFF for t in committed[i * page_size : (i + 1) * page_size])
-        out.append(hashlib.sha256(chunk).digest())
-    return tuple(out)
+    return tuple(compute_page_hashes(committed[:full_pages * page_size], page_size=page_size))
 
 
 @dataclass
@@ -257,59 +254,61 @@ class LivePreemptionCoordinatorV3:
                 f"live preemption limit reached ({self.max_paused_sessions} paused sessions)"
             )
 
-        # 1. Drain any in-flight async snapshots so state is coherent before we read it.
-        flush = getattr(engine, "flush_prefix_snapshots", None)
-        if callable(flush):
-            flush()
+        with getattr(engine, "_exec_lock", None) or nullcontext():
+            # 1. Drain any in-flight async snapshots so state is coherent before we read it.
+            flush = getattr(engine, "flush_prefix_snapshots", None)
+            if callable(flush):
+                flush()
 
-        sess = self._resolve_session(engine, act)
-        committed = tuple(int(t) for t in sess.token_ids)
-        total = len(committed)
-        page_size = _page_size_of(engine, self.page_size)
-        full_pages = total // page_size
-        tail_len = total % page_size
+            sess = self._resolve_session(engine, act)
+            committed = tuple(int(t) for t in sess.token_ids)
+            total = len(committed)
+            page_size = _page_size_of(engine, self.page_size)
+            full_pages = total // page_size
+            tail_len = total % page_size
 
-        # 2. Capture boundary state (recurrent state at exactly `total` tokens).
-        boundary = self._capture_boundary(engine, sess.slot_id, total)
+            # 2. Capture boundary state (recurrent state at exactly `total` tokens).
+            boundary = self._capture_boundary(engine, sess.slot_id, total)
 
-        # 3. Capture the sub-page tail (KV bytes of the partial page) if any.
-        tail_snapshot = None
-        if tail_len:
-            tail_phys = sess.page_table[full_pages]
-            tail_snapshot = self._capture_tail(engine, sess, committed, tail_phys, boundary)
+            # 3. Capture the sub-page tail (KV bytes of the partial page) if any.
+            tail_snapshot = None
+            if tail_len:
+                tail_phys = sess.page_table[full_pages]
+                tail_snapshot = self._capture_tail(engine, sess, committed, tail_phys, boundary)
 
-        # 4. Move full pages to the host tier (or register them in the prefix cache).
-        hashes = self._hash_pages(engine, committed, full_pages, page_size)
-        tiered = getattr(engine, "tiered_kv", None)
-        swap_record = None
-        if tiered is not None:
-            mirror = getattr(engine, "_mirror_page_to_host_tier", None)
-            for i, h in enumerate(hashes):
-                host_slot_fn = getattr(tiered, "host_slot", None)
-                if callable(host_slot_fn) and host_slot_fn(h) is not None:
-                    continue  # already mirrored (e.g. pinned prefix)
-                if callable(mirror):
-                    mirror(
-                        h,
-                        sess.page_table[i],
-                        snapshot=boundary if i == full_pages - 1 else None,
-                        boundary_tokens=(i + 1) * page_size,
-                    )
-            swap_record = tiered.swap_out_session(
-                sess.session_id,
-                hashes,
-                snapshot=boundary,
-                boundary_tokens=total,
-                token_count=total,
-            )
-        elif getattr(engine, "prefix_cache", None) is not None:
-            self._register_pages_in_cache(engine, sess, hashes, boundary, page_size)
+            # 4. Move full pages to the host tier (or register them in the prefix cache).
+            hashes = self._hash_pages(engine, committed, full_pages, page_size)
+            tiered = getattr(engine, "tiered_kv", None)
+            swap_record = None
+            if tiered is not None:
+                mirror = getattr(engine, "_mirror_page_to_host_tier", None)
+                for i, h in enumerate(hashes):
+                    if callable(mirror):
+                        mirror(
+                            h,
+                            sess.page_table[i],
+                            snapshot=boundary if (i + 1) * page_size == total else None,
+                            boundary_tokens=(i + 1) * page_size,
+                        )
+                swap_record = tiered.swap_out_session(
+                    sess.session_id,
+                    hashes,
+                    snapshot=boundary,
+                    boundary_tokens=total,
+                    token_count=total,
+                )
+            elif getattr(engine, "prefix_cache", None) is not None:
+                self._register_pages_in_cache(engine, sess, hashes, boundary, page_size)
 
-        # 5. Free the slot; decoder/parser/out_queue stay alive on the paused record.
-        try:
-            engine.close_session(sess.session_id, commit_turn=False)
-        except TypeError:
-            engine.close_session(sess.session_id)
+            # 5. Free the slot; decoder/parser/out_queue stay alive on the paused record.
+            try:
+                engine.close_session(sess.session_id, commit_turn=False)
+            except Exception:
+                if swap_record is not None:
+                    tiered.complete_swap(swap_record)
+                elif hashes and engine.prefix_cache is not None:
+                    engine.prefix_cache.release_pages(hashes)
+                raise
 
         preempt_count = self._preempt_counts.get(act.session_id, int(getattr(act, "preempt_count", 0) or 0)) + 1
         self._preempt_counts[act.session_id] = preempt_count
@@ -348,18 +347,24 @@ class LivePreemptionCoordinatorV3:
         insert = getattr(cache, "insert_or_pin_page", None)
         if not callable(insert):
             return
-        full_pages = len(hashes)
-        cached = set(sess.cached_page_hashes)
-        for i, h in enumerate(hashes):
-            if h in cached:
-                continue
-            parent = hashes[i - 1] if i else None
-            phys = sess.page_table[i]
-            snap = boundary if i == full_pages - 1 else None
-            canon, deduped = insert(parent, h, phys, snapshot=snap)
-            if deduped and canon != phys:
-                sess.page_table[i] = canon
-            sess.cached_page_hashes.append(h)
+        # Keep independent paused pins after close releases the caller's pages.
+        parked = []
+        try:
+            for i, h in enumerate(hashes):
+                parent = hashes[i - 1] if i else None
+                phys = sess.page_table[i]
+                if i >= len(sess.cached_page_hashes):
+                    snap = boundary if (i + 1) * page_size == len(sess.token_ids) else None
+                    canon, deduped = insert(parent, h, phys, snapshot=snap)
+                    if deduped and canon != phys:
+                        engine._free_pages.append(phys)
+                        sess.page_table[i] = canon
+                    sess.cached_page_hashes.append(h)
+                insert(parent, h, sess.page_table[i])
+                parked.append(h)
+        except Exception:
+            cache.release_pages(parked)
+            raise
 
     # --------------------------------------------------------------- resume
     def can_resume_next(self, engine: Any, *, active_count: int = 0) -> bool:
@@ -398,27 +403,6 @@ class LivePreemptionCoordinatorV3:
 
         return min(self._paused, key=key)
 
-    def _restore_full_pages(self, engine: Any, paused: PausedDecodeSession) -> list[int]:
-        if paused.swap_record is not None and getattr(engine, "tiered_kv", None) is not None:
-            record = engine.tiered_kv.swap_in_session(paused.swap_record)
-            return [record.phys_pages[h] for h in record.page_hashes]
-        if not paused.page_hashes:
-            return []
-        cache = getattr(engine, "prefix_cache", None)
-        if cache is None:
-            raise RuntimeError(
-                f"paused session {paused.session_id} has {len(paused.page_hashes)} full pages "
-                "but the engine exposes no tiered_kv or prefix_cache to restore them from"
-            )
-        out: list[int] = []
-        for h in paused.page_hashes:
-            entry = cache.get_entry(h)
-            phys = getattr(entry, "phys_page", None) if entry is not None else None
-            if phys is None:
-                raise RuntimeError(f"prefix cache lost page for resumed session {paused.session_id}")
-            out.append(int(phys))
-        return out
-
     def pop_and_resume_next(
         self,
         engine: Any,
@@ -431,36 +415,43 @@ class LivePreemptionCoordinatorV3:
         if not self._paused:
             return None
         pick = self._pick_resume(vtc)
-        self._paused.remove(pick)
 
         total = len(pick.committed_token_ids)
         page_size = _page_size_of(engine, self.page_size)
         full_pages = total // page_size
 
-        sess = engine.open_session(pick.session_id)
-        sess.page_table = list(self._restore_full_pages(engine, pick))
+        with getattr(engine, "_exec_lock", None) or nullcontext():
+            sess = engine.open_session(pick.session_id)
+            try:
+                if pick.page_hashes:
+                    sess.page_table = engine.materialize_handoff_pages(pick.page_hashes, pin_for_session=True)
+                    sess.cached_page_hashes = list(pick.page_hashes)
 
-        if pick.tail_snapshot is not None:
-            ensure = getattr(engine, "_ensure_pages", None)
-            if callable(ensure):
-                ensure(sess, total)
-            if len(sess.page_table) <= full_pages:
-                raise RuntimeError(
-                    f"engine could not allocate the tail page for resumed session {pick.session_id}"
-                )
-            tail_phys = sess.page_table[full_pages]
-            restore = getattr(engine, "_restore_subpage_tail", None) or getattr(engine, "restore_subpage_tail", None)
-            if callable(restore):
-                restore(tail_phys, pick.tail_snapshot)
+                if pick.tail_snapshot is not None:
+                    ensure = getattr(engine, "_ensure_pages", None)
+                    if callable(ensure):
+                        ensure(sess, total)
+                    if len(sess.page_table) <= full_pages:
+                        raise RuntimeError(
+                            f"engine could not allocate the tail page for resumed session {pick.session_id}"
+                        )
+                    tail_phys = sess.page_table[full_pages]
+                    restore = getattr(engine, "_restore_subpage_tail", None) or getattr(engine, "restore_subpage_tail", None)
+                    if callable(restore):
+                        restore(tail_phys, pick.tail_snapshot)
 
-        if pick.boundary_snapshot is not None:
-            restore_b = getattr(engine, "_restore_slot_boundary", None) or getattr(engine, "restore_slot_boundary", None)
-            if callable(restore_b):
-                restore_b(sess.slot_id, pick.boundary_snapshot)
+                if pick.boundary_snapshot is not None:
+                    restore_b = getattr(engine, "_restore_slot_boundary", None) or getattr(engine, "restore_slot_boundary", None)
+                    if callable(restore_b):
+                        restore_b(sess.slot_id, pick.boundary_snapshot)
 
-        sess.token_ids = list(pick.committed_token_ids)
-        sess.dspark_pos = total
-        sess.cached_page_hashes = list(pick.page_hashes)
+                sess.token_ids = list(pick.committed_token_ids)
+                sess.dspark_pos = total
+                sess.tenant_id = pick.tenant_id
+
+            except Exception:
+                engine.close_session(pick.session_id, commit_turn=False)
+                raise
 
         act = _ActiveDecode(
             req=pick.req,
@@ -478,6 +469,11 @@ class LivePreemptionCoordinatorV3:
         act._stop_hold_buf = pick.stop_hold_buf
         act.preempt_count = pick.preempt_count
 
+        if pick.swap_record is not None:
+            engine.tiered_kv.complete_swap(pick.swap_record)
+        elif pick.page_hashes:
+            engine.prefix_cache.release_pages(pick.page_hashes)
+        self._paused.remove(pick)
         self._stats["resumes_total"] += 1
         self._vtc_set_active(vtc, pick.tenant_id, delta=+1)
         return act

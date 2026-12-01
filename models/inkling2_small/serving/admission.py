@@ -422,16 +422,67 @@ def decompose_engine_page_pool_v3(engine: Any) -> Tuple[int, int]:
     return 0, max(0, evictable)
 
 
+def _estimate_parked_match_tokens_safe(
+    prefix_cache: Optional[V3PagePrefixCache],
+    prompt_tokens: Sequence[int],
+) -> int:
+    """Read-only parked/pinned turn match estimate via `estimate_parked_match_tokens` when exposed."""
+    if prefix_cache is None or not prompt_tokens:
+        return 0
+    parked_fn = getattr(prefix_cache, "estimate_parked_match_tokens", None)
+    if not callable(parked_fn):
+        return 0
+    try:
+        return max(0, min(len(prompt_tokens) - 1, int(parked_fn(prompt_tokens))))
+    except Exception:
+        return 0
+
+
+def estimate_cold_prefill_tokens_v3(
+    prefix_cache: Optional[V3PagePrefixCache],
+    prompt_tokens: Sequence[int],
+    *,
+    page_size: int = V3_PREFIX_PAGE_SIZE,
+    inspection: Optional[PrefixInspectionV3] = None,
+) -> int:
+    """Estimate uncached/cold tokens for two-lane admission without mutating cache state.
+
+    Combines page-aligned restorable prefix hits (`info.replay_start_tokens`) with parked-turn /
+    pinned sub-page hits (`prefix_cache.estimate_parked_match_tokens(prompt_tokens)`) so a
+    long follow-up turn parked at e.g. 218K/220K tokens is classified as warm (`<= 2048` cold).
+    """
+    n_tokens = len(prompt_tokens)
+    if n_tokens <= 0:
+        return 0
+    if prefix_cache is None:
+        return n_tokens
+
+    replay_tokens = 0
+    if inspection is not None:
+        replay_tokens = max(0, int(inspection.replay_start_tokens))
+    else:
+        pc_has_entries = bool(getattr(prefix_cache, "_entries", True))
+        if pc_has_entries:
+            try:
+                info = inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=page_size)
+                replay_tokens = max(0, int(info.replay_start_tokens))
+            except Exception:
+                replay_tokens = 0
+
+    parked_tokens = _estimate_parked_match_tokens_safe(prefix_cache, prompt_tokens)
+    return max(0, n_tokens - max(replay_tokens, parked_tokens))
+
+
 def estimate_required_new_pages_v3(
     prompt_tokens: Sequence[int],
     *,
     prefix_cache: Optional[V3PagePrefixCache] = None,
     page_size: int = V3_PREFIX_PAGE_SIZE,
 ) -> int:
-    """Return net new physical KV pages needed (`total_pages - deepest_restorable_pages`).
+    """Return net new physical KV pages needed (`total_pages - effective_restorable_pages`).
 
     Charges ONLY for suffix/unrestored pages not already backed by a snapshot-restorable entry
-    in `prefix_cache`. Does not mutate `prefix_cache` refcounts or LRU state.
+    or parked turn in `prefix_cache`. Does not mutate `prefix_cache` refcounts or LRU state.
     """
     ps = _resolve_page_size(prefix_cache, page_size)
     n_tokens = len(prompt_tokens)
@@ -441,7 +492,10 @@ def estimate_required_new_pages_v3(
     if prefix_cache is None:
         return total_pages
     info = inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=ps)
-    return info.required_new_pages
+    parked_tokens = _estimate_parked_match_tokens_safe(prefix_cache, prompt_tokens)
+    parked_full_pages = min(info.max_restorable_pages, parked_tokens // ps)
+    effective_restorable = max(info.deepest_restorable_pages, parked_full_pages)
+    return max(0, info.total_pages - effective_restorable)
 
 
 @dataclass(frozen=True)
@@ -450,11 +504,13 @@ class AdmissionBatchPlanV3:
 
     admitted_indices: list[int]
     per_candidate_new_pages: list[int]
+    per_candidate_cold_tokens: list[int]
     free_unpinned_pages_used: int
     evictable_pages_used: int
     newly_pinned_cached_pages: int
     blocked_head_index: Optional[int]
     next_first_waiter_skips: int
+    deferred_heavy: int = 0
 
 
 def plan_pending_admissions_v3(
@@ -467,6 +523,8 @@ def plan_pending_admissions_v3(
     prefix_cache: Optional[V3PagePrefixCache] = None,
     max_hol_skips: int = 8,
     first_waiter_skips: int = 0,
+    tracked_waiter_index: int = 0,
+    warm_only_threshold: Optional[int] = None,
     page_size: int = V3_PREFIX_PAGE_SIZE,
 ) -> AdmissionBatchPlanV3:
     """Select pending request indices admissible in the current tick with exact KV pool accounting.
@@ -504,6 +562,7 @@ def plan_pending_admissions_v3(
         return AdmissionBatchPlanV3(
             admitted_indices=[],
             per_candidate_new_pages=[],
+            per_candidate_cold_tokens=[],
             free_unpinned_pages_used=0,
             evictable_pages_used=0,
             newly_pinned_cached_pages=0,
@@ -525,14 +584,16 @@ def plan_pending_admissions_v3(
 
     admitted: list[int] = []
     per_cand_new: list[int] = []
+    per_cand_cold: list[int] = []
     blocked_head_idx: Optional[int] = None
     blocked_head_skips: int = 0
+    deferred_heavy = 0
 
     for idx, prompt_tokens in enumerate(pending_prompt_tokens_list):
         if len(admitted) >= slots_avail:
             if blocked_head_idx is None:
                 blocked_head_idx = idx
-                blocked_head_skips = prior_head_skips if idx == 0 else 0
+                blocked_head_skips = prior_head_skips if idx == tracked_waiter_index else 0
             break
 
         # Anti-starvation barrier: once `blocked_head_idx` has been bypassed `hol_cap` times,
@@ -542,14 +603,26 @@ def plan_pending_admissions_v3(
 
         if prefix_cache is not None:
             info = inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=ps)
-            need_new = info.required_new_pages
+            parked_tokens = _estimate_parked_match_tokens_safe(prefix_cache, prompt_tokens)
+            parked_full_pages = min(info.max_restorable_pages, parked_tokens // ps)
+            effective_restorable = max(info.deepest_restorable_pages, parked_full_pages)
+            need_new = max(0, info.total_pages - effective_restorable)
+            cold_tokens = len(prompt_tokens) - max(info.replay_start_tokens, parked_tokens)
             new_unpinned_for_cand = info.unpinned_restorable_hashes - claimed_unpinned_hashes
         else:
             n_tok = len(prompt_tokens)
+            cold_tokens = n_tok
             need_new = (n_tok + ps - 1) // ps if n_tok > 0 else 0
             new_unpinned_for_cand = frozenset()
 
         per_cand_new.append(need_new)
+        per_cand_cold.append(max(0, cold_tokens))
+
+        # When the heavy lane is occupied, inspect past cold waiters without reserving pages
+        # or slots. They cannot use the capacity this tick, regardless of their KV fit.
+        if warm_only_threshold is not None and cold_tokens > warm_only_threshold:
+            deferred_heavy += 1
+            continue
 
         total_claimed_after = len(claimed_unpinned_hashes) + len(new_unpinned_for_cand)
         pinned_from_caller_evictable = max(0, total_claimed_after - excluded_by_caller)
@@ -573,18 +646,20 @@ def plan_pending_admissions_v3(
         else:
             if blocked_head_idx is None:
                 blocked_head_idx = idx
-                blocked_head_skips = prior_head_skips if idx == 0 else 0
+                blocked_head_skips = prior_head_skips if idx == tracked_waiter_index else 0
                 if blocked_head_skips >= hol_cap:
                     break
 
     return AdmissionBatchPlanV3(
         admitted_indices=admitted,
         per_candidate_new_pages=per_cand_new,
+        per_candidate_cold_tokens=per_cand_cold,
         free_unpinned_pages_used=init_free - rem_free,
         evictable_pages_used=evicted_used,
         newly_pinned_cached_pages=len(claimed_unpinned_hashes),
         blocked_head_index=blocked_head_idx,
         next_first_waiter_skips=(blocked_head_skips if blocked_head_idx is not None else 0),
+        deferred_heavy=deferred_heavy,
     )
 
 
@@ -637,7 +712,10 @@ class PrefixAwareAdmissionControllerV3:
     def first_waiter_skips(self) -> int:
         return self._first_waiter_skips
 
-    def select_from_requests(
+    def select_from_requests(self, pending_requests: Sequence[Any], **kwargs: Any) -> list[int]:
+        return self.plan_from_requests(pending_requests, **kwargs).admitted_indices
+
+    def plan_from_requests(
         self,
         pending_requests: Sequence[Any],
         *,
@@ -646,18 +724,20 @@ class PrefixAwareAdmissionControllerV3:
         active_decode_count: int,
         max_batch_slots_available: int,
         prefix_cache: Optional[V3PagePrefixCache] = None,
-    ) -> list[int]:
-        """Select admissible indices from `_PendingRequest` objects (or token sequences) across ticks."""
-        if not pending_requests:
-            self._tracked_waiter_key = None
-            self._first_waiter_skips = 0
-            return []
+        warm_only_threshold: Optional[int] = None,
+    ) -> AdmissionBatchPlanV3:
+        """Plan admission and reuse each candidate's cache inspection for cold-lane selection."""
 
         tokens_list: list[Sequence[int]] = [
             getattr(r, "prompt_tokens", r) for r in pending_requests
         ]
-        head_key = getattr(pending_requests[0], "req_id", id(pending_requests[0]))
-        prior_skips = self._first_waiter_skips if head_key == self._tracked_waiter_key else 0
+        tracked_waiter_index = -1
+        if self._tracked_waiter_key is not None:
+            keys_to_check = pending_requests if warm_only_threshold is not None else pending_requests[:1]
+            for idx, request in enumerate(keys_to_check):
+                if getattr(request, "req_id", id(request)) == self._tracked_waiter_key:
+                    tracked_waiter_index = idx
+                    break
 
         plan = plan_pending_admissions_v3(
             tokens_list,
@@ -667,7 +747,9 @@ class PrefixAwareAdmissionControllerV3:
             max_batch_slots_available=max_batch_slots_available,
             prefix_cache=prefix_cache,
             max_hol_skips=self.max_hol_skips,
-            first_waiter_skips=prior_skips,
+            first_waiter_skips=self._first_waiter_skips if tracked_waiter_index >= 0 else 0,
+            tracked_waiter_index=tracked_waiter_index,
+            warm_only_threshold=warm_only_threshold,
             page_size=self.page_size,
         )
 
@@ -679,7 +761,7 @@ class PrefixAwareAdmissionControllerV3:
             self._tracked_waiter_key = getattr(rem_head_req, "req_id", id(rem_head_req))
             self._first_waiter_skips = plan.next_first_waiter_skips
 
-        return plan.admitted_indices
+        return plan
 
 
 # ---------------------------------------------------------------------------

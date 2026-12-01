@@ -96,6 +96,7 @@ class ReplicaKVDigestV3:
     tier_mask: str
     created_at: float
     bitset_b64: str
+    truncated: bool = False
     _bits: ClassVar[bytes]  # Decoded once; deliberately not part of the wire dataclass.
 
     def __post_init__(self) -> None:
@@ -103,6 +104,8 @@ class ReplicaKVDigestV3:
             raise ValueError("replica_id must be a nonempty string of at most 256 characters")
         if not isinstance(self.tier_mask, str) or not self.tier_mask.strip() or len(self.tier_mask) > 64:
             raise ValueError("tier_mask must be a nonempty string of at most 64 characters")
+        if type(self.truncated) is not bool:
+            raise ValueError("truncated must be a boolean")
         _bounded_int("epoch", self.epoch, 0, 2**64 - 1)
         _bounded_int("page_count", self.page_count, 0, 2**32 - 1)
         _bounded_int("num_bits", self.num_bits, 8, _MAX_BITS)
@@ -135,11 +138,17 @@ class ReplicaKVDigestV3:
         preferred_fpr = 0.8 * fpr
         num_hashes = max(1, min(_MAX_HASHES, round(-math.log2(preferred_fpr))))
         minimum = _bits_per_page(fpr, num_hashes)
+        capacity = math.floor(raw_limit * 8 / minimum)
+        truncated = False
         pages = set()
         for page_hash in page_hashes:
-            pages.add(_page_bytes(page_hash))
-            if len(pages) * minimum > raw_limit * 8:
-                raise ValueError("Bloom digest cannot meet target_fpr within max_bytes")
+            raw = _page_bytes(page_hash)
+            if raw not in pages and len(pages) >= capacity:
+                if not pages:
+                    raise ValueError("Bloom digest cannot meet target_fpr within max_bytes")
+                truncated = True
+                break
+            pages.add(raw)
 
         if pages:
             preferred = math.ceil(_bits_per_page(preferred_fpr, num_hashes) * len(pages) / 8)
@@ -156,7 +165,7 @@ class ReplicaKVDigestV3:
             raise ValueError("Bloom digest exceeds max_bytes")
         return cls(
             replica_id, epoch, len(pages), num_bits, num_hashes, tier_mask,
-            time.time() if created_at is None else created_at, encoded,
+            time.time() if created_at is None else created_at, encoded, truncated,
         )
 
     def _contains_pair(self, pair: tuple[int, int]) -> bool:
@@ -178,7 +187,10 @@ class ReplicaKVDigestV3:
         return len(ordered_page_hashes)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if not self.truncated:
+            del payload["truncated"]  # Preserve the usual v3 wire shape.
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> ReplicaKVDigestV3:

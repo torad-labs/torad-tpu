@@ -31,6 +31,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import queue
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional, Sequence
@@ -449,6 +450,7 @@ class PendingTurnParkJob:
     device_tail_tuple: Optional[tuple[Any, ...]]
     tail_phys_page: Optional[int]
     submitted_at: float
+    device_mirror_pages: tuple[tuple[int, Any], ...] = ()
 
 
 class AsyncTurnParker:
@@ -465,10 +467,14 @@ class AsyncTurnParker:
     def __init__(
         self,
         materialize_and_commit_fn: Callable[[PendingTurnParkJob], tuple[int, list[int]]],
+        *,
+        on_error_release_pages_fn: Optional[Callable[[list[bytes]], None]] = None,
     ) -> None:
         self._commit_fn = materialize_and_commit_fn
+        self._on_error_release_pages_fn = on_error_release_pages_fn
         self._q: "queue.Queue[Optional[PendingTurnParkJob]]" = queue.Queue()
         self._reclaimed: "deque[tuple[int, list[int]]]" = deque()
+        self._reclaimed_hashes: "deque[bytes]" = deque()
         self._reclaim_lock = threading.Lock()
         self._cond = threading.Condition()
         self._pending_count: int = 0
@@ -505,6 +511,8 @@ class AsyncTurnParker:
     def submit(self, job: PendingTurnParkJob) -> None:
         self._kick_async_d2h(job.device_boundary_tuple)
         self._kick_async_d2h(job.device_tail_tuple)
+        for _, device_page in job.device_mirror_pages:
+            self._kick_async_d2h(device_page)
         with self._cond:
             if self._closed:
                 raise RuntimeError("AsyncTurnParker is closed")
@@ -581,6 +589,14 @@ class AsyncTurnParker:
                 pages.extend(p_list)
         return slots, pages
 
+    def drain_reclaimed_hashes(self) -> list[bytes]:
+        """Return cached page hashes from failed park jobs whose caller pins must be released."""
+        hashes: list[bytes] = []
+        with self._reclaim_lock:
+            while self._reclaimed_hashes:
+                hashes.append(self._reclaimed_hashes.popleft())
+        return hashes
+
     def flush(self, timeout: Optional[float] = None) -> bool:
         """Wait until all currently in-flight turn parks have completed and deposited their reclaims."""
         deadline = (time.monotonic() + timeout) if timeout is not None else None
@@ -622,12 +638,37 @@ class AsyncTurnParker:
                 slot_id, freed_pages = self._commit_fn(job)
                 with self._reclaim_lock:
                     self._reclaimed.append((slot_id, freed_pages))
-            except Exception:
-                # Fallback safety: never leak slot_id or private uncached pages on error!
+            except Exception as exc:
+                print(
+                    f"[async_turn_parker] commit failed for {job.session_id}: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                # Fallback safety: never leak slot_id, private/tail pages, or transferred cached-page pins!
                 n_cached = len(job.cached_page_hashes)
+                cached_phys = set(job.page_table[:n_cached])
                 fallback_pages = list(job.page_table[n_cached:])
+                if (
+                    job.tail_phys_page is not None
+                    and job.tail_phys_page not in fallback_pages
+                    and job.tail_phys_page not in cached_phys
+                ):
+                    fallback_pages.append(job.tail_phys_page)
+                hashes_to_enqueue = list(job.cached_page_hashes)
+                if hashes_to_enqueue and self._on_error_release_pages_fn is not None:
+                    try:
+                        self._on_error_release_pages_fn(hashes_to_enqueue)
+                        hashes_to_enqueue = []
+                    except Exception as rel_exc:
+                        print(
+                            f"[async_turn_parker] error-path release_pages failed for {job.session_id}: "
+                            f"{type(rel_exc).__name__}: {rel_exc}",
+                            file=sys.stderr,
+                        )
                 with self._reclaim_lock:
                     self._reclaimed.append((job.slot_id, fallback_pages))
+                    if hashes_to_enqueue:
+                        self._reclaimed_hashes.extend(hashes_to_enqueue)
                 with self._cond:
                     self._errors += 1
             finally:

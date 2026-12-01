@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from threading import RLock
 
 import ml_dtypes
 import numpy as np
@@ -202,6 +203,41 @@ def test_materializer_reuses_prefix_pages_without_a_tier_mirror(replica):
     _same_page(accelerator[private][1], source.tiered_kv.get_page(private))
 
 
+def test_live_handoff_takes_execution_lock_before_cache_locks(replica):
+    source = replica("source")
+    tokens = list(range(PAGE_SIZE))
+    _park(source, tokens)
+    wire = source.export_handoff_bundle("session", tokens)
+
+    class CheckedExecutionLock:
+        def __init__(self):
+            self.lock = RLock()
+
+        def __enter__(self):
+            if not self.lock._is_owned():
+                assert not target.prefix_cache._lock._is_owned(), "prefix cache locked before engine"
+                assert not target.tiered_kv._lock._is_owned(), "tier locked before engine"
+            self.lock.acquire()
+
+        def __exit__(self, *args):
+            self.lock.release()
+
+    class Engine:
+        def __init__(self):
+            self._exec_lock = CheckedExecutionLock()
+
+        def materialize_handoff_pages(self, hashes):
+            with self._exec_lock:
+                assert target.tiered_kv.get_page(hashes[0]) is not None
+                return [42]
+
+    target = replica("target", materialize_pages=Engine().materialize_handoff_pages)
+    assert target.import_handoff_bundle(wire)["pages_imported"] == 1
+    match = target.prefix_cache.match_prompt(tokens + [999])
+    assert match.phys_pages == [42]
+    target.prefix_cache.release_pages(match.page_hashes)
+
+
 @pytest.mark.parametrize("n", [6, PAGE_SIZE, PAGE_SIZE + 1])
 def test_disagg_prefill_ticket_has_first_token_and_warm_state(replica, n):
     source, target = replica("prefill"), replica("decode")
@@ -248,6 +284,7 @@ def test_spot_drain_sends_highest_utility_first(replica):
     for i, (n, hits) in enumerate([(8, 0), (16, 3), (24, 0), (32, 0), (40, 0)]):
         tokens = list(range((i + 1) * 1000, (i + 1) * 1000 + n))
         _park(source, tokens)
+        source.remember_session(f"session-{i}", tokens)
         sessions.append(tokens)
         for _ in range(hits):
             match = source.prefix_cache.match_prompt(tokens + [999])

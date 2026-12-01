@@ -37,7 +37,7 @@ import copy
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterator, Optional, Sequence
 
 from models.inkling2_small.serving.compact_snapshot_and_autopin import (
@@ -93,8 +93,8 @@ class RadixSubPageNode:
         bs_bytes = _snapshot_bytes(self.boundary_snapshot)
         if self.tail_snapshot is not None:
             tail_bytes = self.tail_snapshot.tail_only_nbytes
-            if bs_bytes == 0:
-                bs_bytes = _snapshot_bytes(self.tail_snapshot.boundary_snapshot)
+            if self.tail_snapshot.boundary_snapshot is not self.boundary_snapshot:
+                bs_bytes += _snapshot_bytes(self.tail_snapshot.boundary_snapshot)
         else:
             tail_bytes = 0
         return (
@@ -168,22 +168,6 @@ class RadixSubPagePrefixTreeV3:
             return comp
         return snap
 
-    def _compact_tail(self, tail: Optional[SubPageTailSnapshot]):
-        if tail is None:
-            return None
-        comp = self._compact_boundary(tail.boundary_snapshot)
-        if comp is tail.boundary_snapshot:
-            return tail
-        return SubPageTailSnapshot(
-            k_tail=tail.k_tail,
-            v_tail=tail.v_tail,
-            k_sc_tail=tail.k_sc_tail,
-            v_sc_tail=tail.v_sc_tail,
-            tail_tokens=tail.tail_tokens,
-            total_tokens=tail.total_tokens,
-            boundary_snapshot=comp,
-        )
-
     @staticmethod
     def _materialize(snap) -> Optional[BoundarySnapshot]:
         if snap is None:
@@ -217,6 +201,13 @@ class RadixSubPagePrefixTreeV3:
                 raise ValueError(
                     f"tail_snapshot covers {tail_snapshot.tail_len} tokens, expected {expected_tail}"
                 )
+
+        boundary = self._compact_boundary(boundary_snapshot)
+        if tail_snapshot is not None:
+            original = tail_snapshot.boundary_snapshot
+            compact = boundary if original is boundary_snapshot else self._compact_boundary(original)
+            if compact is not original:
+                tail_snapshot = replace(tail_snapshot, boundary_snapshot=compact)
 
         with self._lock:
             node = self._root
@@ -263,8 +254,8 @@ class RadixSubPagePrefixTreeV3:
                 if total >= self.page_size
                 else ()
             )
-            node.boundary_snapshot = self._compact_boundary(boundary_snapshot)
-            node.tail_snapshot = self._compact_tail(tail_snapshot)
+            node.boundary_snapshot = boundary
+            node.tail_snapshot = tail_snapshot
             node.last_access = float(self._clock())
             self._bytes += node.nbytes - old_node_nbytes
             self._evict_to_budget()
@@ -321,18 +312,15 @@ class RadixSubPagePrefixTreeV3:
             self._hits += len(visited)
             if best is None:
                 return RadixSubPageMatch(0, 0, [], None, None, None)
-            bs = self._materialize(best.boundary_snapshot)
-            tail = best.tail_snapshot
-            if tail is not None and not isinstance(tail.boundary_snapshot, BoundarySnapshot):
-                tail = tail.decompressed()
-            return RadixSubPageMatch(
-                matched_tokens=best.depth,
-                matched_pages=best.depth // self.page_size,
-                page_hashes=list(best.page_hashes),
-                boundary_snapshot=bs,
-                tail_snapshot=tail,
-                node=best,
-            )
+            # Keep one coherent set of immutable payload references across replacement/eviction.
+            depth, hashes = best.depth, best.page_hashes
+            boundary, tail = best.boundary_snapshot, best.tail_snapshot
+
+        bs = self._materialize(boundary)
+        if tail is not None and not isinstance(tail.boundary_snapshot, BoundarySnapshot):
+            tail = (replace(tail, boundary_snapshot=bs) if tail.boundary_snapshot is boundary
+                    else tail.decompressed())
+        return RadixSubPageMatch(depth, depth // self.page_size, list(hashes), bs, tail, best)
 
     def _is_resumable(self, node: RadixSubPageNode) -> bool:
         if node.boundary_snapshot is None:
@@ -439,13 +427,11 @@ class RadixSubPagePrefixTreeV3:
         ):
             victims = [
                 n for n in self._iter_nodes()
-                if n is not self._root and n.lock_refcount == 0
+                if n is not self._root and n.is_leaf and n.lock_refcount == 0
             ]
             if not victims:
                 break  # everything is locked; better to exceed budget than drop a pinned node
-            leaves = [n for n in victims if n.is_leaf]
-            candidates = leaves if leaves else victims
-            victim = min(candidates, key=lambda n: self._node_utility(n, now))
+            victim = min(victims, key=lambda n: self._node_utility(n, now))
             parent = victim.parent
             self._detach(victim)
             self._evictions += 1

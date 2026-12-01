@@ -161,17 +161,21 @@ def _gcs_upload_bytes(
     mv = memoryview(data)
     nbytes = len(mv)
     last_err: Exception | None = None
-    force_refresh = False
 
-    for attempt in range(retries):
-        tok = _get_gcs_bearer_token(force_refresh=force_refresh)
-        force_refresh = False
+    refreshed = False
+    refresh_token = False
+    attempt = 0
+    while attempt < retries:
+        attempt += 1
+        tok = _get_gcs_bearer_token(force_refresh=refresh_token)
+        refresh_token = False
         if not tok:
             raise RuntimeError(
                 "Could not obtain GCE metadata bearer token for GCS upload "
                 f"({gcs_uri}); verify VM service account access."
             )
         conn: http.client.HTTPSConnection | None = None
+        status = None
         try:
             conn = http.client.HTTPSConnection(
                 "storage.googleapis.com", 443, timeout=timeout_s, context=_UPLOAD_SSL_CTX
@@ -185,18 +189,18 @@ def _gcs_upload_bytes(
             }
             conn.request("POST", path, body=mv, headers=headers)
             resp = conn.getresponse()
+            status = resp.status
             body = resp.read()
-            if 200 <= resp.status < 300:
+            if 200 <= status < 300:
                 return nbytes
-            if resp.status == 401:
-                force_refresh = True
-                last_err = IOError(f"GCS upload HTTP 401 for {gcs_uri}: {body[:200]!r}")
-            elif resp.status in (408, 429, 500, 502, 503, 504):
-                last_err = IOError(f"GCS upload HTTP {resp.status} for {gcs_uri}: {body[:200]!r}")
-            else:
-                raise IOError(f"GCS upload HTTP {resp.status} for {gcs_uri}: {body[:400]!r}")
+            raise IOError(f"GCS upload HTTP {status} for {gcs_uri}: {body[:400]!r}")
         except Exception as exc:
-            if isinstance(exc, IOError) and "HTTP 403" in str(exc):
+            if status == 401 and not refreshed:
+                refreshed = refresh_token = True
+                # One authentication retry is independent of the transport retry budget.
+                attempt -= 1
+                continue
+            if status is not None and 400 <= status < 500 and status not in (408, 429):
                 raise
             last_err = exc
         finally:
@@ -205,7 +209,8 @@ def _gcs_upload_bytes(
                     conn.close()
                 except Exception:
                     pass
-        time.sleep(min(0.5 * (2**attempt), 10.0))
+        if attempt < retries:
+            time.sleep(min(0.5 * (2 ** (attempt - 1)), 10.0))
 
     raise IOError(f"GCS upload failed after {retries} attempts for {gcs_uri}: {last_err}")
 
@@ -1062,6 +1067,10 @@ def fetch_range_into(scheme, host, port, path, start, end_incl, dst_mv, is_gcs, 
             try:
                 c.request("GET", path, headers=headers)
                 r = c.getresponse()
+                if r.status == 200 and start > 0:
+                    # The response starts at byte zero; never write it into a later shard.
+                    c.close()
+                    raise ValueError(f"HTTP 200 ignored non-zero range {start}-{end_incl}")
                 if r.status not in (200, 206):
                     st = r.status
                     r.read()
@@ -1083,6 +1092,8 @@ def fetch_range_into(scheme, host, port, path, start, end_incl, dst_mv, is_gcs, 
                 if got == need:
                     return need
                 raise IOError(f"Short read {got} != {need}")
+            except ValueError:
+                raise
             except Exception as exc:
                 last_err = exc
                 force_new = True
@@ -1137,6 +1148,9 @@ try:
                         slice_mvs.append(smv)
                         futs.append(pool.submit(fetch_range_into, scheme, host, port, path, off, end - 1, smv, is_gcs, True))
                         off = end
+                    # Keep the shared-memory slices alive until all readers exit,
+                    # including when one range immediately rejects its response.
+                    concurrent.futures.wait(futs)
                     for f in futs:
                         f.result()
                     futs.clear()

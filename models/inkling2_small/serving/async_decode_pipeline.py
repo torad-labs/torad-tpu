@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import logging
 import time
 from typing import AbstractSet, Any, Callable, Mapping, Optional, Sequence, Tuple
 
@@ -598,8 +599,8 @@ def check_pipeline_eligibility(
          - `max_context` headroom:
            `len(sess.token_ids) + 2 * step_max_tokens <= max_context`, and
          - `max_tokens` budget headroom:
-           `remaining_max_tokens > step_max_tokens` (cleanly disables lookahead on the final
-           step so `max_tokens` is never overshot).
+           `remaining_max_tokens >= 2 * step_max_tokens` (ensures room for BOTH the in-flight
+           step and the lookahead step without overshooting `max_tokens` or `max_context`).
     """
     m = str(mode)
     if m not in _VALID_MODES:
@@ -703,7 +704,7 @@ def check_pipeline_eligibility(
         rem = _read_remaining_max_tokens(i, remaining_max_tokens, act, sess)
         if rem is None:
             return PipelineEligibility(False, "missing_max_tokens_budget", sid)
-        if rem <= smt:
+        if rem < 2 * smt:
             return PipelineEligibility(False, "insufficient_max_tokens_headroom", sid)
 
     return PipelineEligibility(True, "ok")
@@ -1260,6 +1261,24 @@ class AsyncDecodePipelineController:
             return None
         self._flushes += 1
         return self.materialize(cur)
+
+    def abort(self) -> None:
+        """Wait for outstanding device work, discarding output and deferred turn commits."""
+        cur = self._in_flight
+        deferred = tuple(self._finished_after_inflight.values())
+        self._finished_after_inflight.clear()
+        try:
+            if cur is not None and not cur.materialized:
+                materialize = cur.materialize_fn or self._default_materialize_fn or _default_materialize_arrays
+                materialize(cur)
+        finally:
+            self._in_flight = None
+            for close in deferred:
+                if self._close_session_fn is not None:
+                    try:
+                        self._close_session_fn(close.session_id, commit_turn=False)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Could not close aborted decode session %s", close.session_id)
 
     # ------------------------------------------------------------------ high-level double-buffered driver
     def step_pipelined(

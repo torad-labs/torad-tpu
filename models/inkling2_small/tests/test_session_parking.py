@@ -678,7 +678,7 @@ def test_parked_turn_nbytes_does_not_double_count_shared_boundary() -> None:
 def test_radix_subpage_cow_fork_across_four_siblings() -> None:
     """Verify unpinned mid-page `insert_subpage_branch` serves 4 sibling subagents via `radix_subpage`."""
     page_size = 16
-    cache = TurnAwarePrefixCacheV3(page_size=page_size)
+    cache = TurnAwarePrefixCacheV3(page_size=page_size, enable_radix_subpage=True)
     shared = list(range(5000, 5000 + page_size * 2 + 6))  # 38 tokens = 2 full pages + 6 tail tokens
     bs = _boundary_snapshot(len(shared))
     tail = SubPageTailSnapshot(

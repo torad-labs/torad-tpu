@@ -115,7 +115,7 @@ class BackgroundShapeWarmer:
         entries = self._cache_entries()
         if entries is None:
             return
-        previous, self._entries = self._entries, entries
+        previous = self._entries
         with self._lock:
             self._status["cache_entries_after"] = len(entries)
         if previous is not None and entries - previous and self._on_cache_dirty_fn is not None:
@@ -123,9 +123,13 @@ class BackgroundShapeWarmer:
                 uploaded = self._on_cache_dirty_fn()
             except Exception as exc:
                 _LOG.warning("Could not upload the JAX compile cache: %s", exc)
-            else:
-                with self._lock:
-                    self._status["cache_uploads"] += 1 if uploaded is None else uploaded
+                return
+            count = 1 if uploaded is None else uploaded
+            if count <= 0:
+                return
+            with self._lock:
+                self._status["cache_uploads"] += count
+        self._entries = entries
 
     def _run(self) -> None:
         # Linux nice is per-thread; do not change the serving process priority on other hosts.

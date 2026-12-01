@@ -258,7 +258,13 @@ class NumericalCanaryV3:
                 self._baseline, self._baseline_source = load_pinned_fingerprint(
                     self._config.golden_spec,
                 )
+            if self._baseline is not None:
+                if self._baseline.probe_id != self._spec.probe_id:
+                    raise ValueError("probe_id does not match the active probe")
+                if self._baseline.prompt_sha256 != self._prompt_sha256:
+                    raise ValueError("prompt_sha256 does not match the active probe tokens")
         except (OSError, ValueError) as exc:
+            self._baseline = self._baseline_source = None
             self._startup_error = f"Invalid {DEFAULT_CANARY_GOLDEN_ENV} fingerprint: {exc}"
 
         self._clock = clock_fn

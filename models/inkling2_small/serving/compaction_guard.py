@@ -107,14 +107,61 @@ def is_compaction_request(messages: Sequence[dict[str, Any]]) -> bool:
     return False
 
 
+def _has_tool_use_blocks(msg: dict[str, Any]) -> bool:
+    """Return True if an assistant message issues OpenAI `tool_calls` or Anthropic `tool_use` blocks."""
+    if msg.get("tool_calls"):
+        return True
+    content = msg.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "tool_use":
+                return True
+    return False
+
+
+def _is_tool_result_message(msg: dict[str, Any]) -> bool:
+    """Return True if `msg` is an OpenAI `tool` message or an Anthropic `user` `tool_result` message."""
+    role = str(msg.get("role", ""))
+    if role == "tool":
+        return True
+    if role == "user":
+        content = msg.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "tool_result":
+                    return True
+    return False
+
+
+def _merge_note_into_user_message(note_text: str, msg: dict[str, Any]) -> dict[str, Any]:
+    """Prepend `note_text` into a shallow copy of a `user` message without creating consecutive users."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        merged_content: Any = f"{note_text}\n\n{content}" if content else note_text
+    elif isinstance(content, list):
+        has_tool_result = any(
+            isinstance(item, dict) and item.get("type") == "tool_result" for item in content
+        )
+        note_block = {"type": "text", "text": note_text}
+        if has_tool_result:
+            # Keep Anthropic tool_result blocks at the start of the user message, followed by the note.
+            merged_content = [*content, note_block]
+        else:
+            merged_content = [note_block, *content]
+    else:
+        merged_content = note_text
+    return {**msg, "content": merged_content}
+
+
 def partition_compaction_messages(
     messages: Sequence[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]], list[dict[str, Any]]]:
     """Split `messages` into `(leading_system, atomic_middle_groups, final_tail)`.
 
-    Every `assistant` message with `tool_calls` is grouped atomically with all immediately
-    following `tool` messages so trimming never orphans a `tool_call_id` or `tool` result.
-    The final compaction user message is kept in `final_tail` and never dropped.
+    Every `assistant` message with OpenAI `tool_calls` or Anthropic `tool_use` content blocks
+    is grouped atomically with all immediately following OpenAI `tool` or Anthropic `user`
+    `tool_result` messages so trimming never orphans a `tool_call_id` or `tool_result`.
+    The final message (and its whole tool turn if it is a tool result) stays in `final_tail`.
     """
     msgs = [m for m in messages if isinstance(m, dict)]
     n = len(msgs)
@@ -137,16 +184,16 @@ def partition_compaction_messages(
         role = str(cur.get("role", ""))
         grp = [cur]
         i += 1
-        # Keep assistant tool-call turns atomic with their tool result messages.
-        if role == "assistant" and cur.get("tool_calls"):
-            while i < m_len and str(middle_raw[i].get("role", "")) == "tool":
+        # Keep assistant tool-call / tool_use turns atomic with their immediately following
+        # OpenAI `tool` or Anthropic `user` `tool_result` messages.
+        if role == "assistant" and _has_tool_use_blocks(cur):
+            while i < m_len and _is_tool_result_message(middle_raw[i]):
                 grp.append(middle_raw[i])
                 i += 1
-        elif role == "user":
-            # Also coalesce any stray leading tool messages with the preceding group if present.
-            pass
         groups.append(grp)
 
+    if groups and _is_tool_result_message(tail[0]) and _has_tool_use_blocks(groups[-1][0]):
+        tail = groups.pop() + tail
     return leading, groups, tail
 
 
@@ -194,20 +241,26 @@ def fit_compaction_messages_to_budget(
     def _assemble(drop_k: int) -> tuple[list[dict[str, Any]], int]:
         dropped_msgs = sum(len(g) for g in groups[:drop_k])
         out: list[dict[str, Any]] = list(leading)
-        if dropped_msgs > 0:
-            out.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"[Note: {dropped_msgs} earliest conversation messages were trimmed "
-                        f"to fit the {max_ctx}-token compaction window; summarize the remaining "
-                        f"conversation below completely.]"
-                    ),
-                }
-            )
+        rest: list[dict[str, Any]] = []
         for g in groups[drop_k:]:
-            out.extend(g)
-        out.extend(tail)
+            rest.extend(g)
+        rest.extend(tail)
+        if dropped_msgs > 0:
+            note_text = (
+                f"[Note: {dropped_msgs} earliest conversation messages were trimmed "
+                f"to fit the {max_ctx}-token compaction window; summarize the remaining "
+                f"conversation below completely.]"
+            )
+            if rest and str(rest[0].get("role", "")) == "user":
+                # Merge the trim notice into the first surviving user message so we never
+                # produce consecutive `user` messages under Anthropic alternating-role rules.
+                out.append(_merge_note_into_user_message(note_text, rest[0]))
+                out.extend(rest[1:])
+            else:
+                out.append({"role": "user", "content": note_text})
+                out.extend(rest)
+        else:
+            out.extend(rest)
         return out, dropped_msgs
 
     # Binary search minimum `drop_k` in [1..n_groups] such that encoded tokens <= target_budget.

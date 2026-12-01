@@ -17,7 +17,8 @@ from .offline_batch_idle_filler import BatchJobSummaryV3, OfflineBatchIdleSpoole
 
 
 _MAX_REQUESTS = 10_000
-_TERMINAL = {"completed", "failed", "cancelled"}
+_MAX_BATCH_BYTES = 64 * 1024 * 1024
+_TERMINAL = {"completed", "failed", "cancelled", "expired"}
 _CREATED_MARKER = "_torad_message_batch_created_at"
 _UNLIMITED_EXPIRY = "9999-12-31T23:59:59Z"  # Durable spool has no automatic expiry.
 
@@ -290,6 +291,7 @@ class AnthropicMessageBatchesAdapterV3:
         created_at = float(self._wall_clock())
         seen = set()
         lines = []
+        total_bytes = 0
         for index, request in enumerate(requests):
             if not isinstance(request, Mapping) or not isinstance(request.get("params"), Mapping):
                 raise ValueError(f"requests[{index}] must have custom_id and params")
@@ -301,9 +303,13 @@ class AnthropicMessageBatchesAdapterV3:
                 body = _openai_body(request["params"])
                 if index == 0:
                     body[_CREATED_MARKER] = created_at
-                lines.append(_json({
+                line = _json({
                     "custom_id": custom_id, "method": "POST", "url": "/v1/chat/completions", "body": body,
-                }))
+                })
+                total_bytes += len(line.encode("utf-8")) + 1
+                if total_bytes > _MAX_BATCH_BYTES:
+                    raise ValueError(f"batch payload exceeds {_MAX_BATCH_BYTES} bytes")
+                lines.append(line)
             except (TypeError, ValueError, RecursionError) as exc:
                 raise ValueError(f"requests[{index}]: {exc}") from exc
         if batch_id is None:
@@ -312,11 +318,13 @@ class AnthropicMessageBatchesAdapterV3:
         return self._format_stored(summary, created_at)
 
     @staticmethod
-    def format_batch_status(summary: BatchJobSummaryV3) -> dict[str, Any]:
+    def format_batch_status(summary: BatchJobSummaryV3, *, expires_at: str | None = None) -> dict[str, Any]:
         """Format a summary whose timestamps are expressed as Unix seconds."""
         ended = summary.status in _TERMINAL
         remaining = summary.total_requests - summary.completed_requests - summary.failed_requests
         ended_at = None if summary.completed_at is None else _rfc3339(summary.completed_at)
+        if expires_at is None:
+            expires_at = _UNLIMITED_EXPIRY if summary.expires_at is None else _rfc3339(summary.expires_at)
         return {
             "id": summary.batch_id, "type": "message_batch",
             "processing_status": "ended" if ended else "in_progress",
@@ -325,10 +333,10 @@ class AnthropicMessageBatchesAdapterV3:
                 "succeeded": summary.completed_requests,
                 "errored": summary.failed_requests,
                 "canceled": remaining if summary.status == "cancelled" else 0,
-                "expired": 0,
+                "expired": remaining if summary.status == "expired" else 0,
             },
             "created_at": _rfc3339(summary.created_at), "ended_at": ended_at,
-            "expires_at": _UNLIMITED_EXPIRY, "archived_at": None,
+            "expires_at": expires_at, "archived_at": None,
             "cancel_initiated_at": ended_at if summary.status == "cancelled" else None,
             "results_url": f"/v1/messages/batches/{quote(summary.batch_id, safe='')}/results" if ended else None,
         }
@@ -336,44 +344,78 @@ class AnthropicMessageBatchesAdapterV3:
     def _format_stored(self, summary: BatchJobSummaryV3, created_at: float) -> dict[str, Any]:
         ended_at = None
         if summary.completed_at is not None:
-            ended_at = created_at + (summary.completed_at - summary.created_at)
-        return self.format_batch_status(replace(summary, created_at=created_at, completed_at=ended_at))
+            if summary.completed_at >= 1_000_000_000.0:
+                ended_at = max(created_at, summary.completed_at)
+            else:
+                ended_at = created_at + (summary.completed_at - summary.created_at)
+        persisted_expires = None
+        if summary.expires_at is not None:
+            if summary.expires_at >= 1_000_000_000.0:
+                persisted_expires = max(created_at, summary.expires_at)
+            else:
+                persisted_expires = created_at + (summary.expires_at - summary.created_at)
+        return self.format_batch_status(
+            replace(summary, created_at=created_at, completed_at=ended_at, expires_at=persisted_expires),
+        )
 
-    def _lookup(self, batch_id: str) -> tuple[BatchJobSummaryV3, float]:
+    def _check_marker_locked(self, batch_id: str) -> float:
         spooler = self._spooler
-        with spooler._lock:
-            summary = spooler._job(batch_id)
-            row = spooler._db.execute(
-                "SELECT json_extract(body, ?) FROM items WHERE batch_id = ? ORDER BY id LIMIT 1",
-                (f"$.{_CREATED_MARKER}", batch_id),
-            ).fetchone()
+        row = spooler._db.execute(
+            "SELECT json_extract(body, ?) FROM items WHERE batch_id = ? ORDER BY id LIMIT 1",
+            (f"$.{_CREATED_MARKER}", batch_id),
+        ).fetchone()
         stamp = None if row is None else row[0]
         if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0:
             raise KeyError(batch_id)
-        return summary, stamp
+        return float(stamp)
+
+    def _lookup_locked(self, batch_id: str, *, sweep: bool = True) -> tuple[BatchJobSummaryV3, float]:
+        spooler = self._spooler
+        spooler._ensure_open_locked()
+        if sweep:
+            with spooler._write():
+                spooler._expire_stale_locked(spooler._now())
+        summary = spooler._job(batch_id)
+        return summary, self._check_marker_locked(batch_id)
+
+    def _lookup(self, batch_id: str) -> tuple[BatchJobSummaryV3, float]:
+        with self._spooler._lock:
+            return self._lookup_locked(batch_id)
 
     def get_message_batch(self, batch_id: str) -> dict[str, Any]:
         return self._format_stored(*self._lookup(batch_id))
 
     def cancel_message_batch(self, batch_id: str) -> dict[str, Any]:
-        _, created_at = self._lookup(batch_id)
-        return self._format_stored(self._spooler.cancel_batch(batch_id), created_at)
+        spooler = self._spooler
+        with spooler._lock:
+            _, created_at = self._lookup_locked(batch_id, sweep=False)
+            return self._format_stored(spooler.cancel_batch(batch_id), created_at)
+
+    def expire_message_batch(self, batch_id: str) -> dict[str, Any]:
+        spooler = self._spooler
+        with spooler._lock:
+            _, created_at = self._lookup_locked(batch_id, sweep=False)
+            return self._format_stored(spooler.expire_batch(batch_id), created_at)
 
     def export_message_batch_results_jsonl(self, batch_id: str) -> str:
-        summary, _ = self._lookup(batch_id)
         spooler = self._spooler
-        # JSON string values may contain Unicode line separators; the wire
-        # delimiter is LF, not the full set recognized by str.splitlines().
-        outcomes = [_result_row(json.loads(line)) for line in spooler.export_results_jsonl(batch_id).split("\n") if line]
-        if summary.status == "cancelled":
-            by_id = {row["custom_id"]: row for row in outcomes}
-            with spooler._lock:
-                ordered = spooler._db.execute(
-                    "SELECT custom_id, state FROM items WHERE batch_id = ? ORDER BY id", (batch_id,),
-                ).fetchall()
-            outcomes = [
-                {"custom_id": row["custom_id"], "result": {"type": "canceled"}}
-                if row["state"] == "cancelled" else by_id[row["custom_id"]]
-                for row in ordered
-            ]
+        with spooler._lock:
+            summary, rows = spooler._export_snapshot_locked(batch_id)
+            self._check_marker_locked(batch_id)
+            outcomes: list[dict[str, Any]] = []
+            include_terminal = summary.status in ("cancelled", "expired")
+            fallback_type = "canceled" if summary.status == "cancelled" else "expired"
+            for row in rows:
+                state = row["state"]
+                if state in ("completed", "failed"):
+                    error = row["error"]
+                    outcomes.append(_result_row({
+                        "custom_id": row["custom_id"],
+                        "response": {"status_code": 200, "body": json.loads(row["response_body"])}
+                        if error is None else None,
+                        "error": {"code": "batch_item_failed", "message": error} if error is not None else None,
+                    }))
+                elif include_terminal:
+                    terminal_type = "canceled" if state == "cancelled" else ("expired" if state == "expired" else fallback_type)
+                    outcomes.append({"custom_id": row["custom_id"], "result": {"type": terminal_type}})
         return "".join(_json(row) + "\n" for row in outcomes)

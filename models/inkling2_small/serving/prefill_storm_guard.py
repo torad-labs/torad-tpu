@@ -266,17 +266,23 @@ def choose_prefill_pass_indices(
     coalesced_batch_size: int = 4,
     head_hol_skips: int = 0,
     max_hol_skips: int = 8,
+    head_wait_s: float = 0.0,
+    max_head_wait_s: float = 10.0,
 ) -> PrefillPassSelection:
     """Select strictly ONE bounded TPU prefill forward pass for the current interleave.
 
     Priority:
-      1. If `>= 2` waiting jobs have `remaining <= coalesced_max_chunk` (`512` tokens — warm
+      1. Anti-starvation floor FIRST: if the head job has been bypassed `>= max_hol_skips`
+         times (including by coalesced warm batches) OR has waited `>= max_head_wait_s`
+         without a slice, immediately grant the head job (`indices=(0,)`) a slice so
+         continuous warm bursts can never starve a waiting cold prompt.
+      2. If `>= 2` waiting jobs have `remaining <= coalesced_max_chunk` (`512` tokens — warm
          cached turns!), coalesce up to `coalesced_batch_size` (`4`) of them in ONE shared-weight
          pass and yield immediately back to decode without touching heavy cold prefills.
-      2. Otherwise select ONE single job via Shortest-Remaining-Tokens-First (SRTF) with
-         `max_hol_skips` starvation guard, using `backlog_token_budget` (`2048`) during a
-         queued heavy-prefill storm, `active_token_budget` (`512`) in steady-state active decode,
-         or `idle_token_budget` (`2048`) when decode is idle.
+      3. Otherwise select ONE single job via Shortest-Remaining-Tokens-First (SRTF), using
+         `backlog_token_budget` (`2048`) during a queued heavy-prefill storm,
+         `active_token_budget` (`512`) in steady-state active decode, or `idle_token_budget`
+         (`2048`) when decode is idle.
     """
     n = len(remaining_tokens)
     if n == 0:
@@ -284,23 +290,36 @@ def choose_prefill_pass_indices(
 
     max_q = max(1, int(coalesced_max_chunk))
     b_cap = max(2, int(coalesced_batch_size))
+
+    # Anti-starvation floor checked BEFORE warm coalescing so continuous warm bursts
+    # can never starve a waiting cold head job indefinitely.
+    head_starved = (head_hol_skips >= max_hol_skips) or (
+        max_head_wait_s > 0.0 and float(head_wait_s) >= float(max_head_wait_s)
+    )
+    if head_starved:
+        best_idx = 0
+        if not has_active_decode:
+            budget = max(1, int(idle_token_budget))
+        elif has_heavy_backlog and int(remaining_tokens[0]) > max_q:
+            budget = max(1, int(backlog_token_budget))
+        else:
+            budget = max(1, int(active_token_budget))
+        return PrefillPassSelection(mode="single_srtf", indices=(best_idx,), token_budget=budget)
+
     warm_indices = [i for i, rem in enumerate(remaining_tokens) if int(rem) <= max_q]
     if len(warm_indices) >= 2:
         chosen = tuple(warm_indices[:b_cap])
         budget = sum(max(1, int(remaining_tokens[i])) for i in chosen)
         return PrefillPassSelection(mode="coalesced_warm", indices=chosen, token_budget=budget)
 
-    # Single-job SRTF with head-of-line anti-starvation guard
-    if head_hol_skips >= max_hol_skips:
-        best_idx = 0
-    else:
-        best_idx = 0
-        best_rem = int(remaining_tokens[0])
-        for i in range(1, n):
-            rem = int(remaining_tokens[i])
-            if rem < best_rem:
-                best_rem = rem
-                best_idx = i
+    # Single-job SRTF
+    best_idx = 0
+    best_rem = int(remaining_tokens[0])
+    for i in range(1, n):
+        rem = int(remaining_tokens[i])
+        if rem < best_rem:
+            best_rem = rem
+            best_idx = i
 
     if not has_active_decode:
         budget = max(1, int(idle_token_budget))

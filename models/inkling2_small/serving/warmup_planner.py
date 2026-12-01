@@ -14,7 +14,7 @@ from models.inkling2_small.serving.prefill_ici import PADDED_PREFILL_BUCKETS
 WARMUP_DECODE_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32)
 _ESSENTIAL_PREFILL = (256, 512, 2048)
 _PREFILL_WITHOUT_LOGITS = (512, 2048)
-_ESSENTIAL_DECODE = (1, 4, 8, 12)
+ESSENTIAL_DECODE_BUCKETS = (1, 4, 8, 12)
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,7 @@ def build_tiered_warmup_plan(
     *,
     prefill_chunks: tuple[int, ...] = PADDED_PREFILL_BUCKETS,
     decode_batches: tuple[int, ...] = WARMUP_DECODE_BUCKETS,
+    essential_decode_batches: tuple[int, ...] = ESSENTIAL_DECODE_BUCKETS,
     max_context: int | None = None,
     max_slots: int | None = None,
     include_stochastic: bool = True,
@@ -95,14 +96,14 @@ def build_tiered_warmup_plan(
         if max_slots is not None and b > max_slots:
             continue
         if include_stochastic:
-            shapes = essential_decode if b in _ESSENTIAL_DECODE else secondary_decode
+            shapes = essential_decode if b in essential_decode_batches else secondary_decode
             shapes.append(DecodeShape(b, "full_vocab"))
             if b == 1:
-                essential_decode.append(DecodeShape(b, "full_vocab", plain=True))
+                shapes.append(DecodeShape(b, "full_vocab", plain=True))
             if include_shared_prefix and b >= 2:
                 secondary_decode.append(DecodeShape(b, "full_vocab", shared_prefix=True))
-        if include_top_p and (b in _ESSENTIAL_DECODE or b >= 8):
-            top_p_shapes = essential_decode if b in _ESSENTIAL_DECODE else secondary_decode
+        if include_top_p and (b in essential_decode_batches or b >= 8):
+            top_p_shapes = essential_decode if b in essential_decode_batches else secondary_decode
             top_p_shapes.append(DecodeShape(b, "top_p"))
         if include_greedy and b == 1:
             secondary_decode.append(DecodeShape(b, "greedy"))

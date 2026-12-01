@@ -148,6 +148,7 @@ class _Scenario:
         ))
         cache = TurnAwarePrefixCacheV3(
             page_size=self.page_size, max_parked_turns=self.num_agents + 1, clock=self.clock,
+            enable_radix_subpage=True,
         )
         return DisaggKVHandoffEndpointV3(name, tier, cache, clock=self.clock)
 

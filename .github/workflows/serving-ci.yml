@@ -1,0 +1,80 @@
+name: Serving CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "models/inkling2_small/**"
+      - "scripts/build_binary.py"
+      - ".github/workflows/serving-ci.yml"
+  pull_request:
+    paths:
+      - "models/inkling2_small/**"
+      - "scripts/build_binary.py"
+      - ".github/workflows/serving-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: serving-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  serving-ci:
+    name: Python 3.12 Cython & Serving Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install serving and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            "Cython>=3.0" \
+            setuptools \
+            "jax[cpu]" \
+            ml_dtypes \
+            numpy \
+            fastapi \
+            httpx \
+            uvicorn \
+            anyio \
+            tokenizers \
+            pytest \
+            pytest-asyncio
+
+      - name: Cython compile check on core serving modules
+        run: |
+          stage_dir="$(mktemp -d)"
+          trap 'rm -rf "$stage_dir"' EXIT
+          cp -R models scripts "$stage_dir/"
+          cython -3 -X annotation_typing=False --fast-fail \
+            "$stage_dir"/models/inkling2_small/spec.py \
+            "$stage_dir"/models/inkling2_small/loader/*.py \
+            "$stage_dir"/models/inkling2_small/serving/*.py \
+            "$stage_dir"/scripts/build_binary.py
+
+      - name: Run concurrent serving soak E2E stress test
+        if: ${{ !cancelled() }}
+        env:
+          JAX_PLATFORMS: cpu
+        run: |
+          python -m pytest -v models/inkling2_small/tests/test_concurrent_serving_soak_e2e.py
+
+      - name: Run serving and CPU/interpret unit tests (excluding TPU AOT, lowering & silicon)
+        if: ${{ !cancelled() }}
+        env:
+          JAX_PLATFORMS: cpu
+        run: |
+          python -m pytest -q models/inkling2_small/tests \
+            --ignore=models/inkling2_small/tests/test_real_silicon_stack.py \
+            --ignore=models/inkling2_small/tests/test_concurrent_serving_soak_e2e.py \
+            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"

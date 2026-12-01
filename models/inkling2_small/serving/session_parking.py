@@ -36,6 +36,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
+import sys
 from typing import Any, Callable, Literal, Optional, Sequence
 
 import jax
@@ -254,7 +256,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         park_ttl_s: float | None = None,
         compact_snapshots: bool = True,
         compact_min_bytes: int = 65_536,
-        enable_radix_subpage: bool = True,
+        enable_radix_subpage: bool | None = None,
         max_radix_nodes: int = 1024,
         max_radix_bytes: int = 4 * 1024**3,
         clock: Optional[Callable[[], float]] = None,
@@ -279,7 +281,11 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         self.max_parked_tail_bytes = int(max_parked_tail_bytes)
         self.compact_snapshots = bool(compact_snapshots)
         self.compact_min_bytes = max(0, int(compact_min_bytes))
-        self.enable_radix_subpage = bool(enable_radix_subpage)
+        if enable_radix_subpage is None:
+            raw_radix_env = os.environ.get("TORAD_TPU_RADIX_SUBPAGE", "").strip().lower()
+            self.enable_radix_subpage = raw_radix_env in ("1", "true", "yes", "on")
+        else:
+            self.enable_radix_subpage = bool(enable_radix_subpage)
         if park_ttl_s is not None and float(park_ttl_s) <= 0:
             raise ValueError(f"park_ttl_s must be > 0 or None, got {park_ttl_s}")
         self.park_ttl_s = None if park_ttl_s is None else float(park_ttl_s)
@@ -302,17 +308,46 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         self._radix_hits: int = 0
         self._max_radix_nodes = max(1, int(max_radix_nodes))
         self._max_radix_bytes = max(0, int(max_radix_bytes))
+        self._on_snapshot_attached: Optional[Callable[[bytes, Any], None]] = None
         self._radix: Any = None
         if self.enable_radix_subpage:
-            from models.inkling2_small.serving.radix_subpage_cache import RadixSubPagePrefixTreeV3
+            self._init_radix_tree()
 
-            self._radix = RadixSubPagePrefixTreeV3(
-                page_size=self.page_size,
-                max_nodes=self._max_radix_nodes,
-                max_bytes=self._max_radix_bytes,
-                compact_min_bytes=(self.compact_min_bytes if self.compact_snapshots else 1 << 60),
-                clock=self._clock,
-            )
+    def _init_radix_tree(self) -> None:
+        from models.inkling2_small.serving.radix_subpage_cache import RadixSubPagePrefixTreeV3
+
+        self._radix = RadixSubPagePrefixTreeV3(
+            page_size=self.page_size,
+            max_nodes=self._max_radix_nodes,
+            max_bytes=self._max_radix_bytes,
+            compact_min_bytes=(self.compact_min_bytes if self.compact_snapshots else 1 << 60),
+            clock=self._clock,
+        )
+
+    def set_on_snapshot_attached(self, fn: Optional[Callable[[bytes, Any], None]]) -> None:
+        """Register an optional callback invoked (outside `self._lock`) when `set_snapshot` stores a snapshot."""
+        self._on_snapshot_attached = fn
+
+    def set_snapshot(
+        self,
+        page_hash: bytes,
+        snapshot: BoundarySnapshot,
+        *,
+        overwrite: bool = False,
+    ) -> bool:
+        stored = super().set_snapshot(page_hash, snapshot, overwrite=overwrite)
+        if stored:
+            cb = self._on_snapshot_attached
+            if cb is not None:
+                try:
+                    cb(page_hash, snapshot)
+                except Exception as exc:
+                    print(
+                        f"[prefix_cache] on_snapshot_attached callback failed: "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
+        return stored
 
     def _maybe_compact_boundary(
         self,
@@ -462,14 +497,18 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         comp_tail = self._maybe_compact_tail(tail_snapshot)
         now = float(self._clock())
         with self._lock:
-            if key in self._pinned_prefixes:
-                self._unpin_prefix_locked(key)
             for h in hashes:
                 if h not in self._entries:
                     raise KeyError(
                         f"Cannot pin page {h.hex()}: page not in cache "
                         "(prefill the prefix before pinning)"
                     )
+            if key in self._pinned_prefixes:
+                self._unpin_prefix_locked(key)
+            if name is not None and name in self._pinned_names:
+                old_key = self._pinned_names[name]
+                if old_key != key:
+                    self._unpin_prefix_locked(old_key)
             self._pin_hashes_locked(hashes)
             pin = PinnedPrefix(
                 key=key,
@@ -758,61 +797,93 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         comp_aligned = self._maybe_compact_boundary(aligned_snap, _memo=comp_memo)
         comp_tail = self._maybe_compact_tail(tail_snapshot, _memo=comp_memo)
 
-        canon_pages: list[int] = [int(p) for p in page_table[: len(already_cached_hashes)]]
+        canon_pages: list[int] = []
         reclaimed: list[int] = []
+        newly_pinned_hashes: list[bytes] = []
+        new_entries: list[bytes] = []
+        key = _token_hash(tokens)
+        parked_added = False
         with self._lock:
-            self._expire_parked()
-            for i in range(len(already_cached_hashes), full_pages):
-                parent = hashes[i - 1] if i > 0 else None
-                snap = comp_aligned if i == full_pages - 1 else None
-                canon, deduped = self.insert_or_pin_page(
-                    parent, hashes[i], page_table[i], snapshot=snap  # type: ignore[arg-type]
+            try:
+                self._expire_parked()
+                canon_pages.extend(self._entries[h].phys_page for h in already_cached_hashes)
+                for i in range(len(already_cached_hashes), full_pages):
+                    parent = hashes[i - 1] if i > 0 else None
+                    snap = comp_aligned if i == full_pages - 1 else None
+                    canon, deduped = self.insert_or_pin_page(
+                        parent, hashes[i], page_table[i], snapshot=snap  # type: ignore[arg-type]
+                    )
+                    newly_pinned_hashes.append(hashes[i])
+                    if not deduped:
+                        new_entries.append(hashes[i])
+                    canon_pages.append(int(canon))
+                    if deduped and canon != page_table[i]:
+                        reclaimed.append(page_table[i])
+
+                existing = self._parked.get(key)
+                if existing is not None:
+                    self._unpin_hashes_locked(existing.page_hashes, parked=True)
+                    self._parked_tail_bytes -= existing.nbytes
+                    del self._parked[key]
+
+                now = float(self._clock())
+                entry = ParkedTurnEntry(
+                    key=key,
+                    page_hashes=tuple(hashes),
+                    phys_pages=tuple(canon_pages),
+                    total_tokens=total,
+                    full_pages=full_pages,
+                    tail_tokens=tuple(tokens[full_pages * page_size :]),
+                    tail_len=tail_len,
+                    boundary_snapshot=comp_boundary,  # type: ignore[arg-type]
+                    aligned_boundary_snapshot=comp_aligned,  # type: ignore[arg-type]
+                    tail_snapshot=comp_tail,
+                    created_at=now,
+                    last_access=now,
                 )
-                canon_pages.append(int(canon))
-                if deduped and canon != page_table[i]:
-                    reclaimed.append(page_table[i])
-
-            key = _token_hash(tokens)
-            existing = self._parked.get(key)
-            if existing is not None:
-                self._unpin_hashes_locked(existing.page_hashes, parked=True)
-                self._parked_tail_bytes -= existing.nbytes
-                del self._parked[key]
-
-            now = float(self._clock())
-            entry = ParkedTurnEntry(
-                key=key,
-                page_hashes=tuple(hashes),
-                phys_pages=tuple(canon_pages),
-                total_tokens=total,
-                full_pages=full_pages,
-                tail_tokens=tuple(tokens[full_pages * page_size :]),
-                tail_len=tail_len,
-                boundary_snapshot=comp_boundary,  # type: ignore[arg-type]
-                aligned_boundary_snapshot=comp_aligned,  # type: ignore[arg-type]
-                tail_snapshot=comp_tail,
-                created_at=now,
-                last_access=now,
-            )
-            self._parked[key] = entry
-            self._parked_tail_bytes += entry.nbytes
-            self._pin_hashes_locked(entry.page_hashes, parked=True)
-            if release_caller_pins and hashes:
-                self.release_pages(hashes)
-            self._enforce_parked_budget(now)
+                self._parked[key] = entry
+                self._parked_tail_bytes += entry.nbytes
+                self._pin_hashes_locked(entry.page_hashes, parked=True)
+                parked_added = True
+                self._enforce_parked_budget(now)
+                if release_caller_pins and hashes:
+                    self.release_pages(hashes)
+            except Exception:
+                if parked_added and key in self._parked:
+                    self._unpark_entry_locked(key)
+                self.release_pages(newly_pinned_hashes)
+                # Return ownership of newly inserted device pages to the caller.
+                for h in reversed(new_entries):
+                    entry = self._entries.pop(h)
+                    self._detach_snapshot_locked(entry)
+                    self._phys_to_hash.pop(entry.phys_page)
+                    self._entry_seq.pop(h, None)
+                    self._leaf_heap_gen.pop(h, None)
+                    if entry.parent_hash is not None:
+                        parent = self._entries[entry.parent_hash]
+                        parent.children.discard(h)
+                        if parent.refcount == 0 and not parent.children:
+                            self._enqueue_evictable_leaf_locked(parent)
+                raise
             if self._radix is not None:
-                if comp_boundary is not None and (aligned or comp_tail is not None):
-                    if getattr(comp_boundary, "boundary_tokens", total) == total:
+                try:
+                    if comp_boundary is not None and (aligned or comp_tail is not None):
+                        if getattr(comp_boundary, "boundary_tokens", total) == total:
+                            self._radix.insert_branch_point(
+                                tokens,
+                                boundary_snapshot=comp_boundary,
+                                tail_snapshot=comp_tail,
+                            )
+                    elif comp_aligned is not None and full_pages > 0:
                         self._radix.insert_branch_point(
-                            tokens,
-                            boundary_snapshot=comp_boundary,
-                            tail_snapshot=comp_tail,
+                            tokens[: full_pages * page_size],
+                            boundary_snapshot=comp_aligned,
+                            tail_snapshot=None,
                         )
-                elif comp_aligned is not None and full_pages > 0:
-                    self._radix.insert_branch_point(
-                        tokens[: full_pages * page_size],
-                        boundary_snapshot=comp_aligned,
-                        tail_snapshot=None,
+                except Exception as exc:
+                    print(
+                        f"[prefix_cache] radix insert_branch_point failed: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
                     )
 
         private_tail = [int(p) for p in page_table[full_pages:expected_pages]]
@@ -901,6 +972,52 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
     # ------------------------------------------------------------------ #
     # Unified matching
     # ------------------------------------------------------------------ #
+    def estimate_parked_match_tokens(self, prompt_tokens: Sequence[int]) -> int:
+        """Fast, read-only lookup returning longest parked or pinned match (0 if none).
+
+        Has zero mutation, zero LRU/stats side effects, and acquires `self._lock` briefly
+        so admission/scheduling paths can identify warm parked turns without cold-prefill stalls.
+        """
+        n = len(prompt_tokens)
+        if n <= 1:
+            return 0
+        page_size = self.page_size
+        with self._lock:
+            if not self._parked and not self._pinned_prefixes:
+                return 0
+            max_full = max((e.full_pages for e in self._parked.values()), default=0)
+        hash_limit = min(n, max_full * page_size)
+        cand_hashes = compute_page_hashes(prompt_tokens[:hash_limit], page_size=page_size) if hash_limit >= page_size else []
+        now = float(self._clock())
+        best = 0
+        with self._lock:
+            ttl = self.park_ttl_s
+            for entry in self._parked.values():
+                if ttl is not None and (now - entry.created_at) > ttl:
+                    continue
+                matched = self._parked_match_len(entry, cand_hashes, prompt_tokens, n)
+                if matched is None or matched <= best:
+                    continue
+                if self._parked_boundary_for(entry, matched, n) is None:
+                    continue
+                req_pages = matched // page_size
+                if not all(h in self._entries for h in entry.page_hashes[:req_pages]):
+                    continue
+                best = matched
+            for pin in self._pinned_prefixes.values():
+                if not best < pin.total_tokens < n:
+                    continue
+                if tuple(prompt_tokens[:pin.total_tokens]) != pin.tokens:
+                    continue
+                if not all(h in self._entries for h in pin.page_hashes):
+                    continue
+                boundary = pin.tail_snapshot.boundary_snapshot if pin.tail_snapshot is not None else None
+                if boundary is None and pin.page_hashes:
+                    boundary = self._entries[pin.page_hashes[-1]].snapshot
+                if boundary is not None:
+                    best = pin.total_tokens
+        return best
+
     def match_prompt(self, token_ids: Sequence[int]) -> ParkedTurnMatch:
         """Return the longest match (parked turn > pinned sub-page > page prefix)."""
         tokens = list(token_ids)

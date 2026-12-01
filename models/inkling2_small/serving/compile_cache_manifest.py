@@ -18,6 +18,9 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from .prefill_ici import DEFAULT_PAGE_SIZE, PADDED_PREFILL_BUCKETS
+from .warmup_planner import ESSENTIAL_DECODE_BUCKETS, WARMUP_DECODE_BUCKETS, build_tiered_warmup_plan
+
 
 _MANIFEST_VERSION = 1
 _ProgramKind = Literal["prefill", "prefill_commit", "plain_decode", "dspark_decode"]
@@ -84,9 +87,9 @@ class XLAShapeDescriptor:
 def build_expected_serving_shape_matrix(
     abi: ABIEnvironmentSpec,
     *,
-    prefill_chunks: Sequence[int] = (16, 64, 256, 512, 1024, 2048),
-    batch_buckets: Sequence[int] = (1, 2, 4, 8, 12, 16, 24, 32),
-    essential_batches: Sequence[int] = (1, 2, 4),
+    prefill_chunks: Sequence[int] = PADDED_PREFILL_BUCKETS,
+    batch_buckets: Sequence[int] = WARMUP_DECODE_BUCKETS,
+    essential_batches: Sequence[int] = ESSENTIAL_DECODE_BUCKETS,
 ) -> tuple[XLAShapeDescriptor, ...]:
     """Describe the two planned warmup tiers, not every runtime mode combination.
 
@@ -94,45 +97,38 @@ def build_expected_serving_shape_matrix(
     default speculative verification policy. Positive draft depth denotes
     DSpark here; pass an explicit matrix for other enabled-path policies.
     """
-    batches = sorted(set(batch_buckets))
-    essential = set(essential_batches)
     pages = abi.max_pages_per_seq
     has_draft = abi.draft_depth > 0
+    plan = build_tiered_warmup_plan(
+        prefill_chunks=tuple(prefill_chunks), decode_batches=tuple(batch_buckets),
+        essential_decode_batches=tuple(essential_batches), max_context=pages * DEFAULT_PAGE_SIZE,
+    )
     shapes: list[XLAShapeDescriptor] = []
-
-    def add_prefill(batch: int, q: int, tier: _Tier) -> None:
-        shapes.append(XLAShapeDescriptor("prefill", batch, q, pages, logits_mode="last", tier=tier))
-        if batch == 1 and q in (512, 2048):
-            shapes.append(XLAShapeDescriptor("prefill", batch, q, pages, logits_mode="none", tier=tier))
-        if has_draft:
-            # The tap commit consumes a token mask, not a page table.
-            shapes.append(XLAShapeDescriptor("prefill_commit", batch, q, 0, logits_mode="none", tier=tier))
-
-    for q in sorted(set(prefill_chunks)):
-        if 1 in batches:
-            tier: _Tier = "essential" if 1 in essential and q in (256, 512, 2048) else "background"
-            add_prefill(1, q, tier)
-        # Coalesced prefill uses a static batch of four and only the short buckets.
-        if 4 in batches and q in (256, 512):
-            add_prefill(4, q, "background")
-
-    kind: _ProgramKind = "dspark_decode" if has_draft else "plain_decode"
-    for batch in batches:
-        base = XLAShapeDescriptor(
-            kind, batch, abi.draft_depth + 1 if has_draft else 1, pages,
-            stochastic_mode="full_vocab", adaptive_verify=has_draft and batch >= 4,
-            tier="essential" if batch in essential else "background",
-        )
-        shapes.append(base)
-        secondary = replace(base, tier="background")
-        if batch == 1:
-            shapes.append(replace(secondary, stochastic_mode="greedy"))
-            if has_draft:
-                shapes.append(replace(base, program_kind="plain_decode", q_len=1))
-        else:
-            shapes.append(replace(secondary, shared_prefix=True))
-        if batch == 1 or batch >= 8:
-            shapes.append(replace(secondary, stochastic_mode="top_p"))
+    commits: set[tuple[int, int]] = set()
+    for tier, planned in (("essential", plan.essential), ("background", plan.secondary)):
+        for prefill in planned.prefill:
+            b, q = prefill.batch_size, prefill.q_len
+            if b not in batch_buckets or q not in prefill_chunks:
+                continue
+            prefill_tier = tier if b in essential_batches else "background"
+            shapes.append(XLAShapeDescriptor(
+                "prefill", b, q, pages, logits_mode=prefill.logits_mode, tier=prefill_tier,
+            ))
+            if has_draft and (b, q) not in commits:
+                commits.add((b, q))
+                shapes.append(XLAShapeDescriptor(
+                    "prefill_commit", b, q, 0, logits_mode="none", tier=prefill_tier,
+                ))
+        for decode in planned.decode:
+            if decode.plain and not has_draft:
+                continue  # The full-vocab B=1 executable is already plain.
+            fused = has_draft and not decode.plain
+            shapes.append(XLAShapeDescriptor(
+                "dspark_decode" if fused else "plain_decode", decode.batch_size,
+                abi.draft_depth + 1 if fused else 1, pages,
+                stochastic_mode=decode.stochastic_mode, adaptive_verify=fused and decode.batch_size >= 4,
+                shared_prefix=decode.shared_prefix, tier=tier,
+            ))
 
     return tuple(shapes)
 

@@ -27,7 +27,7 @@ _FAMILY_SUFFIXES = {
 }
 
 
-def _quoted_label(value: str) -> str:
+def quote_prometheus_label(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
     return f'"{escaped}"'
 
@@ -107,7 +107,7 @@ def merge_prometheus_text_blocks(
     samples: list[tuple[str, str]] = []
     for replica, lines, source_is_openmetrics in sources:
         local: dict[str, dict[str, str]] = defaultdict(dict)
-        quoted = _quoted_label(replica)
+        quoted = quote_prometheus_label(replica)
         for line in lines:
             if line.startswith("#"):
                 match = _HEADER.fullmatch(line)

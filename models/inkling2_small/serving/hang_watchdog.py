@@ -104,6 +104,7 @@ class SchedulerHangWatchdogV3:
         poll_interval_s: Optional[float] = None,
         exit_code: int = WATCHDOG_FATAL_EXIT_CODE,
         on_fatal_hang: Optional[Callable[..., Any]] = None,
+        detok_alive_fn: Optional[Callable[[], bool]] = None,
         clock_fn: Callable[[], float] = time.monotonic,
         dump_stream: Optional[Any] = None,
         environ: Optional[Mapping[str, str]] = None,
@@ -131,6 +132,7 @@ class SchedulerHangWatchdogV3:
         )
         self._exit_code = exit_code
         self._on_fatal_hang = on_fatal_hang
+        self._detok_alive_fn = detok_alive_fn
         self._clock_fn = clock_fn
         self._dump_stream = dump_stream
 
@@ -217,6 +219,15 @@ class SchedulerHangWatchdogV3:
         stall_s = max(0.0, now - max(self._last_progress_ts, self._last_idle_ts))
         return active_work, stall_s, threshold
 
+    def _detokenizer_alive(self) -> Optional[bool]:
+        if self._detok_alive_fn is None:
+            return None
+        try:
+            return bool(self._detok_alive_fn())
+        except Exception:
+            # Unavailable liveness telemetry is not evidence that the worker died.
+            return None
+
     def check_once(self) -> bool:
         """Latch and diagnose the first stall; only the background worker can exit."""
         if not self._enabled:
@@ -224,6 +235,7 @@ class SchedulerHangWatchdogV3:
         with self._lock:
             scheduler = self._scheduler
         alive = _scheduler_alive(scheduler)
+        detok_alive = self._detokenizer_alive()
         queue_work = _queue_work(scheduler)
         compiling = _engine_compiling(scheduler)
         now = float(self._clock_fn())
@@ -242,6 +254,8 @@ class SchedulerHangWatchdogV3:
             phase = self._phase
             if alive is False:
                 reason = "scheduler_thread_dead"
+            elif detok_alive is False:
+                reason = "detokenizer_thread_dead"
             elif active_work > 0 and stall_s >= threshold:
                 reason = f"phase_{phase}_stalled"
             else:
@@ -256,7 +270,7 @@ class SchedulerHangWatchdogV3:
             f"reason={reason} phase={phase} active_work={active_work} "
             f"stall_seconds={stall_s:.3f} threshold_s={threshold:g} "
             f"prefill_steps={prefill_steps} decode_steps={decode_steps} loop_ticks={loop_ticks} "
-            f"scheduler_alive={alive} exit_grace_s={self._exit_grace_s:g}"
+            f"scheduler_alive={alive} detokenizer_alive={detok_alive} exit_grace_s={self._exit_grace_s:g}"
         )
         return True
 
@@ -264,6 +278,8 @@ class SchedulerHangWatchdogV3:
         stream = sys.stderr if self._dump_stream is None else self._dump_stream
         dumped = False
         try:
+            if stream is None:
+                return
             stream.write(header + "\n")
             # faulthandler writes directly to the fd; keep the header first.
             stream.flush()
@@ -366,7 +382,8 @@ class SchedulerHangWatchdogV3:
             scheduler = self._scheduler
             stalled = self._stall_reason is not None
         return not stalled and (
-            not self._enabled or _scheduler_stopping(scheduler) or _scheduler_alive(scheduler) is not False
+            not self._enabled or _scheduler_stopping(scheduler)
+            or (_scheduler_alive(scheduler) is not False and self._detokenizer_alive() is not False)
         )
 
     @property
@@ -403,6 +420,7 @@ class SchedulerHangWatchdogV3:
             scheduler, thread = self._scheduler, self._thread
         running = thread is not None and thread.is_alive()
         alive = _scheduler_alive(scheduler)
+        detok_alive = self._detokenizer_alive()
         stopping = _scheduler_stopping(scheduler)
         queue_work = _queue_work(scheduler)
         compiling = _engine_compiling(scheduler)
@@ -418,7 +436,9 @@ class SchedulerHangWatchdogV3:
         return {
             "enabled": self._enabled,
             "running": running,
-            "healthy": reason is None and (not self._enabled or stopping or alive is not False),
+            "healthy": reason is None and (
+                not self._enabled or stopping or (alive is not False and detok_alive is not False)
+            ),
             "stalled": reason is not None,
             "stall_reason": reason,
             "phase": phase,
@@ -429,6 +449,7 @@ class SchedulerHangWatchdogV3:
             "decode_steps": decode_steps,
             "loop_ticks": loop_ticks,
             "scheduler_alive": alive,
+            "detokenizer_alive": detok_alive,
             "traceback_dumped": dumped,
             "fatal_triggered": fatal,
             "thresholds": {

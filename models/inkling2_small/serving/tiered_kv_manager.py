@@ -27,6 +27,7 @@ inverse is :func:`unpack_kv_scales_8x`. KV with ``kv_dtype="int4"`` is stored ni
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -555,9 +556,10 @@ class TieredKVManagerV3:
             use_pinned_host=use_pinned_host,
             mesh=mesh,
         )
+        self.max_host_bytes: int = self.host_pool.max_host_pages * self.host_pool.bytes_per_page
 
         self.max_hbm_pages = int(max_hbm_pages)
-        self._hbm: dict[int, KVPage] = {}
+        self._hbm: dict[int, KVPage | None] = {}
         self._hbm_free: list[int] = list(range(self.max_hbm_pages - 1, -1, -1))
 
         self._entries: dict[bytes, _PageEntry] = {}
@@ -597,17 +599,18 @@ class TieredKVManagerV3:
             raise KeyError(f"unknown page {page_hash.hex()}")
         return entry
 
-    def _normalize_page(self, page: KVPage) -> KVPage:
+    def normalize_page(self, page: KVPage) -> KVPage:
+        """Use the same packed tensor layout for staging, host storage and CRCs."""
         np_page = page if isinstance(page, KVPage) else KVPage(**page)
         np_page = np_page.as_numpy()
         out: dict[str, np.ndarray] = {}
-        k_arr = np.asarray(np_page.k)
-        for fname, other in (("k_scales", k_arr), ("v_scales", np.asarray(np_page.v))):
+        k_arr = self.host_pool._prepare_kv(np_page.k, "k")
+        v_arr = self.host_pool._prepare_kv(np_page.v, "v")
+        for fname, other in (("k_scales", k_arr), ("v_scales", v_arr)):
             sc = np.asarray(getattr(np_page, fname))
             if sc.ndim == other.ndim:  # device 8x form (row 0 active) -> pack to 1x
                 sc = pack_kv_scales_1x(sc, verify=False)
             out[fname] = np.ascontiguousarray(sc)
-        v_arr = np.asarray(np_page.v)
         return KVPage(k=k_arr, v=v_arr, k_scales=out["k_scales"], v_scales=out["v_scales"])
 
     def _empty_hbm_page(self, phys: int) -> KVPage:
@@ -640,18 +643,21 @@ class TieredKVManagerV3:
                 victim = e
         if victim is None:
             raise RuntimeError("HBM tier exhausted: no free pages and no demoted-able page")
-        phys = victim.phys_page
-        assert phys is not None
         self._demote_locked(victim)
-        return phys
+        return self._hbm_free.pop()
 
     def _mirror_locked(self, entry: _PageEntry) -> bool:
         """Copy the HBM page into Tier-2 if not already there. Returns True if copied."""
         if entry.host_slot is not None:
+            if entry.phys_page is not None and self._hbm.get(entry.phys_page) is not None:
+                # Release duplicate host-side NumPy copy; keep placeholder key for HBM occupancy count.
+                self._hbm[entry.phys_page] = None
             return False
         if entry.phys_page is None:
             raise RuntimeError("page has no HBM bytes to mirror")
-        page = self._hbm[entry.phys_page]
+        page = self._hbm.get(entry.phys_page)
+        if page is None:
+            raise RuntimeError("page has no HBM bytes to mirror")
         slot = self.host_pool.alloc_slot()
         try:
             self.host_pool.write_page(slot, page)
@@ -659,6 +665,8 @@ class TieredKVManagerV3:
             self.host_pool.free_slot(slot)
             raise
         entry.host_slot = slot
+        # Release duplicate host-side NumPy copy now that host_pool owns the Tier-2 bytes.
+        self._hbm[entry.phys_page] = None
         return True
 
     def _demote_locked(self, entry: _PageEntry) -> bool:
@@ -678,9 +686,18 @@ class TieredKVManagerV3:
 
     def _evict_host_locked(self, entry: _PageEntry) -> None:
         if entry.host_slot is not None:
-            if self._nvme_tier is not None:
+            need_hbm_restore = entry.phys_page is not None and self._hbm.get(entry.phys_page) is None
+            host_page: KVPage | None = None
+            if self._nvme_tier is not None or need_hbm_restore:
                 try:
                     host_page = self.host_pool.read_page(entry.host_slot)
+                except Exception:
+                    host_page = None
+            if need_hbm_restore and host_page is not None and entry.phys_page is not None:
+                # Pool release drops its references; the views keep this payload alive.
+                self._hbm[entry.phys_page] = host_page
+            if self._nvme_tier is not None and host_page is not None:
+                try:
                     self._nvme_tier.put_page_async(
                         entry.page_hash,
                         host_page,
@@ -712,7 +729,7 @@ class TieredKVManagerV3:
     ) -> int:
         """Insert a page into the HBM tier, demoting cold pages if needed. Returns phys page id."""
         self._check_hash(page_hash)
-        norm = self._normalize_page(page)
+        norm = self.normalize_page(page)
         now = self._now() if last_access is None else float(last_access)
         with self._lock:
             existing = self._entries.get(page_hash)
@@ -725,11 +742,9 @@ class TieredKVManagerV3:
                     existing.boundary_tokens = int(boundary_tokens)
                 if existing.phys_page is not None:
                     return existing.phys_page
-                # host-resident page being re-inserted: pull it back into HBM
+                # host-resident page being re-inserted: pull slot back into HBM without duplicating host RAM
                 phys = self._alloc_hbm_locked()
-                src = self.host_pool.read_page(existing.host_slot)  # type: ignore[arg-type]
-                self._hbm[phys] = KVPage(k=np.array(src.k), v=np.array(src.v),
-                                          k_scales=np.array(src.k_scales), v_scales=np.array(src.v_scales))
+                self._hbm[phys] = None if existing.host_slot is not None else norm
                 existing.phys_page = phys
                 return phys
             phys = self._alloc_hbm_locked()
@@ -744,6 +759,84 @@ class TieredKVManagerV3:
                 boundary_tokens=int(boundary_tokens),
             )
             return phys
+
+    def touch_pages(self, page_hashes: Sequence[bytes]) -> int:
+        """Refresh `last_access` on active pages under `self._lock` to prevent false hot-TTL demotion."""
+        if not page_hashes:
+            return 0
+        now = self._now()
+        touched = 0
+        with self._lock:
+            for h in page_hashes:
+                entry = self._entries.get(h)
+                if entry is not None:
+                    entry.last_access = now
+                    touched += 1
+        return touched
+
+    def has_page(self, page_hash: bytes) -> bool:
+        """Thread-safe residency check (HBM or host tier)."""
+        with self._lock:
+            e = self._entries.get(page_hash)
+            return e is not None and (e.phys_page is not None or e.host_slot is not None)
+
+    def get_entry_metadata(
+        self, page_hash: bytes
+    ) -> tuple[bool, bool, BoundarySnapshot | None, int]:
+        """Thread-safe metadata lookup: `(has_host_slot, has_phys_page, snapshot, boundary_tokens)`."""
+        with self._lock:
+            e = self._entries.get(page_hash)
+            if e is None:
+                return (False, False, None, 0)
+            return (
+                e.host_slot is not None,
+                e.phys_page is not None,
+                e.snapshot,
+                int(e.boundary_tokens),
+            )
+
+    def attach_snapshot(
+        self,
+        page_hash: bytes,
+        snapshot: Any,
+        *,
+        boundary_tokens: int | None = None,
+    ) -> bool:
+        """Thread-safely attach a completed `BoundarySnapshot` to a tracked page if currently missing."""
+        if snapshot is None:
+            return False
+        with self._lock:
+            e = self._entries.get(page_hash)
+            if e is None or e.snapshot is not None:
+                return False
+            e.snapshot = snapshot
+            if boundary_tokens is not None and int(boundary_tokens) > 0:
+                e.boundary_tokens = int(boundary_tokens)
+            elif e.boundary_tokens <= 0:
+                e.boundary_tokens = int(getattr(snapshot, "boundary_tokens", 0) or 0)
+            return True
+
+    def record_nvme_promotion(self, count: int = 1) -> int:
+        """Thread-safe increment of the Tier-3 NVMe promotion counter."""
+        with self._lock:
+            self._nvme_promotions += int(count)
+            return self._nvme_promotions
+
+    def refresh_resident_page(
+        self, page_hash: bytes, *, snapshot: BoundarySnapshot | None,
+        boundary_tokens: int, pinned: bool = False,
+    ) -> bool:
+        """Refresh metadata without fetching an already mirrored page from the device."""
+        with self._lock:
+            entry = self._entries.get(page_hash)
+            if entry is None:
+                return False
+            entry.last_access = self._now()
+            entry.pinned = entry.pinned or pinned
+            if snapshot is not None and entry.snapshot is None:
+                entry.snapshot = snapshot
+                entry.boundary_tokens = int(boundary_tokens)
+            return True
 
     def pin_page(self, page_hash: bytes) -> None:
         with self._lock:
@@ -762,20 +855,32 @@ class TieredKVManagerV3:
         with self._lock:
             self._entry(page_hash).refcount += int(n)
 
-    def get_page(self, page_hash: bytes) -> KVPage | None:
+    def get_restore_page(
+        self, page_hash: bytes, *, record_promotion: bool = True,
+    ) -> tuple[KVPage, BoundarySnapshot | None] | None:
+        """Return payload and matching snapshot from one residency lookup."""
         with self._lock:
-            e = self._entries.get(page_hash)
-            if e is not None:
-                if e.phys_page is not None:
-                    return self._hbm[e.phys_page]
-                if e.host_slot is not None:
-                    return self.host_pool.read_page(e.host_slot)
-            if self._nvme_tier is not None:
-                got = self._nvme_tier.get_page(page_hash)
-                if got is not None:
-                    nvme_page, _snap, _bt = got
-                    return self._normalize_page(nvme_page)
-            return None
+            entry = self._entries.get(page_hash)
+            if entry is not None:
+                # The virtual HBM buffer can still be receiving streamed layers.
+                if entry.host_slot is not None:
+                    return self.host_pool.read_page(entry.host_slot), entry.snapshot
+                if entry.phys_page is not None:
+                    page = self._hbm.get(entry.phys_page)
+                    if page is not None:
+                        return page, entry.snapshot
+        if self._nvme_tier is not None:
+            got = self._nvme_tier.get_page(page_hash)
+            if got is not None:
+                page, snapshot, _ = got
+                if record_promotion:
+                    self.record_nvme_promotion()
+                return self.normalize_page(page), snapshot
+        return None
+
+    def get_page(self, page_hash: bytes) -> KVPage | None:
+        restored = self.get_restore_page(page_hash, record_promotion=False)
+        return restored[0] if restored is not None else None
 
     def phys_page(self, page_hash: bytes) -> int | None:
         with self._lock:
@@ -834,6 +939,12 @@ class TieredKVManagerV3:
                     entry = self._entries.get(page_hash)
                     if entry is not None and entry.phys_page is not None:
                         self._mirror_locked(entry)
+            except Exception as exc:
+                print(
+                    f"[tiered_kv] background mirror failed for {page_hash.hex()[:16]}: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
             finally:
                 with self._cond:
                     self._mirror_completed += 1
@@ -878,11 +989,8 @@ class TieredKVManagerV3:
                 if entry.host_slot is None:
                     raise RuntimeError(f"page {h.hex()} has neither HBM nor host copy")
                 phys = self._alloc_hbm_locked()
-                src = self.host_pool.read_page(entry.host_slot)
-                self._hbm[phys] = KVPage(
-                    k=np.array(src.k), v=np.array(src.v),
-                    k_scales=np.array(src.k_scales), v_scales=np.array(src.v_scales),
-                )
+                # Host pool already holds the bytes; keep None placeholder to avoid 2x host RAM.
+                self._hbm[phys] = None
                 entry.phys_page = phys
                 out[h] = phys
         return out
@@ -912,6 +1020,8 @@ class TieredKVManagerV3:
                     phys = self._alloc_hbm_locked()
                     self._empty_hbm_page(phys)
                     entry.phys_page = phys
+                elif self._hbm.get(entry.phys_page) is None:
+                    self._empty_hbm_page(entry.phys_page)
                 entry.last_access = self._now()
                 allocs.append(entry)
             events = [threading.Event() for _ in ids]
@@ -919,19 +1029,28 @@ class TieredKVManagerV3:
 
         def _work():
             for slot, g in enumerate(gidx):
-                for entry in allocs:
-                    with self._lock:
-                        phys = entry.phys_page
-                        if phys is None:
-                            continue
-                        target = self._hbm[phys]
-                        src = self.host_pool.read_layer(entry.host_slot, g)
-                        # (chips, heads, page, dim) — one layer slice
-                        target.k[:, g] = np.asarray(src.k)
-                        target.v[:, g] = np.asarray(src.v)
-                        target.k_scales[:, g] = np.asarray(src.k_scales)
-                        target.v_scales[:, g] = np.asarray(src.v_scales)
-                events[slot].set()
+                try:
+                    for entry in allocs:
+                        with self._lock:
+                            phys = entry.phys_page
+                            if phys is None or entry.host_slot is None:
+                                continue
+                            target = self._hbm.get(phys)
+                            if target is None:
+                                continue
+                            src = self.host_pool.read_layer(entry.host_slot, g)
+                            # (chips, heads, page, dim) — one layer slice
+                            target.k[:, g] = np.asarray(src.k)
+                            target.v[:, g] = np.asarray(src.v)
+                            target.k_scales[:, g] = np.asarray(src.k_scales)
+                            target.v_scales[:, g] = np.asarray(src.v_scales)
+                except Exception as exc:
+                    print(
+                        f"[tiered_kv] layerwise stream failed at layer {g}: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
+                finally:
+                    events[slot].set()
 
         thread = threading.Thread(target=_work, name="tiered-kv-layer-stream", daemon=True)
         thread.start()
@@ -995,9 +1114,11 @@ class TieredKVManagerV3:
         with self._lock:
             for h in record.page_hashes:
                 self._check_hash(h)
-            for i, h in enumerate(record.page_hashes):
+            for h in record.page_hashes:
+                self._mirror_locked(self._entry(h))  # ensure Tier-2 copy exists
+            for h in record.page_hashes:
                 entry = self._entry(h)
-                self._mirror_locked(entry)  # ensure Tier-2 copy exists
+                entry.refcount += 1  # paused session holds Tier-2 until it resumes
                 phys = entry.phys_page
                 if phys is not None:
                     # free the HBM page without changing refcount pinning semantics
@@ -1008,6 +1129,17 @@ class TieredKVManagerV3:
             self._swaps[session_id] = record
         return record
 
+    def complete_swap(self, record: SessionSwapRecord) -> None:
+        """Release the paused session's Tier-2 pins after successful materialization."""
+        with self._lock:
+            if self._swaps.get(record.session_id) is not record:
+                return
+            for h in record.page_hashes:
+                entry = self._entry(h)
+                entry.refcount = max(0, entry.refcount - 1)
+                entry.last_access = self._now()
+            del self._swaps[record.session_id]
+
     def swap_in_session(self, session_id: str | SessionSwapRecord) -> SessionSwapRecord:
         """Restore a swapped-out session into freshly allocated HBM pages (bit-identical)."""
         record = session_id if isinstance(session_id, SessionSwapRecord) else self._swaps.get(session_id)
@@ -1017,17 +1149,20 @@ class TieredKVManagerV3:
             phys_map: dict[bytes, int] = {}
             for h in record.page_hashes:
                 entry = self._entry(h)
+                if entry.phys_page is not None:
+                    entry.last_access = self._now()
+                    phys_map[h] = entry.phys_page
+                    continue
+                if entry.host_slot is None:
+                    raise RuntimeError(f"page {h.hex()} has neither HBM nor host copy")
                 phys = self._alloc_hbm_locked()
-                src = self.host_pool.read_page(entry.host_slot)  # type: ignore[arg-type]
-                self._hbm[phys] = KVPage(
-                    k=np.array(src.k), v=np.array(src.v),
-                    k_scales=np.array(src.k_scales), v_scales=np.array(src.v_scales),
-                )
+                # Host pool already holds the Tier-2 bytes; keep None placeholder to avoid 2x host RAM.
+                self._hbm[phys] = None
                 entry.phys_page = phys
                 entry.last_access = self._now()
                 phys_map[h] = phys
             record.phys_pages = phys_map
-            self._swaps.pop(record.session_id, None)
+            self.complete_swap(record)
         return record
 
     # --------------------------------------------------------------

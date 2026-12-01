@@ -115,19 +115,12 @@ def build_background_summary_prompt(
     return prompt
 
 
-def _compressible_group_count(
-    groups: list[list[dict[str, Any]]], tail: list[dict[str, Any]],
-) -> int:
-    # A live request can end in a tool result. The guard holds back that final
-    # message, so its preceding call group cannot be summarized yet.
-    limit = len(groups)
-    if groups and tail and tail[0].get("role") == "tool" and groups[-1][0].get("tool_calls"):
-        limit -= 1
+def _compressible_group_count(groups: list[list[dict[str, Any]]]) -> int:
     # Instructions outside the leading block must also survive verbatim.
-    for index, group in enumerate(islice(groups, limit)):
+    for index, group in enumerate(groups):
         if group[0].get("role") in _INSTRUCTION_ROLES:
             return index
-    return limit
+    return len(groups)
 
 
 class ProactiveCompactionCoordinatorV3:
@@ -144,6 +137,9 @@ class ProactiveCompactionCoordinatorV3:
         ttl_s: float = 7200.0,
         max_active_for_background: int = 2,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        max_pending: int = 16,
+        prewarm_worker_active: bool = False,
     ) -> None:
         self.advertised_context = advertised_context
         self.soft_watermark_ratio = soft_watermark_ratio
@@ -151,6 +147,8 @@ class ProactiveCompactionCoordinatorV3:
         self.keep_recent_groups = keep_recent_groups
         self.min_tokens_to_save = min_tokens_to_save
         self.max_cached_checkpoints = max_cached_checkpoints
+        self.max_pending = max(0, int(max_pending))
+        self.prewarm_worker_active = bool(prewarm_worker_active)
         self.ttl_s = ttl_s
         self.max_active_for_background = max_active_for_background
         self.clock = clock
@@ -176,14 +174,16 @@ class ProactiveCompactionCoordinatorV3:
         self, messages: Sequence[dict[str, Any]], *, prompt_tokens: int,
     ) -> Optional[tuple[str, int, int, list[dict[str, Any]]]]:
         """Queue a new compressible prefix after the prompt reaches the watermark."""
+        if self.max_pending <= 0:
+            return None
         if prompt_tokens < int(self.advertised_context * self.soft_watermark_ratio):
             return None
         if is_compaction_request(messages):
             return None
 
-        leading, groups, tail = partition_compaction_messages(messages)
+        leading, groups, _ = partition_compaction_messages(messages)
         group_count = min(
-            len(groups) - self.keep_recent_groups, _compressible_group_count(groups, tail),
+            len(groups) - self.keep_recent_groups, _compressible_group_count(groups),
         )
         if group_count < max(1, self.min_compressible_groups):
             return None
@@ -198,6 +198,8 @@ class ProactiveCompactionCoordinatorV3:
                 digest, len(leading), len(covered), max(1, size // 4),
                 prompt, compute_messages_digest(leading),
             )
+            while len(self._pending) > self.max_pending:
+                self._pending.popitem(last=False)
         return digest, len(leading), len(covered), deepcopy(prompt)
 
     def can_run_background_now(
@@ -291,7 +293,7 @@ class ProactiveCompactionCoordinatorV3:
 
         leading, groups, tail = partition_compaction_messages(messages)
         middle = [message for group in groups for message in group]
-        limit = _compressible_group_count(groups, tail)
+        limit = _compressible_group_count(groups)
         boundaries = set(accumulate(len(group) for group in islice(groups, limit)))
         leading_digest = compute_messages_digest(leading)
 

@@ -18,6 +18,7 @@ import time
 import uuid
 import zlib
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Sequence
 
@@ -410,6 +411,11 @@ class DisaggKVHandoffEndpointV3:
         self._hmac_secret = hmac_secret
         self._clock = clock
         self._materialize_pages = materialize_pages
+        # Live serving passes a bound engine method. Take that engine's lock
+        # before either cache lock, as prefill does, and keep it through commit
+        # so freshly allocated physical pages cannot race a second restore.
+        engine = getattr(materialize_pages, "__self__", None)
+        self._materialize_lock = getattr(engine, "_exec_lock", None) or nullcontext()
         self._lock = threading.RLock()
         self._tier_refs: set[bytes] = set()
         self._sessions: OrderedDict[str, tuple[int, ...]] = OrderedDict()
@@ -708,7 +714,7 @@ class DisaggKVHandoffEndpointV3:
             raise
 
         d = turn.descriptor
-        with self._lock:
+        with self._materialize_lock, self._lock:
             pages_added = self._install(turn, frames)
             self.remember_session(d.session_id, d.tokens)
             if d.reason == "disagg_prefill" and d.first_token_id is not None:

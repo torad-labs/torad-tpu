@@ -109,7 +109,10 @@ from models.inkling2_small.serving.request_admission_token_estimator import (
     PreTokenizationContextGuardV3,
 )
 from models.inkling2_small.serving.request_hedging_circuit_breaker import TailLatencyHedgerAndBreakerV3
-from models.inkling2_small.serving.request_idempotency_deduplicator import IdempotencySingleflightRegistryV3
+from models.inkling2_small.serving.request_idempotency_deduplicator import (
+    IdempotencyAcquireResultV3,
+    IdempotencySingleflightRegistryV3,
+)
 from models.inkling2_small.serving.response_format_and_json_healer import (
     ResponseFormatAndJSONCoordinatorV3,
     ResponseFormatValidationError,
@@ -123,7 +126,6 @@ from models.inkling2_small.serving.spot_preemption_live_evacuator import SpotPre
 from models.inkling2_small.serving.sse_anthropic_thinking_signature_codec import ThinkingBlockSignatureCodecV3
 from models.inkling2_small.serving.sse_responses_event_streamer import ResponsesStreamAssemblerV3
 from models.inkling2_small.serving.streaming_backpressure_mux import merge_stream_delta_dicts
-from models.inkling2_small.serving.streaming_stop_sequence_holdback import StreamingStopSequenceHoldbackV3
 from models.inkling2_small.serving.tenant_qos_shaper import TenantQoSShaperV3, classify_qos_tier
 from models.inkling2_small.serving.tenant_rate_limit_headers_and_token_bucket import (
     MultiDimensionalRateLimiterV3,
@@ -567,6 +569,9 @@ class _GCPPreemptionWatcher:
 
     def stop(self) -> None:
         self._stop_ev.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
 
     def _run(self) -> None:
         consecutive_misses = 0
@@ -593,6 +598,17 @@ class _GCPPreemptionWatcher:
                     )
                     return
             self._stop_ev.wait(self._poll_interval_s)
+
+
+def _supports_keyword(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get(name)
+    return bool(param is not None and param.kind in (
+        inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def build_v3_app(
@@ -631,18 +647,44 @@ def build_v3_app(
         clock=clock_fn,
     )
 
+    batch_work_ready = asyncio.Event()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        batch_executor = None
         try:
             hang_watchdog.start()
+            if callable(getattr(scheduler, "submit", None)):
+                batch_work_ready.set()  # Also process persisted jobs on startup.
+                batch_executor = asyncio.create_task(_execute_offline_batches(), name="offline-batch-executor")
+            _app.state.batch_executor = batch_executor
             yield
         finally:
-            await asyncio.to_thread(hang_watchdog.stop)
-            if numerical_canary is not None:
-                await asyncio.to_thread(numerical_canary.stop)
-            if background_warmer is not None:
-                await asyncio.to_thread(background_warmer.stop)
-            await asyncio.to_thread(offline_batch_spooler.close)
+            if batch_executor is not None:
+                batch_executor.cancel()
+                await asyncio.gather(batch_executor, return_exceptions=True)
+            for component, method in (
+                (preempt_watcher, "stop"),
+                (numerical_canary, "stop"),
+                (background_warmer, "stop"),
+                (hang_watchdog, "stop"),
+                (scheduler, "stop"),
+                (getattr(_eng_init, "_async_turn_parker", None), "close"),
+                (getattr(_eng_init, "_async_snapshotter", None), "close"),
+                (getattr(_eng_init, "tiered_kv", None), "close"),
+                (offline_batch_spooler, "close"),
+            ):
+                stop = getattr(component, method, None)
+                if callable(stop):
+                    try:
+                        if component is scheduler and _supports_keyword(stop, "timeout"):
+                            await asyncio.to_thread(stop, timeout=30.0)
+                        elif component is getattr(_eng_init, "_async_snapshotter", None):
+                            await asyncio.to_thread(stop, wait=False, timeout=5.0)
+                        else:
+                            await asyncio.to_thread(stop)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Could not stop %s", type(component).__name__)
 
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)", lifespan=lifespan)
     app.state.hang_watchdog = hang_watchdog
@@ -747,6 +789,21 @@ def build_v3_app(
     app.state.fork_coordinator = fork_coordinator
     responses_bridge = StatefulResponsesBridgeV3(clock=clock_fn)
     app.state.responses_bridge = responses_bridge
+    _responses_resolve_scoped = _supports_keyword(responses_bridge.resolve_request, "tenant_id")
+    _responses_write_scoped = _supports_keyword(responses_bridge.build_and_store_response, "tenant_id")
+    _responses_get_scoped = _supports_keyword(responses_bridge.get_stored, "tenant_id")
+    _responses_delete_scoped = _supports_keyword(responses_bridge.delete_stored, "tenant_id")
+
+    class _ResponsesWriter:
+        def __init__(self, tenant_id: str) -> None:
+            self.tenant_id = tenant_id
+
+        def build_and_store_response(self, **kwargs: Any) -> dict[str, Any]:
+            if _responses_write_scoped:
+                kwargs["tenant_id"] = self.tenant_id
+            result = responses_bridge.build_and_store_response(**kwargs)
+            result.pop("full_messages", None)
+            return result
     kv_page_directory = FleetKVPageDirectoryV3(clock=clock_fn, wall_clock=time.time)
     app.state.kv_page_directory = kv_page_directory
     kv_digest_epoch_box = [0]
@@ -875,13 +932,21 @@ def build_v3_app(
         except Exception:
             _end_sampling_tid = None
 
+    async def _prefix_cache_stats(engine, default=None):
+        stats = getattr(engine, "prefix_cache_stats", None)
+        if not callable(stats):
+            return default
+        if _supports_keyword(stats, "flush"):
+            return stats(flush=False)
+        return await asyncio.to_thread(stats)
+
     @app.get("/metrics")
     async def metrics():
         eng = scheduler.engine
         ds_steps = int(getattr(eng, "dspark_steps", 0))
         ds_acc = int(getattr(eng, "dspark_accepted_total", 0))
         avg_acc = (ds_acc / ds_steps) if ds_steps > 0 else 0.0
-        pc_stats = eng.prefix_cache_stats() if hasattr(eng, "prefix_cache_stats") else {"enabled": False}
+        pc_stats = await _prefix_cache_stats(eng, {"enabled": False})
         n_active = len(scheduler._active)
         n_prefill = len(scheduler._prefilling)
         n_pending = len(scheduler._pending)
@@ -1062,7 +1127,7 @@ def build_v3_app(
         if auth_err is not None:
             return auth_err
         eng = scheduler.engine
-        pc_stats = eng.prefix_cache_stats() if hasattr(eng, "prefix_cache_stats") else None
+        pc_stats = await _prefix_cache_stats(eng)
         raw = flight_recorder.export_incident_bundle(
             prefix_cache_stats=pc_stats,
             slo_snapshot=slo_recorder.snapshot(),
@@ -1173,6 +1238,7 @@ def build_v3_app(
                 status_code=400,
                 content={"error": {"type": "invalid_request_error", "message": str(exc)}},
             )
+        batch_work_ready.set()
         return asdict(summary)
 
     @app.post("/v1/batches/{batch_id}/cancel")
@@ -1212,7 +1278,9 @@ def build_v3_app(
         if body_err is not None or body is None:
             return body_err
         try:
-            return await asyncio.to_thread(anthropic_batches_adapter.submit_message_batch, body)
+            summary = await asyncio.to_thread(anthropic_batches_adapter.submit_message_batch, body)
+            batch_work_ready.set()
+            return summary
         except ValueError as exc:
             return JSONResponse(
                 status_code=400,
@@ -1473,7 +1541,6 @@ def build_v3_app(
             prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
             toks = tokenizer.encode(prompt_str, add_special_tokens=False).ids
             out_toks = list(toks) if toks else [0]
-        _maybe_observe_autopin(messages, tools, reasoning_effort, out_toks)
         return out_toks
 
     def _render_and_encode_guarded(
@@ -1526,7 +1593,7 @@ def build_v3_app(
                 file=sys.stderr,
                 flush=True,
             )
-        elif not is_compact:
+        elif not is_compact and proactive_compactor.prewarm_worker_active:
             try:
                 proactive_compactor.maybe_plan_prewarm(
                     fit.messages, prompt_tokens=len(fit.prompt_tokens)
@@ -1574,6 +1641,201 @@ def build_v3_app(
             reasoning_effort=reasoning_effort,
         )
 
+    class _GenerationCall:
+        """Own one request's cancellation, quota reservation, and replay lease."""
+
+        def __init__(
+            self, tenant_id: str, qos_tier: str, *, large_body: bool = False,
+            track_activity: bool = True, enforce_rate_limits: bool = True,
+        ):
+            self.tenant_id = tenant_id
+            self.qos_tier = qos_tier
+            self.large_body = large_body
+            self.track_activity = track_activity
+            self.enforce_rate_limits = enforce_rate_limits
+            self.cancelled = threading.Event()
+            self.reservation_id: Optional[str] = None
+            self.rate_headers: dict[str, str] = {}
+            self.idem_lease: Optional[IdempotencyAcquireResultV3] = None
+            self.output_tokens = 0
+            self.span: Optional[_SLOSpan] = None
+            self.closed = False
+
+        def reserve(self, prompt_tokens: list[int], max_tokens: int, *, anthropic: bool = False):
+            if not self.enforce_rate_limits or not (
+                _enforce_rate_limits or self.tenant_id in rate_limiter._overrides
+            ):
+                return None
+            decision = rate_limiter.check_and_reserve(
+                self.tenant_id,
+                qos_tier=self.qos_tier,
+                uncached_input_tokens=len(prompt_tokens),
+                cached_input_tokens=0,
+                reserved_output_tokens=min(max(1, max_tokens), 1024),
+            )
+            self.reservation_id = decision.reservation_id
+            self.rate_headers = (
+                rate_limiter.format_anthropic_headers(decision) if anthropic
+                else rate_limiter.format_openai_headers(decision)
+            )
+            if decision.allowed:
+                return None
+            retry = next((v for k, v in self.rate_headers.items() if k.lower() == "retry-after"), "1")
+            error = {
+                "type": "rate_limit_error",
+                "message": f"Rate limit exceeded on {decision.limiting_dimension}; retry after {retry}s.",
+            }
+            if anthropic:
+                payload = {"type": "error", "error": error}
+            else:
+                error["code"] = "rate_limit_exceeded"
+                payload = {"error": error}
+            return JSONResponse(status_code=429, headers=self.rate_headers, content=payload)
+
+        def submit(self, prompt_tokens: list[int], **kwargs: Any):
+            self.span = _SLOSpan(
+                self.tenant_id, slo_recorder, clock_fn,
+                flight_recorder=flight_recorder, qos_shaper=qos_shaper,
+                quota_ledger=quota_ledger, prompt_cache_savings=prompt_cache_savings,
+                qos_tier=self.qos_tier,
+            )
+            if self.track_activity:
+                activity.enter()
+            request_id, out_q = scheduler.submit(
+                prompt_tokens, tenant_id=self.tenant_id, cancelled=self.cancelled, **kwargs,
+            )
+            self.span.bind_request(request_id, len(prompt_tokens))
+            return request_id, out_q
+
+        def on_chunk(self) -> None:
+            if self.span is not None:
+                self.span.on_chunk()
+
+        def finish(self, *, prompt_tokens: int, cached_tokens: int,
+                   completion_tokens: int, finish_reason: str) -> None:
+            self.output_tokens = int(completion_tokens)
+            if self.span is not None:
+                self.span.finish(
+                    prompt_tokens=prompt_tokens, cached_tokens=cached_tokens,
+                    completion_tokens=completion_tokens, finish_reason=finish_reason,
+                )
+
+        def incomplete_response(self, *, anthropic: bool = False) -> Optional[JSONResponse]:
+            if self.span is None or self.span.recorded:
+                return None
+            payload = {"error": {"type": "overloaded_error" if anthropic else "server_error",
+                                 "message": "Generation ended without a result"}}
+            if anthropic:
+                payload["type"] = "error"
+            return JSONResponse(status_code=503, content=payload, headers=self.rate_headers)
+
+        def close(self) -> None:
+            if self.closed:
+                return
+            self.closed = True
+            self.cancelled.set()
+            log = logging.getLogger(__name__)
+            if self.idem_lease is not None:
+                try:
+                    idempotency_registry.abort_inflight(self.idem_lease.scoped_key_hash)
+                except Exception:
+                    log.exception("Could not release the idempotency lease")
+            if self.reservation_id is not None:
+                try:
+                    rate_limiter.reconcile_completion(
+                        self.reservation_id, actual_output_tokens=self.output_tokens,
+                    )
+                except Exception:
+                    log.exception("Could not reconcile the rate-limit reservation")
+            if self.span is not None:
+                try:
+                    self.span.release()
+                except Exception:
+                    log.exception("Could not release generation telemetry")
+                if self.track_activity:
+                    try:
+                        activity.exit()
+                    except Exception:
+                        log.exception("Could not release the activity counter")
+
+    class _GenerationStream(StreamingResponse):
+        def __init__(self, iterator: AsyncIterator[bytes], call: _GenerationCall):
+            super().__init__(iterator, media_type="text/event-stream", headers=call.rate_headers)
+            self.call = call
+
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                try:
+                    # Also close an iterator interrupted while ASGI was sending a frame.
+                    await self.body_iterator.aclose()
+                finally:
+                    self.call.close()
+
+    async def _dispatch_generation(request: Request, body: dict[str, Any], generate, *, anthropic=False):
+        tenant, qos = classify_qos_tier(request.headers, body)
+        call = _GenerationCall(tenant, qos, large_body=len(await request.body()) > 32 * 1024)
+        streaming = False
+
+        def idem_error(status: int, message: str):
+            error = {"error": {"type": "idempotency_error", "message": message}}
+            if anthropic:
+                error["type"] = "error"
+            return JSONResponse(status_code=status, content=error)
+
+        try:
+            try:
+                key = idempotency_registry.extract_idempotency_key(request.headers)
+            except ValueError as exc:
+                return idem_error(400, str(exc))
+            if key is not None:
+                acquisition = idempotency_registry.begin(
+                    tenant, key, endpoint=request.url.path, body=body, is_stream=bool(body.get("stream")),
+                )
+                if acquisition.action == "conflict_payload_mismatch":
+                    return idem_error(422, "Idempotency-Key reused with different request payload")
+                if acquisition.action == "conflict_stream_in_flight":
+                    return idem_error(409, "Streaming request with this Idempotency-Key is already in flight")
+                if acquisition.action == "leader_execute":
+                    call.idem_lease = acquisition
+                else:
+                    if acquisition.action == "follower_await":
+                        # Despite its name, this field carries the opaque lease, not a digest
+                        # to hex-encode or copy. Wait on the exact observed generation.
+                        acquisition = await asyncio.to_thread(
+                            idempotency_registry.wait_for_leader, acquisition.scoped_key_hash,
+                        )
+                    if acquisition is not None and acquisition.cached_response_bytes is not None:
+                        return Response(
+                            content=acquisition.cached_response_bytes,
+                            status_code=acquisition.cached_status_code or 200,
+                            headers=acquisition.cached_headers,
+                        )
+                    return idem_error(409, "Concurrent leader execution aborted; retry request")
+
+            result = await generate(body, call)
+            if isinstance(result, _GenerationStream):
+                streaming = True
+                return result
+            if call.idem_lease is not None or call.rate_headers:
+                if not isinstance(result, Response):
+                    result = JSONResponse(content=result, headers=call.rate_headers)
+                if call.idem_lease is not None and result.status_code < 400 and not call.cancelled.is_set():
+                    idempotency_registry.complete_success(
+                        call.idem_lease.scoped_key_hash, status_code=result.status_code, response_bytes=result.body,
+                    )
+                    call.idem_lease = None
+            return result
+        finally:
+            if not streaming:
+                call.close()
+
+    async def _estimate_prompt(messages, tools, call: _GenerationCall):
+        if call.large_body:
+            return await asyncio.to_thread(pretokenization_guard.estimate, messages, tools=tools)
+        return pretokenization_guard.estimate(messages, tools=tools)
+
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
         auth_err = _check_api_key(request, api_key)
@@ -1604,14 +1866,10 @@ def build_v3_app(
         body, body_err = await _parse_json_body(request, anthropic=False)
         if body_err is not None or body is None:
             return body_err
+        return await _dispatch_generation(request, body, _generate_chat)
+
+    async def _generate_chat(body: dict[str, Any], call: _GenerationCall):
         stream = bool(body.get("stream", False))
-        try:
-            idem_key_c = idempotency_registry.extract_idempotency_key(request.headers)
-        except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
-            )
         raw_messages_c = body.get("messages")
         if raw_messages_c is None:
             raw_messages_c = []
@@ -1682,7 +1940,7 @@ def build_v3_app(
             else ()
         )
 
-        pre_est = pretokenization_guard.estimate(messages, tools=tools)
+        pre_est = await _estimate_prompt(messages, tools, call)
         if _allow_early_pretoken_400 and pre_est.guaranteed_over_context:
             max_prompt = max(1, max_context - 1)
             return JSONResponse(
@@ -1729,91 +1987,18 @@ def build_v3_app(
             )
 
         loop = asyncio.get_running_loop()
-        cancel_ev = threading.Event()
-        tenant_id, qos_tier = classify_qos_tier(request.headers, body)
-        rl_res_id_c: Optional[str] = None
-        rl_headers_c: Optional[dict[str, str]] = None
-        if _enforce_rate_limits or (tenant_id in rate_limiter._overrides):
-            rl_dec_c = rate_limiter.check_and_reserve(
-                tenant_id,
-                qos_tier=qos_tier,
-                uncached_input_tokens=len(prompt_tokens),
-                cached_input_tokens=0,
-                reserved_output_tokens=min(max(1, max_tokens), 1024),
-            )
-            rl_headers_c = rate_limiter.format_openai_headers(rl_dec_c)
-            if not rl_dec_c.allowed:
-                return JSONResponse(
-                    status_code=429,
-                    headers=rl_headers_c,
-                    content={
-                        "error": {
-                            "type": "rate_limit_error",
-                            "code": "rate_limit_exceeded",
-                            "message": f"Rate limit exceeded on {rl_dec_c.limiting_dimension}; retry after {rl_headers_c.get('Retry-After', '1')}s.",
-                        }
-                    },
-                )
-            rl_res_id_c = rl_dec_c.reservation_id
-        idem_scope_c: Optional[str] = None
-        if idem_key_c is not None:
-            idem_acq_c = idempotency_registry.begin(
-                tenant_id, idem_key_c, endpoint="/v1/chat/completions", body=body, is_stream=stream
-            )
-            if idem_acq_c.action == "conflict_payload_mismatch":
-                return JSONResponse(
-                    status_code=422,
-                    content={"error": {"type": "idempotency_error", "message": "Idempotency-Key reused with different request payload"}},
-                )
-            if idem_acq_c.action == "conflict_stream_in_flight":
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": {"type": "idempotency_error", "message": "Streaming request with this Idempotency-Key is already in flight"}},
-                )
-            if idem_acq_c.action == "replayed_cached" and idem_acq_c.cached_response_bytes is not None:
-                return Response(
-                    content=idem_acq_c.cached_response_bytes,
-                    status_code=idem_acq_c.cached_status_code or 200,
-                    headers=idem_acq_c.cached_headers,
-                )
-            if idem_acq_c.action == "follower_await":
-                waited_c = await asyncio.to_thread(
-                    idempotency_registry.wait_for_leader, idem_acq_c.scoped_key_hash
-                )
-                if waited_c is not None and waited_c.cached_response_bytes is not None:
-                    return Response(
-                        content=waited_c.cached_response_bytes,
-                        status_code=waited_c.cached_status_code or 200,
-                        headers=waited_c.cached_headers,
-                    )
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": {"type": "idempotency_error", "message": "Concurrent leader execution aborted; retry request"}},
-                )
-            if idem_acq_c.action == "leader_execute":
-                idem_scope_c = idem_acq_c.scoped_key_hash
-        activity.enter()
-        slo_span = _SLOSpan(
-            tenant_id,
-            slo_recorder,
-            clock_fn,
-            flight_recorder=flight_recorder,
-            qos_shaper=qos_shaper,
-            quota_ledger=quota_ledger,
-            prompt_cache_savings=prompt_cache_savings,
-            qos_tier=qos_tier,
-        )
-        req_id, out_q = scheduler.submit(
+        limited = call.reserve(prompt_tokens, max_tokens)
+        if limited is not None:
+            return limited
+        req_id, out_q = call.submit(
             prompt_tokens,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
             stop_strings=stop_strings,
             loop=loop,
-            cancelled=cancel_ev,
-            tenant_id=tenant_id,
         )
-        slo_span.bind_request(req_id, len(prompt_tokens))
+        await asyncio.to_thread(_maybe_observe_autopin, messages, tools, reasoning_effort, prompt_tokens)
         created = int(time.time())
 
         if stream:
@@ -1865,7 +2050,7 @@ def build_v3_app(
                                 item.get("stopped_token_id"),
                             )
                             cached_n = int(item.get("cached_tokens", 0))
-                            slo_span.finish(
+                            call.finish(
                                 prompt_tokens=item["prompt_tokens"],
                                 cached_tokens=cached_n,
                                 completion_tokens=item["completion_tokens"],
@@ -1886,7 +2071,7 @@ def build_v3_app(
                             }
                             yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n".encode("utf-8")
                             continue
-                        slo_span.on_chunk()
+                        call.on_chunk()
                         if item.get("tool_calls"):
                             s_tcs.extend(item["tool_calls"])
                         delta_obj: dict[str, Any] = {}
@@ -1912,15 +2097,11 @@ def build_v3_app(
                             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
                     yield b"data: [DONE]\n\n"
                 finally:
-                    if idem_scope_c is not None:
-                        idempotency_registry.abort_inflight(idem_scope_c)
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
-                    cancel_ev.set()
-                    slo_span.release()
-                    activity.exit()
+                    call.close()
 
-            return StreamingResponse(_sse_gen(), media_type="text/event-stream")
+            return _GenerationStream(_sse_gen(), call)
 
         reason_parts: list[str] = []
         content_parts: list[str] = []
@@ -1931,45 +2112,37 @@ def build_v3_app(
         comp_n = 0
         gen_before_eos: Any = None
         stopped_tid_c: Optional[int] = None
-        idem_settled_c = False
-        try:
-            while True:
-                item = await aget_stream_item(out_q, loop)
-                if item is None:
-                    break
-                if "error" in item:
-                    err_bytes_c = json.dumps({"error": {"message": item["error"]}}).encode("utf-8")
-                    if idem_scope_c is not None:
-                        idempotency_registry.complete_success(idem_scope_c, status_code=500, response_bytes=err_bytes_c)
-                        idem_settled_c = True
-                    return Response(content=err_bytes_c, status_code=500, media_type="application/json")
-                if item.get("done"):
-                    finish_reason = item["finish_reason"]
-                    prompt_n = item["prompt_tokens"]
-                    cached_n = int(item.get("cached_tokens", 0))
-                    comp_n = item["completion_tokens"]
-                    gen_before_eos = item.get("generated_tokens_before_eos")
-                    stopped_tid_c = item.get("stopped_token_id")
-                    slo_span.finish(
-                        prompt_tokens=prompt_n,
-                        cached_tokens=cached_n,
-                        completion_tokens=comp_n,
-                        finish_reason=finish_reason,
-                    )
-                    continue
-                slo_span.on_chunk()
-                if item.get("reasoning"):
-                    reason_parts.append(item["reasoning"])
-                if item.get("content"):
-                    content_parts.append(item["content"])
-                if item.get("tool_calls"):
-                    tool_calls.extend(item["tool_calls"])
-        finally:
-            if idem_scope_c is not None and not idem_settled_c and cancel_ev.is_set():
-                idempotency_registry.abort_inflight(idem_scope_c)
-            cancel_ev.set()
-            slo_span.release()
-            activity.exit()
+        while True:
+            item = await aget_stream_item(out_q, loop)
+            if item is None:
+                break
+            if "error" in item:
+                return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
+            if item.get("done"):
+                finish_reason = item["finish_reason"]
+                prompt_n = item["prompt_tokens"]
+                cached_n = int(item.get("cached_tokens", 0))
+                comp_n = item["completion_tokens"]
+                gen_before_eos = item.get("generated_tokens_before_eos")
+                stopped_tid_c = item.get("stopped_token_id")
+                call.finish(
+                    prompt_tokens=prompt_n,
+                    cached_tokens=cached_n,
+                    completion_tokens=comp_n,
+                    finish_reason=finish_reason,
+                )
+                continue
+            call.on_chunk()
+            if item.get("reasoning"):
+                reason_parts.append(item["reasoning"])
+            if item.get("content"):
+                content_parts.append(item["content"])
+            if item.get("tool_calls"):
+                tool_calls.extend(item["tool_calls"])
+
+        incomplete = call.incomplete_response()
+        if incomplete is not None:
+            return incomplete
 
         _maybe_record_turn_tokens(
             messages,
@@ -1984,8 +2157,6 @@ def build_v3_app(
             stopped_tid_c,
         )
 
-        if rl_res_id_c is not None:
-            rate_limiter.reconcile_completion(rl_res_id_c, actual_output_tokens=comp_n)
         if tc_plan_c is not None:
             post_tc_c = tool_choice_governor.postprocess_assistant_output(
                 tc_plan_c,
@@ -2029,12 +2200,6 @@ def build_v3_app(
                 "prompt_tokens_details": {"cached_tokens": cached_n},
             },
         }
-        if idem_scope_c is not None:
-            raw_c = json.dumps(resp_payload_c, ensure_ascii=False).encode("utf-8")
-            idempotency_registry.complete_success(idem_scope_c, status_code=200, response_bytes=raw_c)
-            return Response(content=raw_c, status_code=200, media_type="application/json", headers=rl_headers_c)
-        if rl_headers_c is not None:
-            return JSONResponse(status_code=200, content=resp_payload_c, headers=rl_headers_c)
         return resp_payload_c
 
     @app.post("/v1/completions")
@@ -2072,8 +2237,10 @@ def build_v3_app(
         body_l, body_err_l = await _parse_json_body(request, anthropic=False)
         if body_err_l is not None or body_l is None:
             return body_err_l
+        return await _dispatch_generation(request, body_l, _generate_legacy)
+
+    async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall):
         try:
-            idem_key_l = idempotency_registry.extract_idempotency_key(request.headers)
             resolved_l = legacy_completions_bridge.resolve_request(
                 body_l,
                 max_vocab_id=(_tok_vocab_n - 1 if _tok_vocab_n > 0 else 201_087),
@@ -2118,69 +2285,18 @@ def build_v3_app(
         top_p_l = default_top_p if resolved_l.top_p is None else resolved_l.top_p
 
         loop_l = asyncio.get_running_loop()
-        cancel_ev_l = threading.Event()
-        tenant_id_l, qos_tier_l = classify_qos_tier(request.headers, body_l)
-        idem_scope_l: Optional[str] = None
-        if idem_key_l is not None:
-            idem_acq_l = idempotency_registry.begin(
-                tenant_id_l, idem_key_l, endpoint="/v1/completions", body=body_l, is_stream=resolved_l.stream
-            )
-            if idem_acq_l.action == "conflict_payload_mismatch":
-                return JSONResponse(
-                    status_code=422,
-                    content={"error": {"type": "idempotency_error", "message": "Idempotency-Key reused with different request payload"}},
-                )
-            if idem_acq_l.action == "conflict_stream_in_flight":
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": {"type": "idempotency_error", "message": "Streaming request with this Idempotency-Key is already in flight"}},
-                )
-            if idem_acq_l.action == "replayed_cached" and idem_acq_l.cached_response_bytes is not None:
-                return Response(
-                    content=idem_acq_l.cached_response_bytes,
-                    status_code=idem_acq_l.cached_status_code or 200,
-                    headers=idem_acq_l.cached_headers,
-                )
-            if idem_acq_l.action == "follower_await":
-                waited_l = await asyncio.to_thread(
-                    idempotency_registry.wait_for_leader, idem_acq_l.scoped_key_hash
-                )
-                if waited_l is not None and waited_l.cached_response_bytes is not None:
-                    return Response(
-                        content=waited_l.cached_response_bytes,
-                        status_code=waited_l.cached_status_code or 200,
-                        headers=waited_l.cached_headers,
-                    )
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": {"type": "idempotency_error", "message": "Concurrent leader execution aborted; retry request"}},
-                )
-            if idem_acq_l.action == "leader_execute":
-                idem_scope_l = idem_acq_l.scoped_key_hash
-
-        activity.enter()
-        slo_span_l = _SLOSpan(
-            tenant_id_l,
-            slo_recorder,
-            clock_fn,
-            flight_recorder=flight_recorder,
-            qos_shaper=qos_shaper,
-            quota_ledger=quota_ledger,
-            prompt_cache_savings=prompt_cache_savings,
-            qos_tier=qos_tier_l,
-        )
-        raw_req_id_l, out_q_l = scheduler.submit(
+        limited = call.reserve(prompt_tokens_l, eff_max_tokens_l)
+        if limited is not None:
+            return limited
+        raw_req_id_l, out_q_l = call.submit(
             prompt_tokens_l,
             max_tokens=eff_max_tokens_l,
             temperature=temp_l,
             top_p=top_p_l,
             stop_strings=resolved_l.stop_sequences,
             loop=loop_l,
-            cancelled=cancel_ev_l,
-            tenant_id=tenant_id_l,
         )
         cmpl_id_l = f"cmpl-{raw_req_id_l}" if not str(raw_req_id_l).startswith("cmpl-") else str(raw_req_id_l)
-        slo_span_l.bind_request(cmpl_id_l, len(prompt_tokens_l))
         created_l = int(time.time())
         empty_lp_l = (
             legacy_completions_bridge.format_legacy_logprobs([])
@@ -2224,7 +2340,7 @@ def build_v3_app(
                             p_tok_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
                             c_tok_l = int(item_l.get("cached_tokens", 0))
                             g_tok_l = int(item_l.get("completion_tokens", 0))
-                            slo_span_l.finish(
+                            call.finish(
                                 prompt_tokens=p_tok_l,
                                 cached_tokens=c_tok_l,
                                 completion_tokens=g_tok_l,
@@ -2245,7 +2361,7 @@ def build_v3_app(
                                 },
                             )
                             continue
-                        slo_span_l.on_chunk()
+                        call.on_chunk()
                         piece_l = sanitize_utf8_text_strict(
                             (item_l.get("reasoning") or "") + (item_l.get("content") or "")
                         )
@@ -2259,56 +2375,44 @@ def build_v3_app(
                             )
                     yield b"data: [DONE]\n\n"
                 finally:
-                    if idem_scope_l is not None:
-                        idempotency_registry.abort_inflight(idem_scope_l)
                     if pending_get_l is not None and not pending_get_l.done():
                         pending_get_l.cancel()
-                    cancel_ev_l.set()
-                    slo_span_l.release()
-                    activity.exit()
+                    call.close()
 
-            return StreamingResponse(_legacy_sse_gen(), media_type="text/event-stream")
+            return _GenerationStream(_legacy_sse_gen(), call)
 
         text_parts_l: list[str] = []
         finish_reason_l = "stop"
         prompt_n_l = len(prompt_tokens_l)
         cached_n_l = 0
         comp_n_l = 0
-        idem_settled_l = False
-        try:
-            while True:
-                item_l = await aget_stream_item(out_q_l, loop_l)
-                if item_l is None:
-                    break
-                if "error" in item_l:
-                    err_bytes_l = json.dumps({"error": {"message": item_l["error"]}}).encode("utf-8")
-                    if idem_scope_l is not None:
-                        idempotency_registry.complete_success(idem_scope_l, status_code=500, response_bytes=err_bytes_l)
-                        idem_settled_l = True
-                    return Response(content=err_bytes_l, status_code=500, media_type="application/json")
-                if item_l.get("done"):
-                    finish_reason_l = str(item_l.get("finish_reason") or "stop")
-                    prompt_n_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
-                    cached_n_l = int(item_l.get("cached_tokens", 0))
-                    comp_n_l = int(item_l.get("completion_tokens", 0))
-                    slo_span_l.finish(
-                        prompt_tokens=prompt_n_l,
-                        cached_tokens=cached_n_l,
-                        completion_tokens=comp_n_l,
-                        finish_reason=finish_reason_l,
-                    )
-                    continue
-                slo_span_l.on_chunk()
-                if item_l.get("reasoning"):
-                    text_parts_l.append(item_l["reasoning"])
-                if item_l.get("content"):
-                    text_parts_l.append(item_l["content"])
-        finally:
-            if idem_scope_l is not None and not idem_settled_l and cancel_ev_l.is_set():
-                idempotency_registry.abort_inflight(idem_scope_l)
-            cancel_ev_l.set()
-            slo_span_l.release()
-            activity.exit()
+        while True:
+            item_l = await aget_stream_item(out_q_l, loop_l)
+            if item_l is None:
+                break
+            if "error" in item_l:
+                return JSONResponse(status_code=500, content={"error": {"message": item_l["error"]}})
+            if item_l.get("done"):
+                finish_reason_l = str(item_l.get("finish_reason") or "stop")
+                prompt_n_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
+                cached_n_l = int(item_l.get("cached_tokens", 0))
+                comp_n_l = int(item_l.get("completion_tokens", 0))
+                call.finish(
+                    prompt_tokens=prompt_n_l,
+                    cached_tokens=cached_n_l,
+                    completion_tokens=comp_n_l,
+                    finish_reason=finish_reason_l,
+                )
+                continue
+            call.on_chunk()
+            if item_l.get("reasoning"):
+                text_parts_l.append(item_l["reasoning"])
+            if item_l.get("content"):
+                text_parts_l.append(item_l["content"])
+
+        incomplete = call.incomplete_response()
+        if incomplete is not None:
+            return incomplete
 
         resp_payload_l = legacy_completions_bridge.format_completion_response(
             request_id=cmpl_id_l,
@@ -2322,10 +2426,6 @@ def build_v3_app(
             echo_prefix_text=sanitize_utf8_text_strict(resolved_l.echo_prefix_text),
             logprobs_payload=empty_lp_l,
         )
-        if idem_scope_l is not None:
-            raw_l = json.dumps(resp_payload_l, ensure_ascii=False).encode("utf-8")
-            idempotency_registry.complete_success(idem_scope_l, status_code=200, response_bytes=raw_l)
-            return Response(content=raw_l, status_code=200, media_type="application/json")
         return resp_payload_l
 
     @app.post("/v1/responses")
@@ -2358,12 +2458,22 @@ def build_v3_app(
         body, body_err = await _parse_json_body(request, anthropic=False)
         if body_err is not None or body is None:
             return body_err
+        return await _dispatch_generation(request, body, _generate_responses)
+
+    async def _generate_responses(body: dict[str, Any], call: _GenerationCall):
         stream_r = bool(body.get("stream", False))
         rf_plan_r = None
         try:
             if body.get("text") is not None:
                 rf_plan_r = response_format_coordinator.resolve_openai_responses(body.get("text"))
-            resolved = responses_bridge.resolve_request(body)
+            if _responses_resolve_scoped and _responses_write_scoped:
+                resolved = responses_bridge.resolve_request(body, tenant_id=call.tenant_id)
+            elif call.tenant_id == "default":
+                resolved = responses_bridge.resolve_request(body)
+            else:
+                if body.get("previous_response_id"):
+                    raise KeyError(body["previous_response_id"])
+                resolved = responses_bridge.resolve_request({**body, "store": False})
         except KeyError as exc:
             return JSONResponse(
                 status_code=404,
@@ -2395,35 +2505,25 @@ def build_v3_app(
         top_p_r = resolved.top_p if resolved.top_p is not None else default_top_p
         eff_model_r = str(body.get("model") or model_id)
         loop_r = asyncio.get_running_loop()
-        cancel_ev_r = threading.Event()
-        tenant_r, qos_r = classify_qos_tier(request.headers, body)
-        activity.enter()
-        slo_span_r = _SLOSpan(
-            tenant_r,
-            slo_recorder,
-            clock_fn,
-            flight_recorder=flight_recorder,
-            qos_shaper=qos_shaper,
-            quota_ledger=quota_ledger,
-            prompt_cache_savings=prompt_cache_savings,
-            qos_tier=qos_r,
-        )
-        req_id_r, out_q_r = scheduler.submit(
+        limited = call.reserve(prompt_tokens_r, resolved.max_tokens)
+        if limited is not None:
+            return limited
+        req_id_r, out_q_r = call.submit(
             prompt_tokens_r,
             max_tokens=resolved.max_tokens,
             temperature=temp_r,
             top_p=top_p_r,
             loop=loop_r,
-            cancelled=cancel_ev_r,
-            tenant_id=tenant_r,
         )
-        slo_span_r.bind_request(req_id_r, len(prompt_tokens_r))
+        await asyncio.to_thread(
+            _maybe_observe_autopin, messages_r, resolved.tools, resolved.reasoning_effort, prompt_tokens_r,
+        )
 
         if stream_r:
             assembler_r = ResponsesStreamAssemblerV3(
                 model=eff_model_r,
                 resolved=resolved,
-                bridge=responses_bridge,
+                bridge=_ResponsesWriter(call.tenant_id),
             )
 
             async def _responses_sse_gen() -> AsyncIterator[bytes]:
@@ -2461,7 +2561,7 @@ def build_v3_app(
                             r_comp = item["completion_tokens"]
                             r_gen = item.get("generated_tokens_before_eos")
                             r_stop_tid = item.get("stopped_token_id")
-                            slo_span_r.finish(
+                            call.finish(
                                 prompt_tokens=r_pn,
                                 cached_tokens=r_cn,
                                 completion_tokens=r_comp,
@@ -2491,7 +2591,7 @@ def build_v3_app(
                             ):
                                 yield frame.encode_sse()
                             continue
-                        slo_span_r.on_chunk()
+                        call.on_chunk()
                         if item.get("tool_calls"):
                             sr_tools.extend(item["tool_calls"])
                         if item.get("reasoning"):
@@ -2519,11 +2619,9 @@ def build_v3_app(
                 finally:
                     if pending_get_r is not None and not pending_get_r.done():
                         pending_get_r.cancel()
-                    cancel_ev_r.set()
-                    slo_span_r.release()
-                    activity.exit()
+                    call.close()
 
-            return StreamingResponse(_responses_sse_gen(), media_type="text/event-stream")
+            return _GenerationStream(_responses_sse_gen(), call)
         r_reason: list[str] = []
         r_content: list[str] = []
         r_tools: list[dict[str, Any]] = []
@@ -2533,38 +2631,37 @@ def build_v3_app(
         r_comp_n = 0
         r_gen_before_eos: Any = None
         r_stopped_tid: Optional[int] = None
-        try:
-            while True:
-                item = await aget_stream_item(out_q_r, loop_r)
-                if item is None:
-                    break
-                if "error" in item:
-                    return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
-                if item.get("done"):
-                    r_finish = item["finish_reason"]
-                    r_prompt_n = item["prompt_tokens"]
-                    r_cached_n = int(item.get("cached_tokens", 0))
-                    r_comp_n = item["completion_tokens"]
-                    r_gen_before_eos = item.get("generated_tokens_before_eos")
-                    r_stopped_tid = item.get("stopped_token_id")
-                    slo_span_r.finish(
-                        prompt_tokens=r_prompt_n,
-                        cached_tokens=r_cached_n,
-                        completion_tokens=r_comp_n,
-                        finish_reason=r_finish,
-                    )
-                    continue
-                slo_span_r.on_chunk()
-                if item.get("reasoning"):
-                    r_reason.append(item["reasoning"])
-                if item.get("content"):
-                    r_content.append(item["content"])
-                if item.get("tool_calls"):
-                    r_tools.extend(item["tool_calls"])
-        finally:
-            cancel_ev_r.set()
-            slo_span_r.release()
-            activity.exit()
+        while True:
+            item = await aget_stream_item(out_q_r, loop_r)
+            if item is None:
+                break
+            if "error" in item:
+                return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
+            if item.get("done"):
+                r_finish = item["finish_reason"]
+                r_prompt_n = item["prompt_tokens"]
+                r_cached_n = int(item.get("cached_tokens", 0))
+                r_comp_n = item["completion_tokens"]
+                r_gen_before_eos = item.get("generated_tokens_before_eos")
+                r_stopped_tid = item.get("stopped_token_id")
+                call.finish(
+                    prompt_tokens=r_prompt_n,
+                    cached_tokens=r_cached_n,
+                    completion_tokens=r_comp_n,
+                    finish_reason=r_finish,
+                )
+                continue
+            call.on_chunk()
+            if item.get("reasoning"):
+                r_reason.append(item["reasoning"])
+            if item.get("content"):
+                r_content.append(item["content"])
+            if item.get("tool_calls"):
+                r_tools.extend(item["tool_calls"])
+
+        incomplete = call.incomplete_response()
+        if incomplete is not None:
+            return incomplete
 
         _maybe_record_turn_tokens(
             messages_r,
@@ -2588,7 +2685,7 @@ def build_v3_app(
             if rf_val_r.stripped_markdown_fence and rf_val_r.clean_json_text is not None:
                 content_out_r = rf_val_r.clean_json_text
 
-        return responses_bridge.build_and_store_response(
+        return _ResponsesWriter(call.tenant_id).build_and_store_response(
             model=str(body.get("model") or model_id),
             resolved=resolved,
             content=content_out_r,
@@ -2606,7 +2703,11 @@ def build_v3_app(
         auth_err = _check_api_key(request, api_key)
         if auth_err is not None:
             return auth_err
-        rec = responses_bridge.get_stored(response_id)
+        tenant, _ = classify_qos_tier(request.headers)
+        if _responses_get_scoped:
+            rec = responses_bridge.get_stored(response_id, tenant_id=tenant)
+        else:
+            rec = responses_bridge.get_stored(response_id) if tenant == "default" else None
         if rec is None:
             return JSONResponse(
                 status_code=404,
@@ -2618,7 +2719,6 @@ def build_v3_app(
             "created_at": int(rec.created_at),
             "model": rec.model,
             "status": "completed",
-            "messages": list(rec.full_messages),
         }
 
     @app.delete("/v1/responses/{response_id}")
@@ -2626,7 +2726,12 @@ def build_v3_app(
         auth_err = _check_api_key(request, api_key)
         if auth_err is not None:
             return auth_err
-        if not responses_bridge.delete_stored(response_id):
+        tenant, _ = classify_qos_tier(request.headers)
+        if _responses_delete_scoped:
+            deleted = responses_bridge.delete_stored(response_id, tenant_id=tenant)
+        else:
+            deleted = tenant == "default" and responses_bridge.delete_stored(response_id)
+        if not deleted:
             return JSONResponse(
                 status_code=404,
                 content={"error": {"type": "not_found_error", "message": f"Response {response_id!r} not found"}},
@@ -2698,6 +2803,9 @@ def build_v3_app(
         body, body_err = await _parse_json_body(request, anthropic=True)
         if body_err is not None or body is None:
             return body_err
+        return await _dispatch_generation(request, body, _generate_anthropic, anthropic=True)
+
+    async def _generate_anthropic(body: dict[str, Any], call: _GenerationCall):
         try:
             anth_breakpoints = anthropic_cache_planner.extract_breakpoints(body)
         except ValueError as exc:
@@ -2726,7 +2834,7 @@ def build_v3_app(
         raw_stop = body.get("stop_sequences")
         stop_strings = tuple(str(s) for s in raw_stop) if isinstance(raw_stop, list) else ()
 
-        pre_est_a = pretokenization_guard.estimate(messages, tools=tools)
+        pre_est_a = await _estimate_prompt(messages, tools, call)
         if _allow_early_pretoken_400 and pre_est_a.guaranteed_over_context:
             max_prompt = max(1, max_context - 1)
             return JSONResponse(
@@ -2757,54 +2865,18 @@ def build_v3_app(
             )
 
         loop = asyncio.get_running_loop()
-        cancel_ev = threading.Event()
-        tenant_id, qos_tier = classify_qos_tier(request.headers, body)
-        rl_res_id_a: Optional[str] = None
-        rl_headers_a: Optional[dict[str, str]] = None
-        if _enforce_rate_limits or (tenant_id in rate_limiter._overrides):
-            rl_dec_a = rate_limiter.check_and_reserve(
-                tenant_id,
-                qos_tier=qos_tier,
-                uncached_input_tokens=len(prompt_tokens),
-                cached_input_tokens=0,
-                reserved_output_tokens=min(max(1, max_tokens), 1024),
-            )
-            rl_headers_a = rate_limiter.format_anthropic_headers(rl_dec_a)
-            if not rl_dec_a.allowed:
-                return JSONResponse(
-                    status_code=429,
-                    headers=rl_headers_a,
-                    content={
-                        "type": "error",
-                        "error": {
-                            "type": "rate_limit_error",
-                            "message": f"Rate limit exceeded on {rl_dec_a.limiting_dimension}; retry after {rl_headers_a.get('retry-after', '1')}s.",
-                        },
-                    },
-                )
-            rl_res_id_a = rl_dec_a.reservation_id
-        activity.enter()
-        slo_span_a = _SLOSpan(
-            tenant_id,
-            slo_recorder,
-            clock_fn,
-            flight_recorder=flight_recorder,
-            qos_shaper=qos_shaper,
-            quota_ledger=quota_ledger,
-            prompt_cache_savings=prompt_cache_savings,
-            qos_tier=qos_tier,
-        )
-        req_id, out_q = scheduler.submit(
+        limited = call.reserve(prompt_tokens, max_tokens, anthropic=True)
+        if limited is not None:
+            return limited
+        req_id, out_q = call.submit(
             prompt_tokens,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
             stop_strings=stop_strings,
             loop=loop,
-            cancelled=cancel_ev,
-            tenant_id=tenant_id,
         )
-        slo_span_a.bind_request(req_id, len(prompt_tokens))
+        await asyncio.to_thread(_maybe_observe_autopin, messages, tools, reasoning_effort, prompt_tokens)
         msg_id = f"msg_{req_id}"
 
         if stream:
@@ -2834,10 +2906,7 @@ def build_v3_app(
                     s_reason_a: list[str] = []
                     s_content_a: list[str] = []
                     s_tcs_a: list[dict[str, Any]] = []
-                    stop_reason = "end_turn"
-                    matched_stop_a: Optional[str] = None
-                    stop_holdback_a = StreamingStopSequenceHoldbackV3(stop_strings)
-                    comp_n = 0
+                    terminal = None
 
                     def _close_open() -> Optional[bytes]:
                         nonlocal cur_type
@@ -2867,7 +2936,7 @@ def build_v3_app(
                                     "error",
                                     {"type": "error", "error": {"type": "api_error", "message": "Scheduler thread stopped unexpectedly"}},
                                 )
-                                break
+                                return
                             yield b": keepalive\n\n"
                             continue
                         item = pending_get.result()
@@ -2877,31 +2946,11 @@ def build_v3_app(
                         item = _maybe_coalesce_ready_backlog(item, out_q, seen_first_anth)
                         if "error" in item:
                             yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": item["error"]}})
-                            break
+                            return
                         if item.get("done"):
-                            fr = item["finish_reason"]
-                            _maybe_record_turn_tokens(
-                                messages,
-                                tools,
-                                reasoning_effort,
-                                prompt_tokens,
-                                s_reason_a,
-                                s_content_a,
-                                s_tcs_a,
-                                fr,
-                                item.get("generated_tokens_before_eos"),
-                                item.get("stopped_token_id"),
-                            )
-                            stop_reason = "tool_use" if fr == "tool_calls" else ("max_tokens" if fr == "length" else "end_turn")
-                            comp_n = int(item["completion_tokens"])
-                            slo_span_a.finish(
-                                prompt_tokens=item["prompt_tokens"],
-                                cached_tokens=int(item.get("cached_tokens", 0)),
-                                completion_tokens=comp_n,
-                                finish_reason=fr,
-                            )
-                            continue
-                        slo_span_a.on_chunk()
+                            terminal = item
+                            break
+                        call.on_chunk()
                         if item.get("reasoning"):
                             s_reason_a.append(item["reasoning"])
                             if cur_type != "thinking":
@@ -2919,28 +2968,22 @@ def build_v3_app(
                                 {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": item["reasoning"]}},
                             )
                         if item.get("content"):
-                            hold_res = stop_holdback_a.push(item["content"])
-                            if hold_res.safe_to_emit:
-                                s_content_a.append(hold_res.safe_to_emit)
-                                if cur_type != "text":
-                                    c = _close_open()
-                                    if c:
-                                        yield c
-                                    blk_idx += 1
-                                    cur_type = "text"
-                                    yield _sse_event(
-                                        "content_block_start",
-                                        {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "text", "text": ""}},
-                                    )
+                            content = item["content"]
+                            s_content_a.append(content)
+                            if cur_type != "text":
+                                c = _close_open()
+                                if c:
+                                    yield c
+                                blk_idx += 1
+                                cur_type = "text"
                                 yield _sse_event(
-                                    "content_block_delta",
-                                    {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": hold_res.safe_to_emit}},
+                                    "content_block_start",
+                                    {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "text", "text": ""}},
                                 )
-                            if hold_res.stopped:
-                                matched_stop_a = hold_res.matched_stop_sequence
-                                stop_reason = "stop_sequence"
-                                cancel_ev.set()
-                                break
+                            yield _sse_event(
+                                "content_block_delta",
+                                {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": content}},
+                            )
                         # Stream tool_use blocks incrementally token-by-token (fixes 15-25s silent pause on large tool calls!)
                         for tcd in item.get("tool_call_deltas") or []:
                             t_idx = int(tcd.get("index", 0))
@@ -3012,23 +3055,27 @@ def build_v3_app(
                                 )
                                 yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
 
-                    tail_hold = stop_holdback_a.flush_final()
-                    if tail_hold.safe_to_emit:
-                        s_content_a.append(tail_hold.safe_to_emit)
-                        if cur_type != "text":
-                            c = _close_open()
-                            if c:
-                                yield c
-                            blk_idx += 1
-                            cur_type = "text"
-                            yield _sse_event(
-                                "content_block_start",
-                                {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "text", "text": ""}},
-                            )
-                        yield _sse_event(
-                            "content_block_delta",
-                            {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": tail_hold.safe_to_emit}},
-                        )
+                    if terminal is None:
+                        yield _sse_event("error", {
+                            "type": "error", "error": {"type": "api_error", "message": "Generation ended without a result"},
+                        })
+                        return
+                    # The scheduler flushes its stop holdback before sending this terminal item.
+                    fr = terminal["finish_reason"]
+                    comp_n = int(terminal["completion_tokens"])
+                    matched_stop_a = terminal.get("stop_sequence")
+                    stop_reason = "tool_use" if fr == "tool_calls" else ("max_tokens" if fr == "length" else "end_turn")
+                    call.finish(
+                        prompt_tokens=terminal["prompt_tokens"],
+                        cached_tokens=int(terminal.get("cached_tokens", 0)),
+                        completion_tokens=comp_n,
+                        finish_reason=fr,
+                    )
+                    _maybe_record_turn_tokens(
+                        messages, tools, reasoning_effort, prompt_tokens,
+                        s_reason_a, s_content_a, s_tcs_a, fr,
+                        terminal.get("generated_tokens_before_eos"), terminal.get("stopped_token_id"),
+                    )
                     c = _close_open()
                     if c:
                         yield c
@@ -3047,11 +3094,9 @@ def build_v3_app(
                 finally:
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
-                    cancel_ev.set()
-                    slo_span_a.release()
-                    activity.exit()
+                    call.close()
 
-            return StreamingResponse(_anth_sse(), media_type="text/event-stream")
+            return _GenerationStream(_anth_sse(), call)
 
         reason_parts: list[str] = []
         content_parts: list[str] = []
@@ -3062,38 +3107,39 @@ def build_v3_app(
         comp_n = 0
         gen_before_eos_a: Any = None
         stopped_tid_a: Optional[int] = None
-        try:
-            while True:
-                item = await aget_stream_item(out_q, loop)
-                if item is None:
-                    break
-                if "error" in item:
-                    return JSONResponse(status_code=500, content={"error": {"type": "api_error", "message": item["error"]}})
-                if item.get("done"):
-                    finish_reason = item["finish_reason"]
-                    prompt_n = item["prompt_tokens"]
-                    cached_n_a = int(item.get("cached_tokens", 0))
-                    comp_n = item["completion_tokens"]
-                    gen_before_eos_a = item.get("generated_tokens_before_eos")
-                    stopped_tid_a = item.get("stopped_token_id")
-                    slo_span_a.finish(
-                        prompt_tokens=prompt_n,
-                        cached_tokens=cached_n_a,
-                        completion_tokens=comp_n,
-                        finish_reason=finish_reason,
-                    )
-                    continue
-                slo_span_a.on_chunk()
-                if item.get("reasoning"):
-                    reason_parts.append(item["reasoning"])
-                if item.get("content"):
-                    content_parts.append(item["content"])
-                if item.get("tool_calls"):
-                    tool_calls.extend(item["tool_calls"])
-        finally:
-            cancel_ev.set()
-            slo_span_a.release()
-            activity.exit()
+        matched_stop_a: Optional[str] = None
+        while True:
+            item = await aget_stream_item(out_q, loop)
+            if item is None:
+                break
+            if "error" in item:
+                return JSONResponse(status_code=500, content={"error": {"type": "api_error", "message": item["error"]}})
+            if item.get("done"):
+                finish_reason = item["finish_reason"]
+                prompt_n = item["prompt_tokens"]
+                cached_n_a = int(item.get("cached_tokens", 0))
+                comp_n = item["completion_tokens"]
+                gen_before_eos_a = item.get("generated_tokens_before_eos")
+                stopped_tid_a = item.get("stopped_token_id")
+                matched_stop_a = item.get("stop_sequence")
+                call.finish(
+                    prompt_tokens=prompt_n,
+                    cached_tokens=cached_n_a,
+                    completion_tokens=comp_n,
+                    finish_reason=finish_reason,
+                )
+                continue
+            call.on_chunk()
+            if item.get("reasoning"):
+                reason_parts.append(item["reasoning"])
+            if item.get("content"):
+                content_parts.append(item["content"])
+            if item.get("tool_calls"):
+                tool_calls.extend(item["tool_calls"])
+
+        incomplete = call.incomplete_response(anthropic=True)
+        if incomplete is not None:
+            return incomplete
 
         _maybe_record_turn_tokens(
             messages,
@@ -3108,8 +3154,6 @@ def build_v3_app(
             stopped_tid_a,
         )
 
-        if rl_res_id_a is not None:
-            rate_limiter.reconcile_completion(rl_res_id_a, actual_output_tokens=comp_n)
         if tc_plan_a is not None:
             post_tc_a = tool_choice_governor.postprocess_assistant_output(
                 tc_plan_a,
@@ -3187,13 +3231,80 @@ def build_v3_app(
             "role": "assistant",
             "model": model_id,
             "content": blocks,
-            "stop_reason": stop_reason,
-            "stop_sequence": None,
+            "stop_reason": "stop_sequence" if matched_stop_a is not None else stop_reason,
+            "stop_sequence": matched_stop_a,
             "usage": anth_usage,
         }
-        if rl_headers_a is not None:
-            return JSONResponse(status_code=200, content=resp_payload_a, headers=rl_headers_a)
         return resp_payload_a
+
+    async def _execute_offline_batches() -> None:
+        while True:
+            await batch_work_ready.wait()
+            batch_work_ready.clear()
+            pending_result = None
+            while True:
+                try:
+                    if pending_result is not None:
+                        batch_id, item, outcome = pending_result
+                        record_dispatched = getattr(offline_batch_spooler, "record_dispatched_item_result", None)
+                        if callable(record_dispatched):
+                            await asyncio.to_thread(
+                                record_dispatched, batch_id, item.custom_id,
+                                dispatch_generation=item.dispatch_generation, **outcome,
+                            )
+                        else:
+                            # Only older test doubles lack the generation-fenced API.
+                            await asyncio.to_thread(offline_batch_spooler.record_item_result, batch_id, item.custom_id, **outcome)
+                        pending_result = None
+                    if not (await asyncio.to_thread(offline_batch_spooler.stats))["queued_items"]:
+                        break
+                    n_active = len(scheduler._active) + len(scheduler._prefilling)
+                    n_pending = len(scheduler._pending)
+                    inbox = getattr(scheduler, "_inbox", None)
+                    if inbox is not None and not inbox.empty():
+                        n_pending += 1
+                    inflight, idle_s = activity.snapshot(scheduler_busy=bool(n_active or n_pending))
+                    if _scheduler_is_alive() and not preempt_watcher.draining and (
+                        numerical_canary is None or numerical_canary.healthy
+                    ):
+                        pages = int(getattr(_eng_init, "global_kv_pages", 0) or 0)
+                        # free_page_count drains device reclaims and is scheduler-thread-only.
+                        free = getattr(_eng_init, "_free_pages", None)
+                        cache = getattr(_eng_init, "prefix_cache", None)
+                        free_pages = pages if free is None else len(free) + getattr(cache, "evictable_page_count", 0)
+                        leased = await asyncio.to_thread(
+                            offline_batch_spooler.pop_dispatchable_items,
+                            active_interactive_count=max(n_active, inflight),
+                            pending_interactive_count=n_pending,
+                            last_interactive_completed_age_s=idle_s,
+                            free_slots=1,
+                            free_hbm_ratio=(free_pages / pages if pages else 1.0),
+                        )
+                        if leased:
+                            batch_id, item = leased[0]
+                            call = _GenerationCall(
+                                "default", "background", large_body=item.estimated_prompt_tokens > 8 * 1024,
+                                track_activity=False, enforce_rate_limits=False,
+                            )
+                            try:
+                                result = await _generate_chat({**item.body, "stream": False}, call)
+                                if isinstance(result, Response):
+                                    error = json.loads(result.body).get("error", {})
+                                    outcome = {"error": str(error.get("message") or f"HTTP {result.status_code}")}
+                                else:
+                                    outcome = {"response_body": result}
+                            except Exception as exc:
+                                outcome = {"error": str(exc) or type(exc).__name__}
+                            finally:
+                                call.close()
+                            # Preserve the completed result across transient database failures.
+                            pending_result = batch_id, item, outcome
+                            continue
+                    # Queued work waits for interactive traffic to settle and then checks idle headroom.
+                    await asyncio.sleep(0.5)
+                except Exception:
+                    logging.getLogger(__name__).exception("Offline batch executor failed; retrying")
+                    await asyncio.sleep(0.5)
 
     return app
 
