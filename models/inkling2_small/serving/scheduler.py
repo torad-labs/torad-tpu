@@ -244,7 +244,7 @@ class _AsyncOutQueue:
         self._async_active: bool = False
 
     def put(self, item: Optional[dict[str, Any]], block: bool = True, timeout: Optional[float] = None) -> None:
-        del block, timeout
+        _ = (block, timeout)
         self.put_nowait(item)
 
     def put_nowait(self, item: Optional[dict[str, Any]]) -> None:
@@ -554,12 +554,20 @@ class AsyncLiveTPUv3Scheduler:
             page_size=BLOCKSPEC_PAGE_SIZE,
             close_session_fn=self._close_engine_session,
         )
+        from models.inkling2_small.serving.adaptive_chunked_prefill_planner import (
+            RooflineChunkedPrefillPlannerV3,
+        )
         from models.inkling2_small.serving.live_preemption import LivePreemptionCoordinatorV3
+        from models.inkling2_small.serving.prefix_warmup_replayer import (
+            BackgroundPrefixPinReplayerV3,
+        )
 
         self._preemptor = LivePreemptionCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
         self._storm_guard = PrefillStormGuard(
             min_decode_steps_per_prefill=self.active_decode_steps_per_prefill,
         )
+        self._prefill_planner = RooflineChunkedPrefillPlannerV3(page_size=BLOCKSPEC_PAGE_SIZE)
+        self._prefix_replayer = BackgroundPrefixPinReplayerV3(page_size=BLOCKSPEC_PAGE_SIZE)
         self._autopin_queue: "queue.SimpleQueue[Tuple[list[int], str]]" = queue.SimpleQueue()
         self.decode_steps_dispatched: int = 0
         self.last_host_post_step_us: float = 0.0
@@ -623,6 +631,7 @@ class AsyncLiveTPUv3Scheduler:
         """Thread-safely queue a recurring system+tools prefix to be pinned on the TPU thread."""
         if token_ids:
             self._autopin_queue.put((list(token_ids), str(name)))
+            self._prefix_replayer.enqueue(str(name), token_ids)
 
     def preemption_stats(self) -> dict[str, int]:
         """Return live mid-decode preemption & resume counters."""
@@ -631,6 +640,14 @@ class AsyncLiveTPUv3Scheduler:
     def prefill_storm_stats(self) -> dict[str, float | int]:
         """Return wall-time prefill pacing and two-lane admission counters."""
         return self._storm_guard.stats()
+
+    def prefill_planner_stats(self) -> dict[str, Any]:
+        """Return roofline chunked-prefill & singleflight leader/follower counters."""
+        return self._prefill_planner.stats()
+
+    def prefix_replayer_stats(self) -> dict[str, Any]:
+        """Return zero-interference background prefix-pin replay counters."""
+        return self._prefix_replayer.stats()
 
     def _drain_autopin_queue(self) -> None:
         """Execute at most one queued system-prefix pin per idle scheduler tick on the TPU thread."""

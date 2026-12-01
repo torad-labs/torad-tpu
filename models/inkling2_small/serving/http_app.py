@@ -64,6 +64,8 @@ from models.inkling2_small.serving.context_chunk_dedup import IntraSessionBlockD
 from models.inkling2_small.serving.disagg_kv_handoff import DisaggKVHandoffEndpointV3
 from models.inkling2_small.serving.flight_recorder import ServingFlightRecorderV3
 from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
+from models.inkling2_small.serving.request_hedging_circuit_breaker import TailLatencyHedgerAndBreakerV3
+from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
 from models.inkling2_small.serving.speculative_tool_prefetch import SpeculativeTurnPrefetchCoordinatorV3
@@ -588,6 +590,8 @@ def build_v3_app(
     app.state.canary_gate = canary_gate
     spot_autoscaler = SpotFleetAutoscalerV3(clock=clock_fn)
     app.state.spot_autoscaler = spot_autoscaler
+    hedger_breaker = TailLatencyHedgerAndBreakerV3(clock=clock_fn)
+    app.state.hedger_breaker = hedger_breaker
     sse_coalesce_Counter = [0]
 
     @app.get("/health")
@@ -705,7 +709,14 @@ def build_v3_app(
         out_metrics["block_dedup"] = block_deduplicator.stats()
         out_metrics["canary_gate"] = canary_gate.stats()
         out_metrics["spot_autoscaler"] = spot_autoscaler.stats()
+        out_metrics["hedger_breaker"] = hedger_breaker.stats()
         out_metrics["sse_coalesced_deltas"] = sse_coalesce_Counter[0]
+        pf_plan_fn = getattr(scheduler, "prefill_planner_stats", None)
+        if callable(pf_plan_fn):
+            out_metrics["prefill_planner"] = pf_plan_fn()
+        rep_fn = getattr(scheduler, "prefix_replayer_stats", None)
+        if callable(rep_fn):
+            out_metrics["prefix_replayer"] = rep_fn()
         mem_gov = getattr(eng, "memory_governor", None)
         if mem_gov is not None and hasattr(mem_gov, "stats"):
             out_metrics["memory_governor"] = mem_gov.stats()
@@ -723,6 +734,58 @@ def build_v3_app(
         if auth_err is not None:
             return auth_err
         return canary_gate.stats()
+
+    @app.get("/internal/warm-state/export")
+    async def warm_state_export(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        sec_raw = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or api_key or ""
+        eng_curr = getattr(scheduler, "engine", None)
+        raw = await asyncio.to_thread(
+            CrossUpgradeWarmStateBundleV3.export_bytes,
+            auto_pin_detector=auto_pin_detector,
+            turn_token_cache=turn_token_cache,
+            repo_span_corpus=getattr(eng_curr, "repo_span_corpus", None),
+            hmac_secret=(sec_raw.encode("utf-8") if sec_raw else None),
+        )
+        return Response(content=raw, media_type="application/octet-stream")
+
+    @app.post("/internal/warm-state/import")
+    async def warm_state_import(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        raw = await request.body()
+        sec_raw = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or api_key or ""
+        eng_curr = getattr(scheduler, "engine", None)
+        try:
+            summary = await asyncio.to_thread(
+                CrossUpgradeWarmStateBundleV3.import_bytes,
+                raw,
+                auto_pin_detector=auto_pin_detector,
+                turn_token_cache=turn_token_cache,
+                repo_span_corpus=getattr(eng_curr, "repo_span_corpus", None),
+                hmac_secret=(sec_raw.encode("utf-8") if sec_raw else None),
+            )
+        except PermissionError as exc:
+            return JSONResponse(status_code=403, content={"error": {"message": str(exc)}})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        replayer = getattr(scheduler, "_prefix_replayer", None)
+        if replayer is not None and summary.replay_pin_queue:
+            replayer.enqueue_batch(summary.replay_pin_queue)
+        enqueue_pin_fn = getattr(scheduler, "enqueue_auto_pin", None)
+        if callable(enqueue_pin_fn):
+            for pin_name, pin_toks in summary.replay_pin_queue:
+                enqueue_pin_fn(list(pin_toks), name=pin_name)
+        return {
+            "pins_restored": summary.pins_restored,
+            "turn_entries_restored": summary.turn_entries_restored,
+            "tenant_spans_restored": summary.tenant_spans_restored,
+            "total_tokens_restored": summary.total_tokens_restored,
+            "queued_for_replay": len(summary.replay_pin_queue),
+        }
 
     @app.get("/internal/flight-recorder/bundle")
     async def flight_recorder_bundle(request: Request):

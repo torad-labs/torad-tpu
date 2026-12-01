@@ -219,6 +219,35 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "StreamBackpressureStats",
         "merge_stream_delta_dicts",
     ),
+    "models.inkling2_small.serving.adaptive_chunked_prefill_planner": (
+        "PrefillCandidate",
+        "PrefillDispatchPlanV3",
+        "RooflineChunkedPrefillPlannerV3",
+    ),
+    "models.inkling2_small.serving.fleet_proxy_gateway": (
+        "FleetGatewayStateV3",
+        "UpstreamResponse",
+        "build_fleet_gateway_app",
+    ),
+    "models.inkling2_small.serving.prefix_warmup_replayer": (
+        "BackgroundPrefixPinReplayerV3",
+        "PrefixReplayJob",
+        "ReplayTickResult",
+    ),
+    "models.inkling2_small.serving.request_hedging_circuit_breaker": (
+        "HedgeBudgetTokenBucketV3",
+        "HedgeDecision",
+        "ReplicaCircuitSnapshot",
+        "TailLatencyHedgerAndBreakerV3",
+    ),
+    "models.inkling2_small.serving.session_checkpoint_bundle": (
+        "CrossUpgradeWarmStateBundleV3",
+        "MAGIC_WARM_STATE",
+        "PortablePinRecord",
+        "PortableTenantSpanRecord",
+        "PortableTurnContinuityRecord",
+        "WarmStateImportSummary",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {
