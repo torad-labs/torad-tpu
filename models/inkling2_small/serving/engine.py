@@ -98,6 +98,8 @@ from models.inkling2_small.serving.prompt_lookup_drafter import (
     PLDProposal,
     PromptLookupIndexV3,
 )
+from models.inkling2_small.serving.repo_span_drafter import SharedRepoSpanCorpusV3
+from models.inkling2_small.serving.tree_spec_bridge import PLDPackedMetaCodecV3
 from models.inkling2_small.serving.adaptive_spec import (
     AdaptiveVerifyControllerV3,
     apply_trimmed_verify_rejection,
@@ -3228,6 +3230,7 @@ class LiveSession:
     precomputed_page_hashes: tuple[bytes, ...] = ()
     pld_index: PromptLookupIndexV3 | None = None
     last_pld_valid_len: int = 0
+    tenant_id: str = "default"
 
 
 class LiveTPUv3Engine:
@@ -3262,6 +3265,8 @@ class LiveTPUv3Engine:
         idle_offload_ttl_s: float | None = 1800.0,
         host_kv_budget_bytes: int = 0,
         host_warm_ttl_s: float = 14400.0,
+        kv_disk_cache_dir: str | None = None,
+        kv_disk_budget_bytes: int = 256 * 1024**3,
         ici_wire_mode: str = "bf16",
         enable_adaptive_verify: bool | None = None,
         adaptive_min_survival: float = 0.15,
@@ -3504,10 +3509,14 @@ class LiveTPUv3Engine:
         )
         # Optional Tier-2 Host DDR5 KV pool with configurable auto-offload TTL (e.g. 30 min idle -> Host RAM)
         tier_kv_dtype = "int4" if self.global_kv_mode in ("int4", "hybrid_int4") else "int8"
+        self.kv_disk_cache_dir: str | None = (
+            str(kv_disk_cache_dir).strip() if (kv_disk_cache_dir and str(kv_disk_cache_dir).strip()) else None
+        )
         self.tiered_kv: TieredKVManagerV3 | None = None
-        if enable_prefix_cache and int(host_kv_budget_bytes) > 0:
+        if enable_prefix_cache and (int(host_kv_budget_bytes) > 0 or self.kv_disk_cache_dir is not None):
             eff_hot_ttl = self.idle_offload_ttl_s if self.idle_offload_ttl_s is not None else 1800.0
             sweep_iv = min(15.0, max(1.0, eff_hot_ttl / 4.0))
+            eff_host_bytes = max(int(host_kv_budget_bytes), 64 * 1024**2)
             self.tiered_kv = TieredKVManagerV3(
                 num_chips=self.num_chips,
                 page_size=BLOCKSPEC_PAGE_SIZE,
@@ -3516,11 +3525,13 @@ class LiveTPUv3Engine:
                 head_dim=HEAD_DIM,
                 kv_dtype=tier_kv_dtype,
                 max_hbm_pages=max(1, self.global_kv_pages),
-                max_host_bytes=int(host_kv_budget_bytes),
+                max_host_bytes=eff_host_bytes,
                 ttl_hot_s=eff_hot_ttl,
                 ttl_warm_s=max(eff_hot_ttl, float(host_warm_ttl_s)),
                 auto_sweep_interval_s=sweep_iv,
                 mesh=self.mesh,
+                nvme_cache_dir=self.kv_disk_cache_dir,
+                max_nvme_bytes=max(1, int(kv_disk_budget_bytes)),
             )
 
         # Compiled caches:
@@ -3598,9 +3609,11 @@ class LiveTPUv3Engine:
         self.dspark_steps = 0
         self.dspark_accepted_total = 0
         self._pld_arbiter = HybridDraftArbiterV3()
+        self.repo_span_corpus = SharedRepoSpanCorpusV3()
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0
+        self.repo_span_hits = 0
 
         m_stats = self.devices[0].memory_stats() or {}
         m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
@@ -3983,14 +3996,21 @@ class LiveTPUv3Engine:
             prompt_tokens[: max_pages * BLOCKSPEC_PAGE_SIZE]
         )
         best_tier2_idx = -1
+        nvme = getattr(self.tiered_kv, "_nvme_tier", None)
         for idx, h in enumerate(cand_hashes):
             if self.prefix_cache.get_entry(h) is not None:
                 continue
-            if self.tiered_kv.host_slot(h) is None and self.tiered_kv.phys_page(h) is None:
-                break
-            e_t2 = self.tiered_kv._entries.get(h)
-            if e_t2 is not None and e_t2.snapshot is not None:
-                best_tier2_idx = idx
+            if self.tiered_kv.host_slot(h) is not None or self.tiered_kv.phys_page(h) is not None:
+                e_t2 = self.tiered_kv._entries.get(h)
+                if e_t2 is not None and e_t2.snapshot is not None:
+                    best_tier2_idx = idx
+                continue
+            if nvme is not None and nvme.has_page(h):
+                idx_meta = nvme._index.get(h)
+                if idx_meta is not None and idx_meta.get("has_snapshot"):
+                    best_tier2_idx = idx
+                continue
+            break
         if best_tier2_idx < 0:
             return 0
 
@@ -4005,7 +4025,16 @@ class LiveTPUv3Engine:
             if existing is not None:
                 parent_h = h
                 continue
-            kv_p = self.tiered_kv.get_page(h)
+            e_t2 = self.tiered_kv._entries.get(h)
+            snap: BoundarySnapshot | None = e_t2.snapshot if e_t2 is not None else None
+            kv_p: KVPage | None = None
+            if e_t2 is not None:
+                kv_p = self.tiered_kv.get_page(h)
+            elif nvme is not None:
+                got_nvme = nvme.get_page(h)
+                if got_nvme is not None:
+                    kv_p, snap, _bt = got_nvme
+                    self.tiered_kv._nvme_promotions += 1
             if kv_p is None:
                 break
             if not self._free_pages:
@@ -4017,8 +4046,6 @@ class LiveTPUv3Engine:
             if not self._free_pages:
                 break
             new_phys = self._free_pages.pop()
-            e_t2 = self.tiered_kv._entries.get(h)
-            snap = e_t2.snapshot if e_t2 is not None else None
             pending_batch.append((parent_h, h, new_phys, kv_p, snap))
             parent_h = h
 
@@ -4717,13 +4744,26 @@ class LiveTPUv3Engine:
         self.gkv, self.slots, greedy_ids, top_vals, top_ids, taps = fn(*args)
         return greedy_ids, top_vals, top_ids, taps, None
 
-    def begin_prefill(self, session_id: str, prompt_tokens: list[int]) -> LiveSession:
+    def begin_prefill(
+        self,
+        session_id: str,
+        prompt_tokens: list[int],
+        *,
+        tenant_id: str = "default",
+    ) -> LiveSession:
         """Open a session, reuse cached/parked/pinned/Host-offloaded prefixes + boundary snapshot, and allocate suffix pages."""
         if not prompt_tokens:
             raise ValueError("prompt_tokens must be non-empty")
         if len(prompt_tokens) > self.max_context:
             raise ValueError(f"Prompt length {len(prompt_tokens)} exceeds max_context={self.max_context}")
         sess = self.open_session(session_id)
+        eff_tenant = (tenant_id or "default").strip() or "default"
+        sess.tenant_id = eff_tenant
+        if len(prompt_tokens) >= 8:
+            try:
+                self.repo_span_corpus.ingest_tokens(eff_tenant, prompt_tokens)
+            except Exception:
+                pass
         try:
             if self.prefix_cache is not None:
                 if self.tiered_kv is not None:
@@ -5563,21 +5603,49 @@ class LiveTPUv3Engine:
                 if s.token_ids:
                     idx.build(s.token_ids)
                 s.pld_index = idx
-            tail = (s.token_ids[-4:] if len(s.token_ids) >= 4 else list(s.token_ids)) + [int(anc)]
+            tail = (s.token_ids[-24:] if len(s.token_ids) >= 24 else list(s.token_ids)) + [int(anc)]
             min_ord = self._pld_arbiter.effective_min_order(sid)
-            prop = s.pld_index.propose_continuation(tail, draft_k=dk)
-            if prop.matched_order >= min_ord and prop.valid_len > 0:
+            prop, src = self.repo_span_corpus.propose_cascaded(
+                s.tenant_id or "default",
+                s.pld_index,
+                tail,
+                draft_k=dk,
+                local_min_order=min_ord,
+                repo_min_order=max(4, min_ord),
+            )
+            if prop.valid_len > 0:
                 s.last_pld_valid_len = int(prop.valid_len)
                 self.pld_proposals_total += 1
                 self.pld_tokens_proposed += int(prop.valid_len)
+                if src == "repo_corpus":
+                    self.repo_span_hits += 1
                 proposals.append(prop)
             else:
                 s.last_pld_valid_len = 0
                 proposals.append(PLDProposal((0,) * dk, 0, 0))
         return proposals
 
+    def pack_pld_batch_meta(
+        self,
+        session_ids: Sequence[str],
+        anchor_tokens: Sequence[int],
+        *,
+        b_pad: int | None = None,
+        topology_ids: Sequence[int] | None = None,
+    ) -> np.ndarray:
+        """Propose and pack PLD/repo-corpus drafts into an XLA-ready `(b_pad, draft_k + 2)` int32 matrix."""
+        proposals = self.propose_pld_batch(session_ids, anchor_tokens)
+        min_orders = [self._pld_arbiter.effective_min_order(sid) for sid in session_ids]
+        return PLDPackedMetaCodecV3.pack_pld_meta_np(
+            proposals,
+            min_ngram_order=min_orders,
+            topology_ids=topology_ids,
+            draft_k=max(1, self.draft_depth),
+            b_pad=b_pad,
+        )
+
     def pld_stats(self) -> dict[str, Any]:
-        """Return Prompt-Lookup Drafter telemetry."""
+        """Return Prompt-Lookup + Cross-Session Repo-Span Drafter telemetry."""
         acc_rate = (
             (self.pld_tokens_accepted / self.pld_tokens_proposed)
             if self.pld_tokens_proposed > 0
@@ -5588,6 +5656,8 @@ class LiveTPUv3Engine:
             "tokens_proposed": self.pld_tokens_proposed,
             "tokens_accepted": self.pld_tokens_accepted,
             "acceptance_rate": round(acc_rate, 3),
+            "repo_span_hits": self.repo_span_hits,
+            "repo_span_corpus": self.repo_span_corpus.stats(),
         }
 
     def commit_plain_materialized(

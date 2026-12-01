@@ -232,7 +232,7 @@ class ParkedTurnMatch:
     phys_pages: list[int]
     boundary_snapshot: Optional[BoundarySnapshot]
     tail_snapshot: Optional[SubPageTailSnapshot]
-    source: Literal["parked_turn", "pinned_subpage", "page_prefix", "miss"]
+    source: Literal["parked_turn", "pinned_subpage", "radix_subpage", "page_prefix", "miss"]
 
 
 class TurnAwarePrefixCacheV3(V3PagePrefixCache):
@@ -254,6 +254,9 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         park_ttl_s: float | None = None,
         compact_snapshots: bool = True,
         compact_min_bytes: int = 65_536,
+        enable_radix_subpage: bool = True,
+        max_radix_nodes: int = 1024,
+        max_radix_bytes: int = 4 * 1024**3,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         super().__init__(
@@ -276,6 +279,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         self.max_parked_tail_bytes = int(max_parked_tail_bytes)
         self.compact_snapshots = bool(compact_snapshots)
         self.compact_min_bytes = max(0, int(compact_min_bytes))
+        self.enable_radix_subpage = bool(enable_radix_subpage)
         if park_ttl_s is not None and float(park_ttl_s) <= 0:
             raise ValueError(f"park_ttl_s must be > 0 or None, got {park_ttl_s}")
         self.park_ttl_s = None if park_ttl_s is None else float(park_ttl_s)
@@ -295,6 +299,20 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         self._snapshot_zombie_evictions: int = 0
         self._compacted_snapshots: int = 0
         self._compacted_bytes_saved: int = 0
+        self._radix_hits: int = 0
+        self._max_radix_nodes = max(1, int(max_radix_nodes))
+        self._max_radix_bytes = max(0, int(max_radix_bytes))
+        self._radix: Any = None
+        if self.enable_radix_subpage:
+            from models.inkling2_small.serving.radix_subpage_cache import RadixSubPagePrefixTreeV3
+
+            self._radix = RadixSubPagePrefixTreeV3(
+                page_size=self.page_size,
+                max_nodes=self._max_radix_nodes,
+                max_bytes=self._max_radix_bytes,
+                compact_min_bytes=(self.compact_min_bytes if self.compact_snapshots else 1 << 60),
+                clock=self._clock,
+            )
 
     def _maybe_compact_boundary(
         self,
@@ -782,9 +800,59 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             if release_caller_pins and hashes:
                 self.release_pages(hashes)
             self._enforce_parked_budget(now)
+            if self._radix is not None:
+                if comp_boundary is not None and (aligned or comp_tail is not None):
+                    if getattr(comp_boundary, "boundary_tokens", total) == total:
+                        self._radix.insert_branch_point(
+                            tokens,
+                            boundary_snapshot=comp_boundary,
+                            tail_snapshot=comp_tail,
+                        )
+                elif comp_aligned is not None and full_pages > 0:
+                    self._radix.insert_branch_point(
+                        tokens[: full_pages * page_size],
+                        boundary_snapshot=comp_aligned,
+                        tail_snapshot=None,
+                    )
 
         private_tail = [int(p) for p in page_table[full_pages:expected_pages]]
         return reclaimed, private_tail
+
+    def insert_subpage_branch(
+        self,
+        token_ids: Sequence[int],
+        page_table: Sequence[int],
+        *,
+        already_cached_hashes: Sequence[bytes] = (),
+        boundary_snapshot: BoundarySnapshot | None,
+        tail_snapshot: "SubPageTailSnapshot | None" = None,
+    ) -> list[int]:
+        """Register an unpinned mid-page branch point in the radix sub-page cache for COW sibling forks."""
+        tokens = list(token_ids)
+        total = len(tokens)
+        if total == 0:
+            raise ValueError("token_ids must be non-empty")
+        page_size = self.page_size
+        full_pages = total // page_size
+        hashes = compute_page_hashes(tokens, page_size=page_size)
+        reclaimed: list[int] = []
+        comp_memo: dict[int, BoundarySnapshot | CompactBoundarySnapshotV3] = {}
+        comp_boundary = self._maybe_compact_boundary(boundary_snapshot, _memo=comp_memo)
+        comp_tail = self._maybe_compact_tail(tail_snapshot, _memo=comp_memo)
+        with self._lock:
+            for i in range(len(already_cached_hashes), full_pages):
+                parent = hashes[i - 1] if i > 0 else None
+                canon, deduped = self.insert_or_pin_page(parent, hashes[i], page_table[i], snapshot=None)
+                self.release_pages([hashes[i]])
+                if deduped and canon != page_table[i]:
+                    reclaimed.append(int(page_table[i]))
+            if self._radix is not None:
+                self._radix.insert_branch_point(
+                    tokens,
+                    boundary_snapshot=comp_boundary,
+                    tail_snapshot=comp_tail,
+                )
+        return reclaimed
 
     def _expire_parked(self, now: float | None = None) -> int:
         if self.park_ttl_s is None:
@@ -846,7 +914,8 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
 
         with self._lock:
             self._expire_parked(now)
-            best: tuple[int, int] | None = None  # (matched, priority); parked=3, pinned=2, page=1
+            # Priority: parked=4 > pinned=3 > page=2 > radix=1 (strictly longer token match always wins)
+            best: tuple[int, int] | None = None
             best_match: ParkedTurnMatch | None = None
             best_parked: ParkedTurnEntry | None = None
             best_pinned: PinnedPrefix | None = None
@@ -859,7 +928,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                 b_snap = self._parked_boundary_for(entry, matched, n)
                 if b_snap is None:
                     continue
-                cand = (matched, 3)
+                cand = (matched, 4)
                 if best is None or cand > best:
                     page_hashes = list(entry.page_hashes[: matched // page_size])
                     phys = [
@@ -887,7 +956,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                 if tuple(tokens[: pin.total_tokens]) != pin.tokens:
                     continue
                 matched = pin.total_tokens
-                cand = (matched, 2)
+                cand = (matched, 3)
                 if best is None or cand > best:
                     boundary = pin.tail_snapshot.boundary_snapshot if pin.tail_snapshot is not None else None
                     if boundary is None and pin.page_hashes:
@@ -913,7 +982,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             page_match = self._page_prefix_candidate(cand_hashes, n)
             if page_match is not None:
                 matched, chain, snap = page_match
-                cand = (matched, 1)
+                cand = (matched, 2)
                 if best is None or cand > best:
                     best = cand
                     best_parked = None
@@ -927,6 +996,34 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                         tail_snapshot=None,
                         source="page_prefix",
                     )
+
+            # 4) Radix sub-page prefix tree (unpinned mid-page COW sibling forks)
+            if self._radix is not None:
+                rm = self._radix.match_longest_resumable(tokens)
+                if rm.matched_tokens > 0 and rm.boundary_snapshot is not None:
+                    cand = (rm.matched_tokens, 1)
+                    if best is None or cand > best:
+                        phys = [
+                            e.phys_page for h in rm.page_hashes if (e := self._entries.get(h)) is not None
+                        ]
+                        if len(phys) == len(rm.page_hashes):
+                            best = cand
+                            best_parked = None
+                            best_pinned = None
+                            forked_tail = (
+                                self._radix.fork_cow_tail_snapshot(rm.tail_snapshot)
+                                if rm.tail_snapshot is not None
+                                else None
+                            )
+                            best_match = ParkedTurnMatch(
+                                matched_tokens=rm.matched_tokens,
+                                matched_pages=rm.matched_pages,
+                                page_hashes=rm.page_hashes,
+                                phys_pages=phys,
+                                boundary_snapshot=rm.boundary_snapshot,
+                                tail_snapshot=forked_tail,
+                                source="radix_subpage",
+                            )
 
             if best_match is None:
                 self._misses += 1
@@ -947,6 +1044,8 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             elif best_match.source == "pinned_subpage":
                 if best_pinned is not None:
                     best_pinned.hits += 1
+            elif best_match.source == "radix_subpage":
+                self._radix_hits += 1
         # Materialize any compacted snapshots outside the cache lock so concurrent lookups never block.
         dec_memo: dict[int, BoundarySnapshot] = {}
         bs_out = best_match.boundary_snapshot
@@ -1050,6 +1149,16 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             if force:
                 for k in list(self._pinned_prefixes):
                     self._unpin_prefix_locked(k)
+            if self._radix is not None:
+                from models.inkling2_small.serving.radix_subpage_cache import RadixSubPagePrefixTreeV3
+
+                self._radix = RadixSubPagePrefixTreeV3(
+                    page_size=self.page_size,
+                    max_nodes=self._max_radix_nodes,
+                    max_bytes=self._max_radix_bytes,
+                    compact_min_bytes=(self.compact_min_bytes if self.compact_snapshots else 1 << 60),
+                    clock=self._clock,
+                )
             return super().clear(force=force)
 
     # ------------------------------------------------------------------ #
@@ -1071,6 +1180,8 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                     "compact_snapshots": self.compact_snapshots,
                     "compacted_snapshots": self._compacted_snapshots,
                     "compacted_bytes_saved": self._compacted_bytes_saved,
+                    "radix_subpage_hits": self._radix_hits,
+                    "radix_subpage": self._radix.stats() if self._radix is not None else {"enabled": False},
                 }
             )
         return base

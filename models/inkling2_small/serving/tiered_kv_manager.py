@@ -503,6 +503,10 @@ class TieredKVManagerV3:
         mesh: Any = None,
         use_pinned_host: bool | None = None,
         host_pool: HostPinnedKVPoolV3 | None = None,
+        nvme_tier: Any = None,
+        nvme_cache_dir: str | None = None,
+        max_nvme_bytes: int = 256 * 1024**3,
+        ttl_cold_s: float | None = 86400.0,
     ) -> None:
         self.page_size = int(page_size)
         self.num_layers = int(num_layers)
@@ -513,6 +517,23 @@ class TieredKVManagerV3:
         self.ttl_hot_s = float(ttl_hot_s)
         self.ttl_warm_s = float(ttl_warm_s)
         self._on_hbm_page_demoted = on_hbm_page_demoted
+        self._nvme_spills: int = 0
+        self._nvme_promotions: int = 0
+        self._owns_nvme_tier: bool = False
+        if nvme_tier is not None:
+            self._nvme_tier = nvme_tier
+        elif nvme_cache_dir is not None:
+            from models.inkling2_small.serving.nvme_kv_tier import NVMeKVTierV3
+
+            self._nvme_tier = NVMeKVTierV3(
+                nvme_cache_dir,
+                max_disk_bytes=int(max_nvme_bytes),
+                ttl_cold_s=ttl_cold_s,
+                clock=(clock if clock is not None else time.monotonic),
+            )
+            self._owns_nvme_tier = True
+        else:
+            self._nvme_tier = None
         resolved_lids = (
             tuple(5 + 6 * i for i in range(self.num_layers))
             if global_layer_ids is None
@@ -657,6 +678,18 @@ class TieredKVManagerV3:
 
     def _evict_host_locked(self, entry: _PageEntry) -> None:
         if entry.host_slot is not None:
+            if self._nvme_tier is not None:
+                try:
+                    host_page = self.host_pool.read_page(entry.host_slot)
+                    self._nvme_tier.put_page_async(
+                        entry.page_hash,
+                        host_page,
+                        snapshot=entry.snapshot,
+                        boundary_tokens=entry.boundary_tokens,
+                    )
+                    self._nvme_spills += 1
+                except Exception:
+                    pass
             self.host_pool.free_slot(entry.host_slot)
             entry.host_slot = None
         entry.snapshot = None
@@ -732,12 +765,16 @@ class TieredKVManagerV3:
     def get_page(self, page_hash: bytes) -> KVPage | None:
         with self._lock:
             e = self._entries.get(page_hash)
-            if e is None:
-                return None
-            if e.phys_page is not None:
-                return self._hbm[e.phys_page]
-            if e.host_slot is not None:
-                return self.host_pool.read_page(e.host_slot)
+            if e is not None:
+                if e.phys_page is not None:
+                    return self._hbm[e.phys_page]
+                if e.host_slot is not None:
+                    return self.host_pool.read_page(e.host_slot)
+            if self._nvme_tier is not None:
+                got = self._nvme_tier.get_page(page_hash)
+                if got is not None:
+                    nvme_page, _snap, _bt = got
+                    return self._normalize_page(nvme_page)
             return None
 
     def phys_page(self, page_hash: bytes) -> int | None:
@@ -822,6 +859,17 @@ class TieredKVManagerV3:
         with self._lock:
             for h in page_hashes:
                 self._check_hash(h)
+                entry = self._entries.get(h)
+                if entry is None and self._nvme_tier is not None:
+                    got = self._nvme_tier.get_page(h)
+                    if got is not None:
+                        nvme_page, nvme_snap, nvme_bt = got
+                        phys = self.insert_page(
+                            h, nvme_page, snapshot=nvme_snap, boundary_tokens=nvme_bt
+                        )
+                        self._nvme_promotions += 1
+                        out[h] = phys
+                        continue
                 entry = self._entry(h)
                 entry.last_access = self._now()
                 if entry.phys_page is not None:
@@ -914,7 +962,13 @@ class TieredKVManagerV3:
                 if entry.host_slot is not None and age >= self.ttl_warm_s:
                     self._evict_host_locked(entry)
                     evicted += 1
-        return {"demoted": demoted, "evicted": evicted}
+        nvme_evicted = 0
+        if self._nvme_tier is not None:
+            try:
+                nvme_evicted = len(self._nvme_tier.sweep_ttl(now=now))
+            except Exception:
+                nvme_evicted = 0
+        return {"demoted": demoted, "evicted": evicted, "nvme_evicted": nvme_evicted}
 
     # --------------------------------------------------------------
     # session swap-out / swap-in
@@ -996,6 +1050,8 @@ class TieredKVManagerV3:
                 "host_slots_free": self.host_pool.num_free,
                 "host_bytes_used": self.host_pool.bytes_used,
                 "swaps_outstanding": len(self._swaps),
+                "nvme_spills": self._nvme_spills,
+                "nvme_promotions": self._nvme_promotions,
             }
 
     def start_auto_sweep(self, interval_s: float = 15.0) -> None:
@@ -1031,6 +1087,11 @@ class TieredKVManagerV3:
             self._closed = True
             self._cond.notify_all()
         self._worker.join(timeout=5.0)
+        if self._owns_nvme_tier and self._nvme_tier is not None:
+            try:
+                self._nvme_tier.close()
+            except Exception:
+                pass
 
     def __enter__(self):
         return self

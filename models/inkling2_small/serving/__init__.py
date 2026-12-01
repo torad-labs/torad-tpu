@@ -74,6 +74,40 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "format_kv_ab_report_markdown",
         "run_kv_mode_ab_matrix",
     ),
+    "models.inkling2_small.serving.nvme_kv_tier": (
+        "NVMeKVTierV3",
+        "WarmRestartCacheManifestV3",
+        "load_warm_restart_manifest",
+        "restore_into_tiered_and_prefix_cache",
+        "save_warm_restart_manifest",
+    ),
+    "models.inkling2_small.serving.prefix_fleet_router": (
+        "AsyncFleetHealthPollerV3",
+        "BoundedLoadConsistentHashRingV3",
+        "NoHealthyReplicaError",
+        "ReplicaHealthSnapshot",
+        "RouteDecision",
+        "extract_routing_prefix_key",
+    ),
+    "models.inkling2_small.serving.radix_subpage_cache": (
+        "RadixSubPageMatch",
+        "RadixSubPageNode",
+        "RadixSubPagePrefixTreeV3",
+    ),
+    "models.inkling2_small.serving.repo_span_drafter": (
+        "SharedRepoSpanCorpusV3",
+        "SpanChunkEntry",
+        "TenantRepoIndexV3",
+    ),
+    "models.inkling2_small.serving.slo_telemetry": (
+        "DynamicInterleavePacerV3",
+        "MultiAgentTraceLoadgenV3",
+        "RollingSLORecorderV3",
+    ),
+    "models.inkling2_small.serving.tree_spec_bridge": (
+        "PLDPackedMetaCodecV3",
+        "verify_tree_leviathan_jax",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

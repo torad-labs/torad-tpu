@@ -539,3 +539,85 @@ def test_async_turn_parker_wait_if_matching_skips_unrelated_sessions():
         parker.close(timeout=2.0)
 
 
+def test_http_app_records_slo_telemetry_and_exposes_prometheus_endpoint():
+    from fastapi.testclient import TestClient
+    from models.inkling2_small.serving.http_app import build_v3_app
+    from models.inkling2_small.serving.scheduler import _AsyncOutQueue
+
+    tok = _SpecialAwareToyTokenizer()
+    clock_t = [10.0]
+
+    class _FakeEng:
+        num_chips = 4
+        devices = []
+        supports_stochastic_dspark = True
+        total_prefill_tokens = 12
+        total_decode_tokens = 4
+        dspark_steps = 1
+        dspark_accepted_total = 3
+
+    class _FakeSched:
+        engine = _FakeEng()
+        use_dspark = True
+        _active: list[Any] = []
+        _prefilling: list[Any] = []
+        _pending: list[Any] = []
+
+        class _Thread:
+            @staticmethod
+            def is_alive() -> bool:
+                return True
+
+        _thread = _Thread()
+
+        def submit(self, prompt_tokens: list[int], **kwargs: Any):
+            q = _AsyncOutQueue(loop=kwargs.get("loop"))
+            clock_t[0] += 0.05
+            q.put({"reasoning": "", "content": "ok", "tool_calls": []})
+            clock_t[0] += 0.02
+            q.put(
+                {
+                    "done": True,
+                    "finish_reason": "stop",
+                    "prompt_tokens": len(prompt_tokens),
+                    "cached_tokens": max(0, len(prompt_tokens) - 2),
+                    "completion_tokens": 3,
+                }
+            )
+            q.put(None)
+            return "slo1", q
+
+    app = build_v3_app(
+        _FakeSched(),  # type: ignore[arg-type]
+        tok,
+        model_id="test-inkling",
+        max_context=32768,
+        enable_preemption_watcher=False,
+        clock_fn=lambda: clock_t[0],
+    )
+    client = TestClient(app)
+    r1 = client.post(
+        "/v1/chat/completions",
+        headers={"x-tenant-id": "interactive"},
+        json={"messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/v1/messages",
+        headers={"x-tenant-id": "background"},
+        json={"messages": [{"role": "user", "content": "yo"}], "max_tokens": 16, "stream": True},
+    )
+    assert r2.status_code == 200
+
+    m = client.get("/metrics").json()
+    assert "slo" in m
+    assert m["slo"]["sample_count"] == 2
+    assert m["slo"]["goodput"]["total_requests"] == 2
+
+    prom = client.get("/metrics/prometheus")
+    assert prom.status_code == 200
+    assert "text/plain" in prom.headers["content-type"]
+    assert "ttft_ms" in prom.text
+
+
+

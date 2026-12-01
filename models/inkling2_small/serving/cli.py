@@ -27,6 +27,7 @@ DEFAULT_GLOBAL_KV_PAGES = 1280
 DEFAULT_DRAFT_DEPTH = 7
 DEFAULT_IDLE_OFFLOAD_TTL_S = 1800.0  # 30 minutes
 DEFAULT_HOST_KV_GB = 128.0
+DEFAULT_KV_DISK_GB = 256.0
 DEFAULT_MODEL_ID = "inkling-2-small"
 
 
@@ -51,6 +52,8 @@ class ServerConfig:
     log_level: str = "info"
     idle_offload_ttl_s: float = DEFAULT_IDLE_OFFLOAD_TTL_S
     host_kv_gb: float = DEFAULT_HOST_KV_GB
+    kv_disk_cache_dir: Optional[str] = None
+    kv_disk_gb: float = DEFAULT_KV_DISK_GB
     quest_topk_pages: int = 0
     export_checkpoint: Optional[str] = None
 
@@ -189,6 +192,25 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         ),
     )
     parser.add_argument(
+        "--kv-disk-cache-dir",
+        dest="kv_disk_cache_dir",
+        default=env.get("TORAD_TPU_KV_DISK_CACHE_DIR") or None,
+        help=(
+            "Optional local NVMe directory for Tier-3 spilled KV pages & warm-restart manifest "
+            "(env TORAD_TPU_KV_DISK_CACHE_DIR)."
+        ),
+    )
+    parser.add_argument(
+        "--kv-disk-gb",
+        dest="kv_disk_gb",
+        type=float,
+        default=_env_float(env, "TORAD_TPU_KV_DISK_GB", DEFAULT_KV_DISK_GB),
+        help=(
+            f"Max disk budget in GiB for Tier-3 NVMe KV cache "
+            f"(env TORAD_TPU_KV_DISK_GB, default {DEFAULT_KV_DISK_GB})."
+        ),
+    )
+    parser.add_argument(
         "--quest-topk-pages",
         dest="quest_topk_pages",
         type=int,
@@ -275,6 +297,8 @@ def parse_server_args(
         log_level=str(ns.log_level),
         idle_offload_ttl_s=float(ns.idle_offload_ttl_s),
         host_kv_gb=float(ns.host_kv_gb),
+        kv_disk_cache_dir=ns.kv_disk_cache_dir if ns.kv_disk_cache_dir else None,
+        kv_disk_gb=max(0.1, float(ns.kv_disk_gb)),
         quest_topk_pages=max(0, int(ns.quest_topk_pages)),
         export_checkpoint=ns.export_checkpoint if ns.export_checkpoint else None,
     )
@@ -321,6 +345,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         draft_depth=config.draft_depth,
         idle_offload_ttl_s=config.idle_offload_ttl_s,
         host_kv_gb=config.host_kv_gb,
+        kv_disk_cache_dir=config.kv_disk_cache_dir,
+        kv_disk_gb=config.kv_disk_gb,
         system_prefix_file=config.system_prefix_file,
         quest_topk_pages=config.quest_topk_pages,
         export_checkpoint=config.export_checkpoint,

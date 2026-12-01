@@ -1,0 +1,1028 @@
+"""Tier-3 local-NVMe / disk KV slab store + warm-restart manifest for the Inkling 2 Small v3 v5p-8 engine.
+
+Tier-1 is TPU HBM3, Tier-2 is host DDR5 (``TieredKVManagerV3``). This module is Tier-3:
+an ``LMCache``/``Mooncake``-style content-addressed store on local NVMe so
+
+  * warm DDR5 pages that outlive ``ttl_warm_s`` can spill to disk instead of being dropped, and
+  * a server restart (deploy / Spot preemption / binary upgrade) reloads hot system prefixes
+    and parked multi-turn contexts in ``< 2s`` with zero cold prefill.
+
+File format for pages (``*.kvp``)::
+
+    +0   magic b"TKVP3\\x00\\x00\\x00\\x01"  (8 bytes)
+    +8   uint32 little-endian header length N
+    +12  UTF-8 JSON header (N bytes)
+    ...  raw tensor bytes (offsets relative to the tensor region start)
+    ...  serialized boundary snapshot (JSON, ``snapshot_len`` bytes) if present
+    end  uint32 little-endian zlib crc32 of every preceding byte
+
+JSON payloads (metadata & snapshot payloads) use a small base64-of-raw-bytes encoding
+(:func:`_encode_value` / :func:`_decode_value`) — never pickle.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import struct
+import threading
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+
+try:
+    import ml_dtypes
+
+    BF16 = ml_dtypes.bfloat16
+    _INT4 = ml_dtypes.int4
+except ImportError:  # pragma: no cover - ml_dtypes is a hard repo dependency
+    BF16 = np.uint16
+    _INT4 = np.int8
+
+from models.inkling2_small.serving.prefix_cache import BoundarySnapshot
+from models.inkling2_small.serving.tiered_kv_manager import (
+    KVPage,
+    TieredKVManagerV3,
+    pack_int4_nibbles,
+    pack_kv_scales_1x,
+    unpack_int4_nibbles,
+)
+
+MAGIC = b"TKVP3\x00\x00\x01"
+MANIFEST_MAGIC = b"TKWM3\x00\x00\x01"
+_MAX_HEADER = 16 * 1024 * 1024
+
+__all__ = [
+    "MAGIC",
+    "MANIFEST_MAGIC",
+    "NVMeKVTierV3",
+    "WarmRestartCacheManifestV3",
+    "save_warm_restart_manifest",
+    "load_warm_restart_manifest",
+    "restore_into_tiered_and_prefix_cache",
+]
+
+
+# ---------------------------------------------------------------------------
+# dtype helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_int4_dtype(dtype) -> bool:
+    return "int4" in str(np.dtype(dtype)) or "int4" in str(dtype)
+
+
+def _dtype_from_name(name: str):
+    if name == "bfloat16":
+        return BF16
+    if name == "int4":
+        return _INT4
+    return np.dtype(name)
+
+
+def _dtype_name(dtype) -> str:
+    return str(np.dtype(dtype))
+
+
+def _contiguous(arr) -> np.ndarray:
+    a = np.asarray(arr)
+    if not a.flags.c_contiguous:
+        a = np.ascontiguousarray(a)
+    return a
+
+
+# ---------------------------------------------------------------------------
+# Generic value codec (JSON + base64 blobs; never pickle)
+# ---------------------------------------------------------------------------
+
+def _encode_ndarray(arr: np.ndarray) -> dict:
+    a = _contiguous(arr)
+    return {
+        "t": "ndarray",
+        "dtype": _dtype_name(a.dtype),
+        "shape": list(a.shape),
+        "b64": base64.b64encode(a.tobytes()).decode("ascii"),
+    }
+
+
+def _decode_ndarray(node: dict) -> np.ndarray:
+    dtype = _dtype_from_name(node["dtype"])
+    arr = np.frombuffer(base64.b64decode(node["b64"]), dtype=dtype)
+    return arr.reshape(tuple(int(s) for s in node["shape"])).copy()
+
+
+def _encode_value(obj: Any) -> Any:
+    if obj is None:
+        return {"t": "none"}
+    if isinstance(obj, bool):
+        return {"t": "bool", "v": obj}
+    if isinstance(obj, int):
+        return {"t": "int", "v": obj}
+    if isinstance(obj, float):
+        return {"t": "float", "v": obj}
+    if isinstance(obj, str):
+        return {"t": "str", "v": obj}
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return {"t": "bytes", "b64": base64.b64encode(bytes(obj)).decode("ascii")}
+    if isinstance(obj, np.ndarray):
+        return _encode_ndarray(obj)
+    if isinstance(obj, np.generic):
+        arr = np.asarray(obj)
+        return {"t": "npscalar", **_encode_ndarray(arr.reshape(()))}
+    if isinstance(obj, BoundarySnapshot):
+        return {
+            "t": "boundary_snapshot",
+            "boundary_tokens": int(obj.boundary_tokens),
+            "swa_state": _encode_value(obj.swa_state),
+            "conv_state": _encode_value(obj.conv_state),
+            "dspark_state": _encode_value(obj.dspark_state),
+        }
+    if hasattr(obj, "__dataclass_fields__"):
+        # Dataclasses such as SubPageTailSnapshot / ParkedTurnEntry: encode field dict.
+        fields = {f: _encode_value(getattr(obj, f)) for f in obj.__dataclass_fields__}
+        return {"t": "dataclass", "cls": type(obj).__qualname__, "fields": fields}
+    if isinstance(obj, tuple):
+        return {"t": "tuple", "items": [_encode_value(x) for x in obj]}
+    if isinstance(obj, list):
+        return {"t": "list", "items": [_encode_value(x) for x in obj]}
+    if isinstance(obj, dict):
+        return {"t": "dict", "items": [[_encode_value(k), _encode_value(v)] for k, v in obj.items()]}
+    raise TypeError(f"cannot serialize value of type {type(obj).__name__}")
+
+
+def _decode_value(node: Any) -> Any:
+    if not isinstance(node, dict):
+        raise ValueError("corrupt payload: expected object node")
+    t = node.get("t")
+    if t == "none":
+        return None
+    if t == "bool":
+        return bool(node["v"])
+    if t == "int":
+        return int(node["v"])
+    if t == "float":
+        return float(node["v"])
+    if t == "str":
+        return str(node["v"])
+    if t == "bytes":
+        return base64.b64decode(node["b64"])
+    if t == "ndarray":
+        return _decode_ndarray(node)
+    if t == "npscalar":
+        return _decode_ndarray({**node, "shape": []}).reshape(()).item()
+    if t == "tuple":
+        return tuple(_decode_value(x) for x in node["items"])
+    if t == "list":
+        return [_decode_value(x) for x in node["items"]]
+    if t == "dict":
+        return {_decode_value(k): _decode_value(v) for k, v in node["items"]}
+    if t == "boundary_snapshot":
+        return BoundarySnapshot(
+            swa_state=_decode_value(node["swa_state"]),
+            conv_state=_decode_value(node["conv_state"]),
+            dspark_state=_decode_value(node["dspark_state"]),
+            boundary_tokens=int(node["boundary_tokens"]),
+        )
+    if t == "dataclass":
+        cls_name = node.get("cls")
+        fields = {k: _decode_value(v) for k, v in node["fields"].items()}
+        return _reconstruct_dataclass(cls_name, fields)
+    raise ValueError(f"corrupt payload: unknown node type {t!r}")
+
+
+def _reconstruct_dataclass(cls_name: str, fields: dict) -> Any:
+    if cls_name in ("SubPageTailSnapshot",):
+        from models.inkling2_small.serving.session_parking import SubPageTailSnapshot
+
+        boundary = fields["boundary_snapshot"]
+        return SubPageTailSnapshot(
+            k_tail=fields["k_tail"],
+            v_tail=fields["v_tail"],
+            k_sc_tail=fields["k_sc_tail"],
+            v_sc_tail=fields["v_sc_tail"],
+            tail_tokens=fields["tail_tokens"],
+            total_tokens=int(fields["total_tokens"]),
+            boundary_snapshot=boundary,
+        )
+    # Unknown dataclass: return the field dict (typed consumers will rebuild it).
+    return fields
+
+
+def _json_blob(obj: Any) -> bytes:
+    return json.dumps(_encode_value(obj), separators=(",", ":")).encode("utf-8")
+
+
+def _parse_json_blob(raw: bytes) -> Any:
+    return _decode_value(json.loads(raw.decode("utf-8")))
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}.{threading.get_native_id()}")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _crc32(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _write_file(path: Path, header: dict, body: bytes, snapshot: bytes | None) -> int:
+    header["snapshot_len"] = len(snapshot) if snapshot else 0
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    if snapshot:
+        body = body + snapshot
+    file_bytes = MAGIC + struct.pack("<I", len(header_bytes)) + header_bytes + body
+    file_bytes += struct.pack("<I", _crc32(file_bytes))
+    _atomic_write(path, file_bytes)
+    return len(file_bytes)
+
+
+def _write_file_size(header: dict, body: bytes, snapshot: bytes | None) -> int:
+    """Bytes the file would occupy (used for pre-write capacity checks)."""
+    h = dict(header)
+    h["snapshot_len"] = len(snapshot) if snapshot else 0
+    header_bytes = json.dumps(h, separators=(",", ":")).encode("utf-8")
+    body_len = len(body) + (len(snapshot) if snapshot else 0)
+    return len(MAGIC) + 4 + len(header_bytes) + body_len + 4
+
+
+def _read_file(path: Path) -> tuple[dict, bytes, bytes]:
+    raw = path.read_bytes()
+    if len(raw) < len(MAGIC) + 4 + 4 or raw[: len(MAGIC)] != MAGIC:
+        raise ValueError("bad magic")
+    (hlen,) = struct.unpack_from("<I", raw, len(MAGIC))
+    if hlen > _MAX_HEADER:
+        raise ValueError("header too large")
+    header_start = len(MAGIC) + 4
+    header_end = header_start + hlen
+    if len(raw) < header_end + 4:
+        raise ValueError("truncated header")
+    header = json.loads(raw[header_start:header_end].decode("utf-8"))
+    (stored_crc,) = struct.unpack_from("<I", raw, len(raw) - 4)
+    if _crc32(raw[:-4]) != stored_crc:
+        raise ValueError("crc32 mismatch")
+    body_region = raw[header_end:-4]
+    snap_len = int(header.get("snapshot_len", 0))
+    tensor_len = len(body_region) - snap_len
+    if tensor_len < 0:
+        raise ValueError("snapshot longer than file")
+    return header, body_region[:tensor_len], body_region[tensor_len:]
+
+
+# ---------------------------------------------------------------------------
+# NVMeKVTierV3 — Tier-3 content-addressed disk store
+# ---------------------------------------------------------------------------
+
+
+def _check_hash(page_hash: bytes) -> bytes:
+    if not isinstance(page_hash, bytes) or not page_hash:
+        raise ValueError("page_hash must be non-empty bytes")
+    return page_hash
+
+
+def _as_boundary_snapshot(snapshot: Any) -> BoundarySnapshot | None:
+    if snapshot is None:
+        return None
+    if isinstance(snapshot, BoundarySnapshot):
+        return snapshot
+    to_bs = getattr(snapshot, "to_boundary_snapshot", None)
+    if callable(to_bs):
+        return to_bs()
+    raise TypeError(f"snapshot must be a BoundarySnapshot, got {type(snapshot).__name__}")
+
+
+class NVMeKVTierV3:
+    """Thread-safe content-addressed NVMe/disk store for Tier-3 KV pages.
+
+    Pages are addressed by a caller-owned hash (chained SHA-256, same scheme as the
+    Tier-2 manager). Files are written atomically (temp file + ``os.replace``) with a
+    CRC32 trailer; a truncated or corrupt file is quarantined (unlinked) on read and
+    ``None`` is returned rather than raising.
+    """
+
+    def __init__(
+        self,
+        root_dir: str | Path,
+        *,
+        max_disk_bytes: int = 256 * 1024**3,
+        ttl_cold_s: float | None = 86400.0,
+        async_workers: int = 2,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self.root_dir = Path(root_dir)
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.max_disk_bytes = int(max_disk_bytes)
+        if self.max_disk_bytes <= 0:
+            raise ValueError("max_disk_bytes must be positive")
+        self.ttl_cold_s = None if ttl_cold_s is None else float(ttl_cold_s)
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._index: dict[bytes, dict] = {}
+        self._disk_bytes = 0
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
+        self._ttl_evictions = 0
+        self._corrupt = 0
+        self._async_done = 0
+        self._async_cv = threading.Condition()
+        self._async_pending = 0
+        self._pending: list = []
+        self._closed = False
+        self._load_index()
+        self._workers: list[threading.Thread] = []
+        for i in range(max(1, int(async_workers))):
+            t = threading.Thread(target=self._worker, name=f"nvme-kv-writer-{i}", daemon=True)
+            t.start()
+            self._workers.append(t)
+
+    # ------------------------------------------------------------------ paths
+    def _path(self, page_hash: bytes) -> Path:
+        shard = self.root_dir / page_hash[:1].hex()
+        return shard / f"{page_hash.hex()}.kvp"
+
+    # ------------------------------------------------------------------ index
+    def _load_index(self) -> None:
+        persisted: dict[str, dict] = {}
+        idx_path = self.root_dir / "index.json"
+        if idx_path.exists():
+            try:
+                payload = json.loads(idx_path.read_text())
+                persisted = payload.get("pages", {})
+            except Exception:
+                persisted = {}
+        for path in sorted(self.root_dir.rglob("*.kvp")):
+            try:
+                page_hash = bytes.fromhex(path.stem)
+            except ValueError:
+                continue
+            try:
+                header, size = self._scan_header(path)
+            except Exception:
+                # Corrupt file found while scanning: quarantine it now.
+                self._quarantine(path, page_hash)
+                continue
+            persisted_for = persisted.get(page_hash.hex(), {})
+            last_access = float(persisted_for.get("last_access", path.stat().st_mtime))
+            self._index[page_hash] = {
+                "bytes": size,
+                "last_access": last_access,
+                "boundary_tokens": int(header.get("boundary_tokens", 0)),
+                "has_snapshot": bool(header.get("snapshot_len", 0)),
+            }
+            self._disk_bytes += size
+
+    def _scan_header(self, path: Path) -> tuple[dict, int]:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            raw = f.read(min(size, _MAX_HEADER + 16))
+        if len(raw) < len(MAGIC) + 8 or raw[: len(MAGIC)] != MAGIC:
+            raise ValueError("bad magic")
+        (hlen,) = struct.unpack_from("<I", raw, len(MAGIC))
+        if hlen > _MAX_HEADER or len(raw) < len(MAGIC) + 4 + hlen:
+            raise ValueError("bad header")
+        header = json.loads(raw[len(MAGIC) + 4 : len(MAGIC) + 4 + hlen].decode("utf-8"))
+        return header, size
+
+    def persist_index(self) -> None:
+        with self._lock:
+            payload = {
+                "version": 1,
+                "pages": {
+                    h.hex(): dict(entry) for h, entry in self._index.items()
+                },
+            }
+            _atomic_write(self.root_dir / "index.json", json.dumps(payload).encode("utf-8"))
+
+    # ---------------------------------------------------------------- internal
+    def _quarantine(self, path: Path, page_hash: bytes | None = None) -> None:
+        with self._lock:
+            try:
+                st = path.stat()
+                file_size = st.st_size
+            except OSError:
+                file_size = 0
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            if page_hash is not None:
+                entry = self._index.pop(page_hash, None)
+                if entry is not None:
+                    self._disk_bytes -= entry["bytes"]
+            self._corrupt += 1
+            _ = file_size
+
+    def _touch(self, page_hash: bytes) -> None:
+        entry = self._index.get(page_hash)
+        if entry is not None:
+            entry["last_access"] = float(self._clock())
+
+    def _ensure_capacity(self, incoming_bytes: int, exclude: bytes | None = None) -> None:
+        while self._disk_bytes + incoming_bytes > self.max_disk_bytes:
+            victim = None
+            for h, entry in self._index.items():
+                if exclude is not None and h == exclude:
+                    continue
+                if victim is None or entry["last_access"] < self._index[victim]["last_access"]:
+                    victim = h
+            if victim is None:
+                if self._disk_bytes + incoming_bytes > self.max_disk_bytes:
+                    raise ValueError("page exceeds max_disk_bytes")
+                return
+            self._delete(victim)
+            self._evictions += 1
+
+    def _delete(self, page_hash: bytes) -> bool:
+        entry = self._index.pop(page_hash, None)
+        try:
+            self._path(page_hash).unlink()
+        except FileNotFoundError:
+            pass
+        if entry is not None:
+            self._disk_bytes -= entry["bytes"]
+            return True
+        return False
+
+    def _build_file(self, page: KVPage, snapshot: BoundarySnapshot | None, boundary_tokens: int):
+        norm = page.as_numpy()
+        k = _contiguous(norm.k)
+        v = _contiguous(norm.v)
+        tensors = {}
+        header: dict[str, Any] = {"version": 1, "boundary_tokens": int(boundary_tokens)}
+
+        def store_kv(name: str, arr: np.ndarray):
+            if _is_int4_dtype(arr.dtype):
+                header[f"{name}_dtype"] = "int4"  # logical dtype
+                return pack_int4_nibbles(arr)
+            header[f"{name}_dtype"] = _dtype_name(arr.dtype)
+            return arr
+
+        k = store_kv("k", k)
+        v = store_kv("v", v)
+
+        def store_scales(name: str, arr: np.ndarray, kv_ndim: int):
+            a = np.asarray(arr)
+            if a.ndim == kv_ndim:  # replicated 8x scales -> 1x
+                a = pack_kv_scales_1x(a, verify=False)
+            a = _contiguous(a)
+            header[f"{name}_dtype"] = _dtype_name(a.dtype)
+            return a
+
+        k_sc = store_scales("k_scales", norm.k_scales, k.ndim)
+        v_sc = store_scales("v_scales", norm.v_scales, v.ndim)
+
+        header["kv_dtype"] = "int4" if header["k_dtype"] == "int4" else "int8"
+        header["scales_deduped"] = bool(np.asarray(norm.k_scales).ndim == k.ndim)
+        header["int4_packed"] = header["k_dtype"] == "int4"
+
+        body = bytearray()
+        tensor_meta = []
+        offset = 0
+        for name, arr in (("k", k), ("v", v), ("k_scales", k_sc), ("v_scales", v_sc)):
+            data = arr.tobytes()
+            tensor_meta.append(
+                {
+                    "name": name,
+                    "dtype": _dtype_name(arr.dtype),
+                    "shape": list(arr.shape),
+                    "offset": offset,
+                    "nbytes": len(data),
+                }
+            )
+            body += data
+            offset += len(data)
+        header["k_shape"] = tensor_meta[0]["shape"]
+        header["v_shape"] = tensor_meta[1]["shape"]
+        header["k_scales_shape"] = tensor_meta[2]["shape"]
+        header["v_scales_shape"] = tensor_meta[3]["shape"]
+        header["tensors"] = tensor_meta
+        snap = _json_blob(snapshot) if snapshot is not None else None
+        header["has_snapshot"] = snap is not None
+        snap_bytes = snap
+        return header, bytes(body), snap_bytes
+
+    def _store_file(self, page_hash: bytes, header: dict, body: bytes, snapshot: bytes | None, boundary_tokens: int) -> int:
+        path = self._path(page_hash)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = self._index.pop(page_hash, None)
+        if old is not None:
+            self._disk_bytes -= old["bytes"]
+        size = _write_file(path, header, body, snapshot)
+        self._index[page_hash] = {
+            "bytes": size,
+            "last_access": float(self._clock()),
+            "boundary_tokens": int(boundary_tokens),
+            "has_snapshot": bool(header.get("has_snapshot")),
+        }
+        self._disk_bytes += size
+        return size
+
+    # -------------------------------------------------------------------- public
+    def put_page(
+        self,
+        page_hash: bytes,
+        page: KVPage,
+        *,
+        snapshot: BoundarySnapshot | None = None,
+        boundary_tokens: int = 0,
+    ) -> int:
+        """Store ``page`` under ``page_hash``. Returns the stored file size in bytes.
+
+        Deduplicates by hash: if the page is already on disk and no new snapshot
+        needs to be attached, the existing file is kept (returns its size). Passing a
+        ``snapshot`` when the on-disk copy lacks one rewrites the file with the
+        snapshot attached.
+        """
+        h = _check_hash(page_hash)
+        snap = _as_boundary_snapshot(snapshot)
+        with self._lock:
+            existing = self._index.get(h)
+            if existing is not None and (snap is None or existing.get("has_snapshot")):
+                self._touch(h)
+                return int(existing["bytes"])
+            header, body, snap_bytes = self._build_file(page, snap, boundary_tokens)
+            size = _write_file_size(header, body, snap_bytes)
+            self._ensure_capacity(size, exclude=h)
+            return self._store_file(h, header, body, snap_bytes, boundary_tokens)
+
+    def put_page_async(
+        self,
+        page_hash: bytes,
+        page: KVPage,
+        *,
+        snapshot: BoundarySnapshot | None = None,
+        boundary_tokens: int = 0,
+    ) -> int:
+        """Enqueue an async write; returns the expected file size in bytes.
+
+        Serialize eagerly (consistent snapshot of the tensor state), then hand the
+        bytes to the writer pool. Use :meth:`flush` to wait for completion.
+        """
+        h = _check_hash(page_hash)
+        snap = _as_boundary_snapshot(snapshot)
+        with self._lock:
+            existing = self._index.get(h)
+            if existing is not None and (snap is None or existing.get("has_snapshot")):
+                self._touch(h)
+                return int(existing["bytes"])
+        header, body, snap_bytes = self._build_file(page, snap, boundary_tokens)
+        size = _write_file_size(header, body, snap_bytes)
+        with self._async_cv:
+            if self._closed:
+                raise RuntimeError("NVMeKVTierV3 is closed")
+            self._async_pending += 1
+            self._pending.append((h, header, body, snap_bytes, boundary_tokens))
+            self._async_cv.notify()
+        return size
+
+    def _worker(self) -> None:
+        while True:
+            with self._async_cv:
+                while not self._pending and not self._closed:
+                    self._async_cv.wait()
+                if not self._pending and self._closed:
+                    return
+                job = self._pending.pop(0)
+            h, header, body, snap_bytes, boundary_tokens = job
+            try:
+                with self._lock:
+                    self._ensure_capacity(_write_file_size(header, body, snap_bytes), exclude=h)
+                    self._store_file(h, header, body, snap_bytes, boundary_tokens)
+            finally:
+                with self._async_cv:
+                    self._async_pending -= 1
+                    self._async_done += 1
+                    self._async_cv.notify_all()
+
+    def flush(self, timeout: float | None = None) -> bool:
+        """Wait until all queued async writes complete. Returns False on timeout."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._async_cv:
+            while self._async_pending:
+                if deadline is None:
+                    self._async_cv.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._async_cv.wait(remaining)
+            return True
+
+    def close(self) -> None:
+        self.flush()
+        with self._async_cv:
+            self._closed = True
+            self._async_cv.notify_all()
+        for t in self._workers:
+            t.join(timeout=5.0)
+        self.persist_index()
+
+    def __enter__(self) -> "NVMeKVTierV3":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def get_page(self, page_hash: bytes):
+        """Read a page back. Returns ``(KVPage, boundary_snapshot | None, boundary_tokens)``.
+
+        Returns ``None`` (and quarantines the file) when the file is missing,
+        truncated or fails its CRC32 check.
+        """
+        h = _check_hash(page_hash)
+        with self._lock:
+            path = self._path(h)
+            index_entry = self._index.get(h)
+            if index_entry is None and not path.exists():
+                self._misses += 1
+                return None
+            try:
+                header, tensor_region, snap_bytes = _read_file(path)
+            except Exception:
+                self._quarantine(path, h)
+                self._misses += 1
+                return None
+            tensors = {t["name"]: t for t in header.get("tensors", [])}
+            if set(tensors) != {"k", "v", "k_scales", "v_scales"}:
+                self._quarantine(path, h)
+                self._misses += 1
+                return None
+
+            def _restore(name: str) -> np.ndarray:
+                t = tensors[name]
+                dtype = _dtype_from_name(t["dtype"])
+                off, n = int(t["offset"]), int(t["nbytes"])
+                return np.frombuffer(tensor_region[off : off + n], dtype=dtype).reshape(tuple(t["shape"])).copy()
+
+            k = _restore("k")
+            v = _restore("v")
+            if header.get("k_dtype") == "int4":
+                k = unpack_int4_nibbles(k, out_dtype=_INT4)
+                v = unpack_int4_nibbles(v, out_dtype=_INT4)
+            k_scales = _restore("k_scales")
+            v_scales = _restore("v_scales")
+            snapshot = _parse_json_blob(snap_bytes) if snap_bytes else None
+            snapshot = snapshot if isinstance(snapshot, BoundarySnapshot) else None
+            self._touch(h)
+            self._hits += 1
+            page = KVPage(k=k, v=v, k_scales=k_scales, v_scales=v_scales)
+            return page, snapshot, int(header.get("boundary_tokens", 0))
+
+    def has_page(self, page_hash: bytes) -> bool:
+        with self._lock:
+            h = _check_hash(page_hash)
+            return h in self._index
+
+    def delete_page(self, page_hash: bytes) -> bool:
+        with self._lock:
+            h = _check_hash(page_hash)
+            return self._delete(h)
+
+    def sweep_ttl(self, now: float | None = None) -> list[bytes]:
+        if self.ttl_cold_s is None:
+            return []
+        now = float(self._clock()) if now is None else float(now)
+        removed: list[bytes] = []
+        with self._lock:
+            for h, entry in list(self._index.items()):
+                if now - entry["last_access"] > self.ttl_cold_s:
+                    self._delete(h)
+                    removed.append(h)
+            self._ttl_evictions += len(removed)
+        return removed
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "pages_on_disk": len(self._index),
+                "disk_bytes_used": self._disk_bytes,
+                "max_disk_bytes": self.max_disk_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+                "ttl_evictions": self._ttl_evictions,
+                "corrupt_files_quarantined": self._corrupt,
+                "async_writes_completed": self._async_done,
+            }
+
+
+# ---------------------------------------------------------------------------
+# Warm-restart manifest: persist pinned prefixes + parked turns across restarts
+# ---------------------------------------------------------------------------
+
+_MANIFEST_MAGIC = b"TKWM3\x00\x00\x01"
+
+
+def _decompact(snapshot: Any) -> Any:
+    """Decompress a CompactBoundarySnapshotV3 to BoundarySnapshot if needed."""
+    if snapshot is not None and hasattr(snapshot, "to_boundary_snapshot"):
+        return snapshot.to_boundary_snapshot()
+    return snapshot
+
+
+def _enc_snapshot(snapshot: Any):
+    if snapshot is None:
+        return None
+    return _encode_value(_decompact(snapshot))
+
+
+def _dec_snapshot(node):
+    if node is None:
+        return None
+    return _decode_value(node)
+
+
+class WarmRestartCacheManifestV3:
+    """In-memory view of a warm-restart manifest persisted under ``<root>/warm_manifest/``.
+
+    The manifest records, for every pinned system prefix and every parked turn:
+    the token ids, hash chain, optional tail/boundary snapshots, and hit
+    counters — everything needed to reconstruct the in-memory state after a
+    server restart without re-prefilling. KV page bytes themselves live in the
+    :class:`NVMeKVTierV3` store under the same ``root_dir``.
+    """
+
+    VERSION = 1
+
+    def __init__(self) -> None:
+        self.created_at = time.time()
+        self.pinned_prefixes: list[dict] = []
+        self.parked_turns: list[dict] = []
+
+    # ------------------------------------------------------------------
+    def to_dict(self) -> dict:
+        return {
+            "version": self.VERSION,
+            "created_at": self.created_at,
+            "pinned_prefixes": self.pinned_prefixes,
+            "parked_turns": self.parked_turns,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "WarmRestartCacheManifestV3":
+        manifest = cls()
+        manifest.created_at = float(data.get("created_at", 0.0))
+        manifest.pinned_prefixes = list(data.get("pinned_prefixes", []))
+        manifest.parked_turns = list(data.get("parked_turns", []))
+        return manifest
+
+    def save(self, root_dir: str | Path) -> int:
+        path = Path(root_dir) / "warm_manifest" / "manifest.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self.to_dict(), separators=(",", ":")).encode("utf-8")
+        framed = (
+            _MANIFEST_MAGIC
+            + struct.pack("<I", len(payload))
+            + payload
+            + struct.pack("<I", _crc32(_MANIFEST_MAGIC + struct.pack("<I", len(payload)) + payload))
+        )
+        _atomic_write(path, framed)
+        return len(framed)
+
+    @classmethod
+    def load(cls, root_dir: str | Path) -> "WarmRestartCacheManifestV3":
+        path = Path(root_dir) / "warm_manifest" / "manifest.json"
+        raw = path.read_bytes()
+        if raw[: len(_MANIFEST_MAGIC)] != _MANIFEST_MAGIC:
+            raise ValueError("not a warm-restart manifest")
+        (hlen,) = struct.unpack_from("<I", raw, len(_MANIFEST_MAGIC))
+        header_start = len(_MANIFEST_MAGIC) + 4
+        if hlen > len(raw) - header_start - 4:
+            raise ValueError("bad manifest length")
+        (stored_crc,) = struct.unpack_from("<I", raw, len(raw) - 4)
+        if _crc32(raw[:-4]) != stored_crc:
+            raise ValueError("manifest crc32 mismatch")
+        payload = raw[header_start : header_start + hlen]
+        return cls.from_dict(json.loads(payload))
+
+
+def save_warm_restart_manifest(
+    root_dir: str | Path,
+    *,
+    prefix_cache: Any = None,
+    tiered_kv: TieredKVManagerV3 | None = None,
+    nvme: NVMeKVTierV3 | None = None,
+) -> dict[str, int]:
+    """Persist pinned prefixes + parked turns (and their KV pages) under ``root_dir``.
+
+    Pages referenced by pinned prefixes / parked turns are copied into the NVMe
+    tier (under the same ``root_dir``) when ``tiered_kv`` is provided. Returns a
+    small stats dict.
+    """
+    root = Path(root_dir)
+    nvme = nvme if nvme is not None else NVMeKVTierV3(root)
+    manifest = WarmRestartCacheManifestV3()
+    stats = {"pinned_prefixes": 0, "parked_turns": 0, "pages_written": 0, "missing_pages": 0}
+
+    seen_pages: set[bytes] = set()
+
+    def stash_page(page_hash: bytes) -> None:
+        if page_hash in seen_pages:
+            return
+        seen_pages.add(page_hash)
+        if tiered_kv is None:
+            return
+        page = tiered_kv.get_page(page_hash)
+        if page is None:
+            stats["missing_pages"] += 1
+            return
+        nvme.put_page(page_hash, page)
+        stats["pages_written"] += 1
+
+    if prefix_cache is not None:
+        for pin in list(getattr(prefix_cache, "_pinned_prefixes", {}).values()):
+            hashes = [bytes(h) for h in pin.page_hashes]
+            tail_node = _enc_snapshot(getattr(pin, "tail_snapshot", None))
+            manifest.pinned_prefixes.append(
+                {
+                    "name": pin.name,
+                    "tokens": [int(t) for t in pin.tokens],
+                    "total_tokens": int(pin.total_tokens),
+                    "total_pages": int(pin.total_pages),
+                    "page_hashes": [h.hex() for h in hashes],
+                    "tail_snapshot": tail_node,
+                    "hits": int(getattr(pin, "hits", 0)),
+                    "created_at": float(getattr(pin, "created_at", 0.0)),
+                }
+            )
+            for h in hashes:
+                stash_page(h)
+            stats["pinned_prefixes"] += 1
+
+        for entry in list(getattr(prefix_cache, "_parked", {}).values()):
+            hashes = [bytes(h) for h in entry.page_hashes]
+            boundary = _enc_snapshot(_decompact(getattr(entry, "boundary_snapshot", None)))
+            aligned = _enc_snapshot(_decompact(getattr(entry, "aligned_boundary_snapshot", None)))
+            tail = _enc_snapshot(getattr(entry, "tail_snapshot", None))
+            manifest.parked_turns.append(
+                {
+                    "tokens": [int(t) for t in getattr(entry, "tokens", ()) or ()],
+                    "page_hashes": [h.hex() for h in hashes],
+                    "total_tokens": int(entry.total_tokens),
+                    "full_pages": int(entry.full_pages),
+                    "tail_tokens": [int(t) for t in entry.tail_tokens],
+                    "tail_len": int(entry.tail_len),
+                    "phys_pages": [int(p) for p in entry.phys_pages],
+                    "boundary_snapshot": boundary,
+                    "aligned_boundary_snapshot": aligned,
+                    "tail_snapshot": tail,
+                    "hits": int(getattr(entry, "hits", 0)),
+                    "created_at": float(getattr(entry, "created_at", 0.0)),
+                    "last_access": float(getattr(entry, "last_access", 0.0)),
+                }
+            )
+            for h in hashes:
+                stash_page(h)
+            stats["parked_turns"] += 1
+
+    stats["bytes_written"] = manifest.save(root)
+    return stats
+
+
+def load_warm_restart_manifest(root_dir: str | Path) -> WarmRestartCacheManifestV3:
+    return WarmRestartCacheManifestV3.load(root_dir)
+
+
+def restore_into_tiered_and_prefix_cache(
+    root_dir: str | Path,
+    *,
+    tiered_kv: TieredKVManagerV3 | None = None,
+    prefix_cache: Any = None,
+    alloc_phys_page_fn: Callable[[], int] | None = None,
+) -> dict[str, int]:
+    """Reload a persisted warm-restart manifest after a server restart.
+
+    KV pages referenced by the manifest are read from the NVMe tier and loaded
+    into ``tiered_kv`` (host tier) when given, and/or into ``prefix_cache``
+    (pinned prefixes re-pinned; parked turns re-registered) when given.
+    ``alloc_phys_page_fn`` may supply phys page ids for the prefix cache; when
+    absent, phys ids come from ``tiered_kv`` insertions or a local counter.
+    """
+    from models.inkling2_small.serving.session_parking import ParkedTurnEntry
+
+    stats = {
+        "tiered_pages": 0,
+        "prefix_cache_pages": 0,
+        "pinned_prefixes": 0,
+        "parked_turns": 0,
+        "missing_pages": 0,
+    }
+    root = Path(root_dir)
+    manifest_path = root / "warm_manifest" / "manifest.json"
+    if not manifest_path.exists():
+        return stats
+    manifest = load_warm_restart_manifest(root)
+
+    nvme = NVMeKVTierV3(root)
+    phys_counter = iter(range(1, 2**31))
+    phys_of: dict[bytes, int] = {}
+    try:
+        needed = []
+        for coll in (manifest.pinned_prefixes, manifest.parked_turns):
+            for rec in coll:
+                for h in rec["page_hashes"]:
+                    hb = bytes.fromhex(h)
+                    if hb not in phys_of:
+                        phys_of[hb] = -1  # placeholder
+                        needed.append(hb)
+
+        for h in needed:
+            got = nvme.get_page(h)
+            if got is None:
+                stats["missing_pages"] += 1
+                continue
+            page, _snapshot, boundary_tokens = got
+            phys = None
+            if tiered_kv is not None:
+                phys = int(tiered_kv.insert_page(h, page, boundary_tokens=boundary_tokens))
+                stats["tiered_pages"] += 1
+            elif alloc_phys_page_fn is not None:
+                phys = int(alloc_phys_page_fn())
+            if phys is None:
+                phys = next(phys_counter)
+            phys_of[h] = phys
+    finally:
+        nvme.close()
+
+    if prefix_cache is not None:
+        def _insert_pages(hashes: list[str], aligned_snap) -> list[int]:
+            phys_pages: list[int] = []
+            parent = None
+            for h_hex in hashes:
+                h = bytes.fromhex(h_hex)
+                phys = phys_of.get(h)
+                if phys is None or phys < 0:
+                    continue
+                snap = aligned_snap if h_hex == hashes[-1] else None
+                prefix_cache.insert_or_pin_page(parent, h, phys, snapshot=snap)
+                phys_pages.append(phys)
+                parent = h
+                stats["prefix_cache_pages"] += 1
+            return phys_pages
+
+        for rec in manifest.pinned_prefixes:
+            hashes = rec["page_hashes"]
+            tail = _decode_value(rec["tail_snapshot"]) if rec.get("tail_snapshot") else None
+            _insert_pages(hashes, None)
+            prefix_cache.pin_prefix(
+                rec["tokens"],
+                tail_snapshot=tail,
+                name=rec.get("name"),
+            )
+            stats["pinned_prefixes"] += 1
+
+        for rec in manifest.parked_turns:
+            hashes = rec["page_hashes"]
+            aligned = _dec_snapshot(rec.get("aligned_boundary_snapshot"))
+            phys_pages = _insert_pages(hashes, aligned)
+            boundary = _dec_snapshot(rec.get("boundary_snapshot"))
+            tail = _decode_value(rec["tail_snapshot"]) if rec.get("tail_snapshot") else None
+            key = _token_key(rec)
+            entry = ParkedTurnEntry(
+                key=key,
+                page_hashes=tuple(bytes.fromhex(h) for h in hashes),
+                phys_pages=tuple(phys_pages),
+                total_tokens=int(rec["total_tokens"]),
+                full_pages=int(rec["full_pages"]),
+                tail_tokens=tuple(int(t) for t in rec["tail_tokens"]),
+                tail_len=int(rec["tail_len"]),
+                boundary_snapshot=boundary,
+                aligned_boundary_snapshot=aligned,
+                tail_snapshot=tail,
+                hits=int(rec.get("hits", 0)),
+                created_at=float(rec.get("created_at", time.time())),
+                last_access=float(rec.get("last_access", time.time())),
+            )
+            with prefix_cache._lock:
+                prefix_cache._parked[key] = entry
+                prefix_cache._parked_tail_bytes = int(
+                    getattr(prefix_cache, "_parked_tail_bytes", 0)
+                ) + entry.nbytes
+                prefix_cache._pin_hashes_locked(entry.page_hashes, parked=True)
+            stats["parked_turns"] += 1
+
+    return stats
+
+
+def _token_key(rec: dict) -> bytes:
+    tokens = rec.get("tokens") or []
+    if tokens:
+        import hashlib
+
+        return hashlib.sha256(np.ascontiguousarray(tokens, dtype="<i4").view(np.uint8)).digest()
+    h = bytes.fromhex(rec["page_hashes"][0])
+    return h

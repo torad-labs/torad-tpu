@@ -674,3 +674,36 @@ def test_parked_turn_nbytes_does_not_double_count_shared_boundary() -> None:
     expected = shared_bs.nbytes + tail.tail_only_nbytes + 32 * 1
     assert cache.parked_tail_bytes() == expected
 
+
+def test_radix_subpage_cow_fork_across_four_siblings() -> None:
+    """Verify unpinned mid-page `insert_subpage_branch` serves 4 sibling subagents via `radix_subpage`."""
+    page_size = 16
+    cache = TurnAwarePrefixCacheV3(page_size=page_size)
+    shared = list(range(5000, 5000 + page_size * 2 + 6))  # 38 tokens = 2 full pages + 6 tail tokens
+    bs = _boundary_snapshot(len(shared))
+    tail = SubPageTailSnapshot(
+        k_tail=np.ones((6, 4), dtype=np.int8),
+        v_tail=np.ones((6, 4), dtype=np.int8) * 2,
+        k_sc_tail=np.ones((6, 2), dtype=np.int16),
+        v_sc_tail=np.ones((6, 2), dtype=np.int16),
+        tail_tokens=tuple(shared[-6:]),
+        total_tokens=len(shared),
+        boundary_snapshot=bs,
+    )
+    cache.insert_subpage_branch(
+        shared, [7101, 7102], already_cached_hashes=[], boundary_snapshot=bs, tail_snapshot=tail
+    )
+    for sib in range(4):
+        prompt = shared + [8000 + sib, 8100 + sib]
+        m = cache.match_prompt(prompt)
+        assert m.source == "radix_subpage"
+        assert m.matched_tokens == 38
+        assert m.phys_pages == [7101, 7102]
+        assert m.tail_snapshot is not None
+        assert m.tail_snapshot is not tail
+        cache.release_pages(m.page_hashes)
+    st = cache.stats()
+    assert st["radix_subpage_hits"] == 4
+    assert st["radix_subpage"]["snapshot_nodes"] >= 1
+
+

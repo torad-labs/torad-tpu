@@ -29,7 +29,7 @@ import urllib.request
 import uuid
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.chat_format import (
@@ -54,6 +54,7 @@ from models.inkling2_small.serving.compaction_guard import (
     resolve_advertised_context,
 )
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
+from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
 
 V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
@@ -241,6 +242,68 @@ class _ActivityTracker:
             return 0, round(idle, 2)
 
 
+class _SLOSpan:
+    """Per-request wall-clock TTFT/TPOT/max-ITL tracker feeding RollingSLORecorderV3."""
+
+    def __init__(
+        self,
+        tid: str,
+        recorder: RollingSLORecorderV3,
+        clock: Callable[[], float],
+    ) -> None:
+        self.tenant_id = tid
+        self.recorder = recorder
+        self.clock = clock
+        self.t0 = float(clock())
+        self.t_first: Optional[float] = None
+        self.t_prev: Optional[float] = None
+        self.max_itl_ms: float = 0.0
+        self.recorded: bool = False
+
+    def on_chunk(self) -> None:
+        now = float(self.clock())
+        if self.t_first is None:
+            self.t_first = now
+        elif self.t_prev is not None:
+            itl = max(0.0, (now - self.t_prev) * 1000.0)
+            if itl > self.max_itl_ms:
+                self.max_itl_ms = itl
+        self.t_prev = now
+
+    def finish(
+        self,
+        *,
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        finish_reason: str,
+    ) -> None:
+        if self.recorded:
+            return
+        self.recorded = True
+        now = float(self.clock())
+        e2e_ms = max(0.0, (now - self.t0) * 1000.0)
+        ttft_ms = (
+            max(0.0, (self.t_first - self.t0) * 1000.0)
+            if self.t_first is not None
+            else e2e_ms
+        )
+        decode_ms = max(0.0, e2e_ms - ttft_ms)
+        comp = max(0, int(completion_tokens))
+        tpot_ms = (decode_ms / max(1, comp - 1)) if comp > 1 else 0.0
+        self.recorder.record_request(
+            tenant_id=self.tenant_id,
+            ttft_ms=ttft_ms,
+            tpot_ms=tpot_ms,
+            max_itl_ms=self.max_itl_ms,
+            e2e_ms=e2e_ms,
+            prompt_tokens=int(prompt_tokens),
+            cached_tokens=int(cached_tokens),
+            completion_tokens=comp,
+            finish_reason=str(finish_reason),
+        )
+
+
 def _probe_gcp_preempted_metadata(timeout_s: float = 0.5) -> Optional[bool]:
     """Query GCE/TPU metadata server once.
 
@@ -360,6 +423,8 @@ def build_v3_app(
     )
     app.state.activity_tracker = activity
     app.state.preemption_watcher = preempt_watcher
+    slo_recorder = RollingSLORecorderV3(clock=clock_fn)
+    app.state.slo_recorder = slo_recorder
 
     @app.get("/health")
     async def health():
@@ -465,7 +530,15 @@ def build_v3_app(
         out_metrics["max_context"] = max_context
         out_metrics["advertised_context"] = eff_advertised_context
         out_metrics["compaction_self_heals"] = compaction_self_heals_box[0]
+        out_metrics["slo"] = slo_recorder.snapshot()
         return out_metrics
+
+    @app.get("/metrics/prometheus")
+    async def metrics_prometheus():
+        return PlainTextResponse(
+            slo_recorder.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @app.get("/v1/models")
     async def list_models(request: Request):
@@ -690,6 +763,7 @@ def build_v3_app(
             or "default"
         )
         activity.enter()
+        slo_span = _SLOSpan(tenant_id, slo_recorder, clock_fn)
         req_id, out_q = scheduler.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -749,6 +823,12 @@ def build_v3_app(
                                 item.get("stopped_token_id"),
                             )
                             cached_n = int(item.get("cached_tokens", 0))
+                            slo_span.finish(
+                                prompt_tokens=item["prompt_tokens"],
+                                cached_tokens=cached_n,
+                                completion_tokens=item["completion_tokens"],
+                                finish_reason=item["finish_reason"],
+                            )
                             fin = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -764,6 +844,7 @@ def build_v3_app(
                             }
                             yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n".encode("utf-8")
                             continue
+                        slo_span.on_chunk()
                         if item.get("tool_calls"):
                             s_tcs.extend(item["tool_calls"])
                         delta_obj: dict[str, Any] = {}
@@ -819,7 +900,14 @@ def build_v3_app(
                     comp_n = item["completion_tokens"]
                     gen_before_eos = item.get("generated_tokens_before_eos")
                     stopped_tid_c = item.get("stopped_token_id")
+                    slo_span.finish(
+                        prompt_tokens=prompt_n,
+                        cached_tokens=cached_n,
+                        completion_tokens=comp_n,
+                        finish_reason=finish_reason,
+                    )
                     continue
+                slo_span.on_chunk()
                 if item.get("reasoning"):
                     reason_parts.append(item["reasoning"])
                 if item.get("content"):
@@ -918,6 +1006,7 @@ def build_v3_app(
             or "default"
         )
         activity.enter()
+        slo_span_a = _SLOSpan(tenant_id, slo_recorder, clock_fn)
         req_id, out_q = scheduler.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -1002,7 +1091,14 @@ def build_v3_app(
                             )
                             stop_reason = "tool_use" if fr == "tool_calls" else ("max_tokens" if fr == "length" else "end_turn")
                             comp_n = int(item["completion_tokens"])
+                            slo_span_a.finish(
+                                prompt_tokens=item["prompt_tokens"],
+                                cached_tokens=int(item.get("cached_tokens", 0)),
+                                completion_tokens=comp_n,
+                                finish_reason=fr,
+                            )
                             continue
+                        slo_span_a.on_chunk()
                         if item.get("reasoning"):
                             s_reason_a.append(item["reasoning"])
                             if cur_type != "thinking":
@@ -1147,7 +1243,14 @@ def build_v3_app(
                     comp_n = item["completion_tokens"]
                     gen_before_eos_a = item.get("generated_tokens_before_eos")
                     stopped_tid_a = item.get("stopped_token_id")
+                    slo_span_a.finish(
+                        prompt_tokens=prompt_n,
+                        cached_tokens=int(item.get("cached_tokens", 0)),
+                        completion_tokens=comp_n,
+                        finish_reason=finish_reason,
+                    )
                     continue
+                slo_span_a.on_chunk()
                 if item.get("reasoning"):
                     reason_parts.append(item["reasoning"])
                 if item.get("content"):
@@ -1231,6 +1334,8 @@ def run_v3_gguf_server(
     draft_depth: int = 7,
     idle_offload_ttl_s: float = 1800.0,
     host_kv_gb: float = 128.0,
+    kv_disk_cache_dir: Optional[str] = None,
+    kv_disk_gb: float = 256.0,
     system_prefix_file: Optional[str] = None,
     quest_topk_pages: int = 0,
     export_checkpoint: Optional[str] = None,
@@ -1350,6 +1455,8 @@ def run_v3_gguf_server(
         draft_depth=draft_depth,
         idle_offload_ttl_s=(idle_offload_ttl_s if idle_offload_ttl_s > 0 else None),
         host_kv_budget_bytes=max(0, int(float(host_kv_gb) * (1024**3))),
+        kv_disk_cache_dir=kv_disk_cache_dir,
+        kv_disk_budget_bytes=max(1, int(float(kv_disk_gb) * (1024**3))),
         stop_token_ids=tuple(sorted(resolve_stop_token_ids(tokenizer))),
         quest_top_k_pages=(quest_topk_pages if quest_topk_pages > 0 else None),
     )
