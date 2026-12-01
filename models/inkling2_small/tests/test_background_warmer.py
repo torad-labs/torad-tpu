@@ -1,7 +1,7 @@
 import io
 import sys
 from pathlib import Path
-from threading import Event, Thread, get_ident
+from threading import Event, get_ident
 from types import SimpleNamespace
 import urllib.request
 
@@ -45,7 +45,7 @@ def server(monkeypatch, tmp_path):
     def make_scheduler(engine, _tokenizer, **_kwargs):
         return SimpleNamespace(
             engine=engine, use_dspark=False, _active=[], _prefilling=[], _pending=[],
-            _thread=Thread(),
+            _thread=SimpleNamespace(is_alive=lambda: True),
         )
 
     monkeypatch.setattr(http_app, "LiveTPUv3Scheduler", make_scheduler)
@@ -266,7 +266,7 @@ def test_metrics_reports_exact_warmup_timings_and_upload_count(tmp_path: Path):
     warmer.warm_essential(lambda: (tmp_path / "essential-cache").touch())
     scheduler = SimpleNamespace(
         engine=SimpleNamespace(num_chips=4, devices=[]), use_dspark=False,
-        _active=[], _prefilling=[], _pending=[], _thread=Thread(),
+        _active=[], _prefilling=[], _pending=[], _thread=SimpleNamespace(is_alive=lambda: True),
     )
     app = http_app.build_v3_app(
         scheduler, object(), model_id="test", max_context=8192,

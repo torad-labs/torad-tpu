@@ -114,6 +114,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/fair_batch_prefill.py",
         "models/inkling2_small/serving/fleet_proxy_gateway.py",
         "models/inkling2_small/serving/flight_recorder.py",
+        "models/inkling2_small/serving/hang_watchdog.py",
         "models/inkling2_small/serving/http_app.py",
         "models/inkling2_small/serving/kv_ab_evaluator.py",
         "models/inkling2_small/serving/live_preemption.py",

@@ -43,6 +43,7 @@ from models.inkling2_small.serving.chat_format import (
     Inkling2StreamParser,
     render_inkling2_prompt,
 )
+from models.inkling2_small.serving.hang_watchdog import SchedulerHangWatchdogV3
 from models.inkling2_small.serving.scheduler import (
     AsyncLiveTPUv3Scheduler,
     IncrementalTokenizerDecoder,
@@ -522,16 +523,33 @@ def build_v3_app(
     preemption_probe_fn: Optional[Callable[[], Optional[bool]]] = None,
     clock_fn: Callable[[], float] = time.monotonic,
     background_warmer: Optional[BackgroundShapeWarmer] = None,
+    hang_watchdog: Optional[SchedulerHangWatchdogV3] = None,
 ) -> FastAPI:
+    if hang_watchdog is None:
+        hang_watchdog = SchedulerHangWatchdogV3(scheduler, clock_fn=clock_fn)
+    else:
+        hang_watchdog.bind_scheduler(scheduler)
+    attach_watchdog = getattr(scheduler, "attach_watchdog", None)
+    if callable(attach_watchdog):
+        attach_watchdog(hang_watchdog)
+    else:
+        try:
+            scheduler.hang_watchdog = hang_watchdog
+        except (AttributeError, TypeError):
+            pass
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         try:
+            hang_watchdog.start()
             yield
         finally:
+            await asyncio.to_thread(hang_watchdog.stop)
             if background_warmer is not None:
                 await asyncio.to_thread(background_warmer.stop)
 
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)", lifespan=lifespan)
+    app.state.hang_watchdog = hang_watchdog
     eff_advertised_context = resolve_advertised_context(max_context, advertised_context)
     compaction_self_heals_box = [0]
     activity = _ActivityTracker(clock=clock_fn)
@@ -597,11 +615,18 @@ def build_v3_app(
     @app.get("/health")
     async def health():
         eng = scheduler.engine
-        try:
-            m_stats = eng.devices[0].memory_stats() or {}
-            m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
-        except Exception:
-            m_gib = 0.0
+        scheduler_alive = bool(scheduler._thread.is_alive())
+        wd_status = hang_watchdog.status()
+        watchdog_stalled = bool(wd_status["stalled"])
+        watchdog_healthy = bool(wd_status["healthy"]) and scheduler_alive
+        m_gib = 0.0
+        # A readiness failure should not depend on a call into a hung TPU runtime.
+        if scheduler_alive and not watchdog_stalled:
+            try:
+                m_stats = eng.devices[0].memory_stats() or {}
+                m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
+            except Exception:
+                pass
         n_active = len(scheduler._active)
         n_prefill = len(scheduler._prefilling)
         n_pending = len(scheduler._pending)
@@ -610,8 +635,14 @@ def build_v3_app(
         )
         draining = preempt_watcher.draining
         preempted = preempt_watcher.preempted
+        if watchdog_stalled:
+            health_status = "stalled"
+        elif not scheduler_alive:
+            health_status = "unhealthy"
+        else:
+            health_status = "draining" if draining else "ok"
         payload = {
-            "status": "draining" if draining else "ok",
+            "status": health_status,
             "mode": "tpu_v5p_direct_gguf_v3",
             "model_id": model_id,
             "num_chips": eng.num_chips,
@@ -626,13 +657,17 @@ def build_v3_app(
             "idle_seconds": idle_s,
             "draining": draining,
             "preempted": preempted,
-            "scheduler_alive": scheduler._thread.is_alive(),
+            "scheduler_alive": scheduler_alive,
+            "watchdog_healthy": watchdog_healthy,
+            "watchdog_stalled": watchdog_stalled,
+            "watchdog_phase": wd_status["phase"],
+            "watchdog_stall_seconds": wd_status["stall_seconds"],
             "max_context": max_context,
             "chip0_hbm_gib": round(m_gib, 2),
         }
         if background_warmer is not None:
             payload["warmup_stage"] = background_warmer.status()["stage"]
-        if draining:
+        if draining or watchdog_stalled or not scheduler_alive:
             return JSONResponse(status_code=503, content=payload)
         return payload
 
@@ -688,6 +723,7 @@ def build_v3_app(
             "preempted": preempt_watcher.preempted,
             "boot_benchmark": boot_bench or {},
         }
+        out_metrics["hang_watchdog"] = hang_watchdog.status()
         if background_warmer is not None:
             out_metrics["warmup"] = background_warmer.status()
         preempt_fn = getattr(scheduler, "preemption_stats", None)
@@ -1944,6 +1980,7 @@ def run_v3_gguf_server(
         use_dspark=(dspark_w is not None and draft_depth > 0),
         max_batch_size=max_batch_size,
     )
+    hang_watchdog = SchedulerHangWatchdogV3(scheduler)
     app = build_v3_app(
         scheduler,
         tokenizer,
@@ -1952,6 +1989,7 @@ def run_v3_gguf_server(
         advertised_context=advertised_context,
         api_key=api_key,
         background_warmer=background_warmer,
+        hang_watchdog=hang_watchdog,
     )
     print(
         f"[torad-tpu-serve] Direct-GGUF v3 listening on http://{host}:{port} "
@@ -1960,7 +1998,11 @@ def run_v3_gguf_server(
         flush=True,
     )
     background_warmer.start()
-    uvicorn.run(app, host=host, port=port, log_level=log_level)
+    try:
+        hang_watchdog.start()
+        uvicorn.run(app, host=host, port=port, log_level=log_level)
+    finally:
+        hang_watchdog.stop()
     return 0
 
 
