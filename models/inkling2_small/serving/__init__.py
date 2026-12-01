@@ -108,6 +108,62 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "PLDPackedMetaCodecV3",
         "verify_tree_leviathan_jax",
     ),
+    "models.inkling2_small.serving.adaptive_kv_controller": (
+        "DEFAULT_PYRAMID_SENSITIVITY_WEIGHTS",
+        "INKLING2_GLOBAL_LAYER_IDS",
+        "LayerAdaptiveQuestControllerV3",
+        "LayerQuestSchedule",
+        "allocate_integer_layer_budgets",
+        "calibrate_layer_retrieval_weights",
+    ),
+    "models.inkling2_small.serving.disagg_kv_handoff": (
+        "DisaggKVHandoffEndpointV3",
+        "MAGIC_BUNDLE",
+        "SessionHandoffDescriptor",
+        "decode_kv_page_wire",
+        "encode_kv_page_wire",
+    ),
+    "models.inkling2_small.serving.proactive_compaction_cache": (
+        "CompactedPrefixCheckpoint",
+        "CompactionAccelerationResult",
+        "PrewarmJob",
+        "ProactiveCompactionCoordinatorV3",
+        "build_background_summary_prompt",
+        "compute_messages_digest",
+    ),
+    "models.inkling2_small.serving.structured_tool_grammar": (
+        "CompiledToolSchemaV3",
+        "IncrementalJSONToolFSMV3",
+        "ToolJumpForwardDrafterV3",
+        "blend_grammar_pld_dspark_batch",
+        "compile_tool_schemas",
+    ),
+    "models.inkling2_small.serving.flight_recorder": (
+        "AnomalyFinding",
+        "FlightEvent",
+        "ServingFlightRecorderV3",
+        "sanitize_Correlation_id",
+        "verify_and_load_incident_bundle",
+    ),
+    "models.inkling2_small.serving.spec_depth_autotuner": (
+        "OnlineSpecDepthAutotunerV3",
+        "SpecAction",
+        "TPUv5pSpecCostModelV3",
+        "build_active_depth_mask_np",
+        "classify_spec_regime",
+    ),
+    "models.inkling2_small.serving.speculative_tool_prefetch": (
+        "SpeculativeTurnPrefetchCoordinatorV3",
+        "ToolResultTokenMemoV3",
+        "TurnContinuationSeed",
+    ),
+    "models.inkling2_small.serving.tenant_qos_shaper": (
+        "AdmissionGateVerdict",
+        "QueueFullError",
+        "QueuedQoSTicket",
+        "TenantQoSShaperV3",
+        "classify_qos_tier",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

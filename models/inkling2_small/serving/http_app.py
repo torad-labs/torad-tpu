@@ -33,7 +33,7 @@ import urllib.request
 import uuid
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
@@ -56,10 +56,16 @@ from models.inkling2_small.serving.scheduler import (
 from models.inkling2_small.serving.compact_snapshot_and_autopin import AutoSystemPrefixDetectorV3
 from models.inkling2_small.serving.compaction_guard import (
     fit_compaction_messages_to_budget,
+    is_compaction_request,
     resolve_advertised_context,
 )
+from models.inkling2_small.serving.disagg_kv_handoff import DisaggKVHandoffEndpointV3
+from models.inkling2_small.serving.flight_recorder import ServingFlightRecorderV3
+from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
+from models.inkling2_small.serving.speculative_tool_prefetch import SpeculativeTurnPrefetchCoordinatorV3
+from models.inkling2_small.serving.tenant_qos_shaper import TenantQoSShaperV3, classify_qos_tier
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
 
 V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
@@ -249,22 +255,51 @@ class _ActivityTracker:
 
 
 class _SLOSpan:
-    """Per-request wall-clock TTFT/TPOT/max-ITL tracker feeding RollingSLORecorderV3."""
+    """Per-request wall-clock TTFT/TPOT/max-ITL tracker feeding SLO, QoS & FlightRecorder."""
 
     def __init__(
         self,
         tid: str,
         recorder: RollingSLORecorderV3,
         clock: Callable[[], float],
+        *,
+        flight_recorder: Optional[ServingFlightRecorderV3] = None,
+        qos_shaper: Optional[TenantQoSShaperV3] = None,
+        qos_tier: str = "standard",
     ) -> None:
         self.tenant_id = tid
         self.recorder = recorder
         self.clock = clock
+        self.flight_recorder = flight_recorder
+        self.qos_shaper = qos_shaper
+        self.qos_tier = qos_tier
+        self.request_id: str = ""
         self.t0 = float(clock())
         self.t_first: Optional[float] = None
         self.t_prev: Optional[float] = None
         self.max_itl_ms: float = 0.0
         self.recorded: bool = False
+        self.released: bool = False
+
+    def bind_request(self, req_id: str, prompt_tokens: int) -> None:
+        self.request_id = str(req_id)
+        if self.qos_shaper is not None:
+            try:
+                self.qos_shaper.on_request_started(
+                    self.request_id, self.tenant_id, self.qos_tier  # type: ignore[arg-type]
+                )
+            except Exception:
+                pass
+        if self.flight_recorder is not None:
+            try:
+                self.flight_recorder.record(
+                    "request_admit",
+                    self.request_id,
+                    tenant_id=self.tenant_id,
+                    prompt_tokens=int(prompt_tokens),
+                )
+            except Exception:
+                pass
 
     def on_chunk(self) -> None:
         now = float(self.clock())
@@ -297,17 +332,66 @@ class _SLOSpan:
         decode_ms = max(0.0, e2e_ms - ttft_ms)
         comp = max(0, int(completion_tokens))
         tpot_ms = (decode_ms / max(1, comp - 1)) if comp > 1 else 0.0
+        p_toks = int(prompt_tokens)
+        c_toks = int(cached_tokens)
         self.recorder.record_request(
             tenant_id=self.tenant_id,
             ttft_ms=ttft_ms,
             tpot_ms=tpot_ms,
             max_itl_ms=self.max_itl_ms,
             e2e_ms=e2e_ms,
-            prompt_tokens=int(prompt_tokens),
-            cached_tokens=int(cached_tokens),
+            prompt_tokens=p_toks,
+            cached_tokens=c_toks,
             completion_tokens=comp,
             finish_reason=str(finish_reason),
         )
+        if self.qos_shaper is not None:
+            try:
+                self.qos_shaper.on_tokens_served(
+                    self.tenant_id,
+                    self.qos_tier,  # type: ignore[arg-type]
+                    uncached_prefill_tokens=max(0, p_toks - c_toks),
+                    cached_prefill_tokens=max(0, c_toks),
+                    decode_tokens=comp,
+                )
+            except Exception:
+                pass
+        if self.flight_recorder is not None:
+            fr_str = str(finish_reason)
+            safe_fr = fr_str if fr_str in ("stop", "length", "tool_calls", "cancelled", "error") else "stop"
+            try:
+                self.flight_recorder.record(
+                    "request_done",
+                    self.request_id,
+                    tenant_id=self.tenant_id,
+                    ttft_ms=ttft_ms,
+                    tpot_ms=tpot_ms,
+                    max_itl_ms=self.max_itl_ms,
+                    completion_tokens=comp,
+                    finish_reason=safe_fr,
+                )
+                if self.max_itl_ms > 250.0:
+                    self.flight_recorder.record(
+                        "slo_breach",
+                        self.request_id,
+                        tenant_id=self.tenant_id,
+                        max_itl_ms=self.max_itl_ms,
+                        ttft_ms=ttft_ms,
+                        tpot_ms=tpot_ms,
+                        reason="slo",
+                    )
+            except Exception:
+                pass
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        if self.qos_shaper is not None and self.request_id:
+            try:
+                self.qos_shaper.on_request_finished(self.request_id, self.tenant_id)
+            except Exception:
+                pass
 
 
 def _probe_gcp_preempted_metadata(timeout_s: float = 0.5) -> Optional[bool]:
@@ -453,6 +537,45 @@ def build_v3_app(
     app.state.preemption_watcher = preempt_watcher
     slo_recorder = RollingSLORecorderV3(clock=clock_fn)
     app.state.slo_recorder = slo_recorder
+    proactive_compactor = ProactiveCompactionCoordinatorV3(
+        advertised_context=eff_advertised_context,
+        clock=clock_fn,
+    )
+    app.state.proactive_compactor = proactive_compactor
+    _eng_init = getattr(scheduler, "engine", None)
+    if _eng_init is not None and getattr(_eng_init, "tokenizer", None) is None:
+        try:
+            _eng_init.tokenizer = tokenizer
+        except Exception:
+            pass
+    kv_handoff: Optional[DisaggKVHandoffEndpointV3] = None
+    if (
+        _eng_init is not None
+        and getattr(_eng_init, "tiered_kv", None) is not None
+        and isinstance(getattr(_eng_init, "prefix_cache", None), TurnAwarePrefixCacheV3)
+    ):
+        _sec_raw = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or api_key or ""
+        _mat_fn = getattr(_eng_init, "materialize_handoff_pages", None)
+        kv_handoff = DisaggKVHandoffEndpointV3(
+            replica_id=os.environ.get("TORAD_TPU_REPLICA_ID", model_id or "replica-0"),
+            tiered_kv=_eng_init.tiered_kv,
+            prefix_cache=_eng_init.prefix_cache,
+            hmac_secret=(_sec_raw.encode("utf-8") if _sec_raw else None),
+            clock=clock_fn,
+            materialize_pages=(_mat_fn if callable(_mat_fn) else None),
+        )
+    app.state.kv_handoff = kv_handoff
+    flight_recorder = ServingFlightRecorderV3(clock=clock_fn)
+    app.state.flight_recorder = flight_recorder
+    qos_shaper = TenantQoSShaperV3(
+        max_slots=max(1, int(getattr(_eng_init, "max_slots", 32) or 32)),
+        total_kv_pages=max(1, int(getattr(_eng_init, "global_kv_pages", 1280) or 1280)),
+        page_size=BLOCKSPEC_PAGE_SIZE,
+        clock=clock_fn,
+    )
+    app.state.qos_shaper = qos_shaper
+    turn_prefetch = SpeculativeTurnPrefetchCoordinatorV3(clock=clock_fn)
+    app.state.turn_prefetch = turn_prefetch
 
     @app.get("/health")
     async def health():
@@ -562,8 +685,29 @@ def build_v3_app(
         out_metrics["max_context"] = max_context
         out_metrics["advertised_context"] = eff_advertised_context
         out_metrics["compaction_self_heals"] = compaction_self_heals_box[0]
+        out_metrics["proactive_compaction"] = proactive_compactor.stats()
+        out_metrics["qos_shaper"] = qos_shaper.stats()
+        out_metrics["flight_recorder"] = flight_recorder.stats()
+        out_metrics["turn_prefetch"] = turn_prefetch.stats()
+        if kv_handoff is not None:
+            out_metrics["kv_handoff"] = kv_handoff.stats()
         out_metrics["slo"] = slo_recorder.snapshot()
         return out_metrics
+
+    @app.get("/internal/flight-recorder/bundle")
+    async def flight_recorder_bundle(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        eng = scheduler.engine
+        pc_stats = eng.prefix_cache_stats() if hasattr(eng, "prefix_cache_stats") else None
+        raw = flight_recorder.export_incident_bundle(
+            prefix_cache_stats=pc_stats,
+            slo_snapshot=slo_recorder.snapshot(),
+            hbm_free_pages=(len(eng._free_pages) if hasattr(eng, "_free_pages") else None),
+            hbm_total_pages=getattr(eng, "global_kv_pages", None),
+        )
+        return Response(content=raw, media_type="application/json")
 
     @app.get("/metrics/prometheus")
     async def metrics_prometheus():
@@ -571,6 +715,54 @@ def build_v3_app(
             slo_recorder.render_prometheus(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
+
+    @app.post("/internal/kv-handoff/negotiate")
+    async def kv_handoff_negotiate(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        if kv_handoff is None:
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"message": "KV handoff endpoint not enabled on this replica"}},
+            )
+        body, body_err = await _parse_json_body(request, anthropic=False)
+        if body_err is not None or body is None:
+            return body_err
+        raw_hashes = body.get("page_hashes")
+        if not isinstance(raw_hashes, list):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "page_hashes must be a list of hex strings"}},
+            )
+        try:
+            cand = [bytes.fromhex(str(h)) for h in raw_hashes]
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": f"Invalid hex page hash: {exc}"}},
+            )
+        missing = kv_handoff.filter_missing_page_hashes(cand)
+        return {"missing_page_hashes": [h.hex() for h in missing]}
+
+    @app.post("/internal/kv-handoff/import")
+    async def kv_handoff_import(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        if kv_handoff is None:
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"message": "KV handoff endpoint not enabled on this replica"}},
+            )
+        raw_bundle = await request.body()
+        try:
+            res = await asyncio.to_thread(kv_handoff.import_handoff_bundle, raw_bundle)
+        except PermissionError as exc:
+            return JSONResponse(status_code=403, content={"error": {"message": str(exc)}})
+        except (ValueError, RuntimeError) as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
+        return res
 
     @app.get("/v1/models")
     async def list_models(request: Request):
@@ -669,14 +861,37 @@ def build_v3_app(
         tools: Any,
         reasoning_effort: Any,
     ) -> Tuple[list[dict[str, Any]], list[int]]:
-        """Encode prompt; if a genuine compaction overrun exceeds budget, self-heal by trimming oldest turns."""
+        """Encode prompt; accelerate /compact with prewarmed checkpoints and self-heal overruns."""
+        eff_messages = messages
+        is_compact = is_compaction_request(messages)
+        if is_compact:
+            try:
+                accel = proactive_compactor.accelerate_compaction_request(
+                    messages,
+                    encode_fn=lambda ms: _render_and_encode(list(ms), tools, reasoning_effort),
+                )
+                if accel.accelerated:
+                    eff_messages = accel.messages
+            except Exception:
+                eff_messages = messages
         fit = fit_compaction_messages_to_budget(
-            messages,
+            eff_messages,
             encode_fn=lambda ms: _render_and_encode(list(ms), tools, reasoning_effort),
             max_context=max_context,
         )
         if fit.trimmed_messages > 0:
             compaction_self_heals_box[0] += 1
+            try:
+                flight_recorder.record(
+                    "compaction_guard",
+                    overrun_trim=True,
+                    trimmed_messages=int(fit.trimmed_messages),
+                    trimmed_tokens=max(0, int(fit.original_tokens) - len(fit.prompt_tokens)),
+                    action="overrun_trim",
+                    reason="overrun",
+                )
+            except Exception:
+                pass
             print(
                 f"[torad-tpu-serve] Self-healed compaction overflow: trimmed {fit.trimmed_messages} "
                 f"oldest messages ({fit.original_tokens:,} -> {len(fit.prompt_tokens):,} tokens, "
@@ -684,6 +899,13 @@ def build_v3_app(
                 file=sys.stderr,
                 flush=True,
             )
+        elif not is_compact:
+            try:
+                proactive_compactor.maybe_plan_prewarm(
+                    fit.messages, prompt_tokens=len(fit.prompt_tokens)
+                )
+            except Exception:
+                pass
         return fit.messages, fit.prompt_tokens
 
     def _maybe_record_turn_tokens(
@@ -724,6 +946,22 @@ def build_v3_app(
             tools=tools,
             reasoning_effort=reasoning_effort,
         )
+        if tool_calls:
+            try:
+                turn_prefetch.prepare_continuation_seed(
+                    "default",
+                    messages,
+                    assistant_msg,
+                    tools=tools,
+                    reasoning_effort=reasoning_effort,
+                    render_and_encode_fn=lambda ms, tools=None, reasoning_effort=None: _render_and_encode(
+                        list(ms), tools, reasoning_effort
+                    ),
+                    prior_prompt_tokens=prompt_tokens,
+                    assistant_generated_tokens=tuple(int(t) for t in gen_before_eos) + (int(_end_sampling_tid),),
+                )
+            except Exception:
+                pass
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
@@ -788,14 +1026,16 @@ def build_v3_app(
 
         loop = asyncio.get_running_loop()
         cancel_ev = threading.Event()
-        tenant_id = (
-            request.headers.get("x-tenant-id")
-            or str(body.get("user") or "")
-            or str((body.get("metadata") or {}).get("user_id") or "")
-            or "default"
-        )
+        tenant_id, qos_tier = classify_qos_tier(request.headers, body)
         activity.enter()
-        slo_span = _SLOSpan(tenant_id, slo_recorder, clock_fn)
+        slo_span = _SLOSpan(
+            tenant_id,
+            slo_recorder,
+            clock_fn,
+            flight_recorder=flight_recorder,
+            qos_shaper=qos_shaper,
+            qos_tier=qos_tier,
+        )
         req_id, out_q = scheduler.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -806,6 +1046,7 @@ def build_v3_app(
             cancelled=cancel_ev,
             tenant_id=tenant_id,
         )
+        slo_span.bind_request(req_id, len(prompt_tokens))
         created = int(time.time())
 
         if stream:
@@ -905,6 +1146,7 @@ def build_v3_app(
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
                     cancel_ev.set()
+                    slo_span.release()
                     activity.exit()
 
             return StreamingResponse(_sse_gen(), media_type="text/event-stream")
@@ -948,6 +1190,7 @@ def build_v3_app(
                     tool_calls.extend(item["tool_calls"])
         finally:
             cancel_ev.set()
+            slo_span.release()
             activity.exit()
 
         _maybe_record_turn_tokens(
@@ -1031,14 +1274,16 @@ def build_v3_app(
 
         loop = asyncio.get_running_loop()
         cancel_ev = threading.Event()
-        tenant_id = (
-            request.headers.get("x-tenant-id")
-            or str(body.get("user") or "")
-            or str((body.get("metadata") or {}).get("user_id") or "")
-            or "default"
-        )
+        tenant_id, qos_tier = classify_qos_tier(request.headers, body)
         activity.enter()
-        slo_span_a = _SLOSpan(tenant_id, slo_recorder, clock_fn)
+        slo_span_a = _SLOSpan(
+            tenant_id,
+            slo_recorder,
+            clock_fn,
+            flight_recorder=flight_recorder,
+            qos_shaper=qos_shaper,
+            qos_tier=qos_tier,
+        )
         req_id, out_q = scheduler.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -1049,6 +1294,7 @@ def build_v3_app(
             cancelled=cancel_ev,
             tenant_id=tenant_id,
         )
+        slo_span_a.bind_request(req_id, len(prompt_tokens))
         msg_id = f"msg_{req_id}"
 
         if stream:
@@ -1250,6 +1496,7 @@ def build_v3_app(
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
                     cancel_ev.set()
+                    slo_span_a.release()
                     activity.exit()
 
             return StreamingResponse(_anth_sse(), media_type="text/event-stream")
@@ -1291,6 +1538,7 @@ def build_v3_app(
                     tool_calls.extend(item["tool_calls"])
         finally:
             cancel_ev.set()
+            slo_span_a.release()
             activity.exit()
 
         _maybe_record_turn_tokens(

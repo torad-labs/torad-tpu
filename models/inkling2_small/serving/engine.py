@@ -100,7 +100,13 @@ from models.inkling2_small.serving.prompt_lookup_drafter import (
     PLDProposal,
     PromptLookupIndexV3,
 )
+from models.inkling2_small.serving.adaptive_kv_controller import (
+    LayerAdaptiveQuestControllerV3,
+    LayerQuestSchedule,
+)
 from models.inkling2_small.serving.repo_span_drafter import SharedRepoSpanCorpusV3
+from models.inkling2_small.serving.spec_depth_autotuner import OnlineSpecDepthAutotunerV3
+from models.inkling2_small.serving.structured_tool_grammar import ToolJumpForwardDrafterV3
 from models.inkling2_small.serving.tree_spec_bridge import PLDPackedMetaCodecV3
 from models.inkling2_small.serving.adaptive_spec import (
     AdaptiveVerifyControllerV3,
@@ -3245,6 +3251,9 @@ class LiveSession:
     pld_index: PromptLookupIndexV3 | None = None
     last_pld_valid_len: int = 0
     tenant_id: str = "default"
+    tool_grammar_drafter: ToolJumpForwardDrafterV3 | None = None
+    last_grammar_valid_len: int = 0
+    grammar_observed_count: int = 0
 
 
 class LiveTPUv3Engine:
@@ -3634,10 +3643,17 @@ class LiveTPUv3Engine:
         self.dspark_accepted_total = 0
         self._pld_arbiter = HybridDraftArbiterV3()
         self.repo_span_corpus = SharedRepoSpanCorpusV3()
+        self.adaptive_quest_ctrl = LayerAdaptiveQuestControllerV3(
+            base_top_k_pages=(self.quest_top_k_pages or 16)
+        )
+        self.spec_autotuner = OnlineSpecDepthAutotunerV3()
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0
         self.repo_span_hits = 0
+        self.grammar_proposals_total = 0
+        self.grammar_tokens_proposed = 0
+        self.grammar_tokens_accepted = 0
 
         m_stats = self.devices[0].memory_stats() or {}
         m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
@@ -4097,6 +4113,56 @@ class LiveTPUv3Engine:
                     self._free_pages.append(p_phys)
                 restored += 1
         return restored
+
+    def materialize_handoff_pages(self, hashes: Sequence[bytes]) -> list[int]:
+        """Materialize peer-handoff KV pages from `tiered_kv` into TPU HBM3 `self.gkv`."""
+        if self.tiered_kv is None or self.prefix_cache is None:
+            raise RuntimeError("Tiered KV and prefix cache must be enabled for handoff materialization")
+        phys_ids: list[int] = []
+        allocated: list[int] = []
+        pending_restore: list[tuple[int, KVPage]] = []
+        is_int4_mode = self.global_kv_mode in ("int4", "hybrid_int4")
+        try:
+            for h in hashes:
+                existing = self.prefix_cache.get_entry(h)
+                if existing is not None:
+                    phys_ids.append(int(existing.phys_page))
+                    continue
+                kv_p = self.tiered_kv.get_page(h)
+                if kv_p is None:
+                    raise RuntimeError(f"Missing KV page {h.hex()} in Tier-2/3 during handoff materialization")
+                if not self._free_pages:
+                    self._drain_async_reclaims()
+                if not self._free_pages:
+                    reclaimed = self.prefix_cache.evict_pages(1)
+                    if reclaimed:
+                        self._free_pages.extend(reclaimed)
+                if not self._free_pages:
+                    raise RuntimeError("No free HBM3 KV pages available for handoff materialization")
+                new_phys = self._free_pages.pop()
+                allocated.append(new_phys)
+                phys_ids.append(new_phys)
+                pending_restore.append((new_phys, kv_p))
+
+            cap = H2D_RESTORE_BATCH_PAGES
+            for b_start in range(0, len(pending_restore), cap):
+                chunk = pending_restore[b_start : b_start + cap]
+                phys_arr, batch_np = pack_host_pages_for_batch_restore(
+                    [it[1] for it in chunk],
+                    [it[0] for it in chunk],
+                    is_int4_mode=is_int4_mode,
+                    batch_cap=cap,
+                )
+                self.gkv = self._batch_restore_gkv_pages_fn(
+                    self.gkv,
+                    jax.device_put(phys_arr, self._sharding_rep),
+                    self._put_sharded_np_tree(batch_np),
+                )
+            return phys_ids
+        except Exception:
+            if allocated:
+                self._free_pages.extend(allocated)
+            raise
 
     def _capture_slot_boundary(self, slot_id: int, boundary_tokens: int) -> BoundarySnapshot:
         """Capture detached host-RAM snapshot via 1 fused JIT slice + async D2H + 1 `device_get`."""
@@ -4863,6 +4929,7 @@ class LiveTPUv3Engine:
         sess = self.open_session(session_id)
         eff_tenant = (tenant_id or "default").strip() or "default"
         sess.tenant_id = eff_tenant
+        sess.grammar_observed_count = len(prompt_tokens)
         if len(prompt_tokens) >= 8:
             try:
                 self.repo_span_corpus.ingest_tokens(eff_tenant, prompt_tokens)
@@ -5606,6 +5673,52 @@ class LiveTPUv3Engine:
             meta_dev,
         )
 
+    def configure_session_tools(
+        self,
+        session_id: str,
+        tools: Sequence[dict[str, Any]] | None,
+        *,
+        tokenizer: Any = None,
+    ) -> ToolJumpForwardDrafterV3 | None:
+        """Attach a compiled `ToolJumpForwardDrafterV3` to `session_id` for deterministic tool-JSON drafting."""
+        s = self.sessions.get(session_id)
+        tok = tokenizer if tokenizer is not None else getattr(self, "tokenizer", None)
+        if s is None or tok is None or not tools:
+            if s is not None:
+                s.tool_grammar_drafter = None
+                s.last_grammar_valid_len = 0
+            return None
+        drafter = ToolJumpForwardDrafterV3(
+            tok,
+            tools,
+            draft_k=max(1, self.draft_depth),
+        )
+        s.tool_grammar_drafter = drafter
+        s.last_grammar_valid_len = 0
+        s.grammar_observed_count = max(s.grammar_observed_count, len(s.token_ids))
+        return drafter
+
+    def quest_schedule_for_batch(
+        self,
+        session_ids: Sequence[str],
+        *,
+        p95_itl_ms: float = 0.0,
+        is_critical_turn: bool = False,
+    ) -> LayerQuestSchedule:
+        """Recommend per-Global-layer Quest page budgets for the active decode batch."""
+        max_seq_len = max(
+            (len(self.sessions[sid].token_ids) for sid in session_ids if sid in self.sessions),
+            default=0,
+        )
+        hbm_free_ratio = len(self._free_pages) / max(1, self.global_kv_pages)
+        return self.adaptive_quest_ctrl.recommend_schedule(
+            max_seq_len=max_seq_len,
+            active_batch_size=max(1, len(session_ids)),
+            p95_itl_ms=p95_itl_ms,
+            hbm_free_ratio=hbm_free_ratio,
+            is_critical_turn=is_critical_turn,
+        )
+
     def propose_pld_batch(
         self,
         session_ids: Sequence[str],
@@ -5619,6 +5732,20 @@ class LiveTPUv3Engine:
             if s is None:
                 proposals.append(PLDProposal((0,) * dk, 0, 0))
                 continue
+            if s.tool_grammar_drafter is not None:
+                unseen = s.token_ids[s.grammar_observed_count :] + [int(anc)]
+                if unseen:
+                    s.tool_grammar_drafter.observe_accepted_tokens(unseen)
+                    s.grammar_observed_count = len(s.token_ids) + 1
+                g_prop = s.tool_grammar_drafter.propose_jump_forward(dk)
+                if g_prop.valid_len > 0:
+                    s.last_grammar_valid_len = int(g_prop.valid_len)
+                    s.last_pld_valid_len = 0
+                    self.grammar_proposals_total += 1
+                    self.grammar_tokens_proposed += int(g_prop.valid_len)
+                    proposals.append(g_prop)
+                    continue
+                s.last_grammar_valid_len = 0
             if s.pld_index is None:
                 idx = PromptLookupIndexV3()
                 if s.token_ids:
@@ -5666,10 +5793,15 @@ class LiveTPUv3Engine:
         )
 
     def pld_stats(self) -> dict[str, Any]:
-        """Return Prompt-Lookup + Cross-Session Repo-Span Drafter telemetry."""
+        """Return Prompt-Lookup + Cross-Session Repo-Span + Tool-Grammar Drafter telemetry."""
         acc_rate = (
             (self.pld_tokens_accepted / self.pld_tokens_proposed)
             if self.pld_tokens_proposed > 0
+            else 0.0
+        )
+        g_acc_rate = (
+            (self.grammar_tokens_accepted / self.grammar_tokens_proposed)
+            if self.grammar_tokens_proposed > 0
             else 0.0
         )
         return {
@@ -5679,6 +5811,14 @@ class LiveTPUv3Engine:
             "acceptance_rate": round(acc_rate, 3),
             "repo_span_hits": self.repo_span_hits,
             "repo_span_corpus": self.repo_span_corpus.stats(),
+            "tool_grammar": {
+                "proposals_total": self.grammar_proposals_total,
+                "tokens_proposed": self.grammar_tokens_proposed,
+                "tokens_accepted": self.grammar_tokens_accepted,
+                "acceptance_rate": round(g_acc_rate, 3),
+            },
+            "adaptive_quest": self.adaptive_quest_ctrl.stats(),
+            "spec_autotuner": self.spec_autotuner.stats(),
         }
 
     def commit_plain_materialized(
@@ -5702,6 +5842,11 @@ class LiveTPUv3Engine:
                 s.token_ids.append(tok_i)
                 if s.pld_index is not None:
                     s.pld_index.append_tokens((tok_i,))
+                if s.tool_grammar_drafter is not None and len(s.token_ids) > s.grammar_observed_count:
+                    s.tool_grammar_drafter.observe_accepted_tokens(
+                        s.token_ids[s.grammar_observed_count :]
+                    )
+                    s.grammar_observed_count = len(s.token_ids)
                 if has_dspark:
                     s.dspark_pos = len(s.token_ids)
             self.total_decode_tokens += 1
@@ -5882,6 +6027,15 @@ class LiveTPUv3Engine:
                 s.token_ids.extend(new_committed)
                 if s.pld_index is not None:
                     s.pld_index.append_tokens(new_committed)
+                if s.tool_grammar_drafter is not None and len(s.token_ids) > s.grammar_observed_count:
+                    s.tool_grammar_drafter.observe_accepted_tokens(
+                        s.token_ids[s.grammar_observed_count :]
+                    )
+                    s.grammar_observed_count = len(s.token_ids)
+                if s.last_grammar_valid_len > 0:
+                    acc_g = min(max(0, n_acc - 1), s.last_grammar_valid_len)
+                    self.grammar_tokens_accepted += acc_g
+                    s.last_grammar_valid_len = 0
                 if s.last_pld_valid_len > 0:
                     acc_pld = min(max(0, n_acc - 1), s.last_pld_valid_len)
                     self.pld_tokens_accepted += acc_pld
