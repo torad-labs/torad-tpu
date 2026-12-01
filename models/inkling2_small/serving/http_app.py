@@ -39,6 +39,7 @@ from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
 from models.inkling2_small.serving.anthropic_count_tokens_endpoint import AnthropicCountTokensPlannerV3
+from models.inkling2_small.serving.anthropic_message_batches_bridge import AnthropicMessageBatchesAdapterV3
 from models.inkling2_small.serving.anthropic_prompt_cache_breakpoints import AnthropicCacheBreakpointPlannerV3
 from models.inkling2_small.serving.batch_sampling_entropy_governor import parse_request_sampling_params
 from models.inkling2_small.serving.chat_format import (
@@ -101,12 +102,14 @@ from models.inkling2_small.serving.request_admission_token_estimator import (
     PreTokenizationContextGuardV3,
 )
 from models.inkling2_small.serving.request_hedging_circuit_breaker import TailLatencyHedgerAndBreakerV3
+from models.inkling2_small.serving.request_idempotency_deduplicator import IdempotencySingleflightRegistryV3
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
 from models.inkling2_small.serving.speculative_tool_prefetch import SpeculativeTurnPrefetchCoordinatorV3
 from models.inkling2_small.serving.spot_fleet_autoscaler import SpotFleetAutoscalerV3
 from models.inkling2_small.serving.spot_preemption_live_evacuator import SpotPreemptionEvacuatorV3
+from models.inkling2_small.serving.sse_anthropic_thinking_signature_codec import ThinkingBlockSignatureCodecV3
 from models.inkling2_small.serving.sse_responses_event_streamer import ResponsesStreamAssemblerV3
 from models.inkling2_small.serving.streaming_backpressure_mux import merge_stream_delta_dicts
 from models.inkling2_small.serving.streaming_stop_sequence_holdback import StreamingStopSequenceHoldbackV3
@@ -720,6 +723,8 @@ def build_v3_app(
     think_time_predictor = AgentThinkTimePredictorV3(clock=clock_fn)
     app.state.think_time_predictor = think_time_predictor
     app.state.offline_batch_spooler = offline_batch_spooler
+    anthropic_batches_adapter = AnthropicMessageBatchesAdapterV3(offline_batch_spooler)
+    app.state.anthropic_batches_adapter = anthropic_batches_adapter
     fork_coordinator = ParallelSampleForkCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
     app.state.fork_coordinator = fork_coordinator
     responses_bridge = StatefulResponsesBridgeV3(clock=clock_fn)
@@ -733,6 +738,11 @@ def build_v3_app(
     app.state.count_tokens_planner = count_tokens_planner
     spot_evacuator = SpotPreemptionEvacuatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
     app.state.spot_evacuator = spot_evacuator
+    idempotency_registry = IdempotencySingleflightRegistryV3(clock=clock_fn)
+    app.state.idempotency_registry = idempotency_registry
+    _sig_sec = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or api_key or None
+    thinking_signature_codec = ThinkingBlockSignatureCodecV3(secret_key=_sig_sec)
+    app.state.thinking_signature_codec = thinking_signature_codec
     tool_call_healer = DeterministicToolCallHealerV3()
     app.state.tool_call_healer = tool_call_healer
     _tok_vocab_n = 0
@@ -903,6 +913,8 @@ def build_v3_app(
         out_metrics["kv_page_directory"] = kv_page_directory.stats()
         out_metrics["count_tokens_planner"] = count_tokens_planner.stats()
         out_metrics["spot_evacuator"] = spot_evacuator.stats()
+        out_metrics["idempotency"] = idempotency_registry.stats()
+        out_metrics["thinking_signatures"] = thinking_signature_codec.stats()
         out_metrics["tool_call_healer"] = tool_call_healer.stats()
         draft_arb = getattr(eng, "draft_arbitrator", None)
         if draft_arb is not None:
@@ -910,6 +922,9 @@ def build_v3_app(
         quest_cal = getattr(eng, "quest_budget_calibrator", None)
         if quest_cal is not None:
             out_metrics["quest_budget_calibrator"] = quest_cal.stats()
+        kv_prec = getattr(eng, "kv_precision_router", None)
+        if kv_prec is not None:
+            out_metrics["kv_precision_router"] = kv_prec.stats()
         ici_mon = getattr(eng, "ici_straggler_monitor", None)
         if ici_mon is not None:
             out_metrics["ici_straggler"] = ici_mon.stats()
@@ -1148,6 +1163,64 @@ def build_v3_app(
                 content={"error": {"type": "not_found_error", "message": f"Batch {batch_id!r} not found"}},
             )
         return PlainTextResponse(jsonl_out, media_type="application/x-ndjson")
+
+    @app.post("/v1/messages/batches")
+    async def create_anthropic_message_batch(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        body, body_err = await _parse_json_body(request, anthropic=True)
+        if body_err is not None or body is None:
+            return body_err
+        try:
+            return await asyncio.to_thread(anthropic_batches_adapter.submit_message_batch, body)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+
+    @app.get("/v1/messages/batches/{batch_id}")
+    async def get_anthropic_message_batch(batch_id: str, request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        try:
+            return await asyncio.to_thread(anthropic_batches_adapter.get_message_batch, batch_id)
+        except KeyError:
+            return JSONResponse(
+                status_code=404,
+                content={"type": "error", "error": {"type": "not_found_error", "message": f"Message batch {batch_id!r} not found"}},
+            )
+
+    @app.post("/v1/messages/batches/{batch_id}/cancel")
+    async def cancel_anthropic_message_batch(batch_id: str, request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        try:
+            return await asyncio.to_thread(anthropic_batches_adapter.cancel_message_batch, batch_id)
+        except KeyError:
+            return JSONResponse(
+                status_code=404,
+                content={"type": "error", "error": {"type": "not_found_error", "message": f"Message batch {batch_id!r} not found"}},
+            )
+
+    @app.get("/v1/messages/batches/{batch_id}/results")
+    async def export_anthropic_message_batch_results(batch_id: str, request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        try:
+            jsonl_out = await asyncio.to_thread(
+                anthropic_batches_adapter.export_message_batch_results_jsonl, batch_id
+            )
+        except KeyError:
+            return JSONResponse(
+                status_code=404,
+                content={"type": "error", "error": {"type": "not_found_error", "message": f"Message batch {batch_id!r} not found"}},
+            )
+        return PlainTextResponse(jsonl_out, media_type="application/x-jsonl")
 
     @app.get("/internal/kv-directory/digest")
     async def export_kv_directory_digest(request: Request):
@@ -1508,10 +1581,17 @@ def build_v3_app(
         body, body_err = await _parse_json_body(request, anthropic=False)
         if body_err is not None or body is None:
             return body_err
+        stream = bool(body.get("stream", False))
+        try:
+            idem_key_c = idempotency_registry.extract_idempotency_key(request.headers)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
         messages = body.get("messages") or []
         tools = body.get("tools")
         reasoning_effort = body.get("reasoning_effort") or (body.get("thinking") or {}).get("effort")
-        stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         try:
             parsed_sampling = parse_request_sampling_params(
@@ -1585,6 +1665,43 @@ def build_v3_app(
         loop = asyncio.get_running_loop()
         cancel_ev = threading.Event()
         tenant_id, qos_tier = classify_qos_tier(request.headers, body)
+        idem_scope_c: Optional[str] = None
+        if idem_key_c is not None:
+            idem_acq_c = idempotency_registry.begin(
+                tenant_id, idem_key_c, endpoint="/v1/chat/completions", body=body, is_stream=stream
+            )
+            if idem_acq_c.action == "conflict_payload_mismatch":
+                return JSONResponse(
+                    status_code=422,
+                    content={"error": {"type": "idempotency_error", "message": "Idempotency-Key reused with different request payload"}},
+                )
+            if idem_acq_c.action == "conflict_stream_in_flight":
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": {"type": "idempotency_error", "message": "Streaming request with this Idempotency-Key is already in flight"}},
+                )
+            if idem_acq_c.action == "replayed_cached" and idem_acq_c.cached_response_bytes is not None:
+                return Response(
+                    content=idem_acq_c.cached_response_bytes,
+                    status_code=idem_acq_c.cached_status_code or 200,
+                    headers=idem_acq_c.cached_headers,
+                )
+            if idem_acq_c.action == "follower_await":
+                waited_c = await asyncio.to_thread(
+                    idempotency_registry.wait_for_leader, idem_acq_c.scoped_key_hash
+                )
+                if waited_c is not None and waited_c.cached_response_bytes is not None:
+                    return Response(
+                        content=waited_c.cached_response_bytes,
+                        status_code=waited_c.cached_status_code or 200,
+                        headers=waited_c.cached_headers,
+                    )
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": {"type": "idempotency_error", "message": "Concurrent leader execution aborted; retry request"}},
+                )
+            if idem_acq_c.action == "leader_execute":
+                idem_scope_c = idem_acq_c.scoped_key_hash
         activity.enter()
         slo_span = _SLOSpan(
             tenant_id,
@@ -1705,6 +1822,8 @@ def build_v3_app(
                             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
                     yield b"data: [DONE]\n\n"
                 finally:
+                    if idem_scope_c is not None:
+                        idempotency_registry.abort_inflight(idem_scope_c)
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
                     cancel_ev.set()
@@ -1722,13 +1841,18 @@ def build_v3_app(
         comp_n = 0
         gen_before_eos: Any = None
         stopped_tid_c: Optional[int] = None
+        idem_settled_c = False
         try:
             while True:
                 item = await aget_stream_item(out_q, loop)
                 if item is None:
                     break
                 if "error" in item:
-                    return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
+                    err_bytes_c = json.dumps({"error": {"message": item["error"]}}).encode("utf-8")
+                    if idem_scope_c is not None:
+                        idempotency_registry.complete_success(idem_scope_c, status_code=500, response_bytes=err_bytes_c)
+                        idem_settled_c = True
+                    return Response(content=err_bytes_c, status_code=500, media_type="application/json")
                 if item.get("done"):
                     finish_reason = item["finish_reason"]
                     prompt_n = item["prompt_tokens"]
@@ -1751,6 +1875,8 @@ def build_v3_app(
                 if item.get("tool_calls"):
                     tool_calls.extend(item["tool_calls"])
         finally:
+            if idem_scope_c is not None and not idem_settled_c and cancel_ev.is_set():
+                idempotency_registry.abort_inflight(idem_scope_c)
             cancel_ev.set()
             slo_span.release()
             activity.exit()
@@ -1783,7 +1909,7 @@ def build_v3_app(
                 tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)
             msg["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
 
-        return {
+        resp_payload_c = {
             "id": req_id,
             "object": "chat.completion",
             "created": created,
@@ -1796,6 +1922,11 @@ def build_v3_app(
                 "prompt_tokens_details": {"cached_tokens": cached_n},
             },
         }
+        if idem_scope_c is not None:
+            raw_c = json.dumps(resp_payload_c, ensure_ascii=False).encode("utf-8")
+            idempotency_registry.complete_success(idem_scope_c, status_code=200, response_bytes=raw_c)
+            return Response(content=raw_c, status_code=200, media_type="application/json")
+        return resp_payload_c
 
     @app.post("/v1/responses")
     async def openai_responses(request: Request):
@@ -2268,8 +2399,19 @@ def build_v3_app(
                         nonlocal cur_type
                         if cur_type is None:
                             return None
+                        was_thinking = cur_type == "thinking"
                         cur_type = None
-                        return _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                        stop_ev = _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                        if was_thinking:
+                            sig = thinking_signature_codec.sign_thinking(
+                                "".join(s_reason_a), model_id=model_id, block_index=blk_idx
+                            )
+                            sig_ev = _sse_event(
+                                "content_block_delta",
+                                thinking_signature_codec.format_sse_signature_delta(blk_idx, sig),
+                            )
+                            return sig_ev + stop_ev
+                        return stop_ev
 
                     while True:
                         if pending_get is None:
@@ -2524,9 +2666,15 @@ def build_v3_app(
 
         blocks: list[dict[str, Any]] = []
         if reason_parts:
-            blocks.append({"type": "thinking", "thinking": "".join(reason_parts)})
+            blocks.append(
+                thinking_signature_codec.attach_signature_to_block(
+                    {"type": "thinking", "thinking": sanitize_utf8_text_strict("".join(reason_parts))},
+                    model_id=model_id,
+                    block_index=len(blocks),
+                )
+            )
         if content_parts:
-            blocks.append({"type": "text", "text": "".join(content_parts)})
+            blocks.append({"type": "text", "text": sanitize_utf8_text_strict("".join(content_parts))})
         if tool_calls and tools:
             tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)
         for tc in tool_calls:

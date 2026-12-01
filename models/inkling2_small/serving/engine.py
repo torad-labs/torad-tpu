@@ -115,6 +115,9 @@ from models.inkling2_small.serving.compile_cache_manifest import (
 from models.inkling2_small.serving.adaptive_compile_warmup_prioritizer import (
     TrafficDrivenWarmupPrioritizerV3,
 )
+from models.inkling2_small.serving.adaptive_kv_quant_precision_router import (
+    HybridKVPrecisionRouterV3,
+)
 from models.inkling2_small.serving.dspark_calibration_monitor import DSparkNetSpeedupGuardV3
 from models.inkling2_small.serving.ici_link_straggler_detector import ICIStragglerAndJitterMonitorV3
 from models.inkling2_small.serving.kv_fragmentation_defrag import (
@@ -3750,6 +3753,7 @@ class LiveTPUv3Engine:
             max_draft_depth=max(1, int(self.draft_depth or 7))
         )
         self.quest_budget_calibrator = AdaptiveQuestBudgetCalibratorV3()
+        self.kv_precision_router = HybridKVPrecisionRouterV3()
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0

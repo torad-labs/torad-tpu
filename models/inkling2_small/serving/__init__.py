@@ -515,6 +515,21 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "Wave21VerificationReportV3",
         "format_wave_21_markdown",
     ),
+    "models.inkling2_small.serving.adaptive_kv_quant_precision_router": (
+        "HybridKVPrecisionRouterV3",
+        "KVPrecisionDecisionV3",
+    ),
+    "models.inkling2_small.serving.request_idempotency_deduplicator": (
+        "IdempotencyAcquireResultV3",
+        "IdempotencySingleflightRegistryV3",
+    ),
+    "models.inkling2_small.serving.sse_anthropic_thinking_signature_codec": (
+        "ThinkingBlockSignatureCodecV3",
+        "VerifiedThinkingTurnSummary",
+    ),
+    "models.inkling2_small.serving.anthropic_message_batches_bridge": (
+        "AnthropicMessageBatchesAdapterV3",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {
