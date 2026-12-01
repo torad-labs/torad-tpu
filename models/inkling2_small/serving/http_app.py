@@ -71,6 +71,10 @@ from models.inkling2_small.serving.numerical_canary import (
     is_numerical_canary_enabled,
 )
 from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
+from models.inkling2_small.serving.prometheus_fleet_exporter import (
+    StatefulFleetAlertEvaluatorV3,
+    render_engine_component_gauges,
+)
 from models.inkling2_small.serving.request_hedging_circuit_breaker import TailLatencyHedgerAndBreakerV3
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
@@ -655,6 +659,8 @@ def build_v3_app(
     app.state.hedger_breaker = hedger_breaker
     quota_ledger = TenantCostLedgerV3(clock=clock_fn)
     app.state.quota_ledger = quota_ledger
+    alert_evaluator = StatefulFleetAlertEvaluatorV3()
+    app.state.alert_evaluator = alert_evaluator
     sse_coalesce_Counter = [0]
 
     @app.get("/health")
@@ -902,10 +908,53 @@ def build_v3_app(
 
     @app.get("/metrics/prometheus")
     async def metrics_prometheus():
+        eng = getattr(scheduler, "engine", None)
+        ds_guard = getattr(eng, "dspark_speedup_guard", None) if eng is not None else None
+        moe_an = getattr(eng, "moe_load_analyzer", None) if eng is not None else None
+        cl_gov_fn = getattr(scheduler, "closed_loop_governor_stats", None)
+        comp_prom = render_engine_component_gauges(
+            dspark_stats=(ds_guard.stats() if ds_guard is not None else None),
+            moe_stats=(moe_an.stats() if moe_an is not None else None),
+            governor_stats=(cl_gov_fn() if callable(cl_gov_fn) else None),
+            hedger_stats=hedger_breaker.stats(),
+        )
         return PlainTextResponse(
-            slo_recorder.render_prometheus() + quota_ledger.render_prometheus(),
+            slo_recorder.render_prometheus() + quota_ledger.render_prometheus() + comp_prom,
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
+
+    @app.get("/internal/alerts")
+    async def internal_alerts(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        eng = getattr(scheduler, "engine", None)
+        slo_snap = slo_recorder.snapshot()
+        ds_guard = getattr(eng, "dspark_speedup_guard", None) if eng is not None else None
+        ds_drift = bool(ds_guard.stats().get("global_drift_alert", False)) if ds_guard is not None else False
+        total_p = int(getattr(eng, "global_kv_pages", 0) or 0)
+        free_p = len(getattr(eng, "_free_pages", ()) or ())
+        hbm_util = ((total_p - free_p) / total_p) if total_p > 0 else 0.0
+        canary_ok = 1.0 if (numerical_canary is None or bool(numerical_canary.healthy)) else 0.0
+        hb_reps = hedger_breaker.stats().get("replicas", {})
+        open_circ = sum(1 for r in hb_reps.values() if isinstance(r, dict) and r.get("state") == "open")
+        rep_id = os.environ.get("TORAD_TPU_REPLICA_ID", model_id or "replica-0")
+        transitions = alert_evaluator.evaluate_replica(
+            rep_id,
+            {
+                "itl_p95_ms": float((slo_snap.get("max_itl_ms") or {}).get("p95", 0.0)),
+                "ttft_p95_ms": float((slo_snap.get("ttft_ms") or {}).get("p95", 0.0)),
+                "hbm_utilization": hbm_util,
+                "dspark_drift_alert": (1.0 if ds_drift else 0.0),
+                "canary_healthy": canary_ok,
+                "open_circuits": float(open_circ),
+            },
+        )
+        return {
+            "replica_id": rep_id,
+            "transitions": [a.__dict__ for a in transitions],
+            "active_alerts": [a.__dict__ for a in alert_evaluator.active_alerts()],
+        }
 
     @app.post("/internal/kv-handoff/negotiate")
     async def kv_handoff_negotiate(request: Request):
@@ -1886,6 +1935,24 @@ def run_v3_gguf_server(
         )
     if draft_depth < 0 or draft_depth > 15:
         raise ValueError(f"--draft-depth must be in [0, 15], got {draft_depth}")
+
+    if (
+        model_source
+        and not model_source.startswith(("http://", "https://", "gs://", "s3://"))
+        and model_source.lower().endswith(".gguf")
+        and Path(model_source).is_file()
+        and os.environ.get("TORAD_TPU_PREBOOT_GGUF_AUDIT", "1") != "0"
+    ):
+        from models.inkling2_small.serving.gguf_checkpoint_integrity import (
+            ModelArtifactIntegrityAuditorV3,
+        )
+
+        audit_rep = ModelArtifactIntegrityAuditorV3().audit_gguf_file(model_source)
+        if not audit_rep.passed:
+            raise ValueError(
+                f"Pre-boot GGUF integrity audit failed for {model_source!r}: "
+                + "; ".join(audit_rep.errors)
+            )
 
     from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
 

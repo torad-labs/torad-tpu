@@ -132,6 +132,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "build_background_summary_prompt",
         "compute_messages_digest",
     ),
+    "models.inkling2_small.serving.prometheus_fleet_exporter": (
+        "AlertFiringV3",
+        "AlertRuleSpecV3",
+        "StatefulFleetAlertEvaluatorV3",
+        "merge_prometheus_text_blocks",
+        "render_engine_component_gauges",
+    ),
     "models.inkling2_small.serving.structured_tool_grammar": (
         "CompiledToolSchemaV3",
         "IncrementalJSONToolFSMV3",
@@ -273,6 +280,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "is_ops_subcommand",
         "run_fleet_ops_command",
     ),
+    "models.inkling2_small.serving.full_stack_benchmark_suite": (
+        "FullStackBenchmarkSuiteV3",
+        "FullStackScorecardV3",
+        "SubsystemBenchmarkRow",
+        "compare_scorecards",
+        "format_scorecard_markdown",
+    ),
     "models.inkling2_small.serving.gateway_hedged_handoff_e2e": (
         "FleetE2EPhaseResult",
         "FullFleetControlPlaneHarnessV3",
@@ -283,6 +297,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "ArtifactDescriptor",
         "ChunkCacheStats",
         "VerifiedRangeChunkCacheV3",
+    ),
+    "models.inkling2_small.serving.gguf_checkpoint_integrity": (
+        "GGUFTensorEntry",
+        "IntegrityAuditReportV3",
+        "ModelArtifactIntegrityAuditorV3",
+        "audit_scale_array_health",
+        "parse_gguf_header_and_tensor_table",
     ),
     "models.inkling2_small.serving.kv_fragmentation_defrag": (
         "ContiguousRunKVAllocatorV3",

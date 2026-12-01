@@ -79,7 +79,7 @@ def _build_parser(stdout: TextIO | None = None, stderr: TextIO | None = None) ->
     gateway.add_argument("--max-failover-attempts", type=int, default=2)
 
     e2e = subcommands.add_parser("e2e-check", help="Run the offline CPU serving checks")
-    e2e.add_argument("--suite", choices=("all", "lifecycle", "fleet"), default="all")
+    e2e.add_argument("--suite", choices=("all", "lifecycle", "fleet", "scorecard"), default="all")
     e2e.add_argument("--json", action="store_true", help="Write a JSON report instead of Markdown")
     e2e.add_argument("--num-agents", type=int, default=4, help="Simulated agents in the lifecycle suite")
 
@@ -148,6 +148,14 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         reports["fleet"] = report
         if not args.json:
             markdown.append(format_fleet_e2e_markdown(report))
+
+    if args.suite == "scorecard":
+        from .full_stack_benchmark_suite import FullStackBenchmarkSuiteV3, format_scorecard_markdown
+
+        report = FullStackBenchmarkSuiteV3().run_scorecard()
+        reports["scorecard"] = report
+        if not args.json:
+            markdown.append(format_scorecard_markdown(report) + "\n")
 
     passed = all(report.passed for report in reports.values())
     if args.json:
