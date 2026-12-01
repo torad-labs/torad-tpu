@@ -181,9 +181,16 @@ class SchedulerHangWatchdogV3:
         self.heartbeat("decode", active_work=active_work, decode_step=True)
 
     def _timing_locked(self, now: float, queue_work: Optional[int]) -> tuple[int, float, float]:
-        active_work = self._reported_active_work if queue_work is None else queue_work
+        if queue_work is None:
+            active_work = self._reported_active_work
+        elif self._phase == "idle":
+            active_work = queue_work
+        else:
+            # Non-idle phases may pop a request from scheduler queues while calling into TPU/engine
+            # (e.g. begin_prefill or coalesced batched prefill); honor reported work too.
+            active_work = max(queue_work, self._reported_active_work)
         if self._phase in _UNQUEUED_PHASES:
-            active_work = max(active_work, self._reported_active_work, 1)
+            active_work = max(active_work, 1)
         threshold = self._phase_thresholds.get(self._phase, self._phase_thresholds["decode"])
         if self._stall_reason is not None:
             return active_work, self._stall_detected_seconds, threshold
@@ -394,7 +401,7 @@ class SchedulerHangWatchdogV3:
             "stall_reason": reason,
             "phase": phase,
             "active_work": active_work,
-            "stall_seconds": stall_s,
+            "stall_seconds": round(stall_s, 3),
             "threshold_seconds": threshold,
             "prefill_steps": prefill_steps,
             "decode_steps": decode_steps,
@@ -411,3 +418,17 @@ class SchedulerHangWatchdogV3:
                 "poll_interval_s": self._poll_interval_s,
             },
         }
+
+
+__all__ = [
+    "DEFAULT_DECODE_STALL_S",
+    "DEFAULT_EXIT_GRACE_S",
+    "DEFAULT_OFFLOAD_STALL_S",
+    "DEFAULT_POLL_INTERVAL_S",
+    "DEFAULT_PREFILL_STALL_S",
+    "DEFAULT_WARMUP_STALL_S",
+    "DEFAULT_WATCHDOG_ENABLED",
+    "SchedulerHangWatchdogV3",
+    "VALID_PHASES",
+    "WATCHDOG_FATAL_EXIT_CODE",
+]
