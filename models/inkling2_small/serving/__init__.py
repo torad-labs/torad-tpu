@@ -17,6 +17,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "render_inkling2_prompt",
     ),
     "models.inkling2_small.serving.engine": (
+        "LIVE_NAN_TOKEN_SENTINEL",
         "LiveSession",
         "LiveTPUv3Engine",
         "SWA_RING_SIZE",
@@ -171,6 +172,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "ROLLOUT_STAGES",
         "ShadowComparisonSample",
         "build_synthetic_canary_probes",
+    ),
+    "models.inkling2_small.serving.numerical_canary": (
+        "NumericalCanaryCheckResult",
+        "NumericalCanaryConfig",
+        "NumericalCanaryFingerprint",
+        "NumericalCanaryProbeSpec",
+        "NumericalCanaryV3",
+        "is_numerical_canary_enabled",
+        "load_pinned_fingerprint",
+        "resolve_golden_prompt_tokens",
     ),
     "models.inkling2_small.serving.context_chunk_dedup": (
         "CacheBreakpointHint",

@@ -64,6 +64,11 @@ from models.inkling2_small.serving.compaction_guard import (
 from models.inkling2_small.serving.context_chunk_dedup import IntraSessionBlockDeduplicatorV3
 from models.inkling2_small.serving.disagg_kv_handoff import DisaggKVHandoffEndpointV3
 from models.inkling2_small.serving.flight_recorder import ServingFlightRecorderV3
+from models.inkling2_small.serving.numerical_canary import (
+    NumericalCanaryConfig,
+    NumericalCanaryV3,
+    is_numerical_canary_enabled,
+)
 from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
 from models.inkling2_small.serving.request_hedging_circuit_breaker import TailLatencyHedgerAndBreakerV3
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
@@ -524,6 +529,7 @@ def build_v3_app(
     clock_fn: Callable[[], float] = time.monotonic,
     background_warmer: Optional[BackgroundShapeWarmer] = None,
     hang_watchdog: Optional[SchedulerHangWatchdogV3] = None,
+    numerical_canary: Optional[NumericalCanaryV3] = None,
 ) -> FastAPI:
     if hang_watchdog is None:
         hang_watchdog = SchedulerHangWatchdogV3(scheduler, clock_fn=clock_fn)
@@ -545,6 +551,8 @@ def build_v3_app(
             yield
         finally:
             await asyncio.to_thread(hang_watchdog.stop)
+            if numerical_canary is not None:
+                await asyncio.to_thread(numerical_canary.stop)
             if background_warmer is not None:
                 await asyncio.to_thread(background_warmer.stop)
 
@@ -567,6 +575,26 @@ def build_v3_app(
     )
     app.state.proactive_compactor = proactive_compactor
     _eng_init = getattr(scheduler, "engine", None)
+    app.state.numerical_canary = numerical_canary
+    if numerical_canary is not None:
+        if numerical_canary.is_idle_fn is None:
+            def canary_is_idle() -> bool:
+                if bool(hang_watchdog.status()["stalled"]):
+                    return False
+                scheduler_busy = (
+                    len(scheduler._active) > 0
+                    or len(scheduler._prefilling) > 0
+                    or len(scheduler._pending) > 0
+                    or bool(getattr(getattr(scheduler, "_pipeline", None), "has_in_flight", False))
+                    or bool(getattr(getattr(scheduler, "_preemptor", None), "paused_sessions", None))
+                )
+                inflight, idle_s = activity.snapshot(scheduler_busy=scheduler_busy)
+                return not scheduler_busy and inflight == 0 and idle_s >= numerical_canary.min_idle_s
+
+            numerical_canary.set_idle_fn(canary_is_idle)
+        set_canary_hook = getattr(_eng_init, "set_numerical_canary_hook", None)
+        if numerical_canary.enabled and callable(set_canary_hook):
+            set_canary_hook(numerical_canary.record_live_nan)
     if _eng_init is not None and getattr(_eng_init, "tokenizer", None) is None:
         try:
             _eng_init.tokenizer = tokenizer
@@ -635,14 +663,18 @@ def build_v3_app(
         )
         draining = preempt_watcher.draining
         preempted = preempt_watcher.preempted
+        canary_healthy = numerical_canary is None or bool(numerical_canary.healthy)
         if watchdog_stalled:
             health_status = "stalled"
-        elif not scheduler_alive:
+        elif draining:
+            health_status = "draining"
+        elif not scheduler_alive or not canary_healthy:
             health_status = "unhealthy"
         else:
-            health_status = "draining" if draining else "ok"
+            health_status = "ok"
         payload = {
             "status": health_status,
+            "canary_healthy": canary_healthy,
             "mode": "tpu_v5p_direct_gguf_v3",
             "model_id": model_id,
             "num_chips": eng.num_chips,
@@ -667,7 +699,9 @@ def build_v3_app(
         }
         if background_warmer is not None:
             payload["warmup_stage"] = background_warmer.status()["stage"]
-        if draining or watchdog_stalled or not scheduler_alive:
+        if not canary_healthy and numerical_canary is not None:
+            payload["numerical_canary"] = numerical_canary.status()
+        if draining or watchdog_stalled or not scheduler_alive or not canary_healthy:
             return JSONResponse(status_code=503, content=payload)
         return payload
 
@@ -744,6 +778,10 @@ def build_v3_app(
         out_metrics["turn_prefetch"] = turn_prefetch.stats()
         out_metrics["block_dedup"] = block_deduplicator.stats()
         out_metrics["canary_gate"] = canary_gate.stats()
+        out_metrics["numerical_canary"] = (
+            numerical_canary.status() if numerical_canary is not None
+            else {"enabled": False, "healthy": True}
+        )
         out_metrics["spot_autoscaler"] = spot_autoscaler.stats()
         out_metrics["hedger_breaker"] = hedger_breaker.stats()
         out_metrics["sse_coalesced_deltas"] = sse_coalesce_Counter[0]
@@ -1147,6 +1185,17 @@ def build_v3_app(
                     }
                 },
             )
+        if numerical_canary is not None and not numerical_canary.healthy:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "type": "server_error",
+                        "code": "numerical_canary_unhealthy",
+                        "message": "TPU node failed its numerical integrity check; retry on a healthy node.",
+                    },
+                },
+            )
         body, body_err = await _parse_json_body(request, anthropic=False)
         if body_err is not None or body is None:
             return body_err
@@ -1412,6 +1461,17 @@ def build_v3_app(
                         "type": "overloaded_error",
                         "message": "TPU node received Spot preemption notice and is draining; retry on replacement.",
                     }
+                },
+            )
+        if numerical_canary is not None and not numerical_canary.healthy:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "type": "error",
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": "TPU node failed its numerical integrity check; retry on a healthy node.",
+                    },
                 },
             )
         body, body_err = await _parse_json_body(request, anthropic=True)
@@ -1974,6 +2034,26 @@ def run_v3_gguf_server(
             sys_toks = list(tokenizer.encode(sys_prompt_str, add_special_tokens=False).ids)
             if sys_toks:
                 engine.pin_system_prompt_tokens(sys_toks, name="system")
+
+    canary_cfg = NumericalCanaryConfig.from_env()
+    numerical_canary = None
+    probe_fn = getattr(engine, "run_numerical_canary_probe", None)
+    if canary_cfg.enabled and callable(probe_fn):
+        numerical_canary = NumericalCanaryV3(probe_fn, tokenizer=tokenizer, config=canary_cfg)
+        set_canary_hook = getattr(engine, "set_numerical_canary_hook", None)
+        if callable(set_canary_hook):
+            set_canary_hook(numerical_canary.record_live_nan)
+        boot_res = numerical_canary.run_boot_probe()
+        if not boot_res.ok:
+            print(
+                f"[torad-tpu-serve] Numerical canary boot failed ({boot_res.reason}): "
+                f"{boot_res.detail}; serving unhealthy for replacement.",
+                file=sys.stderr,
+                flush=True,
+            )
+    elif not canary_cfg.enabled:
+        numerical_canary = NumericalCanaryV3(tokenizer=tokenizer, config=canary_cfg)
+
     scheduler = LiveTPUv3Scheduler(
         engine,
         tokenizer,
@@ -1990,6 +2070,7 @@ def run_v3_gguf_server(
         api_key=api_key,
         background_warmer=background_warmer,
         hang_watchdog=hang_watchdog,
+        numerical_canary=numerical_canary,
     )
     print(
         f"[torad-tpu-serve] Direct-GGUF v3 listening on http://{host}:{port} "
@@ -2000,8 +2081,12 @@ def run_v3_gguf_server(
     background_warmer.start()
     try:
         hang_watchdog.start()
+        if numerical_canary is not None:
+            numerical_canary.start()
         uvicorn.run(app, host=host, port=port, log_level=log_level)
     finally:
+        if numerical_canary is not None:
+            numerical_canary.stop()
         hang_watchdog.stop()
     return 0
 

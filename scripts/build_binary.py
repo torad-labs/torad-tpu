@@ -120,6 +120,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/live_preemption.py",
         "models/inkling2_small/serving/memory_pressure_governor.py",
         "models/inkling2_small/serving/multi_wave_e2e_harness.py",
+        "models/inkling2_small/serving/numerical_canary.py",
         "models/inkling2_small/serving/nvme_kv_tier.py",
         "models/inkling2_small/serving/prefill_ici.py",
         "models/inkling2_small/serving/prefill_storm_guard.py",

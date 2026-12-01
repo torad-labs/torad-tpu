@@ -325,3 +325,276 @@ def test_numerical_canary_probe_exception_is_reported_and_latched(capsys):
     assert result.detail == "RuntimeError: TPU probe failed"
     assert "TPU probe failed" in capsys.readouterr().err
     assert not canary.healthy
+
+
+def _canary_http_scheduler(engine):
+    return SimpleNamespace(
+        engine=engine, use_dspark=False, _active=[], _prefilling=[], _pending=[],
+        _pipeline=SimpleNamespace(has_in_flight=False),
+        _preemptor=SimpleNamespace(paused_sessions=()),
+        _thread=SimpleNamespace(is_alive=lambda: True),
+    )
+
+
+def _assert_canary_rejects_generation(client):
+    body = {
+        "model": "test", "max_tokens": 8,
+        "messages": [{"role": "user", "content": "Hello"}],
+    }
+    openai = client.post("/v1/chat/completions", json=body)
+    assert openai.status_code == 503
+    assert openai.json()["error"]["type"] == "server_error"
+    assert openai.json()["error"]["code"] == "numerical_canary_unhealthy"
+    anthropic = client.post("/v1/messages", json=body)
+    assert anthropic.status_code == 503
+    assert anthropic.json()["type"] == "error"
+    assert anthropic.json()["error"]["type"] == "overloaded_error"
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("clean", None),
+    ("nan", "non_finite_logits"),
+    ("pinned_drift", "logit_norm_drift"),
+    ("exception", "probe_exception"),
+    ("disabled", None),
+    ("legacy", None),
+])
+def test_gguf_server_runs_numerical_canary_before_listening(
+    monkeypatch, tmp_path, capsys, fault, reason,
+):
+    import sys
+
+    import tokenizers
+    from fastapi.testclient import TestClient
+
+    from models.inkling2_small.loader import sharded_checkpoint
+    from models.inkling2_small.serving import engine as engine_module
+    from models.inkling2_small.serving import http_app, prefill_ici
+
+    events = []
+    startup_thread = threading.current_thread()
+    monkeypatch.setenv(DEFAULT_CANARY_ENABLED_ENV, "0" if fault == "disabled" else "1")
+    monkeypatch.setenv(DEFAULT_CANARY_INTERVAL_ENV, "3600")
+    monkeypatch.setenv(DEFAULT_CANARY_TOP_K_ENV, "3")
+    monkeypatch.setenv(DEFAULT_CANARY_GOLDEN_ENV, "")
+    monkeypatch.setenv("TORAD_TPU_COMPILE_CACHE_DIR", "none")
+    monkeypatch.setenv("TORAD_TPU_WEIGHTS_DIR", str(tmp_path / "weights"))
+    monkeypatch.setattr(prefill_ici, "ensure_v5p_libtpu_flags", lambda: None)
+    monkeypatch.setattr(http_app, "_probe_gcp_preempted_metadata", lambda: None)
+    monkeypatch.setattr(sharded_checkpoint, "is_sharded_checkpoint_source", lambda _: True)
+    monkeypatch.setattr(
+        sharded_checkpoint, "load_sharded_checkpoint",
+        lambda *_args, **_kwargs: (None, None, tmp_path / "tokenizer.json", {}),
+    )
+    tokenizer = SimpleNamespace(
+        encode=lambda *_args, **_kwargs: SimpleNamespace(ids=[3, 5, 8]),
+        get_vocab=lambda: {},
+    )
+    monkeypatch.setattr(tokenizers, "Tokenizer", SimpleNamespace(from_file=lambda _: tokenizer))
+    system_file = tmp_path / "system.txt"
+    system_file.write_text("test system prefix", encoding="utf-8")
+
+    def probe(tokens, *, top_k, skip_if_busy=False):
+        assert threading.current_thread() is startup_thread
+        assert tokens == (3, 5, 8) and top_k == 3 and not skip_if_busy
+        assert callable(engine.nan_hook)
+        events.append("boot_probe")
+        if fault == "exception":
+            raise RuntimeError("test accelerator failure")
+        if fault == "nan":
+            return (), (), True, math.nan
+        if fault == "pinned_drift":
+            return (*_CANARY_GOOD[:3], 40.0)
+        return _CANARY_GOOD
+
+    if fault == "pinned_drift":
+        reference = NumericalCanaryV3(
+            lambda *_: _CANARY_GOOD, tokenizer=tokenizer, config=NumericalCanaryConfig(top_k=3),
+        )
+        assert reference.run_boot_probe().ok
+        monkeypatch.setenv(
+            DEFAULT_CANARY_GOLDEN_ENV, json.dumps(reference.status()["baseline_fingerprint"]),
+        )
+
+    engine = SimpleNamespace(
+        num_chips=4,
+        devices=[],
+        warmup_shapes=lambda **_: events.append("warmup"),
+        pin_system_prompt_tokens=lambda *_, **_kw: events.append("pin"),
+    )
+    if fault != "legacy":
+        engine.run_numerical_canary_probe = probe
+        engine.set_numerical_canary_hook = lambda hook: setattr(engine, "nan_hook", hook)
+    monkeypatch.setattr(engine_module, "LiveTPUv3Engine", lambda *_, **_kw: engine)
+    monkeypatch.setattr(
+        http_app, "LiveTPUv3Scheduler", lambda eng, *_args, **_kw: _canary_http_scheduler(eng),
+    )
+    expected_probe = fault not in {"disabled", "legacy"}
+
+    def run_uvicorn(app, **_kwargs):
+        assert events == ["warmup", "pin"] + (["boot_probe"] if expected_probe else [])
+        events.append("uvicorn")
+        with TestClient(app) as client:
+            health_response = client.get("/health")
+            health = health_response.json()
+            metrics = client.get("/metrics").json()
+            canary_status = metrics["numerical_canary"]
+            assert canary_status["enabled"] is expected_probe
+            assert metrics["canary_gate"] == client.get("/internal/canary/status").json()
+            assert health["canary_healthy"] is (reason is None)
+            if reason is None:
+                assert health_response.status_code == 200
+                assert health["status"] == "ok"
+                assert "numerical_canary" not in health
+                if expected_probe:
+                    assert canary_status["boot_checked"] and canary_status["boot_passed"]
+                    assert canary_status["baseline_source"] == "boot_recorded"
+                    assert canary_status["passed_probes"] == 1
+                    assert canary_status["periodic_running"]
+                else:
+                    assert canary_status.get("total_probes", 0) == 0
+                    assert not hasattr(engine, "nan_hook")
+            else:
+                assert health_response.status_code == 503
+                assert health["status"] == "unhealthy"
+                assert health["numerical_canary"] == canary_status
+                assert canary_status["boot_checked"] and not canary_status["boot_passed"]
+                assert canary_status["failure_reason"] == reason
+                assert not canary_status["periodic_running"]
+                _assert_canary_rejects_generation(client)
+        if app.state.numerical_canary is not None:
+            assert not app.state.numerical_canary.status()["periodic_running"]
+
+    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=run_uvicorn))
+    assert http_app.run_v3_gguf_server(
+        model_source=str(tmp_path / "checkpoint"), tokenizer_source=None, dspark_source=None,
+        host="127.0.0.1", port=8090, model_id="test", max_context=8192, max_batch_size=4,
+        global_kv_pages=32, kv_mode="int8", api_key=None, log_level="info", draft_depth=0,
+        system_prefix_file=str(system_file),
+    ) == 0
+    assert events[-1] == "uvicorn"
+    if reason is not None:
+        assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("min_idle_s", [0.0, 10.0])
+def test_http_periodic_probe_skips_scheduler_backlog_and_open_requests(min_idle_s):
+    from fastapi.testclient import TestClient
+
+    from models.inkling2_small.serving.http_app import build_v3_app
+
+    now = [0.0]
+    observed = []
+
+    def probe(_tokens, *, top_k, skip_if_busy=False):
+        observed.append(skip_if_busy)
+        return (*_CANARY_GOOD[:3], 40.0) if skip_if_busy else _CANARY_GOOD
+
+    canary = NumericalCanaryV3(probe, config=NumericalCanaryConfig(min_idle_s=min_idle_s))
+    assert canary.run_boot_probe().ok
+    scheduler = _canary_http_scheduler(SimpleNamespace(num_chips=4, devices=[]))
+    app = build_v3_app(
+        scheduler, object(), model_id="test", max_context=8192, clock_fn=lambda: now[0],
+        enable_preemption_watcher=False, numerical_canary=canary,
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        if min_idle_s:
+            now[0] = min_idle_s - 0.1
+            assert canary.run_probe_once(check_idle=True).skipped
+        now[0] = min_idle_s
+        for target, attr, busy_value in (
+            (scheduler, "_active", [object()]),
+            (scheduler, "_prefilling", [object()]),
+            (scheduler, "_pending", [object()]),
+            (scheduler._pipeline, "has_in_flight", True),
+            (scheduler._preemptor, "paused_sessions", (object(),)),
+        ):
+            before = getattr(target, attr)
+            setattr(target, attr, busy_value)
+            assert canary.run_probe_once(check_idle=True).skipped
+            setattr(target, attr, before)
+        app.state.activity_tracker.enter()
+        assert canary.run_probe_once(check_idle=True).skipped
+        app.state.activity_tracker.exit()
+        assert observed == [False]
+        now[0] += min_idle_s
+        result = canary.run_probe_once(check_idle=True)
+        assert not result.ok and not result.skipped
+        assert observed == [False, True]
+        health = client.get("/health")
+        assert health.status_code == 503
+        assert health.json()["numerical_canary"]["failure_reason"] == "logit_norm_drift"
+
+
+def test_live_prefill_fault_cordons_http_and_blocks_new_generation():
+    import numpy as np
+    from fastapi.testclient import TestClient
+
+    from models.inkling2_small.serving.engine import LiveTPUv3Engine
+    from models.inkling2_small.serving.http_app import build_v3_app
+
+    class EngineBoundary:
+        set_numerical_canary_hook = LiveTPUv3Engine.set_numerical_canary_hook
+        _trip_live_nan_latch = LiveTPUv3Engine._trip_live_nan_latch
+        _check_live_prefill_logits = LiveTPUv3Engine._check_live_prefill_logits
+        num_chips = 4
+        devices = ()
+        weights = SimpleNamespace(unpadded_vocab_size=128)
+
+    engine = EngineBoundary()
+    engine._exec_lock = threading.RLock()
+    engine.live_nan_events = 0
+    canary = NumericalCanaryV3(lambda *_: _CANARY_GOOD, config=NumericalCanaryConfig())
+    assert canary.run_boot_probe().ok
+    app = build_v3_app(
+        _canary_http_scheduler(engine), object(), model_id="test", max_context=8192,
+        enable_preemption_watcher=False, numerical_canary=canary,
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        with pytest.raises(RuntimeError, match="non-finite prefill logits"):
+            engine._check_live_prefill_logits(np.array([math.nan]), 11, source="test_prefill")
+        health = client.get("/health")
+        assert health.status_code == 503
+        assert health.json()["numerical_canary"]["failure_reason"] == "live_nan_inf"
+        assert client.get("/metrics").json()["numerical_canary"]["live_nan_events"] == 1
+        _assert_canary_rejects_generation(client)
+
+
+def test_binary_module_manifest_and_lazy_serving_exports_include_canary():
+    from models.inkling2_small import serving
+    from models.inkling2_small.serving import engine, numerical_canary
+    from scripts.build_binary import REPO_ROOT, _collect_module_targets
+
+    targets = {target.dotted_name for target in _collect_module_targets(REPO_ROOT)}
+    assert numerical_canary.__name__ in targets
+    for symbol in (
+        "NumericalCanaryV3", "NumericalCanaryConfig", "NumericalCanaryFingerprint",
+        "NumericalCanaryProbeSpec", "NumericalCanaryCheckResult", "is_numerical_canary_enabled",
+        "load_pinned_fingerprint", "resolve_golden_prompt_tokens",
+    ):
+        assert symbol in serving.__all__
+        assert getattr(serving, symbol) is getattr(numerical_canary, symbol)
+    assert "LIVE_NAN_TOKEN_SENTINEL" in serving.__all__
+    assert serving.LIVE_NAN_TOKEN_SENTINEL == engine.LIVE_NAN_TOKEN_SENTINEL
+
+
+def test_numerical_canary_treats_empty_golden_env_as_unpinned():
+    config = NumericalCanaryConfig.from_env({DEFAULT_CANARY_GOLDEN_ENV: ""})
+    canary = NumericalCanaryV3(lambda *_: _CANARY_GOOD, config=config)
+    boot = canary.run_boot_probe()
+    assert boot.ok and boot.recorded_baseline
+
+
+def test_numerical_canary_idle_probe_supports_keyword_only_top_k():
+    def probe(tokens, *, top_k=8):
+        assert top_k == 3
+        return _CANARY_GOOD
+
+    canary = NumericalCanaryV3(
+        probe, config=NumericalCanaryConfig(top_k=3), is_idle_fn=lambda: True,
+    )
+    assert canary.run_boot_probe().ok
+    periodic = canary.run_probe_once(check_idle=True)
+    assert periodic.ok and not periodic.skipped
