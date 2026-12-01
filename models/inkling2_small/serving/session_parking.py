@@ -43,9 +43,15 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, PartitionSpec as P
 
+from models.inkling2_small.serving.compact_snapshot_and_autopin import (
+    CompactBoundarySnapshotV3,
+    compress_boundary_snapshot,
+    decompress_boundary_snapshot,
+)
 from models.inkling2_small.serving.prefix_cache import (
     BoundarySnapshot,
     PrefixCacheEntry,
+    PrefixMatch,
     V3PagePrefixCache,
     V3_PREFIX_PAGE_SIZE,
     compute_page_hashes,
@@ -91,7 +97,7 @@ class SubPageTailSnapshot:
     v_sc_tail: Any
     tail_tokens: tuple[int, ...]
     total_tokens: int
-    boundary_snapshot: BoundarySnapshot
+    boundary_snapshot: BoundarySnapshot | CompactBoundarySnapshotV3
 
     def __post_init__(self) -> None:
         tokens = tuple(int(t) for t in self.tail_tokens)
@@ -102,23 +108,48 @@ class SubPageTailSnapshot:
         if total < len(tokens):
             raise ValueError(f"total_tokens ({total}) must be >= tail length ({len(tokens)})")
         object.__setattr__(self, "total_tokens", total)
-        if not isinstance(self.boundary_snapshot, BoundarySnapshot):
-            raise TypeError("boundary_snapshot must be a BoundarySnapshot")
+        if not isinstance(self.boundary_snapshot, (BoundarySnapshot, CompactBoundarySnapshotV3)):
+            raise TypeError("boundary_snapshot must be a BoundarySnapshot or CompactBoundarySnapshotV3")
+
+    def decompressed(self, *, _memo: Optional[dict[int, BoundarySnapshot]] = None) -> "SubPageTailSnapshot":
+        """Return a `SubPageTailSnapshot` whose `boundary_snapshot` is materialized as `BoundarySnapshot`."""
+        bs = self.boundary_snapshot
+        if isinstance(bs, BoundarySnapshot):
+            return self
+        if _memo is not None and id(bs) in _memo:
+            dec = _memo[id(bs)]
+        else:
+            dec = decompress_boundary_snapshot(bs)
+            if _memo is not None:
+                _memo[id(bs)] = dec
+        return SubPageTailSnapshot(
+            k_tail=self.k_tail,
+            v_tail=self.v_tail,
+            k_sc_tail=self.k_sc_tail,
+            v_sc_tail=self.v_sc_tail,
+            tail_tokens=self.tail_tokens,
+            total_tokens=self.total_tokens,
+            boundary_snapshot=dec,
+        )
 
     @property
     def tail_len(self) -> int:
         return len(self.tail_tokens)
 
     @property
-    def nbytes(self) -> int:
+    def tail_only_nbytes(self) -> int:
+        """Host-RAM bytes of the partial page KV/scales + token tuple, excluding `boundary_snapshot`."""
         return (
             estimate_payload_nbytes(self.k_tail)
             + estimate_payload_nbytes(self.v_tail)
             + estimate_payload_nbytes(self.k_sc_tail)
             + estimate_payload_nbytes(self.v_sc_tail)
             + 8 * self.tail_len
-            + int(self.boundary_snapshot.nbytes)
         )
+
+    @property
+    def nbytes(self) -> int:
+        return self.tail_only_nbytes + int(self.boundary_snapshot.nbytes)
 
     @classmethod
     def from_device(
@@ -164,8 +195,15 @@ class ParkedTurnEntry:
 
     @property
     def nbytes(self) -> int:
-        snaps = {id(s): s for s in (self.boundary_snapshot, self.aligned_boundary_snapshot, self.tail_snapshot) if s is not None}
-        total = sum(s.nbytes for s in snaps.values())
+        tail_bs = self.tail_snapshot.boundary_snapshot if self.tail_snapshot is not None else None
+        unique_boundaries = {
+            id(s): s
+            for s in (self.boundary_snapshot, self.aligned_boundary_snapshot, tail_bs)
+            if s is not None
+        }
+        total = sum(int(s.nbytes) for s in unique_boundaries.values())
+        if self.tail_snapshot is not None:
+            total += self.tail_snapshot.tail_only_nbytes
         return total + 32 * len(self.page_hashes)
 
 
@@ -214,6 +252,8 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         max_parked_turns: int = DEFAULT_MAX_PARKED_TURNS,
         max_parked_tail_bytes: int = DEFAULT_MAX_PARKED_TAIL_BYTES,
         park_ttl_s: float | None = None,
+        compact_snapshots: bool = True,
+        compact_min_bytes: int = 65_536,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         super().__init__(
@@ -234,6 +274,8 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             raise ValueError(f"max_parked_tail_bytes must be >= 0, got {max_parked_tail_bytes}")
         self.max_parked_turns = int(max_parked_turns)
         self.max_parked_tail_bytes = int(max_parked_tail_bytes)
+        self.compact_snapshots = bool(compact_snapshots)
+        self.compact_min_bytes = max(0, int(compact_min_bytes))
         if park_ttl_s is not None and float(park_ttl_s) <= 0:
             raise ValueError(f"park_ttl_s must be > 0 or None, got {park_ttl_s}")
         self.park_ttl_s = None if park_ttl_s is None else float(park_ttl_s)
@@ -251,6 +293,78 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         self._reclaimed_pages: list[int] = []
         self._page_hits: dict[bytes, int] = {}
         self._snapshot_zombie_evictions: int = 0
+        self._compacted_snapshots: int = 0
+        self._compacted_bytes_saved: int = 0
+
+    def _maybe_compact_boundary(
+        self,
+        snap: BoundarySnapshot | CompactBoundarySnapshotV3 | None,
+        *,
+        _memo: Optional[dict[int, BoundarySnapshot | CompactBoundarySnapshotV3]] = None,
+    ) -> BoundarySnapshot | CompactBoundarySnapshotV3 | None:
+        if snap is None or not self.compact_snapshots:
+            return snap
+        if isinstance(snap, CompactBoundarySnapshotV3):
+            return snap
+        if _memo is not None and id(snap) in _memo:
+            return _memo[id(snap)]
+        raw_bytes = int(snap.nbytes)
+        if raw_bytes < self.compact_min_bytes:
+            return snap
+        try:
+            comp = compress_boundary_snapshot(snap)
+        except (ValueError, TypeError, IndexError):
+            return snap
+        if comp.nbytes > 0 and comp.nbytes < raw_bytes:
+            self._compacted_snapshots += 1
+            self._compacted_bytes_saved += raw_bytes - int(comp.nbytes)
+            if _memo is not None:
+                _memo[id(snap)] = comp
+            return comp
+        return snap
+
+    def _maybe_compact_tail(
+        self,
+        tail: SubPageTailSnapshot | None,
+        *,
+        _memo: Optional[dict[int, BoundarySnapshot | CompactBoundarySnapshotV3]] = None,
+    ) -> SubPageTailSnapshot | None:
+        if tail is None or not self.compact_snapshots:
+            return tail
+        comp_bs = self._maybe_compact_boundary(tail.boundary_snapshot, _memo=_memo)
+        if comp_bs is tail.boundary_snapshot:
+            return tail
+        return SubPageTailSnapshot(
+            k_tail=tail.k_tail,
+            v_tail=tail.v_tail,
+            k_sc_tail=tail.k_sc_tail,
+            v_sc_tail=tail.v_sc_tail,
+            tail_tokens=tail.tail_tokens,
+            total_tokens=tail.total_tokens,
+            boundary_snapshot=comp_bs,
+        )
+
+    def _attach_snapshot_locked(
+        self,
+        entry: PrefixCacheEntry,
+        snapshot: Any,
+        *,
+        overwrite: bool = False,
+    ) -> bool:
+        comp = self._maybe_compact_boundary(snapshot)
+        return super()._attach_snapshot_locked(entry, comp, overwrite=overwrite)  # type: ignore[arg-type]
+
+    def match_prefix(self, token_ids: Sequence[int]) -> PrefixMatch:
+        m = super().match_prefix(token_ids)
+        if m.snapshot is not None and not isinstance(m.snapshot, BoundarySnapshot):
+            return PrefixMatch(
+                matched_tokens=m.matched_tokens,
+                matched_pages=m.matched_pages,
+                page_hashes=m.page_hashes,
+                phys_pages=m.phys_pages,
+                snapshot=decompress_boundary_snapshot(m.snapshot),
+            )
+        return m
 
     # ------------------------------------------------------------------ #
     # lock helpers
@@ -327,6 +441,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                 )
         hashes = tuple(compute_page_hashes(tokens, page_size=self.page_size))
         key = _token_hash(tokens)
+        comp_tail = self._maybe_compact_tail(tail_snapshot)
         now = float(self._clock())
         with self._lock:
             if key in self._pinned_prefixes:
@@ -345,7 +460,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                 page_hashes=hashes,
                 total_tokens=total,
                 total_pages=full,
-                tail_snapshot=tail_snapshot,
+                tail_snapshot=comp_tail,
                 created_at=now,
             )
             self._pinned_prefixes[key] = pin
@@ -421,7 +536,9 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             if entry is None:
                 return 0.0
             snap = entry.snapshot
-            hits = self._page_hits.get(h, 0)
+            # Laplace-smooth hits (+1.0) so brand-new snapshots (`hits == 0`, `age ~ 0`) have positive
+            # FLOP/byte utility and beat stale abandoned entries (`age >> 0`) instead of tying at 0.0.
+            hits = float(self._page_hits.get(h, 0)) + 1.0
             total_tokens = snap.boundary_tokens if snap is not None else 0
             age = max(0.0, now - entry.last_access)
             return compute_entry_utility(hits=hits, total_tokens=total_tokens, nbytes=max(1, snap.nbytes if snap else 1), age_s=age)
@@ -618,15 +735,20 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         else:
             aligned_snap = aligned_boundary_snapshot
 
+        comp_memo: dict[int, BoundarySnapshot | CompactBoundarySnapshotV3] = {}
+        comp_boundary = self._maybe_compact_boundary(boundary_snapshot, _memo=comp_memo)
+        comp_aligned = self._maybe_compact_boundary(aligned_snap, _memo=comp_memo)
+        comp_tail = self._maybe_compact_tail(tail_snapshot, _memo=comp_memo)
+
         canon_pages: list[int] = [int(p) for p in page_table[: len(already_cached_hashes)]]
         reclaimed: list[int] = []
         with self._lock:
             self._expire_parked()
             for i in range(len(already_cached_hashes), full_pages):
                 parent = hashes[i - 1] if i > 0 else None
-                snap = aligned_snap if i == full_pages - 1 else None
+                snap = comp_aligned if i == full_pages - 1 else None
                 canon, deduped = self.insert_or_pin_page(
-                    parent, hashes[i], page_table[i], snapshot=snap
+                    parent, hashes[i], page_table[i], snapshot=snap  # type: ignore[arg-type]
                 )
                 canon_pages.append(int(canon))
                 if deduped and canon != page_table[i]:
@@ -648,9 +770,9 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                 full_pages=full_pages,
                 tail_tokens=tuple(tokens[full_pages * page_size :]),
                 tail_len=tail_len,
-                boundary_snapshot=boundary_snapshot,
-                aligned_boundary_snapshot=aligned_snap,
-                tail_snapshot=tail_snapshot,
+                boundary_snapshot=comp_boundary,  # type: ignore[arg-type]
+                aligned_boundary_snapshot=comp_aligned,  # type: ignore[arg-type]
+                tail_snapshot=comp_tail,
                 created_at=now,
                 last_access=now,
             )
@@ -676,8 +798,13 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
 
     def _entry_utility(self, entry: ParkedTurnEntry, now: float) -> float:
         age = max(0.0, now - entry.last_access)
+        # Laplace-smooth hits (+1.0) so freshly parked turns survive tool-execution pauses
+        # instead of being immediately evicted (`utility == 0.0`) ahead of stale 1-hit turns.
         return compute_entry_utility(
-            hits=entry.hits, total_tokens=entry.total_tokens, nbytes=max(1, entry.nbytes), age_s=age
+            hits=float(entry.hits) + 1.0,
+            total_tokens=entry.total_tokens,
+            nbytes=max(1, entry.nbytes),
+            age_s=age,
         )
 
     def _enforce_parked_budget(self, now: float) -> None:
@@ -820,6 +947,26 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             elif best_match.source == "pinned_subpage":
                 if best_pinned is not None:
                     best_pinned.hits += 1
+        # Materialize any compacted snapshots outside the cache lock so concurrent lookups never block.
+        dec_memo: dict[int, BoundarySnapshot] = {}
+        bs_out = best_match.boundary_snapshot
+        if bs_out is not None and not isinstance(bs_out, BoundarySnapshot):
+            dec_bs = decompress_boundary_snapshot(bs_out)
+            dec_memo[id(bs_out)] = dec_bs
+            bs_out = dec_bs
+        ts_out = best_match.tail_snapshot
+        if ts_out is not None and not isinstance(ts_out.boundary_snapshot, BoundarySnapshot):
+            ts_out = ts_out.decompressed(_memo=dec_memo)
+        if bs_out is not best_match.boundary_snapshot or ts_out is not best_match.tail_snapshot:
+            return ParkedTurnMatch(
+                matched_tokens=best_match.matched_tokens,
+                matched_pages=best_match.matched_pages,
+                page_hashes=best_match.page_hashes,
+                phys_pages=best_match.phys_pages,
+                boundary_snapshot=bs_out,
+                tail_snapshot=ts_out,
+                source=best_match.source,
+            )
         return best_match
 
     def _pin_page_hash_locked(self, h: bytes) -> None:
@@ -921,6 +1068,9 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                     "pinned_pages": len(self._pinned_page_counts),
                     "zombie_snapshot_evictions": self._snapshot_zombie_evictions,
                     "reclaimed_pages_pending": len(self._reclaimed_pages),
+                    "compact_snapshots": self.compact_snapshots,
+                    "compacted_snapshots": self._compacted_snapshots,
+                    "compacted_bytes_saved": self._compacted_bytes_saved,
                 }
             )
         return base

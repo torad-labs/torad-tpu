@@ -548,6 +548,10 @@ class AsyncLiveTPUv3Scheduler:
             page_size=BLOCKSPEC_PAGE_SIZE,
             close_session_fn=self._close_engine_session,
         )
+        from models.inkling2_small.serving.live_preemption import LivePreemptionCoordinatorV3
+
+        self._preemptor = LivePreemptionCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
+        self._autopin_queue: "queue.SimpleQueue[Tuple[list[int], str]]" = queue.SimpleQueue()
         self.decode_steps_dispatched: int = 0
         self.last_host_post_step_us: float = 0.0
 
@@ -605,6 +609,42 @@ class AsyncLiveTPUv3Scheduler:
             )
         )
         return req_id, q
+
+    def enqueue_auto_pin(self, token_ids: list[int], *, name: str = "auto-system") -> None:
+        """Thread-safely queue a recurring system+tools prefix to be pinned on the TPU thread."""
+        if token_ids:
+            self._autopin_queue.put((list(token_ids), str(name)))
+
+    def preemption_stats(self) -> dict[str, int]:
+        """Return live mid-decode preemption & resume counters."""
+        return self._preemptor.stats()
+
+    def _drain_autopin_queue(self) -> None:
+        """Execute at most one queued system-prefix pin per idle scheduler tick on the TPU thread."""
+        if self._autopin_queue.empty() or self._pipeline.has_in_flight:
+            return
+        if (len(self._active) + len(self._prefilling)) >= self.max_batch_size:
+            return
+        pin_fn = getattr(self.engine, "pin_system_prompt_tokens", None)
+        if not callable(pin_fn):
+            while not self._autopin_queue.empty():
+                try:
+                    self._autopin_queue.get_nowait()
+                except queue.Empty:
+                    break
+            return
+        try:
+            toks, name = self._autopin_queue.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            pin_fn(toks, name=name)
+        except Exception as exc:
+            print(
+                f"[tpu-v3-scheduler] Auto-pin {name!r} skipped: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     # ------------------------------------------------------------------
     # Background Detokenizer & Stream Parser Worker Thread
@@ -814,6 +854,7 @@ class AsyncLiveTPUv3Scheduler:
 
     def _admit_pending(self) -> None:
         self._drain_inbox()
+        self._drain_autopin_queue()
         # Drop any cancelled requests in `_pending` up front
         if self._pending:
             kept_pending: "deque[_PendingRequest]" = deque()
@@ -826,6 +867,72 @@ class AsyncLiveTPUv3Scheduler:
             self._pending = kept_pending
 
         slots_avail = self.max_batch_size - (len(self._active) + len(self._prefilling))
+        # Live zero-drop preemption: if all slots are full and an underserved/interactive tenant
+        # arrives while a background or high-virtual-time stream is decoding, suspend the victim.
+        if (
+            self._pending
+            and slots_avail <= 0
+            and self._active
+            and not self._pipeline.has_in_flight
+            and engine_tracks_kv_pages_v3(self.engine)
+        ):
+            lead_req = min(
+                self._pending,
+                key=lambda r: (self._vtc.virtual_time(r.tenant_id), r.created_at),
+            )
+            victim = self._preemptor.select_preemption_victim(
+                lead_req, self._active, self._vtc, engine=self.engine
+            )
+            if victim is not None:
+                vic_act = next(
+                    (a for a in self._active if a.session_id == victim.session_id), None
+                )
+                if vic_act is not None:
+                    try:
+                        self._preemptor.suspend_active_decode(
+                            self.engine, vic_act, vtc=self._vtc
+                        )
+                        self._active = [
+                            a for a in self._active if a.session_id != victim.session_id
+                        ]
+                        slots_avail = self.max_batch_size - (
+                            len(self._active) + len(self._prefilling)
+                        )
+                    except Exception as exc:
+                        print(
+                            f"[tpu-v3-scheduler] Preempt {victim.session_id} skipped: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+        # Resume paused sessions when slots free up and no lower-V new request is ahead of them.
+        if (
+            not self._pending
+            and slots_avail > 0
+            and self._preemptor.paused_sessions
+            and not self._pipeline.has_in_flight
+        ):
+            while slots_avail > 0 and self._preemptor.can_resume_next(
+                self.engine, active_count=len(self._active) + len(self._prefilling)
+            ):
+                try:
+                    resumed = self._preemptor.pop_and_resume_next(
+                        self.engine, vtc=self._vtc
+                    )
+                except Exception as exc:
+                    print(
+                        f"[tpu-v3-scheduler] Resume paused decode failed: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    break
+                if resumed is None:
+                    break
+                self._active.append(resumed)
+                slots_avail = self.max_batch_size - (
+                    len(self._active) + len(self._prefilling)
+                )
+
         if not self._pending or slots_avail <= 0:
             return
 
@@ -1386,6 +1493,13 @@ class AsyncLiveTPUv3Scheduler:
             req = self._pending.popleft()
             req.out_queue.put(None)
 
+        for paused in self._preemptor.paused_sessions:
+            try:
+                paused.req.out_queue.put(None)
+            except Exception:
+                pass
+        self._preemptor._paused.clear()
+
     def _run_loop(self) -> None:
         try:
             while not self._stop_ev.is_set():
@@ -1395,6 +1509,8 @@ class AsyncLiveTPUv3Scheduler:
                         and not self._prefilling
                         and not self._pending
                         and not self._pipeline.has_in_flight
+                        and not self._preemptor.paused_sessions
+                        and self._autopin_queue.empty()
                     ):
                         try:
                             first = self._inbox.get(timeout=0.05)

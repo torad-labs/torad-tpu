@@ -93,6 +93,11 @@ from models.inkling2_small.loader.gguf_stream_loader import (
     StackedSWADenseV3,
     TunedDSparkWeightsV3,
 )
+from models.inkling2_small.serving.prompt_lookup_drafter import (
+    HybridDraftArbiterV3,
+    PLDProposal,
+    PromptLookupIndexV3,
+)
 from models.inkling2_small.serving.adaptive_spec import (
     AdaptiveVerifyControllerV3,
     apply_trimmed_verify_rejection,
@@ -3221,6 +3226,8 @@ class LiveSession:
     prefill_pos: int = 0
     snapshot_target_pages: frozenset[int] = field(default_factory=frozenset)
     precomputed_page_hashes: tuple[bytes, ...] = ()
+    pld_index: PromptLookupIndexV3 | None = None
+    last_pld_valid_len: int = 0
 
 
 class LiveTPUv3Engine:
@@ -3582,11 +3589,15 @@ class LiveTPUv3Engine:
             else None
         )
 
-        # Live telemetry
+        # Live telemetry & Prompt-Lookup Drafter (PLD) state
         self.total_prefill_tokens = 0
         self.total_decode_tokens = 0
         self.dspark_steps = 0
         self.dspark_accepted_total = 0
+        self._pld_arbiter = HybridDraftArbiterV3()
+        self.pld_proposals_total = 0
+        self.pld_tokens_proposed = 0
+        self.pld_tokens_accepted = 0
 
         m_stats = self.devices[0].memory_stats() or {}
         m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
@@ -5525,6 +5536,51 @@ class LiveTPUv3Engine:
             meta_dev,
         )
 
+    def propose_pld_batch(
+        self,
+        session_ids: Sequence[str],
+        anchor_tokens: Sequence[int],
+    ) -> list[PLDProposal]:
+        """Build/query per-session O(1)-incremental Prompt-Lookup n-gram indices for `session_ids`."""
+        dk = max(1, self.draft_depth)
+        proposals: list[PLDProposal] = []
+        for sid, anc in zip(session_ids, anchor_tokens):
+            s = self.sessions.get(sid)
+            if s is None:
+                proposals.append(PLDProposal((0,) * dk, 0, 0))
+                continue
+            if s.pld_index is None:
+                idx = PromptLookupIndexV3()
+                if s.token_ids:
+                    idx.build(s.token_ids)
+                s.pld_index = idx
+            tail = (s.token_ids[-4:] if len(s.token_ids) >= 4 else list(s.token_ids)) + [int(anc)]
+            min_ord = self._pld_arbiter.effective_min_order(sid)
+            prop = s.pld_index.propose_continuation(tail, draft_k=dk)
+            if prop.matched_order >= min_ord and prop.valid_len > 0:
+                s.last_pld_valid_len = int(prop.valid_len)
+                self.pld_proposals_total += 1
+                self.pld_tokens_proposed += int(prop.valid_len)
+                proposals.append(prop)
+            else:
+                s.last_pld_valid_len = 0
+                proposals.append(PLDProposal((0,) * dk, 0, 0))
+        return proposals
+
+    def pld_stats(self) -> dict[str, Any]:
+        """Return Prompt-Lookup Drafter telemetry."""
+        acc_rate = (
+            (self.pld_tokens_accepted / self.pld_tokens_proposed)
+            if self.pld_tokens_proposed > 0
+            else 0.0
+        )
+        return {
+            "proposals_total": self.pld_proposals_total,
+            "tokens_proposed": self.pld_tokens_proposed,
+            "tokens_accepted": self.pld_tokens_accepted,
+            "acceptance_rate": round(acc_rate, 3),
+        }
+
     def commit_plain_materialized(
         self,
         session_ids: tuple[str, ...] | list[str],
@@ -5542,7 +5598,10 @@ class LiveTPUv3Engine:
                 continue
             s = self.sessions.get(sid)
             if s is not None:
-                s.token_ids.append(int(input_tokens[i]))
+                tok_i = int(input_tokens[i])
+                s.token_ids.append(tok_i)
+                if s.pld_index is not None:
+                    s.pld_index.append_tokens((tok_i,))
                 if has_dspark:
                     s.dspark_pos = len(s.token_ids)
             self.total_decode_tokens += 1
@@ -5730,9 +5789,20 @@ class LiveTPUv3Engine:
             s = self.sessions.get(sid)
             n_acc = len(emitted)
             if s is not None:
-                s.token_ids.append(int(anchor_tokens[i]))
+                anc_i = int(anchor_tokens[i])
+                new_committed = [anc_i]
                 if n_acc > 1:
-                    s.token_ids.extend(int(t) for t in emitted[:-1])
+                    new_committed.extend(int(t) for t in emitted[:-1])
+                s.token_ids.extend(new_committed)
+                if s.pld_index is not None:
+                    s.pld_index.append_tokens(new_committed)
+                if s.last_pld_valid_len > 0:
+                    acc_pld = min(max(0, n_acc - 1), s.last_pld_valid_len)
+                    self.pld_tokens_accepted += acc_pld
+                    self._pld_arbiter.update_session_pld_outcome(
+                        sid, acc_pld, s.last_pld_valid_len
+                    )
+                    s.last_pld_valid_len = 0
                 s.dspark_pos = len(s.token_ids)
             self.dspark_steps += 1
             self.dspark_accepted_total += n_acc

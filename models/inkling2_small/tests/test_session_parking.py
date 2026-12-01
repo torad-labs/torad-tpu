@@ -598,3 +598,79 @@ def test_evict_pages_reclaims_parked_turns_but_protects_pinned_prefixes() -> Non
     assert cache.parked_turn_count() == 0
     assert sys_h in cache
     assert cache.evictable_page_count == 0
+
+
+def test_fresh_zero_hit_turn_beats_stale_one_hit_turn() -> None:
+    """Regression test for live :8104 eviction storm: a brand-new 0-hit turn must NOT be
+    evicted ahead of an old 1-hit abandoned turn (`hits + 1.0` Laplace smoothing)."""
+    now_box = [100.0]
+    page_size = 16
+    cache = TurnAwarePrefixCacheV3(
+        page_size=page_size,
+        max_parked_turns=2,
+        park_ttl_s=None,
+        clock=lambda: now_box[0],
+    )
+
+    # Turn A parked at t=100, gets 1 hit at t=105, then sits idle for 20 minutes (t=1305)
+    t_old = list(range(1000, 1000 + page_size * 2 + 4))
+    cache.commit_completed_turn(
+        t_old, [9001, 9002, 9003], already_cached_hashes=[], boundary_snapshot=_boundary_snapshot(len(t_old))
+    )
+    now_box[0] = 105.0
+    m_old = cache.match_prompt(t_old + [77])
+    assert m_old.source == "parked_turn"
+    cache.release_pages(m_old.page_hashes)
+
+    # Active session B parks fresh turn at t=1300 (0 hits so far, tool call running)
+    now_box[0] = 1300.0
+    t_fresh = list(range(2000, 2000 + page_size * 2 + 4))
+    cache.commit_completed_turn(
+        t_fresh, [9011, 9012, 9013], already_cached_hashes=[], boundary_snapshot=_boundary_snapshot(len(t_fresh))
+    )
+
+    # Session C parks at t=1305 -> budget cap (2) must evict stale `t_old`, keeping `t_fresh`!
+    now_box[0] = 1305.0
+    t_newest = list(range(3000, 3000 + page_size * 2 + 4))
+    cache.commit_completed_turn(
+        t_newest, [9021, 9022, 9023], already_cached_hashes=[], boundary_snapshot=_boundary_snapshot(len(t_newest))
+    )
+
+    from models.inkling2_small.serving.session_parking import _token_hash
+
+    assert _token_hash(t_fresh) in cache._parked
+    assert _token_hash(t_newest) in cache._parked
+    assert _token_hash(t_old) not in cache._parked
+
+
+def test_parked_turn_nbytes_does_not_double_count_shared_boundary() -> None:
+    """Regression test: `ParkedTurnEntry.nbytes` must count shared `boundary_snapshot` once,
+    even when `tail_snapshot.boundary_snapshot is boundary_snapshot`."""
+    page_size = 16
+    cache = TurnAwarePrefixCacheV3(page_size=page_size, compact_snapshots=False)
+    toks = list(range(4000, 4000 + page_size + 5))
+    shared_bs = BoundarySnapshot(
+        swa_state=(np.zeros((64, 64), dtype=np.int8),),
+        conv_state=(np.zeros((16, 16), dtype=np.int16),),
+        dspark_state=(),
+        boundary_tokens=len(toks),
+    )
+    tail = SubPageTailSnapshot(
+        k_tail=np.zeros((5, 4), dtype=np.int8),
+        v_tail=np.zeros((5, 4), dtype=np.int8),
+        k_sc_tail=np.zeros((5, 2), dtype=np.int16),
+        v_sc_tail=np.zeros((5, 2), dtype=np.int16),
+        tail_tokens=tuple(toks[-5:]),
+        total_tokens=len(toks),
+        boundary_snapshot=shared_bs,
+    )
+    cache.commit_completed_turn(
+        toks,
+        [8101, 8102],
+        already_cached_hashes=[],
+        boundary_snapshot=shared_bs,
+        tail_snapshot=tail,
+    )
+    expected = shared_bs.nbytes + tail.tail_only_nbytes + 32 * 1
+    assert cache.parked_tail_bytes() == expected
+

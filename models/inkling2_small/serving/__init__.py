@@ -44,6 +44,36 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "MultiSessionPaddedPrefillBatch",
         "build_multi_session_padded_prefill_batch",
     ),
+    "models.inkling2_small.serving.prompt_lookup_drafter": (
+        "HybridDraftArbiterV3",
+        "PLDProposal",
+        "PromptLookupIndexV3",
+        "TreeVerifyTopologyV3",
+        "blend_pld_and_dspark_batch",
+        "leviathan_point_mass_verify_numpy",
+    ),
+    "models.inkling2_small.serving.compact_snapshot_and_autopin": (
+        "AutoPinCandidate",
+        "AutoSystemPrefixDetectorV3",
+        "CompactBoundarySnapshotV3",
+        "compress_boundary_snapshot",
+        "decompress_boundary_snapshot",
+    ),
+    "models.inkling2_small.serving.live_preemption": (
+        "LivePreemptionCoordinatorV3",
+        "PausedDecodeSession",
+    ),
+    "models.inkling2_small.serving.kv_ab_evaluator": (
+        "KVABReportV3",
+        "KVModeEvalCell",
+        "PasskeyPromptCase",
+        "PromotionDecisionV3",
+        "build_multi_zone_passkey_prompts",
+        "compare_v5p_hbm_kv_modes",
+        "evaluate_kv_promotion_gate",
+        "format_kv_ab_report_markdown",
+        "run_kv_mode_ab_matrix",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

@@ -48,6 +48,8 @@ from models.inkling2_small.serving.scheduler import (
     recommend_global_kv_pages,
     resolve_stop_token_ids,
 )
+from models.inkling2_small.serving.compact_snapshot_and_autopin import AutoSystemPrefixDetectorV3
+from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
 
 V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
@@ -393,6 +395,13 @@ def build_v3_app(
         return payload
 
     turn_token_cache = TurnTranscriptTokenCache()
+    auto_pin_detector = AutoSystemPrefixDetectorV3(
+        tokenizer,
+        min_prefix_tokens=int(os.environ.get("TORAD_TPU_AUTOPIN_MIN_TOKENS", "512")),
+        min_occurrences=int(os.environ.get("TORAD_TPU_AUTOPIN_MIN_OCCURRENCES", "3")),
+        max_auto_pins=int(os.environ.get("TORAD_TPU_AUTOPIN_MAX_PINS", "8")),
+    )
+    app.state.auto_pin_detector = auto_pin_detector
     _end_sampling_tid: Optional[int] = None
     _vocab_fn = getattr(tokenizer, "get_vocab", None)
     if callable(_vocab_fn):
@@ -416,7 +425,7 @@ def build_v3_app(
         inflight, idle_s = activity.snapshot(
             scheduler_busy=(n_active > 0 or n_prefill > 0 or n_pending > 0)
         )
-        return {
+        out_metrics: dict[str, Any] = {
             "model_id": model_id,
             "total_prefill_tokens": int(getattr(eng, "total_prefill_tokens", 0)),
             "total_decode_tokens": int(getattr(eng, "total_decode_tokens", 0)),
@@ -424,6 +433,10 @@ def build_v3_app(
             "dspark_avg_accepted_per_step": round(avg_acc, 3),
             "prefix_cache": pc_stats,
             "turn_token_cache": turn_token_cache.stats(),
+            "auto_pin": {
+                "pinned_count": len(auto_pin_detector.pinned),
+                "tracked_prefixes": len(auto_pin_detector.occurrences),
+            },
             "active_decode_sessions": n_active,
             "prefilling_sessions": n_prefill,
             "pending_requests": n_pending,
@@ -433,6 +446,13 @@ def build_v3_app(
             "preempted": preempt_watcher.preempted,
             "boot_benchmark": boot_bench or {},
         }
+        preempt_fn = getattr(scheduler, "preemption_stats", None)
+        if callable(preempt_fn):
+            out_metrics["live_preemption"] = preempt_fn()
+        pld_fn = getattr(eng, "pld_stats", None)
+        if callable(pld_fn):
+            out_metrics["pld_drafter"] = pld_fn()
+        return out_metrics
 
     @app.get("/v1/models")
     async def list_models(request: Request):
@@ -479,18 +499,52 @@ def build_v3_app(
         th = getattr(scheduler, "_thread", None)
         return True if th is None else bool(th.is_alive())
 
+    def _maybe_observe_autopin(
+        messages: list[dict[str, Any]],
+        tools: Any,
+        reasoning_effort: Any,
+        out_toks: list[int],
+    ) -> None:
+        try:
+            cand = auto_pin_detector.observe(
+                messages,
+                tools=tools,
+                prompt_tokens=out_toks,
+                reasoning_effort=reasoning_effort,
+            )
+            if cand is None:
+                return
+            enqueue_fn = getattr(scheduler, "enqueue_auto_pin", None)
+            if callable(enqueue_fn):
+                enqueue_fn(list(cand.token_ids), name=cand.name)
+                return
+            eng_pc = getattr(getattr(scheduler, "engine", None), "prefix_cache", None)
+            if isinstance(eng_pc, TurnAwarePrefixCacheV3):
+                ps = eng_pc.page_size
+                aligned_n = (len(cand.token_ids) // ps) * ps
+                if aligned_n >= ps:
+                    try:
+                        eng_pc.pin_prefix(cand.token_ids[:aligned_n], name=cand.name)
+                    except KeyError:
+                        auto_pin_detector.unmark_pinned(cand.prefix_hash)
+        except Exception:
+            pass
+
     def _render_and_encode(
         messages: list[dict[str, Any]],
         tools: Any,
         reasoning_effort: Any,
     ) -> list[int]:
         if _end_sampling_tid is not None:
-            return turn_token_cache.encode_with_continuity(
+            out_toks = turn_token_cache.encode_with_continuity(
                 tokenizer, messages, tools=tools, reasoning_effort=reasoning_effort
             )
-        prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
-        toks = tokenizer.encode(prompt_str, add_special_tokens=False).ids
-        return list(toks) if toks else [0]
+        else:
+            prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
+            toks = tokenizer.encode(prompt_str, add_special_tokens=False).ids
+            out_toks = list(toks) if toks else [0]
+        _maybe_observe_autopin(messages, tools, reasoning_effort, out_toks)
+        return out_toks
 
     def _maybe_record_turn_tokens(
         messages: list[dict[str, Any]],
