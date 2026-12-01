@@ -370,8 +370,43 @@ def unpack_u8_to_int4_jax(packed_u8: jax.Array, orig_last: int) -> jax.Array:
 
 
 _PACK_JIT_CACHE: dict[tuple[tuple[int, ...], str], Any] = {}
+_EXTRACT_PACK_JIT_CACHE: dict[tuple[tuple[int, ...], int, str], Any] = {}
 _SLICE_UPDATE_JIT_CACHE: dict[tuple[tuple[int, ...], tuple[int, ...], str, int], Any] = {}
 _JIT_LOCK = threading.Lock()
+
+
+def _get_extract_pack_slice_jit(
+    full_shard_shape: tuple[int, ...],
+    slice_len: int,
+    dtype_name: str,
+) -> Any:
+    """Zero-copy fused `dynamic_slice_in_dim` + optional pack/bitcast JIT (compiles once per tensor!)."""
+    key = (full_shard_shape, slice_len, dtype_name)
+    fn = _EXTRACT_PACK_JIT_CACHE.get(key)
+    if fn is not None:
+        return fn
+    with _JIT_LOCK:
+        fn = _EXTRACT_PACK_JIT_CACHE.get(key)
+        if fn is None:
+            if dtype_name == "int4":
+                @jax.jit
+                def _ext_i4(shard: jax.Array, start_idx: jax.Array) -> jax.Array:
+                    sl = lax.dynamic_slice_in_dim(shard, start_idx, slice_len, axis=1)[0]
+                    return pack_int4_to_u8_jax(sl)
+                fn = _ext_i4
+            elif dtype_name == "bfloat16":
+                @jax.jit
+                def _ext_bf16(shard: jax.Array, start_idx: jax.Array) -> jax.Array:
+                    sl = lax.dynamic_slice_in_dim(shard, start_idx, slice_len, axis=1)[0]
+                    return lax.bitcast_convert_type(sl, jnp.uint16)
+                fn = _ext_bf16
+            else:
+                @jax.jit
+                def _ext_raw(shard: jax.Array, start_idx: jax.Array) -> jax.Array:
+                    return lax.dynamic_slice_in_dim(shard, start_idx, slice_len, axis=1)[0]
+                fn = _ext_raw
+            _EXTRACT_PACK_JIT_CACHE[key] = fn
+    return fn
 
 
 def _get_pack_int4_jit(slice_shape: tuple[int, ...], device_kind: str) -> Any:
@@ -443,18 +478,22 @@ def _bitcast_bf16_to_u16_jit(bf16: jax.Array) -> jax.Array:
 
 
 def _device_slice_to_packed_np(
-    shard_1d: jax.Array,
+    shard_with_chip: jax.Array,
     dtype_name: str,
 ) -> np.ndarray:
-    """Convert a single-device per-chip slice (no chip axis) to contiguous host NumPy bytes view."""
+    """Convert a small single-device per-chip shard `(1, *per_chip_shape)` to contiguous host NumPy bytes."""
     if dtype_name == "int4":
-        dev_kind = str(getattr(shard_1d.device, "device_kind", "dev"))
-        pack_fn = _get_pack_int4_jit(tuple(int(d) for d in shard_1d.shape), dev_kind)
-        packed = pack_fn(shard_1d)
-        return np.ascontiguousarray(np.asarray(packed, dtype=np.uint8))
+        dev_kind = str(getattr(shard_with_chip.device, "device_kind", "dev"))
+        pack_fn = _get_pack_int4_jit(tuple(int(d) for d in shard_with_chip.shape), dev_kind)
+        packed = pack_fn(shard_with_chip)
+        out = np.ascontiguousarray(np.asarray(packed, dtype=np.uint8)[0])
+        packed.delete()
+        return out
     if dtype_name == "bfloat16":
-        u16 = _bitcast_bf16_to_u16_jit(shard_1d)
-        return np.ascontiguousarray(np.asarray(u16, dtype=np.uint16))
+        u16 = _bitcast_bf16_to_u16_jit(shard_with_chip)
+        out = np.ascontiguousarray(np.asarray(u16, dtype=np.uint16)[0])
+        u16.delete()
+        return out
     np_dt_map = {
         "float32": np.float32,
         "int8": np.int8,
@@ -462,7 +501,34 @@ def _device_slice_to_packed_np(
         "int32": np.int32,
         "bool": np.bool_,
     }
-    return np.ascontiguousarray(np.asarray(shard_1d, dtype=np_dt_map[dtype_name]))
+    return np.ascontiguousarray(np.asarray(shard_with_chip, dtype=np_dt_map[dtype_name])[0])
+
+
+def _device_chunk_to_packed_np(
+    shard_with_chip: jax.Array,
+    lo: int,
+    hi: int,
+    dtype_name: str,
+) -> np.ndarray:
+    """Zero-full-copy extract `[lo:hi]` along per-chip axis 0 on device and return contiguous host NumPy."""
+    ext_fn = _get_extract_pack_slice_jit(tuple(int(d) for d in shard_with_chip.shape), hi - lo, dtype_name)
+    dev_lo = jax.device_put(np.int32(lo), shard_with_chip.device)
+    packed = ext_fn(shard_with_chip, dev_lo)
+    if dtype_name == "int4":
+        out = np.ascontiguousarray(np.asarray(packed, dtype=np.uint8))
+    elif dtype_name == "bfloat16":
+        out = np.ascontiguousarray(np.asarray(packed, dtype=np.uint16))
+    else:
+        np_dt_map = {
+            "float32": np.float32,
+            "int8": np.int8,
+            "uint8": np.uint8,
+            "int32": np.int32,
+            "bool": np.bool_,
+        }
+        out = np.ascontiguousarray(np.asarray(packed, dtype=np_dt_map[dtype_name]))
+    packed.delete()
+    return out
 
 
 def _raw_bytes_to_host_np(buf: bytes | bytearray | memoryview, shape: tuple[int, ...], dtype_name: str) -> np.ndarray:
@@ -585,15 +651,19 @@ def _reconstruct_pytrees(
 
 
 def _get_per_chip_shards(arr: jax.Array, num_chips: int) -> list[jax.Array]:
-    """Return `[chip0_shard_without_chip_axis, ..., chip_{C-1}]` in chip rank order."""
+    """Return zero-copy per-chip shards WITH leading chip axis `(1, *per_chip_shape)`.
+
+    Never squeezes `s.data[0]` eagerly (which triggers a full-tensor `lax.squeeze` HBM3 copy on
+    45.56 GiB MoE arrays); all slicing/squeezing happens fused inside `@jax.jit`.
+    """
     shards_by_idx: dict[int, jax.Array] = {}
     for s in arr.addressable_shards:
         idx0 = s.index[0]
         c_idx = int(idx0.start or 0) if isinstance(idx0, slice) else int(idx0)
-        shards_by_idx[c_idx] = s.data[0]
+        shards_by_idx[c_idx] = s.data
     if len(shards_by_idx) != num_chips:
         # Fallback for single-device CPU arrays (e.g. unit tests with 1 virtual device)
-        return [arr[c] for c in range(num_chips)]
+        return [arr[c : c + 1] for c in range(num_chips)]
     return [shards_by_idx[c] for c in range(num_chips)]
 
 
@@ -733,7 +803,7 @@ def save_sharded_checkpoint(
                     for c in range(num_chips):
                         while len(inflight) >= max(1, max_inflight_uploads):
                             _drain_one()
-                        host_np = _device_slice_to_packed_np(shards[c][lo:hi], dtype_name)
+                        host_np = _device_chunk_to_packed_np(shards[c], lo, hi, dtype_name)
                         rel_obj = f"chip{c}/{safe_name}_s{lo:04d}_{hi:04d}.bin"
                         obj_meta: dict[str, Any] = {
                             "chip": c,
@@ -1203,6 +1273,36 @@ def compute_weights_digest(
         xi = x.astype(jnp.int32)
         return jnp.sum(xi, dtype=jnp.int32), jnp.sum(xi * xi, dtype=jnp.int32)
 
+    @jax.jit
+    def _reduce_i4_loop(shard: jax.Array) -> tuple[jax.Array, jax.Array]:
+        def _body(i: jax.Array, carry: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+            a0, a1 = carry
+            xi = lax.dynamic_slice_in_dim(shard, i, 1, axis=1).astype(jnp.int32)
+            return a0 + jnp.sum(xi, dtype=jnp.int32), a1 + jnp.sum(xi * xi, dtype=jnp.int32)
+        return lax.fori_loop(0, shard.shape[1], _body, (jnp.int32(0), jnp.int32(0)))
+
+    @jax.jit
+    def _reduce_bf16_loop(shard: jax.Array) -> jax.Array:
+        def _body(i: jax.Array, acc: jax.Array) -> jax.Array:
+            sl = lax.dynamic_slice_in_dim(shard, i, 1, axis=1)
+            return acc + jnp.sum(lax.bitcast_convert_type(sl, jnp.uint16).astype(jnp.uint32), dtype=jnp.uint32)
+        return lax.fori_loop(0, shard.shape[1], _body, jnp.uint32(0))
+
+    @jax.jit
+    def _reduce_f32_loop(shard: jax.Array) -> jax.Array:
+        def _body(i: jax.Array, acc: jax.Array) -> jax.Array:
+            sl = lax.dynamic_slice_in_dim(shard, i, 1, axis=1)
+            return acc + jnp.sum(lax.bitcast_convert_type(sl, jnp.uint32), dtype=jnp.uint32)
+        return lax.fori_loop(0, shard.shape[1], _body, jnp.uint32(0))
+
+    @jax.jit
+    def _reduce_int_loop(shard: jax.Array) -> tuple[jax.Array, jax.Array]:
+        def _body(i: jax.Array, carry: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+            a0, a1 = carry
+            xi = lax.dynamic_slice_in_dim(shard, i, 1, axis=1).astype(jnp.int32)
+            return a0 + jnp.sum(xi, dtype=jnp.int32), a1 + jnp.sum(xi * xi, dtype=jnp.int32)
+        return lax.fori_loop(0, shard.shape[1], _body, (jnp.int32(0), jnp.int32(0)))
+
     for name, arr in leaves:
         if arr is None:
             out[name] = None
@@ -1211,24 +1311,19 @@ def compute_weights_digest(
         shards = _get_per_chip_shards(arr, num_chips)
         chip_stats: list[list[int]] = []
         for s in shards:
-            # Slice along axis 0 for large multi-layer arrays so temp memory stays < 1 GiB
-            chunks = [s[i] for i in range(s.shape[0])] if (s.ndim >= 3 and s.size > 64_000_000) else [s]
-            acc0 = 0
-            acc1 = 0
-            for ch in chunks:
-                if dt_name == "int4":
-                    r0, r1 = _reduce_i4(ch)
-                    acc0 = (acc0 + int(r0)) & 0xFFFFFFFF
-                    acc1 = (acc1 + int(r1)) & 0xFFFFFFFF
-                elif dt_name == "bfloat16":
-                    acc0 = (acc0 + int(_reduce_bf16(ch))) & 0xFFFFFFFF
-                elif dt_name == "float32":
-                    acc0 = (acc0 + int(_reduce_f32(ch))) & 0xFFFFFFFF
-                else:
-                    r0, r1 = _reduce_int(ch)
-                    acc0 = (acc0 + int(r0)) & 0xFFFFFFFF
-                    acc1 = (acc1 + int(r1)) & 0xFFFFFFFF
-            chip_stats.append([acc0, acc1])
+            use_loop = (s.ndim >= 4 and s.size > 64_000_000)
+            if dt_name == "int4":
+                r0, r1 = _reduce_i4_loop(s) if use_loop else _reduce_i4(s)
+                chip_stats.append([int(r0) & 0xFFFFFFFF, int(r1) & 0xFFFFFFFF])
+            elif dt_name == "bfloat16":
+                r0 = _reduce_bf16_loop(s) if use_loop else _reduce_bf16(s)
+                chip_stats.append([int(r0) & 0xFFFFFFFF, 0])
+            elif dt_name == "float32":
+                r0 = _reduce_f32_loop(s) if use_loop else _reduce_f32(s)
+                chip_stats.append([int(r0) & 0xFFFFFFFF, 0])
+            else:
+                r0, r1 = _reduce_int_loop(s) if use_loop else _reduce_int(s)
+                chip_stats.append([int(r0) & 0xFFFFFFFF, int(r1) & 0xFFFFFFFF])
         out[name] = {
             "shape": list(arr.shape),
             "dtype": dt_name,
