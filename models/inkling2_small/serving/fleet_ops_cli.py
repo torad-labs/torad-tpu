@@ -79,7 +79,11 @@ def _build_parser(stdout: TextIO | None = None, stderr: TextIO | None = None) ->
     gateway.add_argument("--max-failover-attempts", type=int, default=2)
 
     e2e = subcommands.add_parser("e2e-check", help="Run the offline CPU serving checks")
-    e2e.add_argument("--suite", choices=("all", "lifecycle", "fleet", "scorecard", "governance"), default="all")
+    e2e.add_argument(
+        "--suite",
+        choices=("all", "lifecycle", "fleet", "scorecard", "governance", "waves16-18"),
+        default="all",
+    )
     e2e.add_argument("--json", action="store_true", help="Write a JSON report instead of Markdown")
     e2e.add_argument("--num-agents", type=int, default=4, help="Simulated agents in the lifecycle suite")
 
@@ -164,6 +168,14 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         reports["governance"] = report
         if not args.json:
             markdown.append(format_governance_e2e_markdown(report))
+
+    if args.suite == "waves16-18":
+        from .waves_16_18_e2e_harness import Waves16To18RuntimeHarnessV3, format_waves_16_18_markdown
+
+        report = Waves16To18RuntimeHarnessV3().run_all_phases()
+        reports["waves16-18"] = report
+        if not args.json:
+            markdown.append(format_waves_16_18_markdown(report))
 
     passed = all(report.passed for report in reports.values())
     if args.json:

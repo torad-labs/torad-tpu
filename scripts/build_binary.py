@@ -95,6 +95,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/loader/sharded_checkpoint.py",
         # Serving runtime
         "models/inkling2_small/serving/adaptive_chunked_prefill_planner.py",
+        "models/inkling2_small/serving/adaptive_compile_warmup_prioritizer.py",
         "models/inkling2_small/serving/adaptive_kv_controller.py",
         "models/inkling2_small/serving/adaptive_spec.py",
         "models/inkling2_small/serving/admission.py",
@@ -137,6 +138,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/logprobs_calibration_streamer.py",
         "models/inkling2_small/serving/memory_pressure_governor.py",
         "models/inkling2_small/serving/moe_expert_load_tracker.py",
+        "models/inkling2_small/serving/multi_replica_kv_directory.py",
         "models/inkling2_small/serving/multi_tenant_quota_ledger.py",
         "models/inkling2_small/serving/multi_turn_session_affinity_predictor.py",
         "models/inkling2_small/serving/multi_wave_e2e_harness.py",
@@ -168,6 +170,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/spec_depth_autotuner.py",
         "models/inkling2_small/serving/speculative_tool_prefetch.py",
         "models/inkling2_small/serving/spot_fleet_autoscaler.py",
+        "models/inkling2_small/serving/sse_responses_event_streamer.py",
         "models/inkling2_small/serving/streaming_backpressure_mux.py",
         "models/inkling2_small/serving/structured_json_schema_sampler.py",
         "models/inkling2_small/serving/structured_tool_grammar.py",
@@ -178,6 +181,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/turn_continuity.py",
         "models/inkling2_small/serving/warmup_planner.py",
         "models/inkling2_small/serving/waves_11_17_e2e_integration.py",
+        "models/inkling2_small/serving/waves_16_18_e2e_harness.py",
     )
 
     targets = list(pkg_inits)

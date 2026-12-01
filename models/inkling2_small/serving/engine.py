@@ -112,6 +112,9 @@ from models.inkling2_small.serving.compile_cache_manifest import (
     WarmupCoverageAuditorV3,
     XLAShapeDescriptor,
 )
+from models.inkling2_small.serving.adaptive_compile_warmup_prioritizer import (
+    TrafficDrivenWarmupPrioritizerV3,
+)
 from models.inkling2_small.serving.dspark_calibration_monitor import DSparkNetSpeedupGuardV3
 from models.inkling2_small.serving.ici_link_straggler_detector import ICIStragglerAndJitterMonitorV3
 from models.inkling2_small.serving.kv_fragmentation_defrag import (
@@ -3732,6 +3735,7 @@ class LiveTPUv3Engine:
             libtpu_flags_sha256=_flags_sha,
         )
         self.warmup_auditor = WarmupCoverageAuditorV3(self.abi_spec)
+        self.warmup_prioritizer = TrafficDrivenWarmupPrioritizerV3()
         self.dspark_speedup_guard = DSparkNetSpeedupGuardV3()
         self.kv_defrag_planner = IdleKVDefragPlannerV3()
         self.kv_page_scrubber = KVPageIntegrityScrubberV3()

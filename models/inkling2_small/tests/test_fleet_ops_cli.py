@@ -247,6 +247,20 @@ def test_e2e_check_governance_suite_runs_and_emits_json_and_markdown():
     assert "**PASS**" in out_md
 
 
+def test_e2e_check_waves_16_18_suite_runs_and_emits_json_and_markdown():
+    code, out, err = _run("e2e-check", "--suite", "waves16-18", "--json")
+    assert (code, err) == (0, ""), out
+    payload = json.loads(out)
+    assert payload["passed"] is True
+    assert set(payload["suites"]) == {"waves16-18"}
+    assert len(payload["suites"]["waves16-18"]["phases"]) == 4
+
+    code_md, out_md, err_md = _run("e2e-check", "--suite", "waves16-18")
+    assert (code_md, err_md) == (0, ""), out_md
+    assert "# Waves 16–18 runtime verification" in out_md
+    assert "**PASS**" in out_md
+
+
 def test_cython_translates_fleet_ops_cli(tmp_path):
     cython = pytest.importorskip("Cython")
     output = tmp_path / "fleet_ops_cli.c"

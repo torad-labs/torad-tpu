@@ -440,6 +440,26 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "StatefulResponsesBridgeV3",
         "StoredResponseRecord",
     ),
+    "models.inkling2_small.serving.adaptive_compile_warmup_prioritizer": (
+        "ColdCompileShieldDecision",
+        "ShapeCompileTelemetry",
+        "TrafficDrivenWarmupPrioritizerV3",
+    ),
+    "models.inkling2_small.serving.multi_replica_kv_directory": (
+        "FleetKVPageDirectoryV3",
+        "PeerKVMatchCandidate",
+        "ReplicaKVDigestV3",
+    ),
+    "models.inkling2_small.serving.sse_responses_event_streamer": (
+        "ResponsesSSEFrame",
+        "ResponsesStreamAssemblerV3",
+    ),
+    "models.inkling2_small.serving.waves_16_18_e2e_harness": (
+        "Wave18PhaseResult",
+        "Waves16To18RuntimeHarnessV3",
+        "Waves16To18VerificationReportV3",
+        "format_waves_16_18_markdown",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

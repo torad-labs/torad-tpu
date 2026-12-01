@@ -70,6 +70,10 @@ from models.inkling2_small.serving.kv_cache_topology_inspector import (
     KVCacheTopologyInspectorV3,
     format_topology_markdown,
 )
+from models.inkling2_small.serving.multi_replica_kv_directory import (
+    FleetKVPageDirectoryV3,
+    ReplicaKVDigestV3,
+)
 from models.inkling2_small.serving.multi_tenant_quota_ledger import TenantCostLedgerV3
 from models.inkling2_small.serving.multi_turn_session_affinity_predictor import (
     AgentThinkTimePredictorV3,
@@ -100,6 +104,7 @@ from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
 from models.inkling2_small.serving.speculative_tool_prefetch import SpeculativeTurnPrefetchCoordinatorV3
 from models.inkling2_small.serving.spot_fleet_autoscaler import SpotFleetAutoscalerV3
+from models.inkling2_small.serving.sse_responses_event_streamer import ResponsesStreamAssemblerV3
 from models.inkling2_small.serving.streaming_backpressure_mux import merge_stream_delta_dicts
 from models.inkling2_small.serving.tenant_qos_shaper import TenantQoSShaperV3, classify_qos_tier
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
@@ -713,6 +718,9 @@ def build_v3_app(
     app.state.fork_coordinator = fork_coordinator
     responses_bridge = StatefulResponsesBridgeV3(clock=clock_fn)
     app.state.responses_bridge = responses_bridge
+    kv_page_directory = FleetKVPageDirectoryV3(clock=clock_fn, wall_clock=time.time)
+    app.state.kv_page_directory = kv_page_directory
+    kv_digest_epoch_box = [0]
     _tok_vocab_n = 0
     try:
         _vs_fn = getattr(tokenizer, "get_vocab_size", None)
@@ -878,9 +886,13 @@ def build_v3_app(
         out_metrics["think_time_predictor"] = think_time_predictor.stats()
         out_metrics["offline_batches"] = offline_batch_spooler.stats()
         out_metrics["responses_bridge"] = responses_bridge.stats()
+        out_metrics["kv_page_directory"] = kv_page_directory.stats()
         ici_mon = getattr(eng, "ici_straggler_monitor", None)
         if ici_mon is not None:
             out_metrics["ici_straggler"] = ici_mon.stats()
+        warm_prio = getattr(eng, "warmup_prioritizer", None)
+        if warm_prio is not None:
+            out_metrics["warmup_prioritizer"] = warm_prio.stats()
         kv_scrub = getattr(eng, "kv_page_scrubber", None)
         if kv_scrub is not None:
             out_metrics["kv_page_scrubber"] = kv_scrub.stats()
@@ -1113,6 +1125,49 @@ def build_v3_app(
                 content={"error": {"type": "not_found_error", "message": f"Batch {batch_id!r} not found"}},
             )
         return PlainTextResponse(jsonl_out, media_type="application/x-ndjson")
+
+    @app.get("/internal/kv-directory/digest")
+    async def export_kv_directory_digest(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        eng = getattr(scheduler, "engine", None)
+        hashes: set[bytes | str] = set()
+        pc = getattr(eng, "prefix_cache", None) if eng is not None else None
+        if pc is not None and hasattr(pc, "_lock") and hasattr(pc, "_entries"):
+            with pc._lock:
+                hashes.update(pc._entries.keys())
+        tkv = getattr(eng, "tiered_kv", None) if eng is not None else None
+        if tkv is not None and hasattr(tkv, "_lock") and hasattr(tkv, "_entries"):
+            with tkv._lock:
+                hashes.update(tkv._entries.keys())
+        kv_digest_epoch_box[0] += 1
+        rep_id = os.environ.get("TORAD_TPU_REPLICA_ID", model_id or "replica-0")
+        digest = ReplicaKVDigestV3.from_page_hashes(
+            rep_id,
+            hashes,
+            epoch=kv_digest_epoch_box[0],
+            tier_mask=("hbm+ddr5" if tkv is not None else "hbm"),
+        )
+        return digest.to_dict()
+
+    @app.post("/internal/kv-directory/ingest")
+    async def ingest_kv_directory_digest(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        body, body_err = await _parse_json_body(request, anthropic=False)
+        if body_err is not None or body is None:
+            return body_err
+        try:
+            digest = ReplicaKVDigestV3.from_dict(body)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+        accepted = kv_page_directory.ingest_digest(digest)
+        return {"accepted": accepted, "replica_id": digest.replica_id, "epoch": digest.epoch}
 
     @app.post("/internal/kv-handoff/negotiate")
     async def kv_handoff_negotiate(request: Request):
@@ -1743,11 +1798,7 @@ def build_v3_app(
         body, body_err = await _parse_json_body(request, anthropic=False)
         if body_err is not None or body is None:
             return body_err
-        if body.get("stream"):
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"type": "invalid_request_error", "message": "Streaming /v1/responses not enabled on this endpoint yet"}},
-            )
+        stream_r = bool(body.get("stream", False))
         try:
             resolved = responses_bridge.resolve_request(body)
         except KeyError as exc:
@@ -1779,6 +1830,7 @@ def build_v3_app(
 
         temp_r = resolved.temperature if resolved.temperature is not None else default_temperature
         top_p_r = resolved.top_p if resolved.top_p is not None else default_top_p
+        eff_model_r = str(body.get("model") or model_id)
         loop_r = asyncio.get_running_loop()
         cancel_ev_r = threading.Event()
         tenant_r, qos_r = classify_qos_tier(request.headers, body)
@@ -1803,6 +1855,112 @@ def build_v3_app(
             tenant_id=tenant_r,
         )
         slo_span_r.bind_request(req_id_r, len(prompt_tokens_r))
+
+        if stream_r:
+            assembler_r = ResponsesStreamAssemblerV3(
+                model=eff_model_r,
+                resolved=resolved,
+                bridge=responses_bridge,
+            )
+
+            async def _responses_sse_gen() -> AsyncIterator[bytes]:
+                pending_get_r: Optional[asyncio.Task[Any]] = None
+                sr_reason: list[str] = []
+                sr_content: list[str] = []
+                sr_tools: list[dict[str, Any]] = []
+                next_call_idx = 0
+                try:
+                    for frame in assembler_r.open_stream():
+                        yield frame.encode_sse()
+                    while True:
+                        if pending_get_r is None:
+                            pending_get_r = asyncio.ensure_future(aget_stream_item(out_q_r, loop_r))
+                        done_set, _ = await asyncio.wait({pending_get_r}, timeout=sse_heartbeat_s)
+                        if not done_set:
+                            if not _scheduler_is_alive():
+                                for frame in assembler_r.fail("server_error", "Scheduler thread stopped unexpectedly"):
+                                    yield frame.encode_sse()
+                                break
+                            yield b": keepalive\n\n"
+                            continue
+                        item = pending_get_r.result()
+                        pending_get_r = None
+                        if item is None:
+                            break
+                        if "error" in item:
+                            for frame in assembler_r.fail("server_error", str(item["error"])):
+                                yield frame.encode_sse()
+                            break
+                        if item.get("done"):
+                            r_fin = item["finish_reason"]
+                            r_pn = item["prompt_tokens"]
+                            r_cn = int(item.get("cached_tokens", 0))
+                            r_comp = item["completion_tokens"]
+                            r_gen = item.get("generated_tokens_before_eos")
+                            r_stop_tid = item.get("stopped_token_id")
+                            slo_span_r.finish(
+                                prompt_tokens=r_pn,
+                                cached_tokens=r_cn,
+                                completion_tokens=r_comp,
+                                finish_reason=r_fin,
+                            )
+                            _maybe_record_turn_tokens(
+                                messages_r,
+                                resolved.tools,
+                                resolved.reasoning_effort,
+                                prompt_tokens_r,
+                                sr_reason,
+                                sr_content,
+                                sr_tools,
+                                r_fin,
+                                r_gen,
+                                r_stop_tid,
+                            )
+                            comm_ids: Optional[Tuple[int, ...]] = None
+                            if r_gen is not None and _end_sampling_tid is not None and r_stop_tid == _end_sampling_tid:
+                                comm_ids = tuple(int(t) for t in prompt_tokens_r) + tuple(int(t) for t in r_gen) + (int(_end_sampling_tid),)
+                            for frame in assembler_r.finalize(
+                                finish_reason=r_fin,
+                                prompt_tokens=r_pn,
+                                cached_tokens=r_cn,
+                                completion_tokens=r_comp,
+                                committed_token_ids=comm_ids,
+                            ):
+                                yield frame.encode_sse()
+                            continue
+                        slo_span_r.on_chunk()
+                        if item.get("tool_calls"):
+                            sr_tools.extend(item["tool_calls"])
+                        if item.get("reasoning"):
+                            sr_reason.append(item["reasoning"])
+                            for frame in assembler_r.push_reasoning_delta(item["reasoning"]):
+                                yield frame.encode_sse()
+                        if item.get("content"):
+                            sr_content.append(item["content"])
+                            for frame in assembler_r.push_text_delta(item["content"]):
+                                yield frame.encode_sse()
+                        tc_deltas = item.get("tool_call_deltas") if "tool_call_deltas" in item else item.get("tool_calls")
+                        if tc_deltas:
+                            for tc in tc_deltas:
+                                fn = tc.get("function") or {}
+                                c_idx = int(tc.get("index", next_call_idx))
+                                if c_idx >= next_call_idx:
+                                    next_call_idx = c_idx + 1
+                                for frame in assembler_r.push_function_call_delta(
+                                    call_index=c_idx,
+                                    call_id=tc.get("id"),
+                                    name=fn.get("name"),
+                                    arguments_delta=str(fn.get("arguments") or ""),
+                                ):
+                                    yield frame.encode_sse()
+                finally:
+                    if pending_get_r is not None and not pending_get_r.done():
+                        pending_get_r.cancel()
+                    cancel_ev_r.set()
+                    slo_span_r.release()
+                    activity.exit()
+
+            return StreamingResponse(_responses_sse_gen(), media_type="text/event-stream")
         r_reason: list[str] = []
         r_content: list[str] = []
         r_tools: list[dict[str, Any]] = []
