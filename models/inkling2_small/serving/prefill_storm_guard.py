@@ -18,16 +18,43 @@ Prevents bursts of cold/long prefills from starving active decode and compaction
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Sequence
 
 DEFAULT_MAX_PREFILL_TIME_SHARE: float = 0.25
+DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.65
 DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 2048
-DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
+DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 1
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
 DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 16
+DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 2
+DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 6
 DEFAULT_MAX_TIME_CREDIT_S: float = 0.50
 DEFAULT_MAX_TIME_DEBT_S: float = 1.50
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, *, lo: float = 0.05, hi: float = 0.95) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    if lo < val < hi:
+        return val
+    return default
 
 
 @dataclass(frozen=True)
@@ -40,32 +67,61 @@ class PrefillPassSelection:
 
 
 class PrefillStormGuard:
-    """Wall-time leaky-bucket controller preventing prefill storms from starving decode."""
+    """Wall-time leaky-bucket controller preventing prefill storms from starving decode.
+
+    In steady state (`has_heavy_backlog=False`), caps prefill to `max_prefill_time_share`
+    (default 25%) with small chunks (`512` tokens) so active decode streams stay smooth.
+    During a restart storm / queued heavy prefill backlog (`has_heavy_backlog=True`), shifts
+    to `backlog_prefill_time_share` (default 65%) with `2048`-token chunks so queued sessions
+    release 1-by-1 in ~1 min instead of stalling 10+ minutes while still interleaving decode.
+    """
 
     def __init__(
         self,
         *,
         max_prefill_time_share: float = DEFAULT_MAX_PREFILL_TIME_SHARE,
+        backlog_prefill_time_share: float | None = None,
         min_decode_steps_per_prefill: int = DEFAULT_MIN_DECODE_STEPS_PER_PREFILL,
         max_decode_steps_without_prefill: int = DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL,
+        backlog_min_decode_steps_per_prefill: int = DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL,
+        backlog_max_decode_steps_without_prefill: int = DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL,
         max_credit_s: float = DEFAULT_MAX_TIME_CREDIT_S,
         max_debt_s: float = DEFAULT_MAX_TIME_DEBT_S,
         warm_cold_tokens_threshold: int = DEFAULT_WARM_COLD_TOKENS_THRESHOLD,
-        max_concurrent_heavy_prefills: int = DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS,
+        max_concurrent_heavy_prefills: int | None = None,
     ) -> None:
         share = float(max_prefill_time_share)
         if not (0.0 < share < 1.0):
             raise ValueError(f"max_prefill_time_share must be in (0, 1), got {share}")
+        b_share = (
+            float(backlog_prefill_time_share)
+            if backlog_prefill_time_share is not None
+            else _env_float("TORAD_TPU_BACKLOG_PREFILL_SHARE", DEFAULT_BACKLOG_PREFILL_TIME_SHARE)
+        )
+        if not (0.0 < b_share < 1.0):
+            raise ValueError(f"backlog_prefill_time_share must be in (0, 1), got {b_share}")
+        b_share = max(share, b_share)
         self.max_prefill_time_share: float = share
+        self.backlog_prefill_time_share: float = b_share
         self._credit_ratio: float = share / (1.0 - share)
+        self._backlog_credit_ratio: float = b_share / (1.0 - b_share)
         self.min_decode_steps_per_prefill: int = max(1, int(min_decode_steps_per_prefill))
         self.max_decode_steps_without_prefill: int = max(
             self.min_decode_steps_per_prefill, int(max_decode_steps_without_prefill)
         )
+        self.backlog_min_decode_steps_per_prefill: int = max(1, int(backlog_min_decode_steps_per_prefill))
+        self.backlog_max_decode_steps_without_prefill: int = max(
+            self.backlog_min_decode_steps_per_prefill, int(backlog_max_decode_steps_without_prefill)
+        )
         self.max_credit_s: float = max(0.01, float(max_credit_s))
         self.max_debt_s: float = max(0.05, float(max_debt_s))
         self.warm_cold_tokens_threshold: int = max(1, int(warm_cold_tokens_threshold))
-        self.max_concurrent_heavy_prefills: int = max(1, int(max_concurrent_heavy_prefills))
+        eff_cap = (
+            max(1, int(max_concurrent_heavy_prefills))
+            if max_concurrent_heavy_prefills is not None
+            else _env_int("TORAD_TPU_MAX_CONCURRENT_HEAVY_PREFILLS", DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS)
+        )
+        self.max_concurrent_heavy_prefills: int = eff_cap
 
         self._credit_s: float = 0.0
         self._decode_steps_since_prefill: int = 0
@@ -80,11 +136,18 @@ class PrefillStormGuard:
         if self._credit_s < 0.0:
             self._credit_s = 0.0
 
-    def record_decode_step(self, wall_s: float, *, has_waiting_prefill: bool) -> None:
+    def record_decode_step(
+        self,
+        wall_s: float,
+        *,
+        has_waiting_prefill: bool,
+        has_heavy_backlog: bool = False,
+    ) -> None:
         """Credit prefill wall-time allowance proportionally to actual decode wall time."""
         dt = max(0.0, float(wall_s))
         self.total_decode_wall_s += dt
-        self._credit_s = min(self.max_credit_s, self._credit_s + dt * self._credit_ratio)
+        ratio = self._backlog_credit_ratio if has_heavy_backlog else self._credit_ratio
+        self._credit_s = min(self.max_credit_s, self._credit_s + dt * ratio)
         if has_waiting_prefill:
             self._decode_steps_since_prefill += 1
         else:
@@ -103,21 +166,28 @@ class PrefillStormGuard:
         *,
         has_active_decode: bool,
         has_warm_prefill: bool = False,
+        has_heavy_backlog: bool = False,
         extra_decode_steps: int = 0,
     ) -> bool:
         """Return True iff prefill is allowed to take ONE slice now without starving decode."""
         if not has_active_decode:
             return True
         steps = self._decode_steps_since_prefill + max(0, int(extra_decode_steps))
+        max_without = (
+            self.backlog_max_decode_steps_without_prefill
+            if has_heavy_backlog
+            else self.max_decode_steps_without_prefill
+        )
         # Starvation floor: guarantee prefill always makes steady progress even under fast decode.
-        if steps >= self.max_decode_steps_without_prefill:
+        if steps >= max_without:
             return True
-        # Warm interactive turns (`<= 512` cold tokens) may interleave slightly earlier when credit >= 0.
-        min_steps = (
-            max(1, self.min_decode_steps_per_prefill // 2)
-            if has_warm_prefill
+        # Warm interactive turns (`<= 512` cold tokens) or restart-storm backlogs interleave earlier.
+        base_min = (
+            self.backlog_min_decode_steps_per_prefill
+            if has_heavy_backlog
             else self.min_decode_steps_per_prefill
         )
+        min_steps = max(1, base_min // 2) if has_warm_prefill else base_min
         if steps < min_steps:
             return False
         if self._credit_s >= -1e-9:
@@ -134,6 +204,7 @@ class PrefillStormGuard:
             "prefill_wall_share": round(prefill_share, 4),
             "prefill_deferrals": self.prefill_deferrals,
             "heavy_admission_deferrals": self.heavy_admission_deferrals,
+            "max_concurrent_heavy_prefills": self.max_concurrent_heavy_prefills,
         }
 
 
@@ -145,32 +216,51 @@ def filter_two_lane_admission_indices(
     max_concurrent_heavy_prefills: int = DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS,
     warm_cold_tokens_threshold: int = DEFAULT_WARM_COLD_TOKENS_THRESHOLD,
 ) -> tuple[list[int], int]:
-    """Filter admitted indices into fast warm lane (unlimited) + bounded heavy cold lane.
+    """Filter admitted indices into fast warm lane (unlimited) + bounded shortest-cold-first heavy lane.
+
+    Warm/cached turns (`cold_tokens <= warm_cold_tokens_threshold`) enter immediately in queue
+    order. Heavy cold prefills (`cold_tokens > warm_cold_tokens_threshold`) are capped at
+    `max_concurrent_heavy_prefills` (default `1` so sessions release 1-by-1 and warm the shared
+    prefix cache for subsequent sessions) and selected Shortest-Cold-Tokens-First so shorter
+    resumed sessions pop out in seconds instead of waiting behind 250K-token prompts.
 
     Returns `(kept_indices, deferred_heavy_count)`.
     """
     cap = max(1, int(max_concurrent_heavy_prefills))
     thresh = max(1, int(warm_cold_tokens_threshold))
     cur_heavy = max(0, int(active_heavy_prefills))
+    heavy_slots = max(0, cap - cur_heavy)
 
-    kept: list[int] = []
-    deferred_heavy = 0
-    for idx, cold_n in zip(candidate_indices, cold_tokens_by_candidate):
-        if int(cold_n) <= thresh:
-            kept.append(int(idx))
-        elif cur_heavy < cap:
-            kept.append(int(idx))
-            cur_heavy += 1
+    warm_positions: list[int] = []
+    heavy_candidates: list[tuple[int, int, int]] = []  # (cold_tokens, orig_pos, idx)
+    for pos, (idx, cold_n) in enumerate(zip(candidate_indices, cold_tokens_by_candidate)):
+        c_int = int(cold_n)
+        if c_int <= thresh:
+            warm_positions.append(pos)
         else:
-            deferred_heavy += 1
-    return kept, deferred_heavy
+            heavy_candidates.append((c_int, pos, int(idx)))
+
+    heavy_candidates.sort(key=lambda item: (item[0], item[1]))
+    chosen_heavy = heavy_candidates[:heavy_slots]
+    deferred_heavy = max(0, len(heavy_candidates) - len(chosen_heavy))
+
+    # Preserve queue order for warm turns and put chosen heavy turns in shortest-cold-first order.
+    selected_positions: list[tuple[int, int]] = [
+        (pos, int(candidate_indices[pos])) for pos in warm_positions
+    ]
+    for _cold_n, pos, idx in chosen_heavy:
+        selected_positions.append((pos, idx))
+    selected_positions.sort(key=lambda item: item[0])
+    return [idx for _pos, idx in selected_positions], deferred_heavy
 
 
 def choose_prefill_pass_indices(
     remaining_tokens: Sequence[int],
     *,
     has_active_decode: bool,
+    has_heavy_backlog: bool = False,
     active_token_budget: int = 512,
+    backlog_token_budget: int = 2048,
     idle_token_budget: int = 2048,
     coalesced_max_chunk: int = 512,
     coalesced_batch_size: int = 4,
@@ -184,8 +274,9 @@ def choose_prefill_pass_indices(
          cached turns!), coalesce up to `coalesced_batch_size` (`4`) of them in ONE shared-weight
          pass and yield immediately back to decode without touching heavy cold prefills.
       2. Otherwise select ONE single job via Shortest-Remaining-Tokens-First (SRTF) with
-         `max_hol_skips` starvation guard, bounded by `active_token_budget` when decodes are
-         active or `idle_token_budget` when decode is idle.
+         `max_hol_skips` starvation guard, using `backlog_token_budget` (`2048`) during a
+         queued heavy-prefill storm, `active_token_budget` (`512`) in steady-state active decode,
+         or `idle_token_budget` (`2048`) when decode is idle.
     """
     n = len(remaining_tokens)
     if n == 0:
@@ -211,11 +302,19 @@ def choose_prefill_pass_indices(
                 best_rem = rem
                 best_idx = i
 
-    budget = max(1, int(active_token_budget if has_active_decode else idle_token_budget))
+    if not has_active_decode:
+        budget = max(1, int(idle_token_budget))
+    elif has_heavy_backlog and int(remaining_tokens[best_idx]) > max_q:
+        budget = max(1, int(backlog_token_budget))
+    else:
+        budget = max(1, int(active_token_budget))
     return PrefillPassSelection(mode="single_srtf", indices=(best_idx,), token_budget=budget)
 
 
 __all__ = [
+    "DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL",
+    "DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL",
+    "DEFAULT_BACKLOG_PREFILL_TIME_SHARE",
     "DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS",
     "DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL",
     "DEFAULT_MAX_PREFILL_TIME_SHARE",
