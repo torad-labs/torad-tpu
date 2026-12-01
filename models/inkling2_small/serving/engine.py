@@ -5205,9 +5205,6 @@ class LiveTPUv3Engine:
             total = len(tokens)
             if not 0 < total <= self.max_context:
                 raise ValueError(f"Canary prompt length must be in [1, {self.max_context}], got {total}")
-            needed_pages = (total + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
-            if needed_pages > len(self._free_pages):
-                raise RuntimeError("Numerical canary requires free pages without evicting prefix cache entries")
 
             probe_sid = f"__numerical_canary_{uuid.uuid4().hex[:8]}__"
             self._numerical_canary_probe_sid = probe_sid

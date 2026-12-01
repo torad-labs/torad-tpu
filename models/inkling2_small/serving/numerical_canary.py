@@ -123,6 +123,7 @@ class NumericalCanaryConfig:
             top_k = int(env.get(DEFAULT_CANARY_TOP_K_ENV, defaults.top_k))
         except ValueError:
             top_k = defaults.top_k
+        raw_golden = (env.get(DEFAULT_CANARY_GOLDEN_ENV) or "").strip()
         return cls(
             enabled=is_numerical_canary_enabled(env),
             interval_s=_env_float(env, DEFAULT_CANARY_INTERVAL_ENV, defaults.interval_s),
@@ -134,7 +135,7 @@ class NumericalCanaryConfig:
             logit_l2_rel_tol=max(0.0, _env_float(
                 env, DEFAULT_CANARY_L2_REL_TOL_ENV, defaults.logit_l2_rel_tol,
             )),
-            golden_spec=env.get(DEFAULT_CANARY_GOLDEN_ENV),
+            golden_spec=raw_golden or None,
         )
 
 
@@ -410,7 +411,7 @@ class NumericalCanaryV3:
                 observed = self._probe_fn(
                     self._prompt_tokens, top_k=self._config.top_k, skip_if_busy=check_idle,
                 )
-            elif not check_idle and self._probe_takes_keyword_top_k:
+            elif self._probe_takes_keyword_top_k:
                 observed = self._probe_fn(self._prompt_tokens, top_k=self._config.top_k)
             else:
                 observed = self._probe_fn(self._prompt_tokens, self._config.top_k)
