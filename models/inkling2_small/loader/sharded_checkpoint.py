@@ -34,9 +34,10 @@ import ssl
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 from urllib.parse import quote, urlparse
 import urllib.request
 
@@ -1261,14 +1262,39 @@ def load_sharded_checkpoint(
     verify_sha256: bool = False,
     use_multiproc_shm: bool = True,
     shm_min_total_bytes: int = 64 * 1024 * 1024,
+    compile_cache_dir: str | Path | None = None,
+    cache_tag: Optional[str] = None,
 ) -> tuple[Inkling2WeightsV3, TunedDSparkWeightsV3 | None, Path | None, CheckpointLoadReport]:
-    """Stream a pre-quantized 4-chip sharded checkpoint from GCS or local dir straight into TPU HBM3.
+    """Stream weights from a checkpoint directly to TPU HBM without staging them on disk.
 
-    Zero weight files are written to disk. Large MoE arrays are pre-allocated once in HBM3 and
-    populated in-place via `donate_argnums=0` `dynamic_update_slice` + on-TPU `uint8 -> int4` unpack.
-    For remote (`gs://` / `https://`) checkpoints >= 64 MiB, uses a pool of pure-stdlib subprocess
-    workers streaming straight into POSIX `/dev/shm` (`~5-7 GB/s` on TPU `v5p-8` -> `~50-65s` total!).
+    For large remote checkpoints, bounded POSIX SharedMemory slots hold the
+    in-flight shards. If requested, cache restore runs alongside weight reads
+    and is joined before the loader returns.
     """
+    with ThreadPoolExecutor(max_workers=1) as cache_pool:
+        if compile_cache_dir is not None:
+            cache_pool.submit(
+                maybe_restore_compile_cache_from_checkpoint, prefix, compile_cache_dir, cache_tag=cache_tag
+            )
+        return _load_sharded_weights(
+            prefix, mesh, load_dspark, tokenizer_dst, max_chunk_workers,
+            range_workers_per_chunk, max_prefetch_chunks, verify_sha256,
+            use_multiproc_shm, shm_min_total_bytes,
+        )
+
+
+def _load_sharded_weights(
+    prefix: str,
+    mesh: Mesh | None,
+    load_dspark: bool,
+    tokenizer_dst: Path | None,
+    max_chunk_workers: int,
+    range_workers_per_chunk: int,
+    max_prefetch_chunks: int,
+    verify_sha256: bool,
+    use_multiproc_shm: bool,
+    shm_min_total_bytes: int,
+) -> tuple[Inkling2WeightsV3, TunedDSparkWeightsV3 | None, Path | None, CheckpointLoadReport]:
     t0 = time.perf_counter()
     manifest_raw = _read_small_object(prefix, MANIFEST_FILENAME)
     manifest = json.loads(manifest_raw.decode("utf-8"))
@@ -1319,13 +1345,24 @@ def load_sharded_checkpoint(
     if len(bundle_files) != num_chips:
         raise ValueError(f"Expected {num_chips} bundle files in manifest, got {len(bundle_files)}")
 
-    # Decide whether to use multi-process zero-copy SharedMemory fetcher (remote large checkpoints)
+    # One queue spans tensor boundaries: otherwise the workers idle at every
+    # tensor tail, and a one-chunk tensor can use only num_chips workers.
+    stream_items = []
+    pending = [0] * len(chunked_metas)
+    tensor_bytes = [0] * len(chunked_metas)
     max_obj_bytes = 0
     total_remote_bytes = 0
-    for m in chunked_metas:
+    for tensor_idx, m in enumerate(chunked_metas):
         for ch in m["chunks"]:
+            lo = int(ch["start"])
+            slice_shape = tuple(int(d) for d in ch["slice_shape"])
             for obj in ch["objects"]:
                 nb = int(obj["nbytes"])
+                rel = str(obj["path"])
+                tag = (tensor_idx, int(obj["chip"]), lo, slice_shape, rel)
+                sha = str(obj.get("sha256", "")) if verify_sha256 else ""
+                stream_items.append((tag, _join_prefix(prefix, rel), nb, sha))
+                pending[tensor_idx] += 1
                 max_obj_bytes = max(max_obj_bytes, nb)
                 total_remote_bytes += nb
     for bf in bundle_files:
@@ -1356,130 +1393,78 @@ def load_sharded_checkpoint(
                 print(f"[ckpt_load] SharedMemory prefetcher unavailable ({exc}); using threaded reader", flush=True)
                 shm_fetcher = None
 
-    try:
-        # 1. Load chunked large arrays FIRST while HBM3 has maximum headroom (in-place per-chip updates)
-        for m in chunked_metas:
-            name = str(m["name"])
-            per_chip_shape = tuple(int(d) for d in m["per_chip_shape"])
-            dtype_name = str(m["dtype"])
-            jnp_dt = _DTYPE_NAME_TO_JNP[dtype_name]
-            orig_last = per_chip_shape[-1] if per_chip_shape else 1
-            t_tensor = time.perf_counter()
+    chip_buffers: dict[int, list[jax.Array]] = {}
 
-            # Pre-allocate per-chip destination HBM3 buffers ONCE (`0` host RAM!)
-            chip_bufs = [
-                jnp.zeros((1,) + per_chip_shape, dtype=jnp_dt, device=chip_devices[c])
-                for c in range(num_chips)
+    def _on_chunk_ready(tag: Any, raw: memoryview | bytearray, nbytes: int) -> None:
+        tensor_idx, c, lo, slice_shape, _rel = tag
+        m = chunked_metas[tensor_idx]
+        per_chip_shape = tuple(int(d) for d in m["per_chip_shape"])
+        dtype_name = str(m["dtype"])
+        shape = (1,) + per_chip_shape
+        orig_last = per_chip_shape[-1] if per_chip_shape else 1
+        if tensor_idx not in chip_buffers:
+            chip_buffers[tensor_idx] = [
+                jnp.zeros(shape, dtype=_DTYPE_NAME_TO_JNP[dtype_name], device=device)
+                for device in chip_devices
             ]
+        chip_bufs = chip_buffers[tensor_idx]
 
-            # Build flat list of `(chip, lo, hi, slice_shape, obj_path, nbytes, sha256)` tasks
-            tasks: list[tuple[int, int, int, tuple[int, ...], str, int, str]] = []
-            for ch in m["chunks"]:
-                lo = int(ch["start"])
-                hi = int(ch["end"])
-                slice_shape = tuple(int(d) for d in ch["slice_shape"])
-                for obj in ch["objects"]:
-                    tasks.append(
-                        (
-                            int(obj["chip"]),
-                            lo,
-                            hi,
-                            slice_shape,
-                            str(obj["path"]),
-                            int(obj["nbytes"]),
-                            str(obj.get("sha256", "")),
-                        )
-                    )
+        host_np = _raw_bytes_to_host_np(raw, slice_shape, dtype_name)
+        if shm_fetcher is not None and chip_devices[c].platform == "cpu":
+            # CPU device_put can alias its input; the SHM slot is reused.
+            host_np = host_np.copy()
+        dev_slice = jax.device_put(host_np, chip_devices[c])
+        # Keep host payloads within the prefetch window even if H2D is slower than GCS.
+        dev_slice.block_until_ready()
+        dev_lo = jax.device_put(np.int32(lo), chip_devices[c])
+        upd_fn = _get_slice_update_jit(shape, tuple(host_np.shape), dtype_name, orig_last)
+        chip_bufs[c] = upd_fn(chip_bufs[c], dev_slice, dev_lo)
 
-            tensor_bytes = 0
-
-            if shm_fetcher is not None:
-                stream_items = [
-                    (
-                        t_item,
-                        _join_prefix(prefix, t_item[4]),
-                        t_item[5],
-                        t_item[6] if verify_sha256 else "",
-                    )
-                    for t_item in tasks
-                ]
-
-                def _on_chunk_ready(
-                    t_item: tuple[int, int, int, tuple[int, ...], str, int, str],
-                    mv: memoryview,
-                    nbytes: int,
-                ) -> None:
-                    nonlocal tensor_bytes
-                    c, lo, _hi, slice_shape, _obj_path, _nb, _sha = t_item
-                    tensor_bytes += nbytes
-                    host_np = _raw_bytes_to_host_np(mv, slice_shape, dtype_name)
-                    if chip_devices[c].platform == "cpu":
-                        host_np = host_np.copy()
-                    dev_slice = jax.device_put(host_np, chip_devices[c])
-                    dev_slice.block_until_ready()
-                    dev_lo = jax.device_put(np.int32(lo), chip_devices[c])
-                    upd_fn = _get_slice_update_jit(
-                        (1,) + per_chip_shape,
-                        tuple(int(d) for d in host_np.shape),
-                        dtype_name,
-                        orig_last,
-                    )
-                    chip_bufs[c] = upd_fn(chip_bufs[c], dev_slice, dev_lo)
-                    del host_np, dev_slice, dev_lo
-
-                shm_fetcher.stream_objects(stream_items, _on_chunk_ready)
-            else:
-                def _fetch_chunk(obj_path: str, nbytes: int, expected_sha: str) -> bytearray:
-                    raw = _read_object_bytes(prefix, obj_path, nbytes, max_workers=range_workers_per_chunk)
-                    if verify_sha256 and expected_sha:
-                        got = hashlib.sha256(raw).hexdigest()
-                        if got != expected_sha:
-                            raise IOError(f"SHA-256 mismatch for {obj_path}: {got} != {expected_sha}")
-                    return raw
-
-                inflight: deque[tuple[Future[bytearray], tuple[int, int, int, tuple[int, ...], str, int, str]]] = deque()
-                task_idx = 0
-
-                with ThreadPoolExecutor(max_workers=max(1, max_chunk_workers)) as pool:
-                    while task_idx < len(tasks) or inflight:
-                        while task_idx < len(tasks) and len(inflight) < max(1, max_prefetch_chunks):
-                            t_item = tasks[task_idx]
-                            task_idx += 1
-                            fut = pool.submit(_fetch_chunk, t_item[4], t_item[5], t_item[6])
-                            inflight.append((fut, t_item))
-
-                        fut, t_item = inflight.popleft()
-                        c, lo, _hi, slice_shape, _obj_path, nbytes, _sha = t_item
-                        raw_buf = fut.result()
-                        tensor_bytes += nbytes
-                        host_np = _raw_bytes_to_host_np(raw_buf, slice_shape, dtype_name)
-                        dev_slice = jax.device_put(host_np, chip_devices[c])
-                        dev_lo = jax.device_put(np.int32(lo), chip_devices[c])
-                        upd_fn = _get_slice_update_jit(
-                            (1,) + per_chip_shape,
-                            tuple(int(d) for d in host_np.shape),
-                            dtype_name,
-                            orig_last,
-                        )
-                        chip_bufs[c] = upd_fn(chip_bufs[c], dev_slice, dev_lo)
-                        del raw_buf, host_np, dev_slice, dev_lo
-
-            # Synchronize this tensor's writes before dropping temp buffers
-            for b in chip_bufs:
-                b.block_until_ready()
+        pending[tensor_idx] -= 1
+        tensor_bytes[tensor_idx] += nbytes
+        if pending[tensor_idx] == 0:
+            for buf in chip_bufs:
+                buf.block_until_ready()
+            name = str(m["name"])
             if sharding_tp is not None:
-                arrays_by_name[name] = jax.make_array_from_single_device_arrays(
+                arr = jax.make_array_from_single_device_arrays(
                     (num_chips,) + per_chip_shape, sharding_tp, chip_bufs
                 )
             else:
-                arrays_by_name[name] = jnp.concatenate(chip_bufs, axis=0)
-            bytes_loaded += tensor_bytes
-            dt_t = max(time.perf_counter() - t_tensor, 1e-6)
-            print(
-                f"[ckpt_load] Loaded {name}: {tensor_bytes / 1e9:.2f} GB in {dt_t:.1f}s "
-                f"({tensor_bytes / 1e6 / dt_t:.1f} MB/s)",
-                flush=True,
-            )
+                arr = jnp.concatenate(chip_bufs, axis=0)
+            arrays_by_name[name] = arr
+            chip_buffers.pop(tensor_idx)
+            print(f"[ckpt_load] Loaded {name}: {tensor_bytes[tensor_idx] / 1e9:.2f} GB", flush=True)
+
+    def _fetch_chunk(rel: str, nbytes: int, expected_sha: str) -> bytearray:
+        raw = _read_object_bytes(prefix, rel, nbytes, max_workers=range_workers_per_chunk)
+        if expected_sha:
+            got = hashlib.sha256(raw).hexdigest()
+            if got != expected_sha:
+                raise IOError(f"SHA-256 mismatch for {rel}: {got} != {expected_sha}")
+        return raw
+
+    try:
+        # 1. Place chunked tensors directly into their final device buffers.
+        # Reuse the same bounded SHM slots (or threaded prefetch window).
+        if shm_fetcher is not None:
+            shm_fetcher.stream_objects(stream_items, _on_chunk_ready)
+        else:
+            inflight = deque()
+            task_iter = iter(stream_items)
+            with ThreadPoolExecutor(max_workers=max(1, max_chunk_workers)) as pool:
+                for tag, _url, nbytes, sha in task_iter:
+                    fut = pool.submit(_fetch_chunk, tag[-1], nbytes, sha)
+                    inflight.append((fut, tag, nbytes))
+                    if len(inflight) >= max(1, max_prefetch_chunks):
+                        ready, ready_tag, ready_nbytes = inflight.popleft()
+                        _on_chunk_ready(ready_tag, ready.result(), ready_nbytes)
+                        del ready
+                while inflight:
+                    ready, ready_tag, ready_nbytes = inflight.popleft()
+                    _on_chunk_ready(ready_tag, ready.result(), ready_nbytes)
+                    del ready
+        bytes_loaded = sum(tensor_bytes)
 
         # 2. Fetch all per-chip small-tensor bundles in parallel and place onto devices
         bundle_raws: list[bytearray] = [bytearray() for _ in range(num_chips)]
@@ -1594,91 +1579,209 @@ def _runtime_compile_cache_fingerprint() -> dict[str, Any]:
     }
 
 
-def upload_compile_cache_to_checkpoint(cache_dir: str | Path, prefix: str) -> dict[str, Any]:
-    """Archive `cache_dir` (`jax_compilation_cache_dir`) into `<prefix>/jax_compile_cache.tar.gz`."""
-    cdir = Path(cache_dir).expanduser()
-    if not cdir.is_dir():
-        raise FileNotFoundError(f"JAX compile cache directory not found: {cdir}")
-    t0 = time.perf_counter()
-    buf = io.BytesIO()
-    n_files = 0
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
-        for p in sorted(cdir.rglob("*")):
-            if p.is_file():
-                tf.add(p, arcname=str(p.relative_to(cdir)))
-                n_files += 1
-    archive_bytes = buf.getvalue()
-    sha = hashlib.sha256(archive_bytes).hexdigest()
-    _write_object(prefix, COMPILE_CACHE_ARCHIVE_NAME, archive_bytes, content_type="application/gzip")
-    meta = {
-        "format_version": CHECKPOINT_FORMAT_VERSION,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "fingerprint": _runtime_compile_cache_fingerprint(),
-        "num_files": n_files,
-        "archive_bytes": len(archive_bytes),
-        "sha256": sha,
-    }
-    _write_object(
-        prefix,
-        COMPILE_CACHE_META_NAME,
-        json.dumps(meta, indent=2, sort_keys=True).encode("utf-8"),
-        content_type="application/json",
+def _is_compile_cache_key(path: Path) -> bool:
+    # JAX's -atime files record LRU access, not compiles. Exclude locks and
+    # hidden temporary files as well.
+    return not (
+        path.name.endswith(("-atime", ".lock"))
+        or any(part.startswith(".") for part in path.parts)
     )
-    dt = max(time.perf_counter() - t0, 1e-6)
-    print(
-        f"[ckpt_cache] Uploaded JAX compile cache ({n_files} files, {len(archive_bytes) / 1e6:.1f} MB) "
-        f"to {prefix} in {dt:.1f}s",
-        flush=True,
+
+
+def snapshot_compile_cache_keys(cache_dir: str | Path) -> frozenset[str]:
+    """Snapshot relative executable keys, not access times or temporary files."""
+    root = Path(cache_dir).expanduser()
+    return frozenset(
+        rel.as_posix()
+        for p in root.rglob("*")
+        if _is_compile_cache_key(rel := p.relative_to(root)) and not p.is_symlink() and p.is_file()
     )
+
+
+def count_compile_cache_entries(cache_dir: str | Path) -> int:
+    """Count the persistent compile entries in a local JAX cache."""
+    return len(snapshot_compile_cache_keys(cache_dir))
+
+
+def _compile_cache_object_dir(cache_tag: Optional[str], fingerprint: dict[str, Any]) -> str:
+    if cache_tag is None:
+        return ""
+    key = json.dumps([cache_tag, fingerprint], sort_keys=True).encode("utf-8")
+    return f"jax_compile_cache/{hashlib.sha256(key).hexdigest()}/"
+
+
+def _compile_cache_archive_name(object_dir: str, sha: str) -> str:
+    if not object_dir:
+        return COMPILE_CACHE_ARCHIVE_NAME
+    if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        raise ValueError("Invalid tagged compile-cache archive digest")
+    # The metadata is the publish point. A failed or concurrent tagged upload
+    # cannot replace the archive that existing metadata refers to.
+    return f"{object_dir}{sha}/{COMPILE_CACHE_ARCHIVE_NAME}"
+
+
+def _read_compile_cache_meta(prefix: str, object_dir: str) -> dict[str, Any]:
+    raw = _read_small_object(prefix, object_dir + COMPILE_CACHE_META_NAME, timeout_s=10.0)
+    meta = json.loads(raw)
+    if not isinstance(meta, dict):
+        raise ValueError("Compile-cache metadata must be a JSON object")
     return meta
 
 
-def maybe_restore_compile_cache_from_checkpoint(prefix: str, cache_dir: str | Path) -> bool:
-    """Restore `<prefix>/jax_compile_cache.tar.gz` into `cache_dir` if empty and runtime matches."""
-    cdir = Path(cache_dir).expanduser()
-    cdir.mkdir(parents=True, exist_ok=True)
-    if any(cdir.iterdir()):
-        return False
-    try:
-        meta_raw = _read_small_object(prefix, COMPILE_CACHE_META_NAME, timeout_s=10.0)
-        meta = json.loads(meta_raw.decode("utf-8"))
-    except Exception:
-        return False
+def upload_compile_cache_to_checkpoint(
+    cache_dir: str | Path,
+    prefix: str,
+    *,
+    cache_tag: Optional[str] = None,
+    allow_errors: bool = False,
+) -> dict[str, Any]:
+    """Publish the executable key set, or return matching metadata without uploading.
 
-    cur_fp = _runtime_compile_cache_fingerprint()
-    saved_fp = meta.get("fingerprint") or {}
-    if saved_fp != cur_fp:
+    Tagged uploads use a separate runtime-scoped archive; untagged archives
+    keep their original paths. With `allow_errors`, a failure returns an empty dict.
+    """
+    try:
+        cdir = Path(cache_dir).expanduser()
+        if not cdir.is_dir():
+            raise FileNotFoundError(f"JAX compile cache directory not found: {cdir}")
+        t0 = time.perf_counter()
+        fingerprint = _runtime_compile_cache_fingerprint()
+        object_dir = _compile_cache_object_dir(cache_tag, fingerprint)
+        keys = sorted(snapshot_compile_cache_keys(cdir))
+        # JAX cache keys describe compilation inputs. Hash their set, not
+        # gzip headers or mutable LRU files.
+        key_digest = hashlib.sha256(json.dumps(keys).encode("utf-8")).hexdigest()
+        try:
+            saved = _read_compile_cache_meta(prefix, object_dir)
+        except (FileNotFoundError, ValueError):
+            saved = {}
+        if saved.get("fingerprint") == fingerprint and saved.get("entries_sha256") == key_digest:
+            return saved
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
+            for key in keys:
+                tf.add(cdir / key, arcname=key, recursive=False)
+        with buf.getbuffer() as archive:
+            meta = {
+                "format_version": CHECKPOINT_FORMAT_VERSION,
+                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                "fingerprint": fingerprint,
+                "num_files": len(keys),
+                "archive_bytes": len(archive),
+                "sha256": hashlib.sha256(archive).hexdigest(),
+                "entry_keys": keys,
+                "entries_sha256": key_digest,
+            }
+            if cache_tag is not None:
+                meta["cache_tag"] = cache_tag
+            name = _compile_cache_archive_name(object_dir, meta["sha256"])
+            _write_object(prefix, name, archive, content_type="application/gzip")
+        _write_object(
+            prefix,
+            object_dir + COMPILE_CACHE_META_NAME,
+            json.dumps(meta, indent=2, sort_keys=True).encode("utf-8"),
+            content_type="application/json",
+        )
+        dt = max(time.perf_counter() - t0, 1e-6)
         print(
-            f"[ckpt_cache] Skipping remote JAX compile cache (fingerprint mismatch: "
-            f"saved={saved_fp} vs cur={cur_fp})",
+            f"[ckpt_cache] Uploaded JAX compile cache ({len(keys)} files, "
+            f"{meta['archive_bytes'] / 1e6:.1f} MB) to {prefix} in {dt:.1f}s",
             flush=True,
         )
+        return meta
+    except Exception as exc:
+        if not allow_errors:
+            raise
+        print(f"[ckpt_cache] JAX compile-cache upload skipped: {exc}", flush=True)
+        return {}
+
+
+def _merge_compile_cache_archive(archive: Path, cdir: Path, meta: dict[str, Any]) -> int:
+    if archive.stat().st_size != int(meta["archive_bytes"]):
+        raise ValueError("JAX compile-cache archive size mismatch")
+    with archive.open("rb") as f:
+        expected_sha = meta.get("sha256")
+        if expected_sha and hashlib.file_digest(f, "sha256").hexdigest() != expected_sha:
+            raise ValueError("JAX compile-cache archive SHA-256 mismatch")
+        f.seek(0)
+        restored = 0
+        with tarfile.open(fileobj=f, mode="r|gz") as tf:
+            for member in tf:
+                rel = Path(member.name)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"Unsafe path in compile cache tarball: {member.name!r}")
+                if not member.isfile() or not _is_compile_cache_key(rel):
+                    continue
+                dst = cdir / rel
+                if dst.exists() or dst.is_symlink() or dst.parent.resolve() != dst.parent:
+                    continue
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                except (FileExistsError, NotADirectoryError):
+                    continue
+                # Publish complete entries atomically without overwriting a
+                # file created locally, including writes during restore.
+                with tf.extractfile(member) as src, tempfile.NamedTemporaryFile(
+                    dir=dst.parent, prefix=".restore-"
+                ) as tmp:
+                    shutil.copyfileobj(src, tmp)
+                    tmp.flush()
+                    try:
+                        os.link(tmp.name, dst)
+                    except FileExistsError:
+                        continue
+                restored += 1
+        return restored
+
+
+def maybe_restore_compile_cache_from_checkpoint(
+    prefix: str,
+    cache_dir: str | Path,
+    *,
+    cache_tag: Optional[str] = None,
+) -> bool:
+    """Merge compatible tagged and shared archives; return True if entries were added."""
+    try:
+        cdir = Path(cache_dir).expanduser().resolve()
+        cdir.mkdir(parents=True, exist_ok=True)
+        fingerprint = _runtime_compile_cache_fingerprint()
+        object_dir = _compile_cache_object_dir(cache_tag, fingerprint)
+    except Exception as exc:
+        print(f"[ckpt_cache] JAX compile-cache restore skipped: {exc}", flush=True)
         return False
 
-    t0 = time.perf_counter()
-    archive_bytes = int(meta["archive_bytes"])
-    raw = _read_object_bytes(prefix, COMPILE_CACHE_ARCHIVE_NAME, archive_bytes, max_workers=8)
-    expected_sha = str(meta.get("sha256") or "")
-    if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
-        print("[ckpt_cache] Skipping remote JAX compile cache (SHA-256 mismatch)", flush=True)
-        return False
-
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            member_path = (cdir / member.name).resolve()
-            if not str(member_path).startswith(str(cdir.resolve())):
-                raise ValueError(f"Unsafe path in compile cache tarball: {member.name!r}")
+    restored = 0
+    for location in (object_dir, "") if object_dir else ("",):
         try:
-            tf.extractall(path=cdir, filter="data")
-        except TypeError:
-            tf.extractall(path=cdir)
-    dt = max(time.perf_counter() - t0, 1e-6)
-    print(
-        f"[ckpt_cache] Restored warm JAX compile cache ({meta.get('num_files')} files, "
-        f"{len(raw) / 1e6:.1f} MB) in {dt:.1f}s",
-        flush=True,
-    )
-    return True
+            meta = _read_compile_cache_meta(prefix, location)
+            if meta.get("fingerprint") != fingerprint:
+                print("[ckpt_cache] Skipping remote JAX compile cache (fingerprint mismatch)", flush=True)
+                continue
+            keys = meta.get("entry_keys")
+            if keys is not None and snapshot_compile_cache_keys(cdir).issuperset(keys):
+                continue
+            src = _join_prefix(prefix, _compile_cache_archive_name(location, str(meta.get("sha256") or "")))
+            if _is_remote_prefix(src):
+                # A single streamed GET uses a small buffer alongside weight prefetch.
+                url = _normalize_remote_url(src)
+                headers = {"User-Agent": DEFAULT_USER_AGENT}
+                headers.update(_extra_auth_headers(urlparse(url).hostname or ""))
+                req = urllib.request.Request(url, headers=headers)
+                with tempfile.TemporaryDirectory() as work:
+                    archive = Path(work) / COMPILE_CACHE_ARCHIVE_NAME
+                    with urllib.request.urlopen(req, timeout=30.0) as response, archive.open("wb") as f:
+                        shutil.copyfileobj(response, f)
+                    restored += _merge_compile_cache_archive(archive, cdir, meta)
+            else:
+                restored += _merge_compile_cache_archive(Path(src), cdir, meta)
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            print(f"[ckpt_cache] JAX compile-cache restore skipped: {exc}", flush=True)
+    if restored:
+        print(f"[ckpt_cache] Restored {restored} JAX compile-cache entries", flush=True)
+    return restored > 0
 
 
 def compute_weights_digest(
@@ -1825,11 +1928,13 @@ __all__ = [
     "MANIFEST_FILENAME",
     "TOKENIZER_FILENAME",
     "compute_weights_digest",
+    "count_compile_cache_entries",
     "is_sharded_checkpoint_source",
     "load_sharded_checkpoint",
     "maybe_restore_compile_cache_from_checkpoint",
     "pack_int4_to_u8_jax",
     "save_sharded_checkpoint",
+    "snapshot_compile_cache_keys",
     "unpack_u8_to_int4_jax",
     "upload_compile_cache_to_checkpoint",
     "verify_weights_exact_parity",

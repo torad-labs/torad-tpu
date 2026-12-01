@@ -23,6 +23,7 @@ from models.inkling2_small.loader.gguf_stream_loader import (
 from models.inkling2_small.loader.sharded_checkpoint import (
     CHECKPOINT_FORMAT_VERSION,
     COMPILE_CACHE_ARCHIVE_NAME,
+    COMPILE_CACHE_META_NAME,
     MANIFEST_FILENAME,
     compute_weights_digest,
     is_sharded_checkpoint_source,
@@ -289,15 +290,108 @@ def test_compile_cache_archive_roundtrip_and_fingerprint_check(tmp_path: Path):
     assert (dst_cache / "entry_a.bin").read_bytes() == (src_cache / "entry_a.bin").read_bytes()
     assert (dst_cache / "sub" / "entry_b.bin").read_bytes() == (src_cache / "sub" / "entry_b.bin").read_bytes()
 
-    # Non-empty cache directory is left untouched
+    # Already-present entries aren't replaced, but unrelated local files don't block a merge.
+    (dst_cache / "entry_a.bin").write_bytes(b"local")
+    (dst_cache / "sub" / "entry_b.bin").unlink()
+    assert maybe_restore_compile_cache_from_checkpoint(str(ckpt_dir), dst_cache) is True
+    assert (dst_cache / "entry_a.bin").read_bytes() == b"local"
+    assert (dst_cache / "sub" / "entry_b.bin").read_bytes() == (src_cache / "sub" / "entry_b.bin").read_bytes()
     assert maybe_restore_compile_cache_from_checkpoint(str(ckpt_dir), dst_cache) is False
 
+    meta_file = ckpt_dir / COMPILE_CACHE_META_NAME
+    meta["fingerprint"]["jax_version"] = "wrong-version"
+    meta_file.write_text(json.dumps(meta))
+    assert maybe_restore_compile_cache_from_checkpoint(str(ckpt_dir), tmp_path / "incompatible") is False
 
-def test_shm_multiproc_http_roundtrip_bit_exact(tmp_path: Path):
-    """Exercise the real multi-process SharedMemory fetcher over HTTP Range requests."""
-    from functools import partial
+
+def test_tagged_compile_cache_merges_legacy_entries_and_skips_reupload(tmp_path: Path):
+    from models.inkling2_small.loader.sharded_checkpoint import (
+        count_compile_cache_entries,
+        snapshot_compile_cache_keys,
+    )
+
+    prefix = str(tmp_path / "ckpt")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "common-cache").write_bytes(b"common")
+    legacy = upload_compile_cache_to_checkpoint(shared, prefix)
+    del legacy["entry_keys"], legacy["entries_sha256"]
+    (Path(prefix) / COMPILE_CACHE_META_NAME).write_text(json.dumps(legacy))
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "shape-cache").write_bytes(b"shape")
+    (cache / "shape-atime").write_bytes(b"access time")
+    tag = "context=320K/kv=int8"
+    first = upload_compile_cache_to_checkpoint(cache, prefix, cache_tag=tag)
+    assert first["num_files"] == count_compile_cache_entries(cache) == 1
+    assert snapshot_compile_cache_keys(cache) == {"shape-cache"}
+    (cache / "shape-atime").write_bytes(b"new access time")
+    assert upload_compile_cache_to_checkpoint(cache, prefix, cache_tag=tag) == first
+
+    restored = tmp_path / "restored"
+    assert maybe_restore_compile_cache_from_checkpoint(prefix, restored, cache_tag=tag)
+    assert snapshot_compile_cache_keys(restored) == {"common-cache", "shape-cache"}
+    other = tmp_path / "other"
+    assert maybe_restore_compile_cache_from_checkpoint(prefix, other, cache_tag="context=4K")
+    assert snapshot_compile_cache_keys(other) == {"common-cache"}
+
+
+def test_failed_tagged_publish_keeps_previous_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from models.inkling2_small.loader import sharded_checkpoint as checkpoint
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "existing-cache").write_bytes(b"available")
+    prefix = str(tmp_path / "ckpt")
+    tag = "same-runtime"
+    upload_compile_cache_to_checkpoint(cache, prefix, cache_tag=tag)
+
+    write_object = checkpoint._write_object
+
+    def fail_metadata_write(prefix, name, data, **kwargs):
+        if name.endswith(COMPILE_CACHE_META_NAME):
+            raise OSError("transient error publishing compile-cache metadata")
+        return write_object(prefix, name, data, **kwargs)
+
+    (cache / "new-cache").write_bytes(b"unpublished")
+    monkeypatch.setattr(checkpoint, "_write_object", fail_metadata_write)
+    assert upload_compile_cache_to_checkpoint(cache, prefix, cache_tag=tag, allow_errors=True) == {}
+    restored = tmp_path / "restored"
+    assert maybe_restore_compile_cache_from_checkpoint(prefix, restored, cache_tag=tag)
+    assert checkpoint.snapshot_compile_cache_keys(restored) == {"existing-cache"}
+
+
+@pytest.mark.parametrize("error", [PermissionError("read-only GCS"), OSError("transient GCS error")])
+def test_background_compile_cache_upload_does_not_raise(tmp_path: Path, monkeypatch, error):
+    from models.inkling2_small.loader import sharded_checkpoint as checkpoint
+
+    def fail_write(*args, **kwargs):
+        raise error
+
+    (tmp_path / "entry-cache").write_bytes(b"entry")
+    monkeypatch.setattr(checkpoint, "_read_small_object", lambda *args, **kwargs: b"{}")
+    monkeypatch.setattr(checkpoint, "_write_object", fail_write)
+    assert upload_compile_cache_to_checkpoint(tmp_path, "gs://test/ckpt", allow_errors=True) == {}
+    with pytest.raises(type(error), match=str(error)):
+        upload_compile_cache_to_checkpoint(tmp_path, "gs://test/ckpt")
+
+
+@pytest.mark.parametrize("use_multiproc_shm", [True, False])
+def test_remote_weight_reads_overlap_tensors_and_cache_restore(
+    tmp_path: Path, use_multiproc_shm: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """A slow tensor tail or cache lookup must not stall the next weight reads."""
     from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
     import threading
+
+    from models.inkling2_small.loader import sharded_checkpoint as checkpoint
+
+    if use_multiproc_shm:
+        def reject_fallback(*args, **kwargs):
+            pytest.fail("SharedMemory roundtrip unexpectedly used the threaded reader")
+
+        monkeypatch.setattr(checkpoint, "_read_object_bytes", reject_fallback)
 
     w_ref, ds_ref = _make_synthetic_weights(num_chips=4, moe_sharding="tp4", include_dspark=True)
     ckpt_dir = tmp_path / "http_ckpt"
@@ -311,12 +405,32 @@ def test_shm_multiproc_http_roundtrip_bit_exact(tmp_path: Path):
         compute_sha256=True,
     )
 
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "executable-cache").write_bytes(b"warm")
+    upload_compile_cache_to_checkpoint(cache, str(ckpt_dir))
+    manifest = json.loads((ckpt_dir / MANIFEST_FILENAME).read_bytes())
+    first, second, *_ = [m for m in manifest["tensors"] if m.get("storage") == "chunked"]
+    slow_weight = first["chunks"][-1]["objects"][-1]["path"]
+    next_weight = second["chunks"][0]["objects"][0]["path"]
+    weight_started = threading.Event()
+    next_weight_started = threading.Event()
+    overlaps = {}
+
     class _RangeHandler(SimpleHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             return
 
         def do_GET(self) -> None:
             rel = self.path.split("?", 1)[0].lstrip("/")
+            if rel == COMPILE_CACHE_META_NAME:
+                overlaps["cache"] = weight_started.wait(10)
+            if self.headers.get("Range") and rel != COMPILE_CACHE_ARCHIVE_NAME:
+                weight_started.set()
+                if rel == next_weight:
+                    next_weight_started.set()
+                if rel == slow_weight:
+                    overlaps["weights"] = next_weight_started.wait(10)
             fp = ckpt_dir / rel
             if not fp.is_file():
                 self.send_error(404)
@@ -352,9 +466,12 @@ def test_shm_multiproc_http_roundtrip_bit_exact(tmp_path: Path):
             max_chunk_workers=4,
             range_workers_per_chunk=2,
             verify_sha256=True,
-            use_multiproc_shm=True,
+            use_multiproc_shm=use_multiproc_shm,
             shm_min_total_bytes=0,
+            compile_cache_dir=tmp_path / "restored",
         )
+        assert overlaps == {"cache": True, "weights": True}
+        assert (tmp_path / "restored" / "executable-cache").read_bytes() == b"warm"
         assert rep.total_bytes > 0
         assert verify_weights_exact_parity(w_ref, w_loaded, ref_dspark=ds_ref, cand_dspark=ds_loaded)["exact_match"]
     finally:
