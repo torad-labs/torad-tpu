@@ -317,6 +317,20 @@ def test_e2e_check_wave_24_suite_runs_and_emits_json_and_markdown():
     assert "**PASS**" in out_md
 
 
+def test_e2e_check_wave_25_suite_runs_and_emits_json_and_markdown():
+    code, out, err = _run("e2e-check", "--suite", "wave25", "--json")
+    assert (code, err) == (0, ""), out
+    payload = json.loads(out)
+    assert payload["passed"] is True
+    assert set(payload["suites"]) == {"wave25"}
+    assert len(payload["suites"]["wave25"]["phases"]) == 4
+
+    code_md, out_md, err_md = _run("e2e-check", "--suite", "wave25")
+    assert (code_md, err_md) == (0, ""), out_md
+    assert "# Wave 25 CPU verification" in out_md
+    assert "**PASS**" in out_md
+
+
 def test_simulate_capacity_subcommand_emits_json_markdown_and_rejects_bad_trace(tmp_path):
     code, out, err = _run("simulate-capacity", "--preset", "coding-swarm-16", "--seed", "7", "--json")
     assert (code, err) == (0, ""), out

@@ -36,6 +36,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
+from models.inkling2_small.serving.adaptive_sse_frame_coalescer import AdaptiveSSECoalescerPolicyV3
 from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
 from models.inkling2_small.serving.anthropic_count_tokens_endpoint import AnthropicCountTokensPlannerV3
@@ -99,12 +100,20 @@ from models.inkling2_small.serving.prompt_cache_savings_reporter import (
     PromptCacheSavingsLedgerV3,
     compute_prompt_cache_attribution,
 )
+from models.inkling2_small.serving.protocol_message_canonicalizer import (
+    ProtocolMessageCanonicalizerV3,
+    UnsupportedModalityError,
+)
 from models.inkling2_small.serving.qos_aging_admission_queue import StarvationFreeQoSAdmissionQueueV3
 from models.inkling2_small.serving.request_admission_token_estimator import (
     PreTokenizationContextGuardV3,
 )
 from models.inkling2_small.serving.request_hedging_circuit_breaker import TailLatencyHedgerAndBreakerV3
 from models.inkling2_small.serving.request_idempotency_deduplicator import IdempotencySingleflightRegistryV3
+from models.inkling2_small.serving.response_format_and_json_healer import (
+    ResponseFormatAndJSONCoordinatorV3,
+    ResponseFormatValidationError,
+)
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
@@ -763,6 +772,12 @@ def build_v3_app(
     rate_limiter = MultiDimensionalRateLimiterV3(clock=clock_fn, wall_clock=time.time)
     app.state.rate_limiter = rate_limiter
     _enforce_rate_limits = os.environ.get("TORAD_TPU_ENFORCE_RATE_LIMITS", "0").strip() == "1"
+    message_canonicalizer = ProtocolMessageCanonicalizerV3()
+    app.state.message_canonicalizer = message_canonicalizer
+    response_format_coordinator = ResponseFormatAndJSONCoordinatorV3()
+    app.state.response_format_coordinator = response_format_coordinator
+    sse_coalescer_policy = AdaptiveSSECoalescerPolicyV3(clock=clock_fn)
+    app.state.sse_coalescer_policy = sse_coalescer_policy
     _tok_vocab_n = 0
     try:
         _vs_fn = getattr(tokenizer, "get_vocab_size", None)
@@ -937,6 +952,9 @@ def build_v3_app(
         out_metrics["qos_admission_queue"] = qos_admission_queue.stats()
         out_metrics["tool_choice_governor"] = tool_choice_governor.stats()
         out_metrics["rate_limiter"] = rate_limiter.stats()
+        out_metrics["message_canonicalizer"] = message_canonicalizer.stats()
+        out_metrics["response_format"] = response_format_coordinator.stats()
+        out_metrics["sse_coalescer_policy"] = sse_coalescer_policy.stats()
         draft_arb = getattr(eng, "draft_arbitrator", None)
         if draft_arb is not None:
             out_metrics["draft_arbitrator"] = draft_arb.stats()
@@ -1594,7 +1612,34 @@ def build_v3_app(
                 status_code=400,
                 content={"error": {"type": "invalid_request_error", "message": str(exc)}},
             )
-        messages = body.get("messages") or []
+        raw_messages_c = body.get("messages")
+        if raw_messages_c is None:
+            raw_messages_c = []
+        rf_plan_c = None
+        if body.get("response_format") is not None:
+            try:
+                rf_plan_c = response_format_coordinator.resolve_openai_chat(body.get("response_format"))
+            except (ResponseFormatValidationError, ValueError) as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+                )
+        try:
+            canon_c = message_canonicalizer.canonicalize_openai_messages(raw_messages_c)
+        except (UnsupportedModalityError, ValueError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+        messages = list(canon_c.messages)
+        if rf_plan_c is not None and rf_plan_c.system_instruction_hint:
+            if messages and messages[0].get("role") == "system":
+                messages[0] = {
+                    **messages[0],
+                    "content": f"{messages[0].get('content') or ''}\n\n{rf_plan_c.system_instruction_hint}".strip(),
+                }
+            else:
+                messages.insert(0, {"role": "system", "content": rf_plan_c.system_instruction_hint})
         tools = body.get("tools")
         tc_plan_c = None
         if body.get("tool_choice") is not None or body.get("parallel_tool_calls") is not None:
@@ -1962,6 +2007,10 @@ def build_v3_app(
         }
         if reason_parts:
             msg["reasoning_content"] = sanitize_utf8_text_strict("".join(reason_parts))
+        if rf_plan_c is not None and rf_plan_c.mode != "text" and isinstance(msg.get("content"), str):
+            rf_val_c = response_format_coordinator.validate_and_extract_output(rf_plan_c, msg["content"])
+            if rf_val_c.stripped_markdown_fence and rf_val_c.clean_json_text is not None:
+                msg["content"] = rf_val_c.clean_json_text
         if tool_calls:
             if tools:
                 tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)
@@ -2310,7 +2359,10 @@ def build_v3_app(
         if body_err is not None or body is None:
             return body_err
         stream_r = bool(body.get("stream", False))
+        rf_plan_r = None
         try:
+            if body.get("text") is not None:
+                rf_plan_r = response_format_coordinator.resolve_openai_responses(body.get("text"))
             resolved = responses_bridge.resolve_request(body)
         except KeyError as exc:
             return JSONResponse(
@@ -2530,10 +2582,16 @@ def build_v3_app(
         if r_gen_before_eos is not None and _end_sampling_tid is not None and r_stopped_tid == _end_sampling_tid:
             committed_ids = tuple(int(t) for t in prompt_tokens_r) + tuple(int(t) for t in r_gen_before_eos) + (int(_end_sampling_tid),)
 
+        content_out_r = "".join(r_content)
+        if rf_plan_r is not None and rf_plan_r.mode != "text":
+            rf_val_r = response_format_coordinator.validate_and_extract_output(rf_plan_r, content_out_r)
+            if rf_val_r.stripped_markdown_fence and rf_val_r.clean_json_text is not None:
+                content_out_r = rf_val_r.clean_json_text
+
         return responses_bridge.build_and_store_response(
             model=str(body.get("model") or model_id),
             resolved=resolved,
-            content="".join(r_content),
+            content=content_out_r,
             reasoning_content="".join(r_reason),
             tool_calls=r_tools,
             finish_reason=r_finish,

@@ -575,6 +575,28 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "Waves24VerificationReportV3",
         "format_wave_24_markdown",
     ),
+    "models.inkling2_small.serving.adaptive_sse_frame_coalescer": (
+        "AdaptiveSSECoalescerPolicyV3",
+        "AdaptiveSSEStreamBufferV3",
+        "CoalescedSSEFlushV3",
+    ),
+    "models.inkling2_small.serving.protocol_message_canonicalizer": (
+        "CanonicalizedTranscriptV3",
+        "ProtocolMessageCanonicalizerV3",
+        "UnsupportedModalityError",
+    ),
+    "models.inkling2_small.serving.response_format_and_json_healer": (
+        "NormalizedResponseFormatPlanV3",
+        "ResponseFormatAndJSONCoordinatorV3",
+        "ResponseFormatValidationError",
+        "ValidatedStructuredOutputV3",
+    ),
+    "models.inkling2_small.serving.waves_25_e2e_harness": (
+        "Wave25PhaseResult",
+        "Waves25RuntimeHarnessV3",
+        "Waves25VerificationReportV3",
+        "format_wave_25_markdown",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

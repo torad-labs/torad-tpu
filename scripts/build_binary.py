@@ -99,6 +99,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/adaptive_kv_controller.py",
         "models/inkling2_small/serving/adaptive_kv_quant_precision_router.py",
         "models/inkling2_small/serving/adaptive_spec.py",
+        "models/inkling2_small/serving/adaptive_sse_frame_coalescer.py",
         "models/inkling2_small/serving/admission.py",
         "models/inkling2_small/serving/agent_loop_circuit_breaker.py",
         "models/inkling2_small/serving/anthropic_count_tokens_endpoint.py",
@@ -165,6 +166,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/prometheus_fleet_exporter.py",
         "models/inkling2_small/serving/prompt_cache_savings_reporter.py",
         "models/inkling2_small/serving/prompt_lookup_drafter.py",
+        "models/inkling2_small/serving/protocol_message_canonicalizer.py",
         "models/inkling2_small/serving/quest_and_h2d_bridge.py",
         "models/inkling2_small/serving/quest_page_budget_calibrator.py",
         "models/inkling2_small/serving/qos_aging_admission_queue.py",
@@ -173,6 +175,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/request_admission_token_estimator.py",
         "models/inkling2_small/serving/request_hedging_circuit_breaker.py",
         "models/inkling2_small/serving/request_idempotency_deduplicator.py",
+        "models/inkling2_small/serving/response_format_and_json_healer.py",
         "models/inkling2_small/serving/rolling_upgrade_orchestrator.py",
         "models/inkling2_small/serving/scan_pipeline.py",
         "models/inkling2_small/serving/scheduler.py",
@@ -205,6 +208,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/waves_21_spot_and_protocol_e2e.py",
         "models/inkling2_small/serving/waves_22_23_e2e_harness.py",
         "models/inkling2_small/serving/waves_24_e2e_harness.py",
+        "models/inkling2_small/serving/waves_25_e2e_harness.py",
     )
 
     targets = list(pkg_inits)
