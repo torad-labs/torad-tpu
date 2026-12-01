@@ -479,6 +479,7 @@ class AsyncLiveTPUv3Scheduler:
         active_prefill_token_budget: Optional[int] = None,
         idle_prefill_token_budget: Optional[int] = None,
         active_decode_steps_per_prefill: int = 4,
+        hang_watchdog: Any = None,
     ) -> None:
         self.engine = engine
         self.tokenizer = tokenizer
@@ -571,16 +572,61 @@ class AsyncLiveTPUv3Scheduler:
         self._autopin_queue: "queue.SimpleQueue[Tuple[list[int], str]]" = queue.SimpleQueue()
         self.decode_steps_dispatched: int = 0
         self.last_host_post_step_us: float = 0.0
+        self._hang_watchdog: Any = None
+        self._watchdog_beat_fn: Any = None
 
         self._detok_thread = threading.Thread(
             target=self._detok_loop, name="tpu-v3-detokenizer", daemon=True
         )
-        self._detok_thread.start()
-
         self._thread = threading.Thread(
             target=self._run_loop, name="tpu-v3-scheduler", daemon=True
         )
+        if hang_watchdog is not None:
+            self.attach_watchdog(hang_watchdog)
+        self._detok_thread.start()
         self._thread.start()
+
+    def attach_watchdog(self, watchdog: Any) -> None:
+        """Attach a duck-typed scheduler heartbeat sink, or detach it with None."""
+        self._hang_watchdog = watchdog
+        beat_fn = getattr(watchdog, "heartbeat", None) if watchdog is not None else None
+        self._watchdog_beat_fn = beat_fn if callable(beat_fn) else None
+        if watchdog is not None:
+            bind_fn = getattr(watchdog, "bind_scheduler", None)
+            if callable(bind_fn):
+                bind_fn(self)
+
+    @property
+    def hang_watchdog(self) -> Any:
+        return self._hang_watchdog
+
+    def _watchdog_active_work(self) -> int:
+        return (
+            len(self._active)
+            + len(self._prefilling)
+            + len(self._pending)
+            + (1 if self._pipeline.has_in_flight else 0)
+        )
+
+    def _beat_watchdog(
+        self,
+        phase: Optional[str] = None,
+        *,
+        active_work: Optional[int] = None,
+        prefill_step: bool = False,
+        decode_step: bool = False,
+        loop_tick: bool = False,
+    ) -> None:
+        beat_fn = self._watchdog_beat_fn
+        if beat_fn is None:
+            return
+        beat_fn(
+            phase,
+            active_work=self._watchdog_active_work() if active_work is None else active_work,
+            prefill_step=prefill_step,
+            decode_step=decode_step,
+            loop_tick=loop_tick,
+        )
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop_ev.set()
@@ -667,6 +713,8 @@ class AsyncLiveTPUv3Scheduler:
             toks, name = self._autopin_queue.get_nowait()
         except queue.Empty:
             return
+        if self._watchdog_beat_fn is not None:
+            self._beat_watchdog("offload", active_work=max(1, self._watchdog_active_work()))
         try:
             pin_fn(toks, name=name)
         except Exception as exc:
@@ -675,6 +723,10 @@ class AsyncLiveTPUv3Scheduler:
                 file=sys.stderr,
                 flush=True,
             )
+        finally:
+            if self._watchdog_beat_fn is not None:
+                active_work = self._watchdog_active_work()
+                self._beat_watchdog("idle" if active_work == 0 else None, active_work=active_work)
 
     # ------------------------------------------------------------------
     # Background Detokenizer & Stream Parser Worker Thread
@@ -919,6 +971,7 @@ class AsyncLiveTPUv3Scheduler:
                 )
                 if vic_act is not None:
                     try:
+                        self._beat_watchdog("offload")
                         self._preemptor.suspend_active_decode(
                             self.engine, vic_act, vtc=self._vtc
                         )
@@ -946,6 +999,11 @@ class AsyncLiveTPUv3Scheduler:
                 self.engine, active_count=len(self._active) + len(self._prefilling)
             ):
                 try:
+                    if self._watchdog_beat_fn is not None:
+                        # The paused session is not in any of the counted queues.
+                        self._beat_watchdog(
+                            "offload", active_work=self._watchdog_active_work() + 1
+                        )
                     resumed = self._preemptor.pop_and_resume_next(
                         self.engine, vtc=self._vtc
                     )
@@ -973,6 +1031,10 @@ class AsyncLiveTPUv3Scheduler:
                 try:
                     cached_toks = 0
                     if hasattr(self.engine, "begin_prefill"):
+                        if self._watchdog_beat_fn is not None:
+                            self._beat_watchdog(
+                                "prefill", active_work=self._watchdog_active_work() + 1
+                            )
                         sess = self.engine.begin_prefill(sid, req.prompt_tokens)
                         cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
                     self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
@@ -1045,6 +1107,10 @@ class AsyncLiveTPUv3Scheduler:
             try:
                 cached_toks = 0
                 if hasattr(self.engine, "begin_prefill"):
+                    if self._watchdog_beat_fn is not None:
+                        self._beat_watchdog(
+                            "prefill", active_work=self._watchdog_active_work() + 1
+                        )
                     sess = self.engine.begin_prefill(sid, req.prompt_tokens)
                     cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
                 cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
@@ -1175,11 +1241,22 @@ class AsyncLiveTPUv3Scheduler:
                 batch_jobs = [pf_list[i] for i in sel.indices]
                 self._prefilling = deque(j for i, j in enumerate(pf_list) if i not in chosen_set)
                 try:
+                    # The selected jobs have been removed from the prefill queue for this pass.
+                    if self._watchdog_beat_fn is not None:
+                        self._beat_watchdog(
+                            "prefill", active_work=self._watchdog_active_work() + len(batch_jobs)
+                        )
                     batch_out = batched_fn(
                         [j.session_id for j in batch_jobs],
                         temperatures=[j.req.temperature for j in batch_jobs],
                         top_ps=[j.req.top_p for j in batch_jobs],
                     )
+                    if self._watchdog_beat_fn is not None:
+                        self._beat_watchdog(
+                            "prefill",
+                            active_work=self._watchdog_active_work() + len(batch_jobs),
+                            prefill_step=True,
+                        )
                 except Exception as exc:
                     for j in batch_jobs:
                         self._fail_unstarted_request(j.req, j.session_id, exc)
@@ -1210,6 +1287,7 @@ class AsyncLiveTPUv3Scheduler:
             job = self._prefilling[0]
             chunk_cap = max(1, min(token_budget - spent, sel.token_budget))
             try:
+                self._beat_watchdog("prefill")
                 if hasattr(self.engine, "prefill_one_chunk"):
                     if self._prefill_accepts_max_chunk:
                         chunk_n, first_tok = self.engine.prefill_one_chunk(
@@ -1232,6 +1310,7 @@ class AsyncLiveTPUv3Scheduler:
                         top_p=job.req.top_p,
                     )
                     chunk_n = len(job.req.prompt_tokens)
+                self._beat_watchdog("prefill", prefill_step=True)
             except Exception as exc:
                 self._prefilling.popleft()
                 self._fail_unstarted_request(job.req, job.session_id, exc)
@@ -1495,6 +1574,7 @@ class AsyncLiveTPUv3Scheduler:
             ):
                 survivors.append(act)
         self.decode_steps_dispatched += 1
+        self._beat_watchdog("decode", decode_step=True)
         return survivors
 
     def _flush_pipeline_if_active(
@@ -1507,6 +1587,7 @@ class AsyncLiveTPUv3Scheduler:
         acts: Tuple[_ActiveDecode, ...] = cur.user_context
         sig = cur.signature
         try:
+            self._beat_watchdog("decode")
             mat = self._pipeline.flush()
             if mat is None:
                 return
@@ -1586,6 +1667,7 @@ class AsyncLiveTPUv3Scheduler:
                         and not self._preemptor.paused_sessions
                         and self._autopin_queue.empty()
                     ):
+                        self._beat_watchdog("idle", active_work=0, loop_tick=True)
                         try:
                             first = self._inbox.get(timeout=0.05)
                         except queue.Empty:
@@ -1598,6 +1680,7 @@ class AsyncLiveTPUv3Scheduler:
                             # submissions enter `_pending` together before first TPU dispatch.
                             time.sleep(0.00005)
 
+                    self._beat_watchdog(loop_tick=True)
                     max_ctx = int(getattr(self.engine, "max_context", 327_680))
 
                     # 0. Warm 1-step async host<->TPU decode pipeline steady-state fast path:
@@ -1652,6 +1735,7 @@ class AsyncLiveTPUv3Scheduler:
                         )
                         if can_chain:
                             try:
+                                self._beat_watchdog("decode")
                                 if sig.mode == "dspark":
                                     prev_h, _ = self._pipeline.enqueue_lookahead(
                                         lambda nm, _s=sig: self.engine.submit_dspark_step_from_meta(_s, nm),
@@ -1774,6 +1858,7 @@ class AsyncLiveTPUv3Scheduler:
                                     grp_temps = list(grp.temperatures) if grp.stochastic_mode != "greedy" else None
                                     grp_tps = list(grp.top_ps) if grp.stochastic_mode != "greedy" else None
                                     try:
+                                        self._beat_watchdog("decode")
                                         sig, emitted_dev, n_acc_dev, next_meta_dev = self.engine.submit_dspark_step(
                                             grp_sids,
                                             grp_toks,
@@ -1833,6 +1918,7 @@ class AsyncLiveTPUv3Scheduler:
                                 else:
                                     pl_acts_t = tuple(plain_meta.acts)
                                     try:
+                                        self._beat_watchdog("decode")
                                         sig, tok_dev, next_meta_dev = self.engine.submit_plain_step(
                                             plain_meta.session_ids,
                                             plain_meta.input_tokens,
@@ -1898,6 +1984,7 @@ class AsyncLiveTPUv3Scheduler:
                                         grp_sids = [a.session_id for a in grp_acts]
                                         grp_toks = [a.next_input_token for a in grp_acts]
                                         try:
+                                            self._beat_watchdog("decode")
                                             if grp.stochastic_mode != "greedy":
                                                 emitted_lists = self.engine.decode_step_dspark(
                                                     grp_sids,
@@ -1919,6 +2006,7 @@ class AsyncLiveTPUv3Scheduler:
                                                 if self._scan_emitted_tokens_o1(act, toks, max_ctx, detok_entries):
                                                     still_active.append(act)
                                             self.decode_steps_dispatched += 1
+                                            self._beat_watchdog("decode", decode_step=True)
                                         except Exception as exc:
                                             t_post0 = time.perf_counter()
                                             err_msg = str(exc)
@@ -1937,6 +2025,7 @@ class AsyncLiveTPUv3Scheduler:
 
                                 if plain_meta.acts:
                                     try:
+                                        self._beat_watchdog("decode")
                                         next_toks = self.engine.decode_step_plain(
                                             plain_meta.session_ids,
                                             plain_meta.input_tokens,
@@ -1948,6 +2037,7 @@ class AsyncLiveTPUv3Scheduler:
                                             if self._scan_emitted_tokens_o1(act, (nxt,), max_ctx, detok_entries):
                                                 still_active.append(act)
                                         self.decode_steps_dispatched += 1
+                                        self._beat_watchdog("decode", decode_step=True)
                                     except Exception as exc:
                                         t_post0 = time.perf_counter()
                                         err_msg = str(exc)
