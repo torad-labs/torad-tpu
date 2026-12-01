@@ -70,12 +70,10 @@ Environment: Python 3.12, `jax==0.12.1`, `libtpu==0.0.53.2`, `fastapi`, `uvicorn
 # 1. Run test suite (CPU/interpret unit tests)
 JAX_PLATFORMS=cpu pytest -q models/inkling2_small/tests/ --ignore=models/inkling2_small/tests/test_real_silicon_stack.py
 
-# 2. Run live server on 4-chip TPU v5p-8 (all optimizations ON by default)
+# 2. Run live server on 4-chip TPU v5p-8 (fast boot from pre-quantized GCS checkpoint)
 python -u scripts/serve.py \
   --host 127.0.0.1 --port 8090 \
-  --main-url gs://torad-rig-weights-us-central1/inkling2-small/inkling2-small-abliterated-Q3_K_M-imatrix.gguf \
-  --dspark-url gs://torad-rig-weights-us-central1/inkling2-small/dspark_tuned.gguf \
-  --tokenizer-url gs://torad-rig-weights-us-central1/inkling2-small/tokenizer.json \
+  --checkpoint-url gs://torad-rig-weights-us-central1/inkling2-small-v5p-w4a8 \
   --default-temperature 1.0 --default-top-p 1.0 \
   --draft-depth 7 --no-bench
 

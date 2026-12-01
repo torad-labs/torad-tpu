@@ -291,3 +291,72 @@ def test_compile_cache_archive_roundtrip_and_fingerprint_check(tmp_path: Path):
 
     # Non-empty cache directory is left untouched
     assert maybe_restore_compile_cache_from_checkpoint(str(ckpt_dir), dst_cache) is False
+
+
+def test_shm_multiproc_http_roundtrip_bit_exact(tmp_path: Path):
+    """Exercise the real multi-process SharedMemory fetcher over HTTP Range requests."""
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    w_ref, ds_ref = _make_synthetic_weights(num_chips=4, moe_sharding="tp4", include_dspark=True)
+    ckpt_dir = tmp_path / "http_ckpt"
+    save_sharded_checkpoint(
+        w_ref,
+        str(ckpt_dir),
+        dspark_weights=ds_ref,
+        bundle_threshold_bytes=4096,
+        max_chunk_bytes=8192,
+        max_upload_workers=4,
+        compute_sha256=True,
+    )
+
+    class _RangeHandler(SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            rel = self.path.split("?", 1)[0].lstrip("/")
+            fp = ckpt_dir / rel
+            if not fp.is_file():
+                self.send_error(404)
+                return
+            data = fp.read_bytes()
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                lo_s, hi_s = rng[len("bytes=") :].split("-", 1)
+                lo = int(lo_s)
+                hi = int(hi_s) if hi_s else len(data) - 1
+                slice_b = data[lo : hi + 1]
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(slice_b)))
+                self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
+                self.end_headers()
+                self.wfile.write(slice_b)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        url = f"http://127.0.0.1:{port}"
+        assert is_sharded_checkpoint_source(url)
+        w_loaded, ds_loaded, _, rep = load_sharded_checkpoint(
+            url,
+            load_dspark=True,
+            max_chunk_workers=4,
+            range_workers_per_chunk=2,
+            verify_sha256=True,
+            use_multiproc_shm=True,
+            shm_min_total_bytes=0,
+        )
+        assert rep.total_bytes > 0
+        assert verify_weights_exact_parity(w_ref, w_loaded, ref_dspark=ds_ref, cand_dspark=ds_loaded)["exact_match"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
