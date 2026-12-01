@@ -1,0 +1,1039 @@
+"""Tiered HBM3 -> Host DDR5 global-KV management for the Inkling 2 Small v3 v5p-8 engine.
+
+`GlobalKVPoolV3` keeps global KV pages (8 layers x 2 heads x 1024 tokens x 128 head_dim,
+int8 or FWHT-int4) in TPU HBM3. When HBM fills, pages used to be dropped; this module adds
+a Tier-2 tier in host DDR5 (~448 GiB across the v5p-8 hosts) so nothing is dropped:
+
+  * 1x scale packing: device pages carry ``(page, 2, 8, 1024)`` bf16 scales where the 8
+    sublanes are byte-identical replicas kept for VMEM sublane alignment. ``pack_kv_scales_1x``
+    stores a single copy (``(..., 2, 1024)``), cutting scale storage 8x (512 KiB -> 64 KiB per
+    page per chip), bit-exact.
+  * ``HostPinnedKVPoolV3``: a Tier-2 slab sharded across ``num_chips`` chips, backed by a
+    ``memory_kind="pinned_host"`` ``NamedSharding`` when the active JAX backend supports it,
+    with a contiguous host NumPy buffer otherwise. int4 pages are stored nibble-packed
+    (2 values / byte) so an int4 page costs ~half the host bytes of an int8 page.
+  * ``TieredKVManagerV3``: thread-safe coordinator between HBM and host tiers implementing
+    CachedAttention-style idle write-through mirroring, dual TTLs (``ttl_hot_s`` HBM -> host
+    demotion, ``ttl_warm_s`` host eviction), layer-wise async H2D restore streaming (Global
+    layer 0 / model layer 5 signals first), and zero-drop swap-out / swap-in of active
+    sessions under HBM pressure.
+
+Page payloads are carried in :class:`KVPage` with 1x-packed scales (``k_scales`` /
+``v_scales`` shape ``(num_chips, num_layers, num_kv_heads, page_size)``). Scales arriving from
+the device in 8x form are packed with :func:`pack_kv_scales_1x` (sublane axis = -2); the
+inverse is :func:`unpack_kv_scales_8x`. KV with ``kv_dtype="int4"`` is stored nibble-packed
+(``uint8``, ``head_dim`` halved); int4 arrays passed to the host pool are packed automatically.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+import numpy as np
+
+try:
+    import ml_dtypes
+
+    BF16 = ml_dtypes.bfloat16
+except ImportError:  # pragma: no cover - ml_dtypes is a hard repo dependency
+    BF16 = np.uint16
+
+try:
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    _HAVE_JAX = True
+except ImportError:  # pragma: no cover - exercised only in jax-less environments
+    jax = None  # type: ignore[assignment]
+    jnp = None  # type: ignore[assignment]
+    Mesh = None  # type: ignore[assignment]
+    NamedSharding = None  # type: ignore[assignment]
+    P = None  # type: ignore[assignment]
+    _HAVE_JAX = False
+
+from models.inkling2_small.serving.prefix_cache import BoundarySnapshot
+
+BLOCKSPEC_PAGE_SIZE: int = 1024
+GLOBAL_NUM_LAYERS: int = 8
+GLOBAL_LAYER_IDS: tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41, 47)
+NUM_KV_HEADS: int = 2
+HEAD_DIM: int = 128
+NUM_CHIPS_V5P: int = 4
+DEFAULT_MAX_HOST_BYTES: int = 256 * 1024**3
+
+__all__ = [
+    "BF16",
+    "BLOCKSPEC_PAGE_SIZE",
+    "GLOBAL_LAYER_IDS",
+    "GLOBAL_NUM_LAYERS",
+    "HEAD_DIM",
+    "NUM_CHIPS_V5P",
+    "NUM_KV_HEADS",
+    "DEFAULT_MAX_HOST_BYTES",
+    "KVPage",
+    "HostPinnedKVPoolV3",
+    "TieredKVManagerV3",
+    "SessionSwapRecord",
+    "LayerStreamHandle",
+    "pack_int4_nibbles",
+    "unpack_int4_nibbles",
+    "pack_kv_scales_1x",
+    "unpack_kv_scales_8x",
+    "page_bytes_per_chip",
+]
+
+
+def _xp_of(arr):
+    return jnp if type(arr).__module__.startswith("jax") else np
+
+
+def _is_int4_dtype(dtype) -> bool:
+    return "int4" in str(np.dtype(dtype)) or "int4" in str(dtype)
+
+
+# ---------------------------------------------------------------------------
+# int4 nibble packing (2 values per byte, two's complement)
+# ---------------------------------------------------------------------------
+
+def pack_int4_nibbles(values):
+    """Pack int4 values in ``[-8, 7]`` into ``uint8``, low nibble = even index.
+
+    Input shape ``(..., D)`` with even ``D``; output ``(..., D // 2)`` uint8.
+    Works on NumPy and JAX arrays.
+    """
+    xp = _xp_of(values)
+    x = values.astype(xp.int8) & 0x0F  # two's complement low nibble
+    even = x[..., 0::2].astype(xp.uint8)
+    odd = x[..., 1::2].astype(xp.uint8)
+    return even | (odd << 4)
+
+
+def unpack_int4_nibbles(packed, out_dtype=np.int8):
+    """Unpack ``uint8`` nibbles to int4 values in ``[-8, 7]`` (inverse of :func:`pack_int4_nibbles`)."""
+    xp = _xp_of(packed)
+    u = packed.astype(xp.uint8)
+    lo = (u & 0x0F).astype(xp.int16)
+    hi = ((u >> 4) & 0x0F).astype(xp.int16)
+    lo = xp.where(lo >= 8, lo - 16, lo).astype(xp.int8)
+    hi = xp.where(hi >= 8, hi - 16, hi).astype(xp.int8)
+    interleaved = xp.stack([lo, hi], axis=-1)
+    out = interleaved.reshape(u.shape[:-1] + (u.shape[-1] * 2,))
+    return out.astype(out_dtype)
+
+
+# ---------------------------------------------------------------------------
+# bf16 1x scale pack / unpack (drop VMEM sublane replication)
+# ---------------------------------------------------------------------------
+
+def pack_kv_scales_1x(scales, *, verify: bool = True):
+    """Pack replicated ``(..., heads, 8, page)`` scales into ``(..., heads, page)``.
+
+    The 8 sublane slots are byte-identical replicas. With ``verify=True`` (default) a mismatch
+    raises ``ValueError`` instead of silently dropping data.
+    """
+    xp = _xp_of(scales)
+    if scales.ndim < 3:
+        raise ValueError(f"scales must have at least 3 dims, got {scales.shape}")
+    if scales.shape[-2] != 8:
+        raise ValueError(f"scales sublane axis must be 8, got shape {scales.shape}")
+    head = scales[..., 0:1, :]
+    if verify:
+        if not bool(xp.all(scales == xp.broadcast_to(head, scales.shape))):
+            raise ValueError("scales are not 8x-replicated; refusing to drop sublanes")
+    return scales[..., 0, :]
+
+
+def unpack_kv_scales_8x(scales, *, num_sublanes: int = 8):
+    """Broadcast ``(..., heads, page)`` (or ``(..., heads, 1, page)``) to ``(..., heads, num_sublanes, page)``."""
+    xp = _xp_of(scales)
+    if scales.ndim >= 3 and scales.shape[-2] == 1:
+        scales = scales[..., 0, :]
+    return xp.broadcast_to(scales[..., None, :], scales.shape[:-1] + (num_sublanes, scales.shape[-1]))
+
+
+# ---------------------------------------------------------------------------
+# Page payload
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class KVPage:
+    """Host payload for one global KV page.
+
+    ``k`` / ``v``: ``(num_chips, num_layers, num_kv_heads, page_size, head_dim)`` int8,
+    or packed uint8 ``(..., head_dim // 2)`` for int4.
+    ``k_scales`` / ``v_scales``: 1x bf16 scales, ``(num_chips, num_layers, num_kv_heads, page_size)``.
+    """
+
+    k: Any
+    v: Any
+    k_scales: Any
+    v_scales: Any
+
+    def as_numpy(self) -> "KVPage":
+        return KVPage(
+            k=np.ascontiguousarray(np.asarray(self.k)),
+            v=np.ascontiguousarray(np.asarray(self.v)),
+            k_scales=np.ascontiguousarray(np.asarray(self.k_scales)),
+            v_scales=np.ascontiguousarray(np.asarray(self.v_scales)),
+        )
+
+
+def page_bytes_per_chip(
+    kv_dtype: str,
+    *,
+    num_layers: int = GLOBAL_NUM_LAYERS,
+    num_kv_heads: int = NUM_KV_HEADS,
+    page_size: int = BLOCKSPEC_PAGE_SIZE,
+    head_dim: int = HEAD_DIM,
+) -> int:
+    """Bytes one Tier-2 page occupies per chip (K+V plus 1x bf16 scales)."""
+    elem = 1 if kv_dtype == "int8" else 0.5
+    kv = 2 * num_layers * num_kv_heads * page_size * head_dim * elem
+    scales = 2 * num_layers * num_kv_heads * page_size * 2  # bf16
+    return int(kv + scales)
+
+
+# ---------------------------------------------------------------------------
+# HostPinnedKVPoolV3 — Tier-2 slab
+# ---------------------------------------------------------------------------
+
+
+class HostPinnedKVPoolV3:
+    """Tier-2 host DDR5 slab for global KV pages, sharded across ``num_chips`` chips.
+
+    A single contiguous tensor per array is created as a
+    ``NamedSharding(mesh, P("tp"), memory_kind="pinned_host")`` JAX array when the active JAX
+    backend supports pinned host memory; otherwise contiguous NumPy buffers are used. The
+    leading axis is always the chip axis.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_chips: int = NUM_CHIPS_V5P,
+        page_size: int = BLOCKSPEC_PAGE_SIZE,
+        num_layers: int = GLOBAL_NUM_LAYERS,
+        num_kv_heads: int = NUM_KV_HEADS,
+        head_dim: int = HEAD_DIM,
+        kv_dtype: str = "int8",
+        max_host_pages: int | None = None,
+        max_host_bytes: int = DEFAULT_MAX_HOST_BYTES,
+        use_pinned_host: bool | None = None,
+        mesh: Any = None,
+    ) -> None:
+        if kv_dtype not in ("int8", "int4"):
+            raise ValueError(f"kv_dtype must be 'int8' or 'int4', got {kv_dtype!r}")
+        if not 1 <= num_chips <= 8:
+            raise ValueError(f"num_chips must be in [1, 8], got {num_chips}")
+        self.num_chips = int(num_chips)
+        self.page_size = int(page_size)
+        self.num_layers = int(num_layers)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.kv_dtype = kv_dtype
+        self.bytes_per_page_per_chip = page_bytes_per_chip(
+            kv_dtype,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            page_size=page_size,
+            head_dim=head_dim,
+        )
+        self.bytes_per_page = self.bytes_per_page_per_chip * self.num_chips
+        if max_host_pages is None:
+            max_host_pages = int(max_host_bytes) // self.bytes_per_page
+        self.max_host_pages = int(max_host_pages)
+        if self.max_host_pages <= 0:
+            raise ValueError("max_host_pages must be positive")
+
+        self._mesh = mesh
+        self._pinned = self._resolve_pinned(use_pinned_host, mesh)
+        self._pinned_sharding = (
+            NamedSharding(self._mesh, P("tp"), memory_kind="pinned_host")
+            if self._pinned
+            else None
+        )
+        # On-demand per-slot storage (`0` boot RAM; each populated slot lives in `pinned_host` DDR5 via PJRT DMA
+        # on TPU, avoiding XLA `.at[].set()` on `pinned_host` slabs, or contiguous NumPy arrays on CPU).
+        self._slots: dict[int, KVPage] = {}
+
+        self._lock = threading.Lock()
+        self._free: list[int] = list(range(self.max_host_pages - 1, -1, -1))
+        self._used = 0
+
+    # ----------------------------------------------------------------
+    # construction helpers
+    # ----------------------------------------------------------------
+    def _resolve_pinned(self, use_pinned_host: bool | None, mesh: Any) -> bool:
+        if not _HAVE_JAX:
+            return False
+        if use_pinned_host is False:
+            return False
+        try:
+            backend = jax.default_backend()
+        except Exception:
+            backend = "cpu"
+        if backend == "cpu" and use_pinned_host is None:
+            return False
+        try:
+            cand_mesh = mesh if mesh is not None else Mesh(np.array(jax.devices()), axis_names=("tp",))
+            jax.device_put(
+                np.zeros((self.num_chips,), dtype=np.uint8),
+                NamedSharding(cand_mesh, P("tp"), memory_kind="pinned_host"),
+            )
+            self._mesh = cand_mesh
+            return True
+        except Exception:
+            self._mesh = None
+            if use_pinned_host is True:
+                raise
+            return False
+
+    def _make_slab(self, shape, dtype):
+        shape = tuple(int(s) for s in shape)
+        if self._pinned:
+            sharding = NamedSharding(
+                self._mesh, P("tp") + (None,) * (len(shape) - 1), memory_kind="pinned_host"
+            )
+            return jax.device_put(np.empty(shape, dtype=dtype), sharding)
+        return np.empty(shape, dtype=dtype)
+
+    # ----------------------------------------------------------------
+    # capacity
+    # ----------------------------------------------------------------
+    @property
+    def pinned_host(self) -> bool:
+        return self._pinned
+
+    @property
+    def num_slots(self) -> int:
+        return self.max_host_pages
+
+    @property
+    def num_free(self) -> int:
+        with self._lock:
+            return len(self._free)
+
+    @property
+    def bytes_used(self) -> int:
+        with self._lock:
+            return self._used * self.bytes_per_page
+
+    @property
+    def bytes_free(self) -> int:
+        return self.bytes_per_page * self.num_free
+
+    # ----------------------------------------------------------------
+    # slot management
+    # ----------------------------------------------------------------
+    def alloc_slot(self) -> int:
+        with self._lock:
+            if not self._free:
+                raise RuntimeError("HostPinnedKVPoolV3 exhausted (no free host slots)")
+            slot = self._free.pop()
+            self._used += 1
+            return slot
+
+    def free_slot(self, slot: int) -> None:
+        with self._lock:
+            if slot < 0 or slot >= self.max_host_pages:
+                raise ValueError(f"host slot {slot} out of range")
+            self._slots.pop(slot, None)
+            self._free.append(slot)
+            self._used -= 1
+
+    # ----------------------------------------------------------------
+    # page IO
+    # ----------------------------------------------------------------
+    def _prepare_kv(self, arr, name: str):
+        a = np.asarray(np.asarray(arr))  # device -> host buffer
+        if _is_int4_dtype(a.dtype):
+            if self.kv_dtype != "int4":
+                raise ValueError(f"{name}: int4 data into an int8 pool")
+            a = pack_int4_nibbles(a)
+        elif self.kv_dtype == "int4":
+            if a.dtype == np.uint8 and a.shape[-1] == self.head_dim // 2:
+                return np.ascontiguousarray(a)  # already nibble-packed
+            raise ValueError(f"{name}: expected int4 values or packed uint8 for int4 pool, got {a.dtype}")
+        elif a.dtype != np.int8:
+            a = a.astype(np.int8)
+        return np.ascontiguousarray(a)
+
+    def write_page(self, slot: int, page: KVPage) -> None:
+        k, v = self._prepare_kv(page.k, "k"), self._prepare_kv(page.v, "v")
+        ks = np.asarray(page.k_scales)
+        vs = np.asarray(page.v_scales)
+        if ks.ndim != k.ndim - 1 or vs.ndim != v.ndim - 1:
+            raise ValueError(
+                f"scales must be 1x (shape (..., num_layers, heads, page)); "
+                f"got {ks.shape} for k and {vs.shape} for v (k is {k.shape})"
+            )
+        if self._pinned and self._pinned_sharding is not None:
+            stored = KVPage(
+                k=jax.device_put(k, self._pinned_sharding),
+                v=jax.device_put(v, self._pinned_sharding),
+                k_scales=jax.device_put(ks, self._pinned_sharding),
+                v_scales=jax.device_put(vs, self._pinned_sharding),
+            )
+        else:
+            stored = KVPage(
+                k=np.array(k, copy=True),
+                v=np.array(v, copy=True),
+                k_scales=np.array(ks, copy=True),
+                v_scales=np.array(vs, copy=True),
+            )
+        with self._lock:
+            self._slots[slot] = stored
+
+    def read_page(self, slot: int) -> KVPage:
+        with self._lock:
+            stored = self._slots[slot]
+        return KVPage(
+            k=np.asarray(stored.k),
+            v=np.asarray(stored.v),
+            k_scales=np.asarray(stored.k_scales),
+            v_scales=np.asarray(stored.v_scales),
+        )
+
+    def read_layer(self, slot: int, layer_idx: int) -> KVPage:
+        """Read one global layer (``0..7``) of a host page — used by layer-wise restore."""
+        with self._lock:
+            stored = self._slots[slot]
+        return KVPage(
+            k=np.asarray(stored.k)[:, layer_idx],
+            v=np.asarray(stored.v)[:, layer_idx],
+            k_scales=np.asarray(stored.k_scales)[:, layer_idx],
+            v_scales=np.asarray(stored.v_scales)[:, layer_idx],
+        )
+
+
+# ---------------------------------------------------------------------------
+# TieredKVManagerV3 — HBM Tier-1 <-> Host Tier-2 coordinator
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _PageEntry:
+    page_hash: bytes
+    phys_page: int | None = None  # HBM slot id
+    host_slot: int | None = None  # Tier-2 slot id
+    refcount: int = 0
+    pinned: bool = False
+    last_access: float = 0.0
+    snapshot: BoundarySnapshot | None = None
+    boundary_tokens: int = 0
+
+    @property
+    def hbm_resident(self) -> bool:
+        return self.phys_page is not None
+
+    @property
+    def host_resident(self) -> bool:
+        return self.host_slot is not None
+
+
+@dataclass
+class SessionSwapRecord:
+    """Result of a swap-out / swap-in of one session's private pages."""
+
+    session_id: str
+    page_hashes: list[bytes] = field(default_factory=list)
+    phys_pages: dict[bytes, int] = field(default_factory=dict)
+    snapshot: BoundarySnapshot | None = None
+    boundary_tokens: int = 0
+    token_count: int = 0
+
+
+@dataclass
+class LayerStreamHandle:
+    """Handle for a layer-wise H2D restore stream."""
+
+    events: list[threading.Event]
+    layer_ids: tuple[int, ...]
+    page_hashes: list[bytes]
+    phys_pages: dict[bytes, int]
+    thread: threading.Thread | None = None
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait for all layer events; returns True when the restore completed."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for ev in self.events:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not ev.wait(remaining):
+                return False
+        if self.thread is not None:
+            self.thread.join()
+        return True
+
+    def wait_layer(self, layer_idx: int, timeout: float | None = None) -> bool:
+        """Wait for global layer index ``layer_idx`` (0-based within ``layer_ids``)."""
+        return self.events[layer_idx].wait(timeout)
+
+
+class TieredKVManagerV3:
+    """Thread-safe HBM3 <-> host DDR5 coordinator for global KV pages.
+
+    The manager is self-contained: it tracks HBM phys-page allocation itself (``max_hbm_pages``
+    slots) so integration with ``LiveTPUv3Engine`` only needs to route its alloc/free paths here.
+    Pages are keyed by a caller-owned hash (e.g. the prefix cache's chained SHA-256).
+    """
+
+    def __init__(
+        self,
+        *,
+        num_chips: int = NUM_CHIPS_V5P,
+        page_size: int = BLOCKSPEC_PAGE_SIZE,
+        num_layers: int = GLOBAL_NUM_LAYERS,
+        num_kv_heads: int = NUM_KV_HEADS,
+        head_dim: int = HEAD_DIM,
+        kv_dtype: str = "int8",
+        max_hbm_pages: int = 1024,
+        max_host_pages: int | None = None,
+        max_host_bytes: int = DEFAULT_MAX_HOST_BYTES,
+        ttl_hot_s: float = 90.0,
+        ttl_warm_s: float = 3600.0,
+        auto_sweep_interval_s: float = 0.0,
+        on_hbm_page_demoted: Any = None,
+        global_layer_ids: Sequence[int] | None = None,
+        clock: Any = None,
+        mesh: Any = None,
+        use_pinned_host: bool | None = None,
+        host_pool: HostPinnedKVPoolV3 | None = None,
+    ) -> None:
+        self.page_size = int(page_size)
+        self.num_layers = int(num_layers)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.kv_dtype = kv_dtype
+        self.num_chips = int(num_chips)
+        self.ttl_hot_s = float(ttl_hot_s)
+        self.ttl_warm_s = float(ttl_warm_s)
+        self._on_hbm_page_demoted = on_hbm_page_demoted
+        resolved_lids = (
+            tuple(5 + 6 * i for i in range(self.num_layers))
+            if global_layer_ids is None
+            else tuple(int(x) for x in global_layer_ids)
+        )
+        self.global_layer_ids = resolved_lids
+        if len(self.global_layer_ids) != self.num_layers:
+            raise ValueError(f"global_layer_ids must have {self.num_layers} entries, got {global_layer_ids}")
+
+        self.host_pool = host_pool or HostPinnedKVPoolV3(
+            num_chips=num_chips,
+            page_size=page_size,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            kv_dtype=kv_dtype,
+            max_host_pages=max_host_pages,
+            max_host_bytes=max_host_bytes,
+            use_pinned_host=use_pinned_host,
+            mesh=mesh,
+        )
+
+        self.max_hbm_pages = int(max_hbm_pages)
+        self._hbm: dict[int, KVPage] = {}
+        self._hbm_free: list[int] = list(range(self.max_hbm_pages - 1, -1, -1))
+
+        self._entries: dict[bytes, _PageEntry] = {}
+        self._swaps: dict[str, SessionSwapRecord] = {}
+        self._clock = clock if clock is not None else time.monotonic
+        self._lock = threading.RLock()
+
+        # Async mirror worker (CachedAttention-style write-through)
+        self._cond = threading.Condition(self._lock)
+        self._queue: list[tuple[int, bytes]] = []
+        self._mirror_submitted = 0
+        self._mirror_completed = 0
+        self._closed = False
+        self._worker = threading.Thread(target=self._mirror_worker, name="tiered-kv-mirror", daemon=True)
+        self._worker.start()
+
+        # Optional background auto-offload sweeper (e.g. 30-min idle HBM -> Host DDR5 offload)
+        self._sweep_stop_ev = threading.Event()
+        self._sweep_thread: threading.Thread | None = None
+        if float(auto_sweep_interval_s) > 0.0:
+            self.start_auto_sweep(float(auto_sweep_interval_s))
+
+    # --------------------------------------------------------------
+    # helpers
+    # --------------------------------------------------------------
+    @staticmethod
+    def _check_hash(page_hash: bytes) -> None:
+        if not isinstance(page_hash, bytes) or not page_hash:
+            raise ValueError("page_hash must be non-empty bytes")
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _entry(self, page_hash: bytes) -> _PageEntry:
+        entry = self._entries.get(page_hash)
+        if entry is None:
+            raise KeyError(f"unknown page {page_hash.hex()}")
+        return entry
+
+    def _normalize_page(self, page: KVPage) -> KVPage:
+        np_page = page if isinstance(page, KVPage) else KVPage(**page)
+        np_page = np_page.as_numpy()
+        out: dict[str, np.ndarray] = {}
+        k_arr = np.asarray(np_page.k)
+        for fname, other in (("k_scales", k_arr), ("v_scales", np.asarray(np_page.v))):
+            sc = np.asarray(getattr(np_page, fname))
+            if sc.ndim == other.ndim:  # device 8x form (row 0 active) -> pack to 1x
+                sc = pack_kv_scales_1x(sc, verify=False)
+            out[fname] = np.ascontiguousarray(sc)
+        v_arr = np.asarray(np_page.v)
+        return KVPage(k=k_arr, v=v_arr, k_scales=out["k_scales"], v_scales=out["v_scales"])
+
+    def _empty_hbm_page(self, phys: int) -> KVPage:
+        zeros_kv = np.zeros(
+            (
+                self.num_chips,
+                self.num_layers,
+                self.num_kv_heads,
+                self.page_size,
+                self.head_dim if self.kv_dtype == "int8" else self.head_dim // 2,
+            ),
+            dtype=np.int8 if self.kv_dtype == "int8" else np.uint8,
+        )
+        zeros_sc = np.zeros((self.num_chips, self.num_layers, self.num_kv_heads, self.page_size), dtype=BF16)
+        page = KVPage(k=zeros_kv.copy(), v=zeros_kv.copy(), k_scales=zeros_sc.copy(), v_scales=zeros_sc.copy())
+        self._hbm[phys] = page
+        return page
+
+    # --------------------------------------------------------------
+    # HBM allocation / movement (callers hold self._lock)
+    # --------------------------------------------------------------
+    def _alloc_hbm_locked(self) -> int:
+        if self._hbm_free:
+            return self._hbm_free.pop()
+        victim = None
+        for e in self._entries.values():
+            if e.phys_page is None or e.refcount != 0 or e.pinned:
+                continue
+            if victim is None or e.last_access < victim.last_access:
+                victim = e
+        if victim is None:
+            raise RuntimeError("HBM tier exhausted: no free pages and no demoted-able page")
+        phys = victim.phys_page
+        assert phys is not None
+        self._demote_locked(victim)
+        return phys
+
+    def _mirror_locked(self, entry: _PageEntry) -> bool:
+        """Copy the HBM page into Tier-2 if not already there. Returns True if copied."""
+        if entry.host_slot is not None:
+            return False
+        if entry.phys_page is None:
+            raise RuntimeError("page has no HBM bytes to mirror")
+        page = self._hbm[entry.phys_page]
+        slot = self.host_pool.alloc_slot()
+        try:
+            self.host_pool.write_page(slot, page)
+        except Exception:
+            self.host_pool.free_slot(slot)
+            raise
+        entry.host_slot = slot
+        return True
+
+    def _demote_locked(self, entry: _PageEntry) -> bool:
+        if entry.phys_page is None:
+            return False
+        self._mirror_locked(entry)  # no-op if already mirrored -> O(1) demote
+        phys = entry.phys_page
+        self._hbm.pop(phys, None)
+        self._hbm_free.append(phys)
+        entry.phys_page = None
+        if self._on_hbm_page_demoted is not None:
+            try:
+                self._on_hbm_page_demoted(int(phys))
+            except Exception:
+                pass
+        return True
+
+    def _evict_host_locked(self, entry: _PageEntry) -> None:
+        if entry.host_slot is not None:
+            self.host_pool.free_slot(entry.host_slot)
+            entry.host_slot = None
+        entry.snapshot = None
+        if entry.phys_page is None:
+            self._entries.pop(entry.page_hash, None)
+
+    # --------------------------------------------------------------
+    # page lifecycle
+    # --------------------------------------------------------------
+    def insert_page(
+        self,
+        page_hash: bytes,
+        page: KVPage,
+        *,
+        snapshot: BoundarySnapshot | None = None,
+        boundary_tokens: int = 0,
+        refcount: int = 0,
+        pinned: bool = False,
+        last_access: float | None = None,
+    ) -> int:
+        """Insert a page into the HBM tier, demoting cold pages if needed. Returns phys page id."""
+        self._check_hash(page_hash)
+        norm = self._normalize_page(page)
+        now = self._now() if last_access is None else float(last_access)
+        with self._lock:
+            existing = self._entries.get(page_hash)
+            if existing is not None:
+                existing.refcount += int(refcount)
+                existing.pinned = existing.pinned or bool(pinned)
+                existing.last_access = now
+                if snapshot is not None:
+                    existing.snapshot = snapshot
+                    existing.boundary_tokens = int(boundary_tokens)
+                if existing.phys_page is not None:
+                    return existing.phys_page
+                # host-resident page being re-inserted: pull it back into HBM
+                phys = self._alloc_hbm_locked()
+                src = self.host_pool.read_page(existing.host_slot)  # type: ignore[arg-type]
+                self._hbm[phys] = KVPage(k=np.array(src.k), v=np.array(src.v),
+                                          k_scales=np.array(src.k_scales), v_scales=np.array(src.v_scales))
+                existing.phys_page = phys
+                return phys
+            phys = self._alloc_hbm_locked()
+            self._hbm[phys] = norm
+            self._entries[page_hash] = _PageEntry(
+                page_hash=page_hash,
+                phys_page=phys,
+                refcount=int(refcount),
+                pinned=bool(pinned),
+                last_access=now,
+                snapshot=snapshot,
+                boundary_tokens=int(boundary_tokens),
+            )
+            return phys
+
+    def pin_page(self, page_hash: bytes) -> None:
+        with self._lock:
+            self._entry(page_hash).pinned = True
+
+    def unpin_page(self, page_hash: bytes) -> None:
+        with self._lock:
+            self._entry(page_hash).pinned = False
+
+    def release_page(self, page_hash: bytes, n: int = 1) -> None:
+        with self._lock:
+            e = self._entry(page_hash)
+            e.refcount = max(0, e.refcount - int(n))
+
+    def incref_page(self, page_hash: bytes, n: int = 1) -> None:
+        with self._lock:
+            self._entry(page_hash).refcount += int(n)
+
+    def get_page(self, page_hash: bytes) -> KVPage | None:
+        with self._lock:
+            e = self._entries.get(page_hash)
+            if e is None:
+                return None
+            if e.phys_page is not None:
+                return self._hbm[e.phys_page]
+            if e.host_slot is not None:
+                return self.host_pool.read_page(e.host_slot)
+            return None
+
+    def phys_page(self, page_hash: bytes) -> int | None:
+        with self._lock:
+            e = self._entries.get(page_hash)
+            return e.phys_page if e is not None else None
+
+    def host_slot(self, page_hash: bytes) -> int | None:
+        with self._lock:
+            e = self._entries.get(page_hash)
+            return e.host_slot if e is not None else None
+
+    # --------------------------------------------------------------
+    # async write-through mirroring
+    # --------------------------------------------------------------
+    def mirror_page_async(self, page_hash: bytes) -> int:
+        """Enqueue an HBM -> host mirror. Returns a sequence id; wait with :meth:`flush_d2h`."""
+        self._check_hash(page_hash)
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("mirror worker is closed")
+            entry = self._entries.get(page_hash)
+            if entry is None:
+                raise KeyError(f"unknown page {page_hash.hex()}")
+            if entry.host_slot is not None:
+                return -1  # already mirrored; nothing to wait on
+            self._mirror_submitted += 1
+            self._queue.append((self._mirror_submitted, page_hash))
+            self._cond.notify_all()
+            return self._mirror_submitted
+
+    def flush_d2h(self, timeout: float | None = None) -> int:
+        """Wait until all submitted mirrors complete. Returns count completed."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            target = self._mirror_submitted
+            while self._mirror_completed < target:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if remaining is not None and remaining == 0.0:
+                    raise TimeoutError("timed out waiting for async D2H mirror copies")
+                self._cond.wait(timeout=remaining)
+            done = self._mirror_completed
+            self._mirror_completed = 0
+            self._mirror_submitted = 0
+            return done
+
+    def _mirror_worker(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._closed:
+                    self._cond.wait()
+                if not self._queue and self._closed:
+                    return
+                _seq, page_hash = self._queue.pop(0)
+            try:
+                with self._lock:
+                    entry = self._entries.get(page_hash)
+                    if entry is not None and entry.phys_page is not None:
+                        self._mirror_locked(entry)
+            finally:
+                with self._cond:
+                    self._mirror_completed += 1
+                    self._cond.notify_all()
+
+    def demote_to_host(self, page_hash: bytes) -> bool:
+        """Move a page HBM -> host (O(1) if already mirrored). Refuses pinned/referenced pages."""
+        with self._lock:
+            entry = self._entry(page_hash)
+            if entry.pinned or entry.refcount != 0:
+                raise RuntimeError("cannot demote a pinned or referenced page")
+            return self._demote_locked(entry)
+
+    # --------------------------------------------------------------
+    # tier movement
+    # --------------------------------------------------------------
+    def promote_pages_to_hbm(self, page_hashes: Sequence[bytes]) -> dict[bytes, int]:
+        """Ensure pages live in HBM, allocating (and demoting cold pages) as needed.
+
+        Returns ``{page_hash: phys_page}``. Bit-exact with the Tier-2 copy.
+        """
+        out: dict[bytes, int] = {}
+        with self._lock:
+            for h in page_hashes:
+                self._check_hash(h)
+                entry = self._entry(h)
+                entry.last_access = self._now()
+                if entry.phys_page is not None:
+                    out[h] = entry.phys_page
+                    continue
+                if entry.host_slot is None:
+                    raise RuntimeError(f"page {h.hex()} has neither HBM nor host copy")
+                phys = self._alloc_hbm_locked()
+                src = self.host_pool.read_page(entry.host_slot)
+                self._hbm[phys] = KVPage(
+                    k=np.array(src.k), v=np.array(src.v),
+                    k_scales=np.array(src.k_scales), v_scales=np.array(src.v_scales),
+                )
+                entry.phys_page = phys
+                out[h] = phys
+        return out
+
+    def stream_pages_layerwise_to_hbm(
+        self,
+        page_hashes: Sequence[bytes],
+        *,
+        layer_ids: Sequence[int] | None = None,
+    ) -> LayerStreamHandle:
+        """Restore host-resident pages layer by layer, signalling one event per layer.
+
+        Layer order follows ``layer_ids`` (default: the 8 global layers in execution order;
+        Global layer 0 = model layer 5 first). Consumers can start layer 5 as soon as
+        ``events[0]`` fires while the rest of the page is still DMA'ing in.
+        """
+        ids = tuple(int(x) for x in (layer_ids if layer_ids is not None else self.global_layer_ids))
+        gidx = [self.global_layer_ids.index(l) for l in ids]
+        with self._lock:
+            allocs: list[_PageEntry] = []
+            for h in page_hashes:
+                self._check_hash(h)
+                entry = self._entry(h)
+                if entry.host_slot is None:
+                    raise RuntimeError(f"page {h.hex()} is not host-resident")
+                if entry.phys_page is None:
+                    phys = self._alloc_hbm_locked()
+                    self._empty_hbm_page(phys)
+                    entry.phys_page = phys
+                entry.last_access = self._now()
+                allocs.append(entry)
+            events = [threading.Event() for _ in ids]
+            phys_map = {e.page_hash: e.phys_page for e in allocs}
+
+        def _work():
+            for slot, g in enumerate(gidx):
+                for entry in allocs:
+                    with self._lock:
+                        phys = entry.phys_page
+                        if phys is None:
+                            continue
+                        target = self._hbm[phys]
+                        src = self.host_pool.read_layer(entry.host_slot, g)
+                        # (chips, heads, page, dim) — one layer slice
+                        target.k[:, g] = np.asarray(src.k)
+                        target.v[:, g] = np.asarray(src.v)
+                        target.k_scales[:, g] = np.asarray(src.k_scales)
+                        target.v_scales[:, g] = np.asarray(src.v_scales)
+                events[slot].set()
+
+        thread = threading.Thread(target=_work, name="tiered-kv-layer-stream", daemon=True)
+        thread.start()
+        return LayerStreamHandle(events=events, layer_ids=ids, page_hashes=list(page_hashes),
+                                  phys_pages=phys_map, thread=thread)
+
+    # --------------------------------------------------------------
+    # dual TTL sweep
+    # --------------------------------------------------------------
+    def sweep_ttls(self, now: float | None = None) -> dict[str, int]:
+        """Apply the dual TTL policy.
+
+        Tier-1: unpinned, unreferenced HBM pages idle >= ``ttl_hot_s`` are demoted to Tier-2.
+        Tier-2: unpinned, unreferenced host pages (and their BoundarySnapshots) idle >=
+        ``ttl_warm_s`` are evicted, freeing host slots. Returns counters.
+        """
+        now = self._now() if now is None else float(now)
+        demoted = evicted = 0
+        with self._lock:
+            for entry in list(self._entries.values()):
+                if entry.refcount != 0 or entry.pinned:
+                    continue
+                age = now - entry.last_access
+                if entry.phys_page is not None and age >= self.ttl_hot_s:
+                    self._demote_locked(entry)
+                    demoted += 1
+                age = now - entry.last_access
+                if entry.host_slot is not None and age >= self.ttl_warm_s:
+                    self._evict_host_locked(entry)
+                    evicted += 1
+        return {"demoted": demoted, "evicted": evicted}
+
+    # --------------------------------------------------------------
+    # session swap-out / swap-in
+    # --------------------------------------------------------------
+    def swap_out_session(
+        self,
+        session_id: str,
+        page_hashes: Sequence[bytes],
+        *,
+        snapshot: BoundarySnapshot | None = None,
+        boundary_tokens: int = 0,
+        token_count: int = 0,
+    ) -> SessionSwapRecord:
+        """Move a session's private pages to Tier-2, freeing HBM pages. Zero drop."""
+        if not session_id:
+            raise ValueError("session_id must be non-empty")
+        record = SessionSwapRecord(
+            session_id=session_id,
+            page_hashes=list(page_hashes),
+            snapshot=snapshot,
+            boundary_tokens=int(boundary_tokens),
+            token_count=int(token_count),
+        )
+        with self._lock:
+            for h in record.page_hashes:
+                self._check_hash(h)
+            for i, h in enumerate(record.page_hashes):
+                entry = self._entry(h)
+                self._mirror_locked(entry)  # ensure Tier-2 copy exists
+                phys = entry.phys_page
+                if phys is not None:
+                    # free the HBM page without changing refcount pinning semantics
+                    self._hbm.pop(phys, None)
+                    self._hbm_free.append(phys)
+                    entry.phys_page = None
+                    record.phys_pages[h] = phys
+            self._swaps[session_id] = record
+        return record
+
+    def swap_in_session(self, session_id: str | SessionSwapRecord) -> SessionSwapRecord:
+        """Restore a swapped-out session into freshly allocated HBM pages (bit-identical)."""
+        record = session_id if isinstance(session_id, SessionSwapRecord) else self._swaps.get(session_id)
+        if record is None:
+            raise KeyError(f"no swapped session {session_id!r}")
+        with self._lock:
+            phys_map: dict[bytes, int] = {}
+            for h in record.page_hashes:
+                entry = self._entry(h)
+                phys = self._alloc_hbm_locked()
+                src = self.host_pool.read_page(entry.host_slot)  # type: ignore[arg-type]
+                self._hbm[phys] = KVPage(
+                    k=np.array(src.k), v=np.array(src.v),
+                    k_scales=np.array(src.k_scales), v_scales=np.array(src.v_scales),
+                )
+                entry.phys_page = phys
+                entry.last_access = self._now()
+                phys_map[h] = phys
+            record.phys_pages = phys_map
+            self._swaps.pop(record.session_id, None)
+        return record
+
+    # --------------------------------------------------------------
+    # stats & shutdown
+    # --------------------------------------------------------------
+    def stats(self) -> dict[str, int | float]:
+        with self._lock:
+            mirrored = sum(1 for e in self._entries.values() if e.host_slot is not None)
+            hbm_resident = sum(1 for e in self._entries.values() if e.phys_page is not None)
+            host_only = sum(1 for e in self._entries.values() if e.phys_page is None and e.host_slot is not None)
+            return {
+                "entries": len(self._entries),
+                "mirrored": mirrored,
+                "hbm_resident": hbm_resident,
+                "host_only": host_only,
+                "hbm_pages_used": len(self._hbm),
+                "hbm_pages_free": len(self._hbm_free),
+                "hbm_pages_total": self.max_hbm_pages,
+                "host_slots_used": self.host_pool.bytes_used // self.host_pool.bytes_per_page,
+                "host_slots_free": self.host_pool.num_free,
+                "host_bytes_used": self.host_pool.bytes_used,
+                "swaps_outstanding": len(self._swaps),
+            }
+
+    def start_auto_sweep(self, interval_s: float = 15.0) -> None:
+        """Start background periodic TTL sweeper (`HBM -> Host DDR5` after `ttl_hot_s`)."""
+        iv = max(0.05, float(interval_s))
+        if self._sweep_thread is not None and self._sweep_thread.is_alive():
+            return
+        self._sweep_stop_ev.clear()
+
+        def _sweep_loop() -> None:
+            while not self._sweep_stop_ev.wait(iv):
+                if self._closed:
+                    break
+                try:
+                    self.sweep_ttls()
+                except Exception:
+                    pass
+
+        self._sweep_thread = threading.Thread(
+            target=_sweep_loop, name="tiered-kv-ttl-sweeper", daemon=True
+        )
+        self._sweep_thread.start()
+
+    def stop_auto_sweep(self) -> None:
+        self._sweep_stop_ev.set()
+        if self._sweep_thread is not None and self._sweep_thread.is_alive():
+            self._sweep_thread.join(timeout=2.0)
+        self._sweep_thread = None
+
+    def close(self) -> None:
+        self.stop_auto_sweep()
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._worker.join(timeout=5.0)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

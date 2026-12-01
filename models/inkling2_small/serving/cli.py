@@ -1,0 +1,295 @@
+"""CLI entrypoint (`torad-tpu-serve`) for 4-chip Cloud TPU v5p-8 serving of Inkling 2 Small.
+
+Serves OpenAI (`/v1/models`, `/v1/chat/completions` JSON + SSE) and Anthropic (`/v1/messages`
+JSON + SSE) endpoints plus `/health` and `/metrics`, streaming GGUF weights directly from local
+disk, HTTPS (e.g. Cloudflare R2 `packs.torad.ai`), or GCS (`gs://`) into TPU HBM3.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+from typing import Mapping, Optional, Sequence, Tuple
+
+KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8090
+DEFAULT_MAX_CONTEXT = 294912  # 288 * 1024 tokens
+DEFAULT_MAX_BATCH_SIZE = 32
+DEFAULT_GLOBAL_KV_PAGES = 1280
+DEFAULT_DRAFT_DEPTH = 7
+DEFAULT_IDLE_OFFLOAD_TTL_S = 1800.0  # 30 minutes
+DEFAULT_HOST_KV_GB = 128.0
+DEFAULT_MODEL_ID = "inkling-2-small"
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """Resolved CLI + environment configuration for `torad-tpu-serve`."""
+
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    model: Optional[str] = None
+    tokenizer: Optional[str] = None
+    dspark: Optional[str] = None
+    draft_depth: int = DEFAULT_DRAFT_DEPTH
+    kv_mode: str = "int8"
+    max_context: int = DEFAULT_MAX_CONTEXT
+    max_batch_size: int = DEFAULT_MAX_BATCH_SIZE
+    global_kv_pages: int = DEFAULT_GLOBAL_KV_PAGES
+    system_prefix_file: Optional[str] = None
+    api_key: Optional[str] = None
+    model_id: str = DEFAULT_MODEL_ID
+    log_level: str = "info"
+    idle_offload_ttl_s: float = DEFAULT_IDLE_OFFLOAD_TTL_S
+    host_kv_gb: float = DEFAULT_HOST_KV_GB
+    quest_topk_pages: int = 0
+
+
+def _env_int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return int(raw.strip())
+
+
+def _env_float(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return float(raw.strip())
+
+
+def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.ArgumentParser:
+    """Build the configurable CLI parser with `TORAD_TPU_*` environment fallbacks."""
+    env = os.environ if environ is None else environ
+
+    parser = argparse.ArgumentParser(
+        prog="torad-tpu-serve",
+        description=(
+            "Inkling 2 Small continuous-batching HTTP server for 4-chip Cloud TPU v5p-8 "
+            "(OpenAI /v1/chat/completions + Anthropic /v1/messages)."
+        ),
+    )
+    parser.add_argument(
+        "--host",
+        default=env.get("TORAD_TPU_HOST") or DEFAULT_HOST,
+        help=f"Bind IP address (env TORAD_TPU_HOST, default {DEFAULT_HOST!r}).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=_env_int(env, "TORAD_TPU_PORT", DEFAULT_PORT),
+        help=f"Bind TCP port (env TORAD_TPU_PORT, default {DEFAULT_PORT}).",
+    )
+    parser.add_argument(
+        "--model",
+        default=env.get("TORAD_TPU_MODEL") or None,
+        help=(
+            "Path, HTTPS URL, or gs:// URI to Inkling 2 Small .gguf weights or a pre-quantized "
+            "4-chip sharded checkpoint prefix (env TORAD_TPU_MODEL)."
+        ),
+    )
+    parser.add_argument(
+        "--tokenizer",
+        default=env.get("TORAD_TPU_TOKENIZER") or None,
+        help="Path, HTTPS URL, or gs:// URI to tokenizer.json (env TORAD_TPU_TOKENIZER).",
+    )
+    parser.add_argument(
+        "--dspark",
+        default=env.get("TORAD_TPU_DSPARK") or None,
+        help="Optional path, HTTPS URL, or gs:// URI to Tuned DSpark .gguf drafter (env TORAD_TPU_DSPARK).",
+    )
+    parser.add_argument(
+        "--draft-depth",
+        dest="draft_depth",
+        type=int,
+        default=_env_int(env, "TORAD_TPU_DRAFT_DEPTH", DEFAULT_DRAFT_DEPTH),
+        help=(
+            f"DSpark speculative draft depth K in [0..15] (0 disables spec dec; "
+            f"env TORAD_TPU_DRAFT_DEPTH, default {DEFAULT_DRAFT_DEPTH})."
+        ),
+    )
+    parser.add_argument(
+        "--kv-mode",
+        dest="kv_mode",
+        default=env.get("TORAD_TPU_KV_MODE") or "int8",
+        help=f"Global KV cache precision/layout mode {KV_MODES} (env TORAD_TPU_KV_MODE, default 'int8').",
+    )
+    parser.add_argument(
+        "--max-context",
+        dest="max_context",
+        type=int,
+        default=_env_int(env, "TORAD_TPU_MAX_CONTEXT", DEFAULT_MAX_CONTEXT),
+        help=f"Maximum context window in tokens (env TORAD_TPU_MAX_CONTEXT, default {DEFAULT_MAX_CONTEXT}).",
+    )
+    parser.add_argument(
+        "--max-batch-size",
+        dest="max_batch_size",
+        type=int,
+        default=_env_int(env, "TORAD_TPU_MAX_BATCH_SIZE", DEFAULT_MAX_BATCH_SIZE),
+        help=f"Max concurrent active decoding slots (env TORAD_TPU_MAX_BATCH_SIZE, default {DEFAULT_MAX_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--global-kv-pages",
+        dest="global_kv_pages",
+        type=int,
+        default=_env_int(env, "TORAD_TPU_GLOBAL_KV_PAGES", DEFAULT_GLOBAL_KV_PAGES),
+        help=(
+            "1024-token global KV pages per chip; default 1280 auto-sizes upward from free TPU HBM3 "
+            "(env TORAD_TPU_GLOBAL_KV_PAGES)."
+        ),
+    )
+    parser.add_argument(
+        "--system-prefix-file",
+        dest="system_prefix_file",
+        default=env.get("TORAD_TPU_SYSTEM_PREFIX_FILE") or None,
+        help="Optional UTF-8 shared system prompt file to prefill & pin in HBM3 at startup.",
+    )
+    parser.add_argument(
+        "--idle-offload-ttl-seconds",
+        dest="idle_offload_ttl_s",
+        type=float,
+        default=_env_float(env, "TORAD_TPU_IDLE_OFFLOAD_TTL_S", DEFAULT_IDLE_OFFLOAD_TTL_S),
+        help=(
+            "Idle seconds in TPU HBM3 before automatically offloading context to Host DDR5 RAM "
+            "(env TORAD_TPU_IDLE_OFFLOAD_TTL_S, default 1800 = 30 min; <=0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--host-kv-gb",
+        dest="host_kv_gb",
+        type=float,
+        default=_env_float(env, "TORAD_TPU_HOST_KV_GB", DEFAULT_HOST_KV_GB),
+        help=(
+            "Host DDR5 RAM budget in GiB for Tier-2 offloaded KV pages "
+            "(env TORAD_TPU_HOST_KV_GB, default 128.0; 0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--quest-topk-pages",
+        dest="quest_topk_pages",
+        type=int,
+        default=_env_int(env, "TORAD_TPU_QUEST_TOPK_PAGES", 0),
+        help=(
+            "Optional Quest sparse Far-KV top-K 1024-token pages per global layer during decode/verify "
+            "(env TORAD_TPU_QUEST_TOPK_PAGES, default 0 = full dense Far-KV)."
+        ),
+    )
+    parser.add_argument(
+        "--api-key",
+        dest="api_key",
+        default=env.get("TORAD_TPU_API_KEY") or None,
+        help="Optional bearer / x-api-key required on /v1/* endpoints (env TORAD_TPU_API_KEY).",
+    )
+    parser.add_argument(
+        "--model-id",
+        dest="model_id",
+        default=env.get("TORAD_TPU_MODEL_ID") or DEFAULT_MODEL_ID,
+        help=f"Public model ID returned by /v1/models and responses (default {DEFAULT_MODEL_ID!r}).",
+    )
+    parser.add_argument(
+        "--log-level",
+        dest="log_level",
+        default=env.get("TORAD_TPU_LOG_LEVEL") or "info",
+        choices=("critical", "error", "warning", "info", "debug"),
+        help="Uvicorn log level (default 'info').",
+    )
+    return parser
+
+
+def parse_server_args(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+) -> ServerConfig:
+    """Parse CLI arguments + environment overrides into a validated `ServerConfig`."""
+    parser = build_arg_parser(environ=environ)
+    ns = parser.parse_args(list(argv) if argv is not None else None)
+    if ns.port < 0 or ns.port > 65535:
+        raise ValueError(f"--port must be in [0, 65535], got {ns.port}")
+    if ns.max_context <= 0:
+        raise ValueError(f"--max-context must be positive, got {ns.max_context}")
+    if ns.max_batch_size <= 0:
+        raise ValueError(f"--max-batch-size must be positive, got {ns.max_batch_size}")
+    if ns.draft_depth < 0 or ns.draft_depth > 15:
+        raise ValueError(f"--draft-depth must be in [0, 15], got {ns.draft_depth}")
+    if ns.kv_mode not in KV_MODES:
+        raise ValueError(
+            f"Unsupported --kv-mode={ns.kv_mode!r}; supported modes are {KV_MODES}."
+        )
+
+    return ServerConfig(
+        host=str(ns.host),
+        port=int(ns.port),
+        model=ns.model,
+        tokenizer=ns.tokenizer,
+        dspark=ns.dspark,
+        draft_depth=int(ns.draft_depth),
+        kv_mode=str(ns.kv_mode),
+        max_context=int(ns.max_context),
+        max_batch_size=int(ns.max_batch_size),
+        global_kv_pages=int(ns.global_kv_pages),
+        system_prefix_file=ns.system_prefix_file,
+        api_key=ns.api_key if ns.api_key else None,
+        model_id=str(ns.model_id),
+        log_level=str(ns.log_level),
+        idle_offload_ttl_s=float(ns.idle_offload_ttl_s),
+        host_kv_gb=float(ns.host_kv_gb),
+        quest_topk_pages=max(0, int(ns.quest_topk_pages)),
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI & native ELF launcher entrypoint for `torad-tpu-serve`."""
+    from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
+
+    ensure_v5p_libtpu_flags()
+    config = parse_server_args(argv)
+    if not config.model:
+        raise ValueError("--model (or TORAD_TPU_MODEL) is required to start torad-tpu-serve.")
+
+    from models.inkling2_small.serving.http_app import run_v3_gguf_server
+
+    return run_v3_gguf_server(
+        model_source=config.model,
+        tokenizer_source=config.tokenizer,
+        dspark_source=config.dspark,
+        host=config.host,
+        port=config.port,
+        model_id=config.model_id,
+        max_context=config.max_context,
+        max_batch_size=config.max_batch_size,
+        global_kv_pages=config.global_kv_pages,
+        kv_mode=config.kv_mode,
+        api_key=config.api_key,
+        log_level=config.log_level,
+        draft_depth=config.draft_depth,
+        idle_offload_ttl_s=config.idle_offload_ttl_s,
+        host_kv_gb=config.host_kv_gb,
+        system_prefix_file=config.system_prefix_file,
+        quest_topk_pages=config.quest_topk_pages,
+    )
+
+
+__all__ = [
+    "DEFAULT_DRAFT_DEPTH",
+    "DEFAULT_GLOBAL_KV_PAGES",
+    "DEFAULT_HOST",
+    "DEFAULT_HOST_KV_GB",
+    "DEFAULT_IDLE_OFFLOAD_TTL_S",
+    "DEFAULT_MAX_BATCH_SIZE",
+    "DEFAULT_MAX_CONTEXT",
+    "DEFAULT_MODEL_ID",
+    "DEFAULT_PORT",
+    "KV_MODES",
+    "ServerConfig",
+    "build_arg_parser",
+    "main",
+    "parse_server_args",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

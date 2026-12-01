@@ -1,0 +1,916 @@
+"""250K+ Branching Snapshot Policy, Prefix-Aware KV Admission, & Sampling-Regime Grouping (TPU v3).
+
+Solves three long-context (`250K-291K` tokens) and multi-client serving bottlenecks for
+Inkling 2 Small + Tuned DSpark on 4-chip Cloud TPU `v5p-8` so they plug directly into
+`v3_prefix_cache.py`, `live_tpu_v3_runner.py`, `v3_http_app.py`, and `v3_async_scheduler.py`:
+
+  1. **Zero-29GiB-Cascade Branch-Point Snapshot Policy**
+     (`inspect_prefix_match_v3`, `plan_prefix_replay_and_snapshot_targets`):
+     - Read-only (`zero refcount / LRU / hit-miss mutation`) prefix inspection that finds both
+       `deepest_matched_pages` (all contiguous cached KV pages matching `prompt_tokens`) and
+       `deepest_restorable_pages` (the deepest matched page `<= (len(prompt_tokens) - 1) // page_size`
+       that already holds a live host-RAM `BoundarySnapshot`, where replay can actually start).
+     - Selects **at most 2** 1-based page counts (`snapshot_target_pages: frozenset[int]`) for
+       `BoundarySnapshot` capture during prefill:
+         (a) the **single branch point** `deepest_matched_pages` when
+             `deepest_matched_pages > deepest_restorable_pages`, and
+         (b) `num_full_pages` (`len(prompt_tokens) // page_size`), the prompt's own final
+             full-page boundary (when not already snapshotted) so follow-up turns restore in O(1).
+     - Eliminates the intermediate-page D2H cascade (`240 * 124 MiB = 29.76 GiB` down to
+       `<= 2 * 124 MiB = 248 MiB`, a **120x** D2H reduction on 240-page shared prefixes).
+
+  2. **Prefix-Aware Non-Blocking KV Page Admission**
+     (`estimate_required_new_pages_v3`, `select_admissible_pending_indices_v3`,
+      `plan_pending_admissions_v3`, `decompose_engine_page_pool_v3`,
+      `PrefixAwareAdmissionControllerV3`):
+     - Charges only `total_pages - deepest_restorable_pages` new physical KV pages so a 250K
+       follow-up turn sharing 244 restorable pages needs **1** new page instead of 245.
+     - Tracks `free_unpinned_pages` and `evictable_cached_pages` across multiple simultaneous
+       admissions in a single scheduler tick without double-counting evictable prefix-cache pages
+       (neither across concurrent cold prompts nor against unpinned cached pages that an admitted
+       warm prompt itself transitions from `refcount == 0` to `refcount > 0`).
+     - Eliminates head-of-line (HOL) blocking behind a large cold prompt while bounding bypasses
+       with `max_hol_skips` (`first_waiter_skips >= max_hol_skips` reserves capacity so a large
+       cold prompt never starves).
+
+  3. **Sampling-Mode Batch Grouping**
+     (`partition_batch_by_sampling_regime_v3`, `classify_sampling_mode_v3`):
+     - Recognizes that greedy (`temperature <= 1e-5`, regardless of `top_p`) is an exact special
+       case inside `_sharded_softmax_and_gumbel_sample` (`stochastic_mode="full_vocab"`), so mixed
+       `greedy + (temperature > 0, top_p >= 1.0)` batches run in ONE unified zero-sort
+       `"full_vocab"` step (`zero top_k`, `zero all_gather(256)`, `zero argsort`).
+     - Keeps small mixed batches (`len(items) < split_min_total_batch`) unified to avoid an extra
+       HBM3 weight sweep, and partitions larger batches into `(fast_group, top_p_group)` whenever
+       isolating `0 < top_p < 1.0` requests shrinks the compiled `top_p` batch bucket.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import AbstractSet, Any, Iterator, Optional, Sequence, Tuple
+
+from models.inkling2_small.serving.prefix_cache import (
+    PrefixCacheEntry,
+    V3PagePrefixCache,
+    V3_PREFIX_PAGE_SIZE,
+    compute_page_hashes,
+)
+
+V3_LONG_CONTEXT_PAGE_SIZE: int = V3_PREFIX_PAGE_SIZE
+V3_GREEDY_TEMP_EPS: float = 1e-5
+V3_FULL_VOCAB_TOP_P_MIN: float = 1.0 - 1e-6
+V3_DECODE_BATCH_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32)
+V3_APPROX_BOUNDARY_SNAPSHOT_BYTES: int = 124 * 1024 * 1024
+
+
+def _resolve_page_size(
+    prefix_cache: Optional[V3PagePrefixCache],
+    page_size: int,
+) -> int:
+    ps = int(page_size)
+    if ps <= 0:
+        raise ValueError(f"page_size must be > 0, got {page_size}")
+    if prefix_cache is not None:
+        cache_ps = getattr(prefix_cache, "page_size", None)
+        if cache_ps is not None:
+            cache_ps_int = int(cache_ps)
+            if cache_ps_int <= 0:
+                raise ValueError(f"prefix_cache.page_size must be > 0, got {cache_ps}")
+            if ps != cache_ps_int:
+                # If caller left the default 1024 on a custom-page-size test cache, adopt cache_ps;
+                # if caller explicitly passed a conflicting non-default page_size, reject mismatch.
+                if ps == V3_PREFIX_PAGE_SIZE:
+                    return cache_ps_int
+                raise ValueError(
+                    f"page_size={ps} does not match prefix_cache.page_size={cache_ps_int}"
+                )
+    return ps
+
+
+# ---------------------------------------------------------------------------
+# 1. Zero-29GiB-Cascade Branch-Point Snapshot Policy
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class PrefixInspectionV3:
+    """Read-only prefix-cache inspection and branch-point snapshot plan for one prompt.
+
+    Attributes:
+        total_tokens: Length of `prompt_tokens`.
+        page_size: KV page size in tokens (`1024` in production).
+        total_pages: Total physical KV pages needed by the prompt (`ceil(total_tokens / page_size)`).
+        num_full_pages: Number of full `page_size`-token pages (`total_tokens // page_size`).
+        max_restorable_pages: Maximum pages `match_prefix` may restore (`(total_tokens - 1) // page_size`),
+            always leaving `>= 1` suffix token to produce the first output logit.
+        deepest_matched_pages: Total contiguous cached full pages matching `prompt_tokens`.
+        deepest_restorable_pages: Deepest matched page `<= max_restorable_pages` that already holds
+            a live `BoundarySnapshot` (exact page count where replay starts).
+        replay_start_tokens: Token offset `deepest_restorable_pages * page_size` where prefill starts.
+        replay_cached_pages: Number of already-cached full pages replayed due to missing snapshots.
+        page_hashes: Precomputed rolling SHA-256 hashes for all `num_full_pages` full pages.
+        matched_phys_pages: Physical page IDs of the `deepest_matched_pages` matched entries.
+        restorable_phys_pages: Physical page IDs of the `deepest_restorable_pages` restorable entries.
+        unpinned_restorable_hashes: Subset of restorable `page_hashes` currently at `refcount == 0`.
+        snapshot_target_pages: At most **2** 1-based page counts (`pos // page_size`) where prefill
+            should capture a `BoundarySnapshot` (branch point + prompt's final full page).
+        snapshot_target_positions: Exact token positions `{p * page_size for p in snapshot_target_pages}`.
+        legacy_cascade_snapshot_pages: 1-based pages that the naive `existing_entry.snapshot is None`
+            rule would have snapshotted during prefill (for diagnostics and savings verification).
+    """
+
+    total_tokens: int
+    page_size: int
+    total_pages: int
+    num_full_pages: int
+    max_restorable_pages: int
+    deepest_matched_pages: int
+    deepest_restorable_pages: int
+    replay_start_tokens: int
+    replay_cached_pages: int
+    page_hashes: list[bytes]
+    matched_phys_pages: list[int]
+    restorable_phys_pages: list[int]
+    unpinned_restorable_hashes: frozenset[bytes]
+    snapshot_target_pages: frozenset[int]
+    snapshot_target_positions: frozenset[int]
+    legacy_cascade_snapshot_pages: frozenset[int]
+
+    @property
+    def required_new_pages(self) -> int:
+        """Net new physical KV pages needed beyond `deepest_restorable_pages`."""
+        return max(0, self.total_pages - self.deepest_restorable_pages)
+
+    @property
+    def suffix_tokens_to_prefill(self) -> int:
+        """Total tokens remaining to execute starting from `replay_start_tokens`."""
+        return max(0, self.total_tokens - self.replay_start_tokens)
+
+    @property
+    def saved_snapshot_copies(self) -> int:
+        """Number of redundant D2H `BoundarySnapshot` copies eliminated vs legacy replay."""
+        return max(0, len(self.legacy_cascade_snapshot_pages) - len(self.snapshot_target_pages))
+
+    def should_capture_snapshot_at_page(self, page_count_1based: int) -> bool:
+        """Return `True` iff 1-based `page_count_1based` (`pos // page_size`) is a snapshot target."""
+        return int(page_count_1based) in self.snapshot_target_pages
+
+    def should_capture_snapshot_at_pos(self, pos_tokens: int) -> bool:
+        """Return `True` iff token boundary `pos_tokens` (`k * page_size`) is a snapshot target."""
+        pos = int(pos_tokens)
+        if pos <= 0 or (pos % self.page_size) != 0:
+            return False
+        return (pos // self.page_size) in self.snapshot_target_pages
+
+
+PrefixReplayPlanV3 = PrefixInspectionV3
+
+
+def _lookup_prefix_chain_readonly(
+    prefix_cache: V3PagePrefixCache,
+    page_hashes: Sequence[bytes],
+) -> Tuple[list[PrefixCacheEntry], list[bool], list[bool]]:
+    """Read contiguous matching `PrefixCacheEntry` nodes with zero refcount/LRU/telemetry mutation."""
+    entries: list[PrefixCacheEntry] = []
+    has_snapshot: list[bool] = []
+    is_unpinned: list[bool] = []
+
+    lock = getattr(prefix_cache, "_lock", None)
+    raw_entries = getattr(prefix_cache, "_entries", None)
+
+    if lock is not None and isinstance(raw_entries, dict):
+        with lock:
+            expected_parent: Optional[bytes] = None
+            for h in page_hashes:
+                entry = raw_entries.get(h)
+                if entry is None or entry.parent_hash != expected_parent:
+                    break
+                entries.append(entry)
+                has_snapshot.append(entry.snapshot is not None)
+                is_unpinned.append(entry.refcount == 0)
+                expected_parent = h
+        return entries, has_snapshot, is_unpinned
+
+    expected_parent = None
+    for h in page_hashes:
+        entry = prefix_cache.get_entry(h)
+        if entry is None or entry.parent_hash != expected_parent:
+            break
+        entries.append(entry)
+        has_snapshot.append(entry.snapshot is not None)
+        is_unpinned.append(entry.refcount == 0)
+        expected_parent = h
+    return entries, has_snapshot, is_unpinned
+
+
+def inspect_prefix_match_v3(
+    prefix_cache: Optional[V3PagePrefixCache],
+    prompt_tokens: Sequence[int],
+    page_size: int = V3_PREFIX_PAGE_SIZE,
+) -> PrefixInspectionV3:
+    """Inspect cached prefix state and select `<= 2` snapshot targets with zero cache mutation.
+
+    Computes rolling SHA-256 hashes outside `prefix_cache._lock`, inspects the contiguous prefix
+    chain in a single read-only pass (without modifying `refcount`, LRU order, or hit/miss stats),
+    and selects at most two 1-based page counts (`pos // page_size`) for `BoundarySnapshot` capture:
+      1. `deepest_matched_pages` when `deepest_matched_pages > deepest_restorable_pages`
+         (promotes ONLY the branch point instead of every intermediate snapshotless page), and
+      2. `num_full_pages` (`len(prompt_tokens) // page_size`) so follow-up turns restore in O(1).
+    """
+    ps = _resolve_page_size(prefix_cache, page_size)
+    n_tokens = len(prompt_tokens)
+    if n_tokens <= 0:
+        return PrefixInspectionV3(
+            total_tokens=0,
+            page_size=ps,
+            total_pages=0,
+            num_full_pages=0,
+            max_restorable_pages=0,
+            deepest_matched_pages=0,
+            deepest_restorable_pages=0,
+            replay_start_tokens=0,
+            replay_cached_pages=0,
+            page_hashes=[],
+            matched_phys_pages=[],
+            restorable_phys_pages=[],
+            unpinned_restorable_hashes=frozenset(),
+            snapshot_target_pages=frozenset(),
+            snapshot_target_positions=frozenset(),
+            legacy_cascade_snapshot_pages=frozenset(),
+        )
+
+    total_pages = (n_tokens + ps - 1) // ps
+    num_full_pages = n_tokens // ps
+    max_restorable_pages = (n_tokens - 1) // ps if n_tokens > ps else 0
+    page_hashes = (
+        compute_page_hashes(prompt_tokens, page_size=ps) if num_full_pages > 0 else []
+    )
+
+    if prefix_cache is None or num_full_pages == 0:
+        return PrefixInspectionV3(
+            total_tokens=n_tokens,
+            page_size=ps,
+            total_pages=total_pages,
+            num_full_pages=num_full_pages,
+            max_restorable_pages=max_restorable_pages,
+            deepest_matched_pages=0,
+            deepest_restorable_pages=0,
+            replay_start_tokens=0,
+            replay_cached_pages=0,
+            page_hashes=page_hashes,
+            matched_phys_pages=[],
+            restorable_phys_pages=[],
+            unpinned_restorable_hashes=frozenset(),
+            snapshot_target_pages=frozenset(),
+            snapshot_target_positions=frozenset(),
+            legacy_cascade_snapshot_pages=frozenset(),
+        )
+
+    matched_entries, matched_has_snap, matched_is_unpinned = _lookup_prefix_chain_readonly(
+        prefix_cache, page_hashes
+    )
+    deepest_matched_pages = len(matched_entries)
+    matched_phys_pages = [e.phys_page for e in matched_entries]
+
+    deepest_restorable_pages = 0
+    restorable_scan_limit = min(deepest_matched_pages, max_restorable_pages)
+    for idx in range(restorable_scan_limit):
+        if matched_has_snap[idx]:
+            deepest_restorable_pages = idx + 1
+
+    restorable_phys_pages = matched_phys_pages[:deepest_restorable_pages]
+    unpinned_restorable_hashes = frozenset(
+        page_hashes[idx]
+        for idx in range(deepest_restorable_pages)
+        if matched_is_unpinned[idx]
+    )
+
+    can_store_snapshots = (
+        int(getattr(prefix_cache, "max_snapshots", 1)) > 0
+        and int(getattr(prefix_cache, "max_snapshot_bytes", 1)) > 0
+    )
+
+    targets: set[int] = set()
+    if can_store_snapshots:
+        # Target 1: Single branch point where this prompt diverges from an unsnapshotted cached chain.
+        if deepest_matched_pages > deepest_restorable_pages:
+            if not matched_has_snap[deepest_matched_pages - 1]:
+                targets.add(deepest_matched_pages)
+            elif max_restorable_pages > deepest_restorable_pages:
+                # Exact-multiple retry (`n_tokens == K * page_size`) where page K already has a
+                # snapshot for longer follow-ups, but page K-1 (`max_restorable_pages`) does not:
+                # promote K-1 so exact-length retries also restore K-1 pages in O(1).
+                if not matched_has_snap[max_restorable_pages - 1]:
+                    targets.add(max_restorable_pages)
+
+        # Target 2: Prompt's own final full-page boundary so follow-up turns restore in O(1).
+        if num_full_pages > deepest_restorable_pages:
+            final_already_snapshotted = (
+                num_full_pages <= deepest_matched_pages
+                and matched_has_snap[num_full_pages - 1]
+            )
+            if not final_already_snapshotted:
+                targets.add(num_full_pages)
+
+    assert len(targets) <= 2
+
+    # Compute exact set of pages the buggy `live_tpu_v3_runner.py:2848` check would have copied
+    legacy_targets: set[int] = set()
+    if can_store_snapshots:
+        last_full_end_page = ((n_tokens - 1) // ps) if n_tokens > ps else (1 if n_tokens == ps else 0)
+        for p in range(deepest_restorable_pages + 1, num_full_pages + 1):
+            if p <= deepest_matched_pages:
+                if not matched_has_snap[p - 1]:
+                    legacy_targets.add(p)
+            else:
+                if p == last_full_end_page:
+                    legacy_targets.add(p)
+
+    replay_start_tokens = deepest_restorable_pages * ps
+    replay_cached_pages = max(0, restorable_scan_limit - deepest_restorable_pages)
+    target_fset = frozenset(targets)
+    target_pos_fset = frozenset(p * ps for p in target_fset)
+
+    return PrefixInspectionV3(
+        total_tokens=n_tokens,
+        page_size=ps,
+        total_pages=total_pages,
+        num_full_pages=num_full_pages,
+        max_restorable_pages=max_restorable_pages,
+        deepest_matched_pages=deepest_matched_pages,
+        deepest_restorable_pages=deepest_restorable_pages,
+        replay_start_tokens=replay_start_tokens,
+        replay_cached_pages=replay_cached_pages,
+        page_hashes=page_hashes,
+        matched_phys_pages=matched_phys_pages,
+        restorable_phys_pages=restorable_phys_pages,
+        unpinned_restorable_hashes=unpinned_restorable_hashes,
+        snapshot_target_pages=target_fset,
+        snapshot_target_positions=target_pos_fset,
+        legacy_cascade_snapshot_pages=frozenset(legacy_targets),
+    )
+
+
+def plan_prefix_replay_and_snapshot_targets(
+    prefix_cache: Optional[V3PagePrefixCache],
+    prompt_tokens: Sequence[int],
+    page_size: int = V3_PREFIX_PAGE_SIZE,
+    *,
+    inspection: Optional[PrefixInspectionV3] = None,
+) -> PrefixReplayPlanV3:
+    """Plan prefix restoration offset, precomputed page hashes, and `<= 2` snapshot target pages.
+
+    Drop-in planner for `LiveTPUv3Engine.begin_prefill` / `prefill_one_chunk`. Reuses a precomputed
+    `inspection` when supplied by the admission layer so page hashing runs only once per request.
+    """
+    if inspection is not None:
+        return inspection
+    return inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=page_size)
+
+
+def should_capture_boundary_snapshot_v3(
+    pos_tokens: int,
+    snapshot_target_pages: AbstractSet[int],
+    *,
+    page_size: int = V3_PREFIX_PAGE_SIZE,
+) -> bool:
+    """O(1) predicate for `LiveTPUv3Engine.prefill_one_chunk` at `pos % page_size == 0`."""
+    ps = int(page_size)
+    if ps <= 0:
+        raise ValueError(f"page_size must be > 0, got {page_size}")
+    pos = int(pos_tokens)
+    if pos <= 0 or (pos % ps) != 0:
+        return False
+    return (pos // ps) in snapshot_target_pages
+
+
+# ---------------------------------------------------------------------------
+# 2. Prefix-Aware Non-Blocking KV Page Admission
+# ---------------------------------------------------------------------------
+def engine_tracks_kv_pages_v3(engine: Any) -> bool:
+    """Return `True` if `engine` exposes KV page pool capacity (`_free_pages` or `free_page_count`)."""
+    if getattr(engine, "_free_pages", None) is not None:
+        return True
+    if getattr(engine, "free_unpinned_page_count", None) is not None:
+        return True
+    if getattr(engine, "free_page_count", None) is not None:
+        return True
+    return False
+
+
+def decompose_engine_page_pool_v3(engine: Any) -> Tuple[int, int]:
+    """Decompose `engine`'s available KV capacity into `(free_unpinned_pages, evictable_cached_pages)`.
+
+    Guards against the `LiveTPUv3Engine.free_page_count` trap: `engine.free_page_count` ALREADY
+    sums `len(engine._free_pages) + engine.prefix_cache.evictable_page_count`, so adding
+    `evictable_page_count` to `free_page_count` would double-count every evictable prefix page!
+    """
+    prefix_cache = getattr(engine, "prefix_cache", None)
+    evictable = int(prefix_cache.evictable_page_count) if prefix_cache is not None else 0
+
+    raw_free_list = getattr(engine, "_free_pages", None)
+    if raw_free_list is not None:
+        return max(0, len(raw_free_list)), max(0, evictable)
+
+    free_unpinned_attr = getattr(engine, "free_unpinned_page_count", None)
+    if free_unpinned_attr is not None:
+        return max(0, int(free_unpinned_attr)), max(0, evictable)
+
+    total_free_attr = getattr(engine, "free_page_count", None)
+    if total_free_attr is not None:
+        total_free = max(0, int(total_free_attr))
+        return max(0, total_free - max(0, evictable)), max(0, evictable)
+
+    return 0, max(0, evictable)
+
+
+def estimate_required_new_pages_v3(
+    prompt_tokens: Sequence[int],
+    *,
+    prefix_cache: Optional[V3PagePrefixCache] = None,
+    page_size: int = V3_PREFIX_PAGE_SIZE,
+) -> int:
+    """Return net new physical KV pages needed (`total_pages - deepest_restorable_pages`).
+
+    Charges ONLY for suffix/unrestored pages not already backed by a snapshot-restorable entry
+    in `prefix_cache`. Does not mutate `prefix_cache` refcounts or LRU state.
+    """
+    ps = _resolve_page_size(prefix_cache, page_size)
+    n_tokens = len(prompt_tokens)
+    if n_tokens <= 0:
+        return 0
+    total_pages = (n_tokens + ps - 1) // ps
+    if prefix_cache is None:
+        return total_pages
+    info = inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=ps)
+    return info.required_new_pages
+
+
+@dataclass(frozen=True)
+class AdmissionBatchPlanV3:
+    """Detailed admission result for one scheduler tick."""
+
+    admitted_indices: list[int]
+    per_candidate_new_pages: list[int]
+    free_unpinned_pages_used: int
+    evictable_pages_used: int
+    newly_pinned_cached_pages: int
+    blocked_head_index: Optional[int]
+    next_first_waiter_skips: int
+
+
+def plan_pending_admissions_v3(
+    pending_prompt_tokens_list: Sequence[Sequence[int]],
+    *,
+    free_unpinned_pages: int,
+    evictable_cached_pages: int,
+    active_decode_count: int,
+    max_batch_slots_available: int,
+    prefix_cache: Optional[V3PagePrefixCache] = None,
+    max_hol_skips: int = 8,
+    first_waiter_skips: int = 0,
+    page_size: int = V3_PREFIX_PAGE_SIZE,
+) -> AdmissionBatchPlanV3:
+    """Select pending request indices admissible in the current tick with exact KV pool accounting.
+
+    Invariants enforced:
+      1. **Prefix-aware charging**: Each prompt is charged only `total_pages - deepest_restorable_pages`
+         new pages, allowing a 250,000-token follow-up sharing 244 cached pages (`need_new == 1`)
+         to enter immediately with only a handful of free pages.
+      2. **Zero evictable double-counting**:
+         - New-page spillover past `free_unpinned_pages` deducts from `evictable_cached_pages`
+           monotonically across simultaneous admissions in the same tick.
+         - Unpinned cached pages (`refcount == 0`) that an admitted request *pins* via prefix match
+           are removed from the evictable pool (`claimed_unpinned_hashes`) so neither that request
+           nor a concurrent request in the same tick can count them as evictable for new pages,
+           while two requests sharing the *same* prefix share those pinned pages at zero extra cost.
+      3. **Decode headroom**: Preserves `max(0, active_decode_count)` pages across the pool so active
+         decode streams never starve when crossing a 1024-token page boundary.
+      4. **Bounded HOL-skip anti-starvation**: Fitting requests may bypass the first blocked waiter
+         only while `skips_on_blocked_head < max_hol_skips`. Once `skips_on_blocked_head >= max_hol_skips`,
+         no further requests bypass the head waiter until enough pages free up to admit it.
+    """
+    ps = _resolve_page_size(prefix_cache, page_size)
+    hol_cap = int(max_hol_skips)
+    if hol_cap < 0:
+        raise ValueError(f"max_hol_skips must be >= 0, got {max_hol_skips}")
+
+    slots_avail = max(0, int(max_batch_slots_available))
+    init_free = max(0, int(free_unpinned_pages))
+    init_evictable = max(0, int(evictable_cached_pages))
+    decode_reserve = max(0, int(active_decode_count))
+    prior_head_skips = max(0, int(first_waiter_skips))
+
+    n_pending = len(pending_prompt_tokens_list)
+    if slots_avail <= 0 or n_pending == 0:
+        return AdmissionBatchPlanV3(
+            admitted_indices=[],
+            per_candidate_new_pages=[],
+            free_unpinned_pages_used=0,
+            evictable_pages_used=0,
+            newly_pinned_cached_pages=0,
+            blocked_head_index=(0 if n_pending > 0 else None),
+            next_first_waiter_skips=(prior_head_skips if n_pending > 0 else 0),
+        )
+
+    cache_evictable_total = (
+        max(0, int(prefix_cache.evictable_page_count)) if prefix_cache is not None else 0
+    )
+    # If caller passed a smaller `evictable_cached_pages` than `prefix_cache.evictable_page_count`
+    # (e.g. `evictable_cached_pages=0` in a tight-free-pool test), those `excluded_by_caller`
+    # unpinned cache pages were already excluded from `init_evictable` and are not deducted twice.
+    excluded_by_caller = max(0, cache_evictable_total - init_evictable)
+
+    rem_free = init_free
+    evicted_used = 0
+    claimed_unpinned_hashes: set[bytes] = set()
+
+    admitted: list[int] = []
+    per_cand_new: list[int] = []
+    blocked_head_idx: Optional[int] = None
+    blocked_head_skips: int = 0
+
+    for idx, prompt_tokens in enumerate(pending_prompt_tokens_list):
+        if len(admitted) >= slots_avail:
+            if blocked_head_idx is None:
+                blocked_head_idx = idx
+                blocked_head_skips = prior_head_skips if idx == 0 else 0
+            break
+
+        # Anti-starvation barrier: once `blocked_head_idx` has been bypassed `hol_cap` times,
+        # reserve remaining HBM pages and batch slots for `blocked_head_idx`.
+        if blocked_head_idx is not None and blocked_head_skips >= hol_cap:
+            break
+
+        if prefix_cache is not None:
+            info = inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=ps)
+            need_new = info.required_new_pages
+            new_unpinned_for_cand = info.unpinned_restorable_hashes - claimed_unpinned_hashes
+        else:
+            n_tok = len(prompt_tokens)
+            need_new = (n_tok + ps - 1) // ps if n_tok > 0 else 0
+            new_unpinned_for_cand = frozenset()
+
+        per_cand_new.append(need_new)
+
+        total_claimed_after = len(claimed_unpinned_hashes) + len(new_unpinned_for_cand)
+        pinned_from_caller_evictable = max(0, total_claimed_after - excluded_by_caller)
+        evict_pool_fits_both = (pinned_from_caller_evictable + evicted_used) <= init_evictable
+        avail_evictable = (
+            init_evictable - pinned_from_caller_evictable - evicted_used
+            if evict_pool_fits_both
+            else 0
+        )
+
+        if evict_pool_fits_both and (rem_free + avail_evictable >= need_new + decode_reserve):
+            from_free = min(rem_free, need_new)
+            from_evict = need_new - from_free
+            rem_free -= from_free
+            evicted_used += from_evict
+            if new_unpinned_for_cand:
+                claimed_unpinned_hashes.update(new_unpinned_for_cand)
+            admitted.append(idx)
+            if blocked_head_idx is not None:
+                blocked_head_skips += 1
+        else:
+            if blocked_head_idx is None:
+                blocked_head_idx = idx
+                blocked_head_skips = prior_head_skips if idx == 0 else 0
+                if blocked_head_skips >= hol_cap:
+                    break
+
+    return AdmissionBatchPlanV3(
+        admitted_indices=admitted,
+        per_candidate_new_pages=per_cand_new,
+        free_unpinned_pages_used=init_free - rem_free,
+        evictable_pages_used=evicted_used,
+        newly_pinned_cached_pages=len(claimed_unpinned_hashes),
+        blocked_head_index=blocked_head_idx,
+        next_first_waiter_skips=(blocked_head_skips if blocked_head_idx is not None else 0),
+    )
+
+
+def select_admissible_pending_indices_v3(
+    pending_prompt_tokens_list: Sequence[Sequence[int]],
+    *,
+    free_unpinned_pages: int,
+    evictable_cached_pages: int,
+    active_decode_count: int,
+    max_batch_slots_available: int,
+    prefix_cache: Optional[V3PagePrefixCache] = None,
+    max_hol_skips: int = 8,
+    first_waiter_skips: int = 0,
+    page_size: int = V3_PREFIX_PAGE_SIZE,
+) -> list[int]:
+    """Return 0-based indices into `pending_prompt_tokens_list` to admit in this scheduler tick."""
+    plan = plan_pending_admissions_v3(
+        pending_prompt_tokens_list,
+        free_unpinned_pages=free_unpinned_pages,
+        evictable_cached_pages=evictable_cached_pages,
+        active_decode_count=active_decode_count,
+        max_batch_slots_available=max_batch_slots_available,
+        prefix_cache=prefix_cache,
+        max_hol_skips=max_hol_skips,
+        first_waiter_skips=first_waiter_skips,
+        page_size=page_size,
+    )
+    return plan.admitted_indices
+
+
+class PrefixAwareAdmissionControllerV3:
+    """Stateful per-scheduler helper tracking `first_waiter_skips` across ticks by waiter identity."""
+
+    def __init__(
+        self,
+        *,
+        max_hol_skips: int = 8,
+        page_size: int = V3_PREFIX_PAGE_SIZE,
+    ) -> None:
+        if int(max_hol_skips) < 0:
+            raise ValueError(f"max_hol_skips must be >= 0, got {max_hol_skips}")
+        if int(page_size) <= 0:
+            raise ValueError(f"page_size must be > 0, got {page_size}")
+        self.max_hol_skips: int = int(max_hol_skips)
+        self.page_size: int = int(page_size)
+        self._tracked_waiter_key: Optional[object] = None
+        self._first_waiter_skips: int = 0
+
+    @property
+    def first_waiter_skips(self) -> int:
+        return self._first_waiter_skips
+
+    def select_from_requests(
+        self,
+        pending_requests: Sequence[Any],
+        *,
+        free_unpinned_pages: int,
+        evictable_cached_pages: int,
+        active_decode_count: int,
+        max_batch_slots_available: int,
+        prefix_cache: Optional[V3PagePrefixCache] = None,
+    ) -> list[int]:
+        """Select admissible indices from `_PendingRequest` objects (or token sequences) across ticks."""
+        if not pending_requests:
+            self._tracked_waiter_key = None
+            self._first_waiter_skips = 0
+            return []
+
+        tokens_list: list[Sequence[int]] = [
+            getattr(r, "prompt_tokens", r) for r in pending_requests
+        ]
+        head_key = getattr(pending_requests[0], "req_id", id(pending_requests[0]))
+        prior_skips = self._first_waiter_skips if head_key == self._tracked_waiter_key else 0
+
+        plan = plan_pending_admissions_v3(
+            tokens_list,
+            free_unpinned_pages=free_unpinned_pages,
+            evictable_cached_pages=evictable_cached_pages,
+            active_decode_count=active_decode_count,
+            max_batch_slots_available=max_batch_slots_available,
+            prefix_cache=prefix_cache,
+            max_hol_skips=self.max_hol_skips,
+            first_waiter_skips=prior_skips,
+            page_size=self.page_size,
+        )
+
+        if plan.blocked_head_index is None:
+            self._tracked_waiter_key = None
+            self._first_waiter_skips = 0
+        else:
+            rem_head_req = pending_requests[plan.blocked_head_index]
+            self._tracked_waiter_key = getattr(rem_head_req, "req_id", id(rem_head_req))
+            self._first_waiter_skips = plan.next_first_waiter_skips
+
+        return plan.admitted_indices
+
+
+# ---------------------------------------------------------------------------
+# 3. Sampling-Mode Batch Grouping
+# ---------------------------------------------------------------------------
+def _extract_sampling_params(item: Any) -> Tuple[float, float]:
+    """Extract `(temperature, top_p)` from a request, `_ActiveDecode`, dict, or `(temp, top_p)` tuple."""
+    if item is None:
+        return 0.0, 1.0
+    if isinstance(item, dict):
+        temp = float(item.get("temperature", item.get("temp", 0.0)))
+        top_p = float(item.get("top_p", 1.0))
+        return temp, top_p
+    if hasattr(item, "temperature"):
+        temp = float(item.temperature)
+        top_p = float(getattr(item, "top_p", 1.0))
+        return temp, top_p
+    req = getattr(item, "req", None)
+    if req is not None and hasattr(req, "temperature"):
+        temp = float(req.temperature)
+        top_p = float(getattr(req, "top_p", 1.0))
+        return temp, top_p
+    if isinstance(item, (tuple, list)) and len(item) == 2:
+        return float(item[0]), float(item[1])
+    raise TypeError(
+        f"Cannot extract (temperature, top_p) from item of type {type(item).__name__!r}"
+    )
+
+
+def _pad_to_batch_bucket(count: int, buckets: Sequence[int] = V3_DECODE_BATCH_BUCKETS) -> int:
+    if count <= 0:
+        return 0
+    for b in buckets:
+        if b >= count:
+            return int(b)
+    return ((count + 7) // 8) * 8
+
+
+def classify_sampling_mode_v3(
+    temperatures: Sequence[float],
+    top_ps: Sequence[float],
+    *,
+    greedy_temp_eps: float = V3_GREEDY_TEMP_EPS,
+    full_vocab_top_p_min: float = V3_FULL_VOCAB_TOP_P_MIN,
+) -> str:
+    """Classify a batch's exact `stochastic_mode` (`'greedy'`, `'full_vocab'`, or `'top_p'`).
+
+    Because `_sharded_softmax_and_gumbel_sample` branches on `is_greedy = (temps <= 1e-5)` per row,
+    any greedy request (`temperature <= 1e-5`, even if its nominal `top_p == 0.95`) is bit-exact
+    inside `'full_vocab'` without triggering `top_k(64) + all_gather(256) + argsort(256)`.
+    """
+    if len(temperatures) != len(top_ps):
+        raise ValueError(
+            f"temperatures length ({len(temperatures)}) != top_ps length ({len(top_ps)})"
+        )
+    has_stochastic = False
+    for temp, tp in zip(temperatures, top_ps):
+        if float(temp) > greedy_temp_eps:
+            has_stochastic = True
+            if float(tp) < full_vocab_top_p_min:
+                return "top_p"
+    return "full_vocab" if has_stochastic else "greedy"
+
+
+@dataclass(frozen=True)
+class SamplingGroupV3:
+    """One homogeneous or compatible sampling sub-batch for `decode_step_dspark` / `decode_step_plain`."""
+
+    stochastic_mode: str
+    indices: Tuple[int, ...]
+    items: Tuple[Any, ...]
+    temperatures: Tuple[float, ...]
+    top_ps: Tuple[float, ...]
+
+    @property
+    def uses_zero_sort_fast_path(self) -> bool:
+        return self.stochastic_mode in ("greedy", "full_vocab")
+
+    @property
+    def requires_top_p_sort(self) -> bool:
+        return self.stochastic_mode == "top_p"
+
+
+@dataclass(frozen=True)
+class SamplingBatchPartitionV3:
+    """Partition plan across `'greedy'`, `'full_vocab'`, and `'top_p'` decode regimes."""
+
+    groups: Tuple[SamplingGroupV3, ...]
+    unified_stochastic_mode: str
+    can_use_zero_sort_fast_path: bool
+    can_use_full_vocab_fast_path: bool
+    requires_top_p_sort: bool
+    was_split: bool
+
+    def __len__(self) -> int:
+        return len(self.groups)
+
+    def __iter__(self) -> Iterator[SamplingGroupV3]:
+        return iter(self.groups)
+
+    def __getitem__(self, idx: int) -> SamplingGroupV3:
+        return self.groups[idx]
+
+
+def partition_batch_by_sampling_regime_v3(
+    items: Sequence[Any],
+    *,
+    split_min_total_batch: int = 6,
+    batch_buckets: Sequence[int] = V3_DECODE_BATCH_BUCKETS,
+) -> SamplingBatchPartitionV3:
+    """Group or keep unified a decode batch across `'greedy'`, `'full_vocab'`, and `'top_p'`.
+
+    Rules:
+      1. **Zero-sort fast path (`greedy` / `full_vocab`)**:
+         When `all(temp <= 1e-5 or top_p >= 1.0 - 1e-6)`, NO request needs nucleus sorting:
+           - all `temp <= 1e-5` -> 1 unified `'greedy'` group;
+           - mixed `greedy + (temp > 0, top_p >= 1.0)` or pure `top_p >= 1.0` -> 1 unified
+             `'full_vocab'` group (`can_use_zero_sort_fast_path=True`, `was_split=False`).
+      2. **Pure `top_p`**:
+         When every item has `temp > 1e-5` and `top_p < 1.0 - 1e-6`, returns 1 unified `'top_p'` group.
+      3. **Mixed `(greedy / full_vocab)` + `top_p`**:
+         - If `len(items) < split_min_total_batch` (tiny weight-bandwidth-bound batch), keeps 1
+           unified `'top_p'` group so we never pay a second 48-layer weight sweep.
+         - If `len(items) >= split_min_total_batch` and isolating `top_p` shrinks the compiled
+           `top_p` batch bucket (`pad(n_top_p) < pad(n_total)`), splits into two groups:
+           `(fast_group, top_p_group)` where `fast_group.stochastic_mode` is `'greedy'` or
+           `'full_vocab'` (zero candidate sort) and `top_p_group.stochastic_mode` is `'top_p'`.
+    """
+    min_split = int(split_min_total_batch)
+    if min_split < 1:
+        raise ValueError(f"split_min_total_batch must be >= 1, got {split_min_total_batch}")
+
+    n_total = len(items)
+    if n_total == 0:
+        return SamplingBatchPartitionV3(
+            groups=(),
+            unified_stochastic_mode="greedy",
+            can_use_zero_sort_fast_path=True,
+            can_use_full_vocab_fast_path=True,
+            requires_top_p_sort=False,
+            was_split=False,
+        )
+
+    temps: list[float] = []
+    tps: list[float] = []
+    fast_indices: list[int] = []
+    top_p_indices: list[int] = []
+
+    for idx, item in enumerate(items):
+        t, tp = _extract_sampling_params(item)
+        temps.append(t)
+        tps.append(tp)
+        if t <= V3_GREEDY_TEMP_EPS or tp >= V3_FULL_VOCAB_TOP_P_MIN:
+            fast_indices.append(idx)
+        else:
+            top_p_indices.append(idx)
+
+    unified_mode = classify_sampling_mode_v3(temps, tps)
+    zero_sort_ok = unified_mode in ("greedy", "full_vocab")
+
+    # Fast path 1: zero `top_p` items, OR 100% `top_p` items, OR batch smaller than split threshold
+    should_split = False
+    if fast_indices and top_p_indices and n_total >= min_split:
+        b_unified = _pad_to_batch_bucket(n_total, batch_buckets)
+        b_top_p = _pad_to_batch_bucket(len(top_p_indices), batch_buckets)
+        should_split = b_top_p < b_unified
+
+    if not should_split:
+        single_group = SamplingGroupV3(
+            stochastic_mode=unified_mode,
+            indices=tuple(range(n_total)),
+            items=tuple(items),
+            temperatures=tuple(temps),
+            top_ps=tuple(tps),
+        )
+        return SamplingBatchPartitionV3(
+            groups=(single_group,),
+            unified_stochastic_mode=unified_mode,
+            can_use_zero_sort_fast_path=zero_sort_ok,
+            can_use_full_vocab_fast_path=zero_sort_ok,
+            requires_top_p_sort=(not zero_sort_ok),
+            was_split=False,
+        )
+
+    fast_temps = tuple(temps[i] for i in fast_indices)
+    fast_tps = tuple(tps[i] for i in fast_indices)
+    fast_mode = classify_sampling_mode_v3(fast_temps, fast_tps)
+    fast_group = SamplingGroupV3(
+        stochastic_mode=fast_mode,
+        indices=tuple(fast_indices),
+        items=tuple(items[i] for i in fast_indices),
+        temperatures=fast_temps,
+        top_ps=fast_tps,
+    )
+    top_p_group = SamplingGroupV3(
+        stochastic_mode="top_p",
+        indices=tuple(top_p_indices),
+        items=tuple(items[i] for i in top_p_indices),
+        temperatures=tuple(temps[i] for i in top_p_indices),
+        top_ps=tuple(tps[i] for i in top_p_indices),
+    )
+    return SamplingBatchPartitionV3(
+        groups=(fast_group, top_p_group),
+        unified_stochastic_mode="top_p",
+        can_use_zero_sort_fast_path=False,
+        can_use_full_vocab_fast_path=False,
+        requires_top_p_sort=True,
+        was_split=True,
+    )
+
+
+__all__ = [
+    "AdmissionBatchPlanV3",
+    "PrefixAwareAdmissionControllerV3",
+    "PrefixInspectionV3",
+    "PrefixReplayPlanV3",
+    "SamplingBatchPartitionV3",
+    "SamplingGroupV3",
+    "V3_APPROX_BOUNDARY_SNAPSHOT_BYTES",
+    "V3_DECODE_BATCH_BUCKETS",
+    "V3_FULL_VOCAB_TOP_P_MIN",
+    "V3_GREEDY_TEMP_EPS",
+    "V3_LONG_CONTEXT_PAGE_SIZE",
+    "classify_sampling_mode_v3",
+    "decompose_engine_page_pool_v3",
+    "engine_tracks_kv_pages_v3",
+    "estimate_required_new_pages_v3",
+    "inspect_prefix_match_v3",
+    "partition_batch_by_sampling_regime_v3",
+    "plan_pending_admissions_v3",
+    "plan_prefix_replay_and_snapshot_targets",
+    "select_admissible_pending_indices_v3",
+    "should_capture_boundary_snapshot_v3",
+]

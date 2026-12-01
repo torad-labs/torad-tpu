@@ -13,12 +13,12 @@ import unittest
 class LongContextMessagesTests(unittest.TestCase):
     def test_public_source_reaches_both_long_contexts_through_messages(self):
         from tokenizers import Tokenizer
-        from models.inkling2_small.serving.inkling2_chat_format import render_inkling2_prompt
-        from models.inkling2_small.serving.v3_http_app import (
+        from models.inkling2_small.serving.chat_format import render_inkling2_prompt
+        from models.inkling2_small.serving.http_app import (
             _anthropic_to_openai_messages, LiveTPUv3Scheduler, build_v3_app,
         )
         from scripts.claude_code_workload import source_pair, stdlib_chunks
-        from scripts.live_v3_benchmark import CompileMeter, DEFAULT_LENGTHS, run_serving_matrix
+        from scripts.benchmark import CompileMeter, DEFAULT_LENGTHS, run_serving_matrix
 
         tokenizer = Tokenizer.from_file(os.environ["INKLING_TEST_TOKENIZER"])
         output_id = tokenizer.encode("Hello", add_special_tokens=False).ids[0]

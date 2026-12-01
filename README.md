@@ -1,114 +1,96 @@
 # torad-tpu
 
-Custom Pallas TPU `v5p` kernel suite, DSpark speculative drafter, v2 compressed GGUF weight packer, 291K+ active-only continuous-batching HTTP server, source-free Linux `x86_64` release binary (`torad-tpu-serve`), hyperparameter autotuner, and `$0` verification harness for **Inkling 2 Small** on **4-chip TPU `v5p-8`** (TP=4 / EP=4).
+High-throughput Pallas TPU `v5p` inference engine, Tuned 5L DSpark speculative drafter (configurable depth `0..15`, default `7`), zero-disk streaming GGUF loader, 291K-context multi-tenant continuous-batching HTTP server (OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`), 30-min Host DDR5 KV auto-offload, and source-free Linux `x86_64` binary packager (`torad-tpu-serve`) for **Inkling 2 Small** on **4-chip Cloud TPU `v5p-8`** (TP=4 / EP=4).
 
-## Layout
+## Verified Real-Silicon Performance (`T=1.0, top_p=1.0`, NO Greedy)
+
+Measured on 4-chip Cloud TPU `v5p-8` (`jax 0.12.1`, `libtpu 0.0.53.2`) running directly from the compiled source-free `.so` binary with all optimizations ON by default (see [BENCHMARK_FINDINGS.md](BENCHMARK_FINDINGS.md)):
+
+| Workload (`T=1.0, top_p=1.0`) | Measured Throughput | Step Latency |
+|---|---|---|
+| **`B=1` Plain Decode (`ctx=128`, no spec dec)** | **`202.5 tok/s`** on-TPU / **`177.8 tok/s`** wall | `4.94 ms` TPU / `5.62 ms` wall |
+| **`B=1` Plain Decode (`ctx=16K / 64K / 250K`)** | **`174.7 / 167.2 / 143.3 tok/s`** | `5.72 / 5.98 / 6.98 ms` |
+| **`B=1` Tuned DSpark (`depth=7`, `T=1.0`)** | **`385.5 tok/s`** @ E[k]=5 \| **`462.6 tok/s`** @ E[k]=6 | `12.97 ms/step` |
+| **`B=24` Tuned DSpark (`depth=7`, `T=1.0`)** | **`73.6 tok/s/user`** \| **`1,767.3 tok/s` agg** @ E[k]=5 | `67.90 ms/step` |
+| **`Q=2048` Chunked Prefill (`ctx=0`)** | **`8,497.6 tok/s`** | `241.01 ms` |
+
+## Repository Structure
 
 ```text
 torad-tpu/
-├── harness/                         # $0 local verification (interpret mode, Mosaic AOT, roofline)
+├── BENCHMARK_FINDINGS.md                # Real-silicon TPU v5p-8 sweep & benchmark log
+├── harness/                             # Local verification helpers (interpret parity, AOT, roofline)
 ├── models/
 │   └── inkling2_small/
-│       ├── spec.py                  # Exact dims + 4-chip TPU v5p-8 HBM3 budget
-│       ├── decoder_layer.py         # Single-layer decode parity + roofline
-│       ├── model.py                 # Full 48-layer TP=4/EP=4 shard_map model + fused QKV Mega-GEMM
-│       ├── dspark.py                # 5-layer DSpark drafter, Markov head & mtp.safetensors loader
-│       ├── spec_decode.py           # Bit-exact 8-token sconv/KV heterogeneous rollback
-│       ├── ref/                     # Pure-JAX references + /maxkernel (computation/get_inputs)
-│       ├── kernels/                 # 57 exported Pallas TPU v5p kernels:
-│       │                            #   - MoE 3.5b Gate+Up+SiTU, 4.5b G=32 Down, INT8 Dense & QKV Mega-GEMM
-│       │                            #   - Zero-DMA ragged tile_m=16 verify-8 MoE banks & INT8 ICI wire AR
-│       │                            #   - Block AttnRes, Attn Prologue, Static Layer SConv
-│       │                            #   - 291K+ INT8 / FWHT-INT4 / K8V4 Split-K, SWA Ring, Chunked Prefill
-│       │                            #   - Shared-Prefix INT8, 291K Quantized Spec-Verify, DSpark BiDir RoPE
-│       │                            #   - Tuned block sizes registry (`tuned_block_sizes.py`)
-│       ├── packer/                  # v1 & v2 compressed streaming GGUF -> 4-chip v5p safetensors packer
-│       ├── serving/                 # Continuous-batching engine, Radix prefix cache, Host-RAM swapper,
-│       │                            # 4-part SHA-256 291K prefix bundles, pow2 XLA bucketer, Rust BPE
-│       │                            # tokenizer adapter, and configurable FastAPI/Uvicorn `server_cli`
-│       └── tests/                   # 25 test suites (race-checked interpret parity + Mosaic v5p AOT)
+│       ├── spec.py                      # Exact 48L Inkling 2 Small dims & TPU v5p-8 constants
+│       ├── kernels/
+│       │   ├── attention.py             # BlockSpec 291K Far Split-K, SWA Ring, Dual-TC Fused SWA M=1
+│       │   ├── flash_swa_prefill.py     # VMEM Flash-Prefill & SWA Verify Flash kernels
+│       │   ├── fused_ops.py             # VMEM AttnRes+RMSNorm, Dual-TC PostConv+Res M=1, DSpark RoPE
+│       │   ├── fwht_kv.py               # Native INT4 FWHT KV quantization & mixed-precision kernels
+│       │   ├── ici_overlap.py           # TP ICI collective helpers
+│       │   ├── inplace_kv_router.py     # Aliased in-place KV/ShortConv updates & VMEM-fused Router
+│       │   ├── moe_w4a8.py              # W4A8 MoE Gate+Up+SiTU / Down / Fused FFN & 1-sort Dedup
+│       │   ├── quest_sparse_kv.py       # Quest & DuoAttention sparse far-KV scoring
+│       │   └── sparsecore_moe.py        # 4x SparseCore MoE gather-reduce (`n_tok >= 512`)
+│       ├── loader/
+│       │   ├── ggml_dequant.py          # Bit-exact GGML Q3_K/Q4_K/Q6_K/Q8_0 dequantizers
+│       │   ├── gguf_stream_loader.py    # Zero-disk GCS/HTTPS/local streaming GGUF -> TPU HBM3 loader
+│       │   └── sharded_checkpoint.py    # Pre-quantized 4-chip W4A8/W8A8 GCS saver & parallel-stream loader
+│       ├── serving/
+│       │   ├── engine.py                # 4-chip TPU v5p-8 engine (plain + fused DSpark depth 0..15)
+│       │   ├── scheduler.py             # Zero-bubble async scheduler (SRTF, 4:1 pacing, VTC, off-thread detok)
+│       │   ├── http_app.py              # OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` FastAPI app
+│       │   ├── cli.py                   # `torad-tpu-serve` CLI entrypoint & env config
+│       │   ├── batched_prefill_driver.py # Coalesced multi-session `(B=4, Q∈{256,512})` prefill driver
+│       │   ├── chat_format.py           # Inkling 2 prompt renderer & incremental reasoning/tool parser
+│       │   ├── prefix_cache.py          # SHA-256 1024-token page prefix cache (leaf-first LRU)
+│       │   ├── quest_and_h2d_bridge.py  # Batched H2D page restore (`_cap=16`) & Quest/DuoAttention KV bridge
+│       │   ├── session_parking.py       # Multi-turn sub-page tail snapshots & pinned system prompts
+│       │   ├── tiered_kv_manager.py     # 30-min idle Host DDR5 KV auto-offload & transparent restore
+│       │   ├── turn_continuity.py       # Zero-waste multi-turn BPE prefix continuity & cached token alignment
+│       │   ├── fair_batch_prefill.py    # VTC multi-tenant fairness & ragged batch prefill packing
+│       │   ├── admission.py             # Prefix-aware long-context KV page admission control
+│       │   ├── adaptive_spec.py         # Confidence-gated adaptive speculative verification
+│       │   ├── prefill_ici.py           # Stdlib-only `LIBTPU_INIT_ARGS` bootstrap & padded prefill helpers
+│       │   └── scan_pipeline.py         # Adaptive `outer_unroll` policy & async boundary snapshotter
+│       └── tests/                       # 25 focused unit + real-silicon test suites
 └── scripts/
-    ├── build_binary.py              # Source-free Linux x86_64 Cython + `.jexp` ELF tarball packager
-    ├── v5p_autotune.py              # 152-config AOT-pruned TPU v5p hyperparameter + XLA/ICI flag sweeper
-    └── v5p_bench.py                 # Cloud TPU v5p-8 readiness, MaxKernel registration & bench CLI
+    ├── serve.py                         # Production 4-chip TPU v5p-8 server entrypoint
+    ├── build_binary.py                  # Source-free Linux x86_64 Cython + ELF tarball packager
+    ├── benchmark.py                     # Concurrent 250K–291K Messages serving benchmark
+    └── claude_code_workload.py          # Reproducible 250K+ coding-history fixtures
 ```
 
 ## Quick Commands
 
-Python environment (`/home/marcos/maxkernel_venv`, `jax==0.11.0`, `libtpu==0.0.47`, `Cython`, `fastapi`, `uvicorn`, `tokenizers`, `safetensors`, `xprof`):
+Environment: Python 3.12, `jax==0.12.1`, `libtpu==0.0.53.2`, `fastapi`, `uvicorn`, `tokenizers`, `Cython`.
 
 ```bash
-# 1. Run full $0 local verification suite (430+ tests)
-~/maxkernel_venv/bin/pytest -v -s
+# 1. Run test suite (CPU/interpret unit tests)
+JAX_PLATFORMS=cpu pytest -q models/inkling2_small/tests/ --ignore=models/inkling2_small/tests/test_real_silicon_stack.py
 
-# 2. Build 100% source-free Linux x86_64 release tarball (0 .py / .c / .pyc files)
-~/maxkernel_venv/bin/python scripts/build_binary.py --out-dir dist --jobs 4
+# 2. Run live server on 4-chip TPU v5p-8 (all optimizations ON by default)
+python -u scripts/serve.py \
+  --host 127.0.0.1 --port 8090 \
+  --main-url gs://torad-rig-weights-us-central1/inkling2-small/inkling2-small-abliterated-Q3_K_M-imatrix.gguf \
+  --dspark-url gs://torad-rig-weights-us-central1/inkling2-small/dspark_tuned.gguf \
+  --tokenizer-url gs://torad-rig-weights-us-central1/inkling2-small/tokenizer.json \
+  --default-temperature 1.0 --default-top-p 1.0 \
+  --draft-depth 7 --no-bench
 
-# 3. Run direct-GGUF v3 server on 4-chip TPU v5p-8 (reads local .gguf OR https:// URL directly — zero pre-pack!)
-./dist/torad-tpu-serve/torad-tpu-serve \
-  --host 172.17.0.1 \
-  --port 8090 \
-  --max-context 294912 \
-  --max-batch-size 32 \
-  --global-kv-pages 1280 \
-  --kv-mode int8 \
-  --model /mnt/weights/Inkling-2-Small-abliterated-Q3_K_M.gguf \
-  --dspark /mnt/weights/dspark_tuned.gguf \
-  --tokenizer /mnt/weights/tokenizer.json
+# 3. Build 100% source-free Linux x86_64 binary bundle (0 .py / .c / .pyc files)
+JAX_PLATFORMS=cpu python scripts/build_binary.py --out-dir dist --r2-bucket rig-packs --jobs 16
 
-# (Also supports v2 pre-packed shard directories and --mock CPU smoke mode; all flags accept TORAD_TPU_* env vars.)
+# 4. Run the released binary directly from Cloudflare R2 (packs.torad.ai)
+curl -fsSLO https://packs.torad.ai/releases/torad-tpu-serve/torad-tpu-serve-linux-x86_64.tar.gz
+tar -xzf torad-tpu-serve-linux-x86_64.tar.gz && cd torad-tpu-serve
+VIRTUAL_ENV=~/tpu_venv ./torad-tpu-serve \
+  --host 127.0.0.1 --port 8090 \
+  --model https://packs.torad.ai/packs/afb72c67dad0c1c34424de631a9290595b6d1db55e346c001fc38db3efc59e2d.gguf \
+  --dspark https://packs.torad.ai/packs/6b33335f190d39ffb57ce04a13ffeb11c6b162dfb55f0bfec037aab1ff27e7fa.gguf \
+  --kv-mode int8 --max-context 294912 --max-batch-size 32 --draft-depth 7
 
-# 4. Pack real GGUF into 4-chip v2 compressed TPU v5p shards (4.5-bpw MoE Down + INT8 Dense)
-~/maxkernel_venv/bin/python -m models.inkling2_small.packer.v2_compressed_packer \
-  /path/to/Inkling-2-Small-abliterated-e4853745-Q3_K_M-imatrix.gguf \
-  /path/to/v5p_v2_shards --num-chips 4 --verify
-
-# 5. Live TPU v5p-8 hyperparameter + 4-chip ICI flag autotuning (~9.7 min)
-~/maxkernel_venv/bin/python scripts/v5p_autotune.py --run-live
-~/maxkernel_venv/bin/python scripts/v5p_autotune.py --sweep-xla-flags
+# 5. Measure concurrent 250K–291K Claude Code serving on real 4-chip TPU v5p-8
+python scripts/serve.py --bench-matrix --bench-out /tmp/live_matrix.json
 ```
-
-## Measure Claude Code serving at 250K+ context
-
-Run on a dedicated four-device v5p-8. The benchmark invokes the production streaming
-`/v1/messages` handler, tokenizer, scheduler and real weights in process; it does not start a
-listener or send requests to an external endpoint.
-
-```bash
-~/maxkernel_venv/bin/python scripts/serve_live_v3_tpu.py --bench-matrix --bench-out /tmp/live_v3_matrix.json
-```
-
-The default cold histories are **at least 250,000 and 291,000 rendered tokens**, with **1 and 4
-simultaneous clients**. Each workspace has a different first page and a sequence of Read tool
-calls with actual Python standard-library source as results. Histories end at a whole tool
-result; JSON records the exact input size. The next turn appends an assistant tool call and
-a new result, not an identical replay. These are reproducible coding fixtures, not customer traces.
-
-For workload-specific measurements, supply **sanitized local** JSON files, one independent
-session per client. Each file has `cold` and `followup` keys containing Anthropic Messages
-request bodies. The follow-up must extend the original messages, and both must reach 250,000
-tokens with this model's tokenizer. No padding, truncation or duplication of captures occurs.
-Only timings, counts and stop reasons go in the report. Never include credentials or HTTP headers.
-
-```bash
-~/maxkernel_venv/bin/python scripts/serve_live_v3_tpu.py --bench-matrix --bench-traces session-a.json session-b.json --bench-batches 1 2 --bench-out /tmp/live_v3_captures.json
-```
-
-- **User latency:** TTFT starts at simultaneous arrival and ends at the first nonempty text,
-  thinking or tool output. It includes rendering, tokenization, admission, prefill and
-  scheduling, but not network/TLS. `stream_gap_p95_ms` measures gaps between visible stream
-  events. Separately, `scheduler_itl_p95_ms` times each emitted token at the scheduler and
-  `decode_tok_s_per_stream` excludes time before its first token. Time to completion is recorded
-  per request. End-to-end throughput is actual API output tokens divided by cohort wall time.
-- **Cache and sampling:** each plain/DSpark trial starts with an empty prefix cache, then
-  serves the follow-up wave without clearing it. `matched_prefix_tokens` is observed reuse
-  across the wave, not the theoretical shared prefix. Sampling follows serving defaults
-  (or the capture's settings); EOS/tool stops apply. `--bench-output-tokens` defaults to 256.
-- **Capacity:** `--bench-batches` means clients, not guaranteed resident batches. At 1,280
-  1,024-token pages and a 256-token output budget, at most five independent 250K or four
-  291K contexts fit. Use `--bench-batches 1 4 8` to measure queueing under overload. The
-  report distinguishes a conservative uniform-length capacity estimate from observed peak
-  resident sessions. A request that cannot fit by itself is reported, never shortened.
-- **Compilation:** both first-use latency and compile-or-load time are retained. If either
-  wave compiles, the cold/follow-up pair runs once more with fresh KV state and the existing
-  executable cache. Only waves without compilation get a steady-state throughput number.
