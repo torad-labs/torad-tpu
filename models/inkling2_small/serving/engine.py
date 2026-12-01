@@ -22,12 +22,14 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import wraps
 import hashlib
 import math
 import os
-from threading import Lock
+from threading import Lock, RLock
 import time
 from typing import Any, Callable, NamedTuple, Optional, Sequence
+import uuid
 
 import jax
 import jax.numpy as jnp
@@ -219,6 +221,7 @@ SWA_RING_SIZE = 1024
 GLOBAL_NEAR_RING_SIZE = 2048
 DSPARK_SWA_RING_SIZE = 1024
 DSPARK_SINK_LEN = 512
+LIVE_NAN_TOKEN_SENTINEL: int = -1
 _DSPARK_LOCAL_LAYERS: tuple[int, ...] = (0, 1, 3, 4)
 _DSPARK_LOCAL_IDX: dict[int, int] = {0: 0, 1: 1, 3: 2, 4: 3}
 _DSPARK_GLOBAL_LAYER: int = 2
@@ -536,12 +539,17 @@ def _sharded_zero_z_gumbel_argmax(
     else:
         score_loc = jnp.where(valid_v, scaled_loc + gumbel_noise, NEG_INF)
 
-    loc_sv = jnp.max(score_loc, axis=-1)
+    # A NaN or -Inf fails the scoring threshold too; only the explicit
+    # finite padding value is exempt from the corruption check.
+    loc_nonfinite = jnp.any((logits_loc != NEG_INF) & (~jnp.isfinite(logits_loc)), axis=-1)
+    loc_sv = jnp.where(loc_nonfinite, jnp.float32(jnp.nan), jnp.max(score_loc, axis=-1))
     loc_gid = rank * v_loc + jnp.argmax(score_loc, axis=-1).astype(jnp.int32)
     all_sv, all_gid = all_gather_f32_i32_tp(loc_sv, loc_gid, axis_name="tp", axis=-1)
     win_s = jnp.argmax(all_sv, axis=-1, keepdims=True)
     samp_tok = jnp.take_along_axis(all_gid, win_s, axis=-1)[:, 0]
     next_tok = samp_tok if greedy_tok is None else jnp.where(is_greedy, greedy_tok, samp_tok)
+    any_nonfinite = jnp.any(~jnp.isfinite(all_sv), axis=-1)
+    next_tok = jnp.where(any_nonfinite, jnp.int32(LIVE_NAN_TOKEN_SENTINEL), next_tok)
     return next_tok, scaled_loc
 
 
@@ -580,7 +588,9 @@ def _sample_from_gathered_topk_on_device(
     )
     pick = jnp.minimum(jnp.sum((cdf <= u).astype(jnp.int32), axis=-1), last_nz)
     sampled = ids_s[b_1d, pick]
-    return jnp.where(is_greedy, greedy_tok, sampled)
+    row_nonfinite = (greedy_tok < 0) | jnp.any(~jnp.isfinite(top_vals), axis=-1)
+    out_tok = jnp.where(is_greedy, greedy_tok, sampled)
+    return jnp.where(row_nonfinite, jnp.int32(LIVE_NAN_TOKEN_SENTINEL), out_tok)
 
 
 # ---------------------------------------------------------------------------
@@ -1623,23 +1633,6 @@ def _target_forward_core(
 
     # ---- Donated in-place KV & ShortConv updates AFTER scan (zero read-before-write HBM gathers!) ----
 
-    # 1) Hardware-calibrated in-place Global KV pool update:
-    #    - Decode / verify-8 (`n_tok <= 256`): aliased Pallas DMA (wins t=1..192 on TPU v5p).
-    #    - Large chunked prefill (`n_tok > 256`): donated XLA bulk scatter (+4.6ms faster at Q=2048).
-    if n_tok <= 256:
-        g_kp, g_vp, g_ks, g_vs = update_global_kv_pages_v3(
-            g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro,
-            all_gkq, all_gvq,
-            write_phys_pages, write_page_offs, tok_mask_2d,
-            k_new_sc=all_gksc, v_new_sc=all_gvsc,
-        )
-    else:
-        g_kp, g_vp, g_ks, g_vs = scatter_global_kv_masked(
-            g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro,
-            all_gkq, all_gvq, all_gksc, all_gvsc,
-            write_phys_pages, write_page_offs, tok_mask_2d,
-        )
-
     # 2) Hardware-calibrated in-place SWA 1024-token ring update (+ optional 2048-token Global Near INT8 ring):
     #    - Small decode (`n_tok <= 16`, B=1..2): aliased Pallas DMA (1.3-1.8x faster on v5p).
     #    - Batched decode / prefill (`n_tok > 16`): donated XLA scatter (+2ms at B=24, +44ms at Q=2048).
@@ -1782,20 +1775,25 @@ def _target_forward_core(
             h_for_logits = cur_out_3d
 
         logits_loc = _w8a8_dense_linear_f32(h_for_logits, lm_head_i8, lm_head_sc)  # (B, Q_out, V_loc) f32
+        global_v = rank * v_loc + jnp.arange(v_loc, dtype=jnp.int32)
+        raw_valid_v = global_v[None, None, :] < unpadded_vocab_size
+        # tanh would otherwise turn +/-Inf into ordinary capped logits.
+        loc_nonfinite = jnp.any(raw_valid_v & (~jnp.isfinite(logits_loc)), axis=-1)
         if final_logit_softcapping > 0.0:
             logits_loc = final_logit_softcapping * jnp.tanh(logits_loc / final_logit_softcapping)
-
-        # Mask padded vocab IDs >= unpadded_vocab_size
-        global_v = rank * v_loc + jnp.arange(v_loc, dtype=jnp.int32)
-        logits_loc = jnp.where(global_v[None, None, :] < unpadded_vocab_size, logits_loc, NEG_INF)
+            loc_nonfinite |= jnp.any(raw_valid_v & (~jnp.isfinite(logits_loc)), axis=-1)
+        logits_loc = jnp.where(raw_valid_v, logits_loc, NEG_INF)
 
         # Fast on-device greedy argmax across chips (skipped when full_vocab Gumbel sampler runs directly!)
         if compute_greedy:
-            loc_max_val = jnp.max(logits_loc, axis=-1)                            # (B, Q_out)
+            # Carry the fault in the existing packed gather; no extra collective.
+            loc_max_val = jnp.where(loc_nonfinite, jnp.float32(jnp.nan), jnp.max(logits_loc, axis=-1))
             loc_max_id = rank * v_loc + jnp.argmax(logits_loc, axis=-1).astype(jnp.int32)
             all_vals, all_ids = all_gather_f32_i32_tp(loc_max_val, loc_max_id, axis_name="tp", axis=-1)
             best_chip = jnp.argmax(all_vals, axis=-1)
             greedy_ids = jnp.take_along_axis(all_ids, best_chip[..., None], axis=-1)[..., 0]  # (B, Q_out)
+            any_nonfinite = jnp.any(~jnp.isfinite(all_vals), axis=-1)
+            greedy_ids = jnp.where(any_nonfinite, jnp.int32(LIVE_NAN_TOKEN_SENTINEL), greedy_ids)
         else:
             greedy_ids = jnp.zeros((bsz, logits_loc.shape[1]), dtype=jnp.int32)
 
@@ -1803,6 +1801,7 @@ def _target_forward_core(
         if compute_topk and not return_logits_loc:
             k_cand = min(64, v_loc)
             top_v_loc, top_i_loc = jax.lax.top_k(logits_loc, k_cand)                           # (B, Q_out, k_cand)
+            top_v_loc = jnp.where(loc_nonfinite[..., None], jnp.float32(jnp.nan), top_v_loc)
             top_i_glob = rank * v_loc + top_i_loc.astype(jnp.int32)
             top_vals, top_ids = all_gather_f32_i32_tp(
                 top_v_loc, top_i_glob, axis_name="tp", axis=-1, tiled=True
@@ -1811,7 +1810,34 @@ def _target_forward_core(
             top_vals = None
             top_ids = None
 
+        if return_logits_loc and not compute_greedy:
+            # Plain full-vocab sampling owns the only gather in this mode.
+            logits_loc = jnp.where(raw_valid_v & loc_nonfinite[..., None], jnp.float32(jnp.nan), logits_loc)
         logits_loc_out = logits_loc if return_logits_loc else None
+
+    # Verify normally writes tentative paged KV before acceptance. Unlike a
+    # rejected draft, a corrupt row will not have a next step to overwrite it.
+    global_write_mask = tok_mask_2d
+    if not update_swa_slots and not update_conv_slots and compute_greedy and logits_mode == "all":
+        row_nonfinite = jnp.any((greedy_ids < 0) & tok_mask_2d, axis=-1)
+        global_write_mask = tok_mask_2d & (~row_nonfinite[:, None])
+
+    # 1) Hardware-calibrated in-place Global KV pool update:
+    #    - Decode / verify-8 (`n_tok <= 256`): aliased Pallas DMA (wins t=1..192 on TPU v5p).
+    #    - Large chunked prefill (`n_tok > 256`): donated XLA bulk scatter (+4.6ms faster at Q=2048).
+    if n_tok <= 256:
+        g_kp, g_vp, g_ks, g_vs = update_global_kv_pages_v3(
+            g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro,
+            all_gkq, all_gvq,
+            write_phys_pages, write_page_offs, global_write_mask,
+            k_new_sc=all_gksc, v_new_sc=all_gvsc,
+        )
+    else:
+        g_kp, g_vp, g_ks, g_vs = scatter_global_kv_masked(
+            g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro,
+            all_gkq, all_gvq, all_gksc, all_gvsc,
+            write_phys_pages, write_page_offs, global_write_mask,
+        )
 
     if gkv.quest_k_min is not None and gkv.quest_k_max is not None:
         q_bounds = QuestPageBoundsV3(k_min=gkv.quest_k_min, k_max=gkv.quest_k_max)
@@ -1821,7 +1847,7 @@ def _target_forward_core(
                 _gl_i,
                 all_gkq[_gl_i],
                 write_phys_pages,
-                valid_mask=tok_mask_2d,
+                valid_mask=global_write_mask,
                 k_scale=all_gksc[_gl_i],
             )
         new_q_kmin, new_q_kmax = q_bounds.k_min, q_bounds.k_max
@@ -2336,12 +2362,11 @@ def _make_plain_decode_step_fn(
                 jax.random.key(rng_seed, impl="rbg"),
             )
 
-        if stop_token_ids:
-            plain_hit_stop = jnp.zeros_like(next_tokens, dtype=jnp.bool_)
-            for _stid in stop_token_ids:
-                plain_hit_stop = plain_hit_stop | (next_tokens == jnp.int32(_stid))
-        else:
-            plain_hit_stop = None
+        row_nonfinite = valid_batch & (next_tokens < 0)
+        next_tokens = jnp.where(valid_batch, next_tokens, jnp.int32(0))
+        plain_hit_stop = row_nonfinite
+        for _stid in stop_token_ids:
+            plain_hit_stop = plain_hit_stop | (next_tokens == jnp.int32(_stid))
         next_meta = advance_plain_meta_on_device(
             packed_meta,
             next_tokens,
@@ -2360,7 +2385,7 @@ def _make_plain_decode_step_fn(
                 taps_out,
                 q_positions,
                 slot_ids,
-                valid_batch[:, None],
+                (valid_batch & (~row_nonfinite))[:, None],
                 rope_freq_base=dspark_rope_freq_base,
             )
             return (
@@ -3099,6 +3124,14 @@ def _make_fused_dspark_step_fn(
             emitted8 = jnp.concatenate([draft7, jnp.zeros((bsz, 1), dtype=jnp.int32)], axis=1)
             emitted8 = emitted8.at[b_1d, accepted_drafts].set(final_tok)
 
+        bad_verify_tok = greedy8 < 0
+        if valid_verify_tok is not None:
+            bad_verify_tok &= valid_verify_tok
+        row_nonfinite = valid_batch & jnp.any(bad_verify_tok, axis=1)
+        emitted8 = jnp.where(row_nonfinite[:, None], jnp.int32(LIVE_NAN_TOKEN_SENTINEL), emitted8)
+        emitted8 = jnp.where(valid_batch[:, None], emitted8, jnp.int32(0))
+        n_accepts = jnp.where(row_nonfinite, jnp.int32(1), n_accepts)
+
         # Clamp `n_accepts` at the earliest stop token (`<|content_model_end_sampling|>` / `<|endoftext|>`)
         # BEFORE post-accept KV/ShortConv/DSpark scatter so 0 post-EOS tokens ever enter slot/page state
         # and 100% of completed DSpark turns park cleanly!
@@ -3120,12 +3153,14 @@ def _make_fused_dspark_step_fn(
                 is_stop & (j_idx < n_accepts[:, None]),
                 axis=1,
             )
+            dspark_hit_stop |= row_nonfinite
         else:
-            dspark_hit_stop = None
+            dspark_hit_stop = row_nonfinite
 
         # 5. Post-accept ONLY SWA 1024-slot ring scatter (+ optional 2048-slot Global Near INT8 ring) &
         #    compact ShortConv `[n_accepts : n_accepts + 3]` selection (`-986.6 MB` cluster peak HBM!)
-        accept_mask = valid_batch[:, None] & (jnp.arange(verify_q, dtype=jnp.int32)[None, :] < n_accepts[:, None])  # (B, verify_q)
+        write_batch = valid_batch & (~row_nonfinite)
+        accept_mask = write_batch[:, None] & (jnp.arange(verify_q, dtype=jnp.int32)[None, :] < n_accepts[:, None])
         assert swa_kv_deltas is not None
         if len(swa_kv_deltas) == 8:
             swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40, near_kq_8, near_vq_8, near_ks_8, near_vs_8 = swa_kv_deltas
@@ -3205,10 +3240,10 @@ def _make_fused_dspark_step_fn(
             swa_k_sc=new_swa_ks,
             swa_v_sc=new_swa_vs,
             swa_ring_pos=new_swa_ring_pos,
-            conv_k=select_accepted_conv_window_v3(new_slots.conv_k, ck_h, slot_ids, n_accepts, valid_batch),
-            conv_v=select_accepted_conv_window_v3(new_slots.conv_v, cv_h, slot_ids, n_accepts, valid_batch),
-            conv_attn_post=select_accepted_conv_window_v3(new_slots.conv_attn_post, cap_h, slot_ids, n_accepts, valid_batch),
-            conv_ffn_post=select_accepted_conv_window_v3(new_slots.conv_ffn_post, cfp_h, slot_ids, n_accepts, valid_batch),
+            conv_k=select_accepted_conv_window_v3(new_slots.conv_k, ck_h, slot_ids, n_accepts, write_batch),
+            conv_v=select_accepted_conv_window_v3(new_slots.conv_v, cv_h, slot_ids, n_accepts, write_batch),
+            conv_attn_post=select_accepted_conv_window_v3(new_slots.conv_attn_post, cap_h, slot_ids, n_accepts, write_batch),
+            conv_ffn_post=select_accepted_conv_window_v3(new_slots.conv_ffn_post, cfp_h, slot_ids, n_accepts, write_batch),
         )
 
         # 6. On-device DSpark KV commit + `last_f_rnn` update ONLY for accepted positions `[0..n_accepts)`!
@@ -3268,6 +3303,15 @@ class LiveSession:
     grammar_observed_count: int = 0
 
 
+def _serialize_engine_execution(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._exec_lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class LiveTPUv3Engine:
     """Complete live 4-chip TPU `v5p-8` engine for abliterated Inkling 2 Small + Tuned DSpark."""
 
@@ -3312,6 +3356,10 @@ class LiveTPUv3Engine:
         stop_token_ids: Sequence[int] = (),
         quest_top_k_pages: int | None = None,
     ) -> None:
+        self._exec_lock = RLock()
+        self._numerical_canary_nan_hook: Callable[..., Any] | None = None
+        self._numerical_canary_probe_sid: str | None = None
+        self.live_nan_events: int = 0
         self.stop_token_ids: tuple[int, ...] = tuple(int(x) for x in stop_token_ids)
         self.quest_top_k_pages: int | None = (
             int(quest_top_k_pages) if (quest_top_k_pages is not None and int(quest_top_k_pages) > 0) else None
@@ -4492,6 +4540,7 @@ class LiveTPUv3Engine:
             )
         return self._fused_dspark_fns[key]
 
+    @_serialize_engine_execution
     def _drain_async_reclaims(self) -> None:
         if self._async_turn_parker is not None:
             if not self.sessions and self._async_turn_parker.pending_count > 0:
@@ -4578,24 +4627,28 @@ class LiveTPUv3Engine:
         self.close_session(pin_sid, commit_turn=False)
         return pin_key
 
+    @_serialize_engine_execution
     def open_session(self, session_id: str) -> LiveSession:
+        is_probe = session_id == self._numerical_canary_probe_sid
         if session_id in self.sessions:
             self.close_session(session_id)
-        self._drain_async_reclaims()
-        if not self._free_slots and self._async_turn_parker is not None and self._async_turn_parker.pending_count > 0:
-            self._async_turn_parker.flush()
+        if not is_probe:
             self._drain_async_reclaims()
+            if not self._free_slots and self._async_turn_parker is not None and self._async_turn_parker.pending_count > 0:
+                self._async_turn_parker.flush()
+                self._drain_async_reclaims()
         if not self._free_slots:
             raise RuntimeError(f"All {self.max_slots} session slots are occupied")
-        slot_id = self._free_slots.pop()
+        slot_id = self._free_slots[-1]
         self.slots = self._reset_slot_fn(self.slots, jnp.int32(slot_id))
         if self._reset_gkv_near_slot_fn is not None:
             self.gkv = self._reset_gkv_near_slot_fn(self.gkv, jnp.int32(slot_id))
-        if self.dkv is not None and self._reset_dkv_slot_fn is not None:
+        if not is_probe and self.dkv is not None and self._reset_dkv_slot_fn is not None:
             self.dkv = self._reset_dkv_slot_fn(self.dkv, jnp.int32(slot_id))
+        self._free_slots.pop()
         sess = LiveSession(session_id=session_id, slot_id=slot_id)
         self.sessions[session_id] = sess
-        if len(self.sessions) > self.peak_resident:
+        if not is_probe and len(self.sessions) > self.peak_resident:
             self.peak_resident = len(self.sessions)
         return sess
 
@@ -4675,10 +4728,17 @@ class LiveTPUv3Engine:
             freed_all.extend(z_reclaimed)
         return job.slot_id, freed_all
 
+    @_serialize_engine_execution
     def close_session(self, session_id: str, *, commit_turn: bool = True) -> None:
-        self._drain_async_reclaims()
+        is_probe = session_id == self._numerical_canary_probe_sid
+        if not is_probe:
+            self._drain_async_reclaims()
         sess = self.sessions.pop(session_id, None)
         if sess is None:
+            return
+        if is_probe:
+            self._free_pages.extend(sess.page_table)
+            self._free_slots.append(sess.slot_id)
             return
         n_cached = len(sess.cached_page_hashes)
         if (
@@ -4826,10 +4886,10 @@ class LiveTPUv3Engine:
                         self._free_pages.extend(reclaimed)
             if not self._free_pages:
                 raise RuntimeError("Global KV page pool exhausted!")
-            alloc_p = self._free_pages.pop()
+            alloc_p = self._free_pages[-1]
             if self._reset_quest_page_fn is not None:
                 self.gkv = self._reset_quest_page_fn(self.gkv, jnp.int32(alloc_p))
-            sess.page_table.append(alloc_p)
+            sess.page_table.append(self._free_pages.pop())
 
     def _build_bt_array(
         self, sessions: list[LiveSession | None], max_p: int, *, limit_pages: int | None = None
@@ -5063,6 +5123,144 @@ class LiveTPUv3Engine:
         self.gkv, self.slots, greedy_ids, top_vals, top_ids, taps = fn(*args)
         return greedy_ids, top_vals, top_ids, taps, None
 
+    def set_numerical_canary_hook(self, hook: Callable[..., Any] | None) -> None:
+        with self._exec_lock:
+            self._numerical_canary_nan_hook = hook
+
+    def _trip_live_nan_latch(
+        self, *, source: str, session_id: str | None = None, detail: str = ""
+    ) -> None:
+        with self._exec_lock:
+            self.live_nan_events += 1
+            hook = self._numerical_canary_nan_hook
+        if hook is not None:
+            try:
+                hook(source=source, detail=detail, session_id=session_id)
+            except Exception:
+                # A broken reporter must not let a corrupt request continue.
+                pass
+
+    def _check_live_prefill_logits(
+        self,
+        top_vals_np: np.ndarray,
+        greedy_id: int,
+        *,
+        source: str,
+        session_id: str | None = None,
+    ) -> None:
+        if np.all(np.isfinite(top_vals_np)) and 0 <= int(greedy_id) < int(self.weights.unpadded_vocab_size):
+            return
+        detail = f"non-finite prefill logits or invalid greedy token ({greedy_id})"
+        self._trip_live_nan_latch(source=source, session_id=session_id, detail=detail)
+        raise RuntimeError(f"{source}: {detail}")
+
+    def _check_live_emitted_tokens(
+        self, emitted: Sequence[int], *, source: str, session_id: str | None = None
+    ) -> None:
+        vocab_size = int(self.weights.unpadded_vocab_size)
+        for token in emitted:
+            if not 0 <= int(token) < vocab_size:
+                detail = f"invalid token ({token}) emitted by decode"
+                self._trip_live_nan_latch(source=source, session_id=session_id, detail=detail)
+                raise RuntimeError(f"{source}: {detail}")
+
+    @staticmethod
+    def _extract_canary_probe_metrics(
+        top_vals_np: np.ndarray,
+        top_ids_np: np.ndarray,
+        greedy_id: int,
+        *,
+        unpadded_vocab_size: int,
+        top_k: int = 8,
+    ) -> tuple[tuple[int, ...], tuple[float, ...], bool, float]:
+        raw_vals = np.asarray(top_vals_np, dtype=np.float64)
+        raw_ids = np.asarray(top_ids_np)
+        finite = np.isfinite(raw_vals)
+        has_nonfinite = not np.all(finite) or not 0 <= greedy_id < unpadded_vocab_size
+        valid = finite & (raw_vals > NEG_INF * 0.5) & (raw_ids >= 0) & (raw_ids < unpadded_vocab_size)
+        if has_nonfinite or not np.any(valid):
+            return (), (), True, float("nan")
+
+        vals, ids = raw_vals[valid], raw_ids[valid]
+        order = np.lexsort((ids, -vals))
+        # Keep the first (highest scoring) occurrence of each ID, in ranked order.
+        _, first = np.unique(ids[order], return_index=True)
+        order = order[np.sort(first)]
+        vals, ids = vals[order], ids[order]
+        logit_l2_norm = float(np.linalg.norm(vals))
+        shifted = vals - np.max(vals)
+        logprobs = shifted - np.log(np.sum(np.exp(shifted)))
+        has_nonfinite = not np.isfinite(logit_l2_norm) or not np.all(np.isfinite(logprobs))
+        k = max(1, int(top_k))
+        return tuple(map(int, ids[:k])), tuple(map(float, logprobs[:k])), has_nonfinite, logit_l2_norm
+
+    def run_numerical_canary_probe(
+        self, prompt_tokens: Sequence[int], top_k: int = 8, *, skip_if_busy: bool = False
+    ) -> tuple[tuple[int, ...], tuple[float, ...], bool, float] | None:
+        """Run a fresh target-only prefill without publishing any cache entries."""
+        with self._exec_lock:
+            if skip_if_busy and self.sessions:
+                return None
+            tokens = [int(t) for t in prompt_tokens]
+            total = len(tokens)
+            if not 0 < total <= self.max_context:
+                raise ValueError(f"Canary prompt length must be in [1, {self.max_context}], got {total}")
+            needed_pages = (total + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+            if needed_pages > len(self._free_pages):
+                raise RuntimeError("Numerical canary requires free pages without evicting prefix cache entries")
+
+            probe_sid = f"__numerical_canary_{uuid.uuid4().hex[:8]}__"
+            self._numerical_canary_probe_sid = probe_sid
+            try:
+                sess = self.open_session(probe_sid)
+                self._ensure_pages(sess, total)
+                pos = 0
+                while pos < total:
+                    rem = total - pos
+                    n_valid, padded_chunk = plan_next_prefill_chunk(
+                        pos, total, page_size=BLOCKSPEC_PAGE_SIZE, buckets=self.PREFILL_CHUNKS,
+                        align_to_page_boundary=False,
+                    )
+                    processed_pages = (pos + n_valid + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+                    pb = self._choose_page_bucket([sess], override_pages=processed_pages)
+                    is_last = n_valid == rem
+                    if is_last:
+                        padded_chunk = min(
+                            (q for q in self.PREFILL_CHUNKS if q >= rem
+                             and (q > 1, 1, q, pb, "last", True) in self._prefill_compiled),
+                            default=padded_chunk,
+                        )
+
+                    batch = build_padded_prefill_batch(
+                        tokens, pos, n_valid, padded_chunk, sess.page_table, page_size=BLOCKSPEC_PAGE_SIZE,
+                    )
+                    greedy, tv, ti, _, _ = self._run_forward_raw(
+                        is_prefill=(padded_chunk > 1),
+                        tok_ids=batch.tok_ids,
+                        q_positions=batch.q_positions,
+                        slot_ids=np.asarray([sess.slot_id], dtype=np.int32),
+                        valid_batch=np.asarray([True], dtype=np.bool_),
+                        block_tables=self._build_bt_array([sess], pb, limit_pages=processed_pages),
+                        seq_lens=batch.seq_lens,
+                        write_phys=batch.write_phys,
+                        write_offs=batch.write_offs,
+                        logits_mode="last" if is_last else "none",
+                        valid_tok_mask=batch.valid_tok_mask,
+                        n_valid_tokens=batch.n_valid_arr,
+                    )
+                    pos += n_valid
+
+                return self._extract_canary_probe_metrics(
+                    np.asarray(tv)[0, -1], np.asarray(ti)[0, -1], int(np.asarray(greedy)[0, -1]),
+                    unpadded_vocab_size=int(self.weights.unpadded_vocab_size), top_k=top_k,
+                )
+            finally:
+                try:
+                    self.close_session(probe_sid, commit_turn=False)
+                finally:
+                    self._numerical_canary_probe_sid = None
+
+    @_serialize_engine_execution
     def begin_prefill(
         self,
         session_id: str,
@@ -5136,6 +5334,7 @@ class LiveTPUv3Engine:
         sess.prefill_tokens = list(prompt_tokens)
         return sess
 
+    @_serialize_engine_execution
     def prefill_one_chunk(
         self,
         session_id: str,
@@ -5204,6 +5403,11 @@ class LiveTPUv3Engine:
             valid_tok_mask=batch.valid_tok_mask,
             n_valid_tokens=batch.n_valid_arr,
         )
+        if logits_mode == "last":
+            last_greedy = int(np.asarray(greedy)[0, -1])
+            last_tv = np.asarray(tv)[0, -1]
+            self._check_live_prefill_logits(last_tv, last_greedy, source="prefill", session_id=session_id)
+
         # Commit taps to DSpark KV cache using `batch.valid_tok_mask` (excludes padded tail slots!):
         # - When prefix caching is enabled, commit every chunk so any `k * 1024` boundary snapshot
         #   holds bit-exact DSpark KV + `last_f_rnn` state.
@@ -5284,8 +5488,6 @@ class LiveTPUv3Engine:
         if pos < total:
             return n_valid, None
 
-        last_greedy = int(np.asarray(greedy)[0, -1])
-        last_tv = np.asarray(tv)[0, -1]
         last_ti = np.asarray(ti)[0, -1]
         sess.token_ids = sess.prefill_tokens
         sess.prefill_tokens = []
@@ -5347,6 +5549,7 @@ class LiveTPUv3Engine:
                 )
             sess.cached_page_hashes.append(page_hash)
 
+    @_serialize_engine_execution
     def prefill_batched_chunks(
         self,
         session_ids: Sequence[str],
@@ -5438,6 +5641,16 @@ class LiveTPUv3Engine:
                 valid_tok_mask=mbatch.valid_tok_mask,
                 n_valid_tokens=mbatch.n_valid_arr,
             )
+            greedy_np = np.asarray(greedy)
+            tv_np = np.asarray(tv)
+            ti_np = np.asarray(ti)
+            for row_i, sl in enumerate(short_group):
+                if sl.completes_prompt:
+                    self._check_live_prefill_logits(
+                        tv_np[row_i, -1], int(greedy_np[row_i, -1]),
+                        source="prefill_batched", session_id=sl.session_id,
+                    )
+
             if (
                 self.dkv is not None
                 and self._dspark_commit_fn is not None
@@ -5446,9 +5659,6 @@ class LiveTPUv3Engine:
                 tok_mask_2d = mbatch.valid_batch[:, None] & mbatch.valid_tok_mask
                 self._commit_prefill_taps(taps, mbatch.q_positions, mbatch.slot_ids, tok_mask_2d)
 
-            greedy_np = np.asarray(greedy)
-            tv_np = np.asarray(tv)
-            ti_np = np.asarray(ti)
             for row_i, sl in enumerate(short_group):
                 sess = self.sessions[sl.session_id]
                 new_pos = sl.pos + sl.n_valid
@@ -5718,6 +5928,7 @@ class LiveTPUv3Engine:
             self.gkv, self.slots, next_tokens, next_meta = result
         return next_tokens, next_meta
 
+    @_serialize_engine_execution
     def submit_plain_step(
         self,
         session_ids: list[str],
@@ -5808,6 +6019,7 @@ class LiveTPUv3Engine:
         )
         return sig, next_tokens, next_meta
 
+    @_serialize_engine_execution
     def submit_plain_step_from_meta(
         self,
         sig: PipelineBatchSignature,
@@ -5983,8 +6195,10 @@ class LiveTPUv3Engine:
             and self._dspark_arrs is not None
         )
         for i, sid in enumerate(session_ids):
-            if not emitted_tokens[i]:
+            emitted = emitted_tokens[i]
+            if not emitted:
                 continue
+            self._check_live_emitted_tokens(emitted, source="decode_plain", session_id=sid)
             s = self.sessions.get(sid)
             if s is not None:
                 tok_i = int(input_tokens[i])
@@ -6047,6 +6261,7 @@ class LiveTPUv3Engine:
         self.gkv, self.slots, self.dkv, emitted8, n_accepts, next_meta = _compiled_result(program)(*args)
         return emitted8, n_accepts, next_meta
 
+    @_serialize_engine_execution
     def submit_dspark_step(
         self,
         session_ids: list[str],
@@ -6140,6 +6355,7 @@ class LiveTPUv3Engine:
         )
         return sig, emitted8, n_accepts, next_meta
 
+    @_serialize_engine_execution
     def submit_dspark_step_from_meta(
         self,
         sig: PipelineBatchSignature,
@@ -6166,6 +6382,7 @@ class LiveTPUv3Engine:
             emitted = emitted_tokens[i]
             if not emitted:
                 continue
+            self._check_live_emitted_tokens(emitted, source="decode_dspark", session_id=sid)
             s = self.sessions.get(sid)
             n_acc = len(emitted)
             if s is not None:
