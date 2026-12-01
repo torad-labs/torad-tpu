@@ -87,6 +87,7 @@ from models.inkling2_small.serving.numerical_canary import (
     is_numerical_canary_enabled,
 )
 from models.inkling2_small.serving.offline_batch_idle_filler import OfflineBatchIdleSpoolerV3
+from models.inkling2_small.serving.openai_legacy_completions_fim_bridge import LegacyCompletionsAndFIMBridgeV3
 from models.inkling2_small.serving.openai_responses_stateful_bridge import StatefulResponsesBridgeV3
 from models.inkling2_small.serving.parallel_fork_beam_planner import ParallelSampleForkCoordinatorV3
 from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
@@ -98,6 +99,7 @@ from models.inkling2_small.serving.prompt_cache_savings_reporter import (
     PromptCacheSavingsLedgerV3,
     compute_prompt_cache_attribution,
 )
+from models.inkling2_small.serving.qos_aging_admission_queue import StarvationFreeQoSAdmissionQueueV3
 from models.inkling2_small.serving.request_admission_token_estimator import (
     PreTokenizationContextGuardV3,
 )
@@ -745,6 +747,10 @@ def build_v3_app(
     app.state.thinking_signature_codec = thinking_signature_codec
     tool_call_healer = DeterministicToolCallHealerV3()
     app.state.tool_call_healer = tool_call_healer
+    qos_admission_queue = StarvationFreeQoSAdmissionQueueV3(clock=clock_fn)
+    app.state.qos_admission_queue = qos_admission_queue
+    legacy_completions_bridge = LegacyCompletionsAndFIMBridgeV3()
+    app.state.legacy_completions_bridge = legacy_completions_bridge
     _tok_vocab_n = 0
     try:
         _vs_fn = getattr(tokenizer, "get_vocab_size", None)
@@ -916,6 +922,7 @@ def build_v3_app(
         out_metrics["idempotency"] = idempotency_registry.stats()
         out_metrics["thinking_signatures"] = thinking_signature_codec.stats()
         out_metrics["tool_call_healer"] = tool_call_healer.stats()
+        out_metrics["qos_admission_queue"] = qos_admission_queue.stats()
         draft_arb = getattr(eng, "draft_arbitrator", None)
         if draft_arb is not None:
             out_metrics["draft_arbitrator"] = draft_arb.stats()
@@ -1911,6 +1918,297 @@ def build_v3_app(
             idempotency_registry.complete_success(idem_scope_c, status_code=200, response_bytes=raw_c)
             return Response(content=raw_c, status_code=200, media_type="application/json")
         return resp_payload_c
+
+    @app.post("/v1/completions")
+    async def legacy_completions(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        if preempt_watcher.draining:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "type": "server_error",
+                        "code": "preempting_draining",
+                        "message": "TPU node received Spot preemption notice and is draining; retry on replacement.",
+                    }
+                },
+            )
+        if numerical_canary is not None and not numerical_canary.healthy:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "type": "server_error",
+                        "code": "numerical_canary_unhealthy",
+                        "message": "TPU node failed its numerical integrity check; retry on a healthy node.",
+                    },
+                },
+            )
+        if not _scheduler_is_alive():
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"type": "server_error", "message": "Scheduler thread is not running"}},
+            )
+        body_l, body_err_l = await _parse_json_body(request, anthropic=False)
+        if body_err_l is not None or body_l is None:
+            return body_err_l
+        try:
+            idem_key_l = idempotency_registry.extract_idempotency_key(request.headers)
+            resolved_l = legacy_completions_bridge.resolve_request(
+                body_l,
+                max_vocab_id=(_tok_vocab_n - 1 if _tok_vocab_n > 0 else 201_087),
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
+
+        if resolved_l.pretokenized_ids is not None:
+            prompt_tokens_l = list(resolved_l.pretokenized_ids)
+        else:
+            prompt_tokens_l = await asyncio.to_thread(
+                lambda: list(tokenizer.encode(resolved_l.rendered_prompt_text or "", add_special_tokens=False).ids)
+            )
+        if not prompt_tokens_l:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request_error", "message": "prompt encoded to zero tokens"}},
+            )
+        if len(prompt_tokens_l) >= max_context:
+            max_prompt_l = max(1, max_context - 1)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "exceed_context_size_error",
+                        "code": "context_length_exceeded",
+                        "n_prompt_tokens": len(prompt_tokens_l),
+                        "n_ctx": max_context,
+                        "message": (
+                            f"This model's maximum context length is {max_context} tokens. "
+                            f"However, your prompt resulted in {len(prompt_tokens_l)} tokens "
+                            f"(prompt is too long: {len(prompt_tokens_l)} tokens > {max_prompt_l} maximum)."
+                        ),
+                    }
+                },
+            )
+        eff_max_tokens_l = min(resolved_l.max_tokens, max(1, max_context - len(prompt_tokens_l)))
+        temp_l = default_temperature if resolved_l.temperature is None else resolved_l.temperature
+        top_p_l = default_top_p if resolved_l.top_p is None else resolved_l.top_p
+
+        loop_l = asyncio.get_running_loop()
+        cancel_ev_l = threading.Event()
+        tenant_id_l, qos_tier_l = classify_qos_tier(request.headers, body_l)
+        idem_scope_l: Optional[str] = None
+        if idem_key_l is not None:
+            idem_acq_l = idempotency_registry.begin(
+                tenant_id_l, idem_key_l, endpoint="/v1/completions", body=body_l, is_stream=resolved_l.stream
+            )
+            if idem_acq_l.action == "conflict_payload_mismatch":
+                return JSONResponse(
+                    status_code=422,
+                    content={"error": {"type": "idempotency_error", "message": "Idempotency-Key reused with different request payload"}},
+                )
+            if idem_acq_l.action == "conflict_stream_in_flight":
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": {"type": "idempotency_error", "message": "Streaming request with this Idempotency-Key is already in flight"}},
+                )
+            if idem_acq_l.action == "replayed_cached" and idem_acq_l.cached_response_bytes is not None:
+                return Response(
+                    content=idem_acq_l.cached_response_bytes,
+                    status_code=idem_acq_l.cached_status_code or 200,
+                    headers=idem_acq_l.cached_headers,
+                )
+            if idem_acq_l.action == "follower_await":
+                waited_l = await asyncio.to_thread(
+                    idempotency_registry.wait_for_leader, idem_acq_l.scoped_key_hash
+                )
+                if waited_l is not None and waited_l.cached_response_bytes is not None:
+                    return Response(
+                        content=waited_l.cached_response_bytes,
+                        status_code=waited_l.cached_status_code or 200,
+                        headers=waited_l.cached_headers,
+                    )
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": {"type": "idempotency_error", "message": "Concurrent leader execution aborted; retry request"}},
+                )
+            if idem_acq_l.action == "leader_execute":
+                idem_scope_l = idem_acq_l.scoped_key_hash
+
+        activity.enter()
+        slo_span_l = _SLOSpan(
+            tenant_id_l,
+            slo_recorder,
+            clock_fn,
+            flight_recorder=flight_recorder,
+            qos_shaper=qos_shaper,
+            quota_ledger=quota_ledger,
+            prompt_cache_savings=prompt_cache_savings,
+            qos_tier=qos_tier_l,
+        )
+        raw_req_id_l, out_q_l = scheduler.submit(
+            prompt_tokens_l,
+            max_tokens=eff_max_tokens_l,
+            temperature=temp_l,
+            top_p=top_p_l,
+            stop_strings=resolved_l.stop_sequences,
+            loop=loop_l,
+            cancelled=cancel_ev_l,
+            tenant_id=tenant_id_l,
+        )
+        cmpl_id_l = f"cmpl-{raw_req_id_l}" if not str(raw_req_id_l).startswith("cmpl-") else str(raw_req_id_l)
+        slo_span_l.bind_request(cmpl_id_l, len(prompt_tokens_l))
+        created_l = int(time.time())
+        empty_lp_l = (
+            legacy_completions_bridge.format_legacy_logprobs([])
+            if resolved_l.logprobs_top_k is not None
+            else None
+        )
+
+        if resolved_l.stream:
+            async def _legacy_sse_gen() -> AsyncIterator[bytes]:
+                pending_get_l: Optional[asyncio.Task[Any]] = None
+                seen_first_l = [False]
+                try:
+                    if resolved_l.echo_prefix_text:
+                        yield legacy_completions_bridge.format_sse_chunk(
+                            request_id=cmpl_id_l,
+                            model=model_id,
+                            created=created_l,
+                            text_delta=sanitize_utf8_text_strict(resolved_l.echo_prefix_text),
+                            logprobs_payload=empty_lp_l,
+                        )
+                    while True:
+                        if pending_get_l is None:
+                            pending_get_l = asyncio.ensure_future(aget_stream_item(out_q_l, loop_l))
+                        done_set_l, _ = await asyncio.wait({pending_get_l}, timeout=sse_heartbeat_s)
+                        if not done_set_l:
+                            if not _scheduler_is_alive():
+                                yield f"data: {json.dumps({'error': {'message': 'Scheduler thread stopped unexpectedly'}})}\n\n".encode("utf-8")
+                                break
+                            yield b": keepalive\n\n"
+                            continue
+                        item_l = pending_get_l.result()
+                        pending_get_l = None
+                        if item_l is None:
+                            break
+                        item_l = _maybe_coalesce_ready_backlog(item_l, out_q_l, seen_first_l)
+                        if "error" in item_l:
+                            yield f"data: {json.dumps({'error': {'message': item_l['error']}})}\n\n".encode("utf-8")
+                            break
+                        if item_l.get("done"):
+                            fin_l = str(item_l.get("finish_reason") or "stop")
+                            p_tok_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
+                            c_tok_l = int(item_l.get("cached_tokens", 0))
+                            g_tok_l = int(item_l.get("completion_tokens", 0))
+                            slo_span_l.finish(
+                                prompt_tokens=p_tok_l,
+                                cached_tokens=c_tok_l,
+                                completion_tokens=g_tok_l,
+                                finish_reason=fin_l,
+                            )
+                            yield legacy_completions_bridge.format_sse_chunk(
+                                request_id=cmpl_id_l,
+                                model=model_id,
+                                created=created_l,
+                                text_delta="",
+                                finish_reason=fin_l,
+                                logprobs_payload=empty_lp_l,
+                                usage={
+                                    "prompt_tokens": p_tok_l,
+                                    "completion_tokens": g_tok_l,
+                                    "total_tokens": p_tok_l + g_tok_l,
+                                    "prompt_tokens_details": {"cached_tokens": c_tok_l},
+                                },
+                            )
+                            continue
+                        slo_span_l.on_chunk()
+                        piece_l = sanitize_utf8_text_strict(
+                            (item_l.get("reasoning") or "") + (item_l.get("content") or "")
+                        )
+                        if piece_l:
+                            yield legacy_completions_bridge.format_sse_chunk(
+                                request_id=cmpl_id_l,
+                                model=model_id,
+                                created=created_l,
+                                text_delta=piece_l,
+                                logprobs_payload=empty_lp_l,
+                            )
+                    yield b"data: [DONE]\n\n"
+                finally:
+                    if idem_scope_l is not None:
+                        idempotency_registry.abort_inflight(idem_scope_l)
+                    if pending_get_l is not None and not pending_get_l.done():
+                        pending_get_l.cancel()
+                    cancel_ev_l.set()
+                    slo_span_l.release()
+                    activity.exit()
+
+            return StreamingResponse(_legacy_sse_gen(), media_type="text/event-stream")
+
+        text_parts_l: list[str] = []
+        finish_reason_l = "stop"
+        prompt_n_l = len(prompt_tokens_l)
+        cached_n_l = 0
+        comp_n_l = 0
+        idem_settled_l = False
+        try:
+            while True:
+                item_l = await aget_stream_item(out_q_l, loop_l)
+                if item_l is None:
+                    break
+                if "error" in item_l:
+                    err_bytes_l = json.dumps({"error": {"message": item_l["error"]}}).encode("utf-8")
+                    if idem_scope_l is not None:
+                        idempotency_registry.complete_success(idem_scope_l, status_code=500, response_bytes=err_bytes_l)
+                        idem_settled_l = True
+                    return Response(content=err_bytes_l, status_code=500, media_type="application/json")
+                if item_l.get("done"):
+                    finish_reason_l = str(item_l.get("finish_reason") or "stop")
+                    prompt_n_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
+                    cached_n_l = int(item_l.get("cached_tokens", 0))
+                    comp_n_l = int(item_l.get("completion_tokens", 0))
+                    slo_span_l.finish(
+                        prompt_tokens=prompt_n_l,
+                        cached_tokens=cached_n_l,
+                        completion_tokens=comp_n_l,
+                        finish_reason=finish_reason_l,
+                    )
+                    continue
+                slo_span_l.on_chunk()
+                if item_l.get("reasoning"):
+                    text_parts_l.append(item_l["reasoning"])
+                if item_l.get("content"):
+                    text_parts_l.append(item_l["content"])
+        finally:
+            if idem_scope_l is not None and not idem_settled_l and cancel_ev_l.is_set():
+                idempotency_registry.abort_inflight(idem_scope_l)
+            cancel_ev_l.set()
+            slo_span_l.release()
+            activity.exit()
+
+        resp_payload_l = legacy_completions_bridge.format_completion_response(
+            request_id=cmpl_id_l,
+            model=model_id,
+            created=created_l,
+            text=sanitize_utf8_text_strict("".join(text_parts_l)),
+            finish_reason=finish_reason_l,
+            prompt_tokens=prompt_n_l,
+            completion_tokens=comp_n_l,
+            cached_tokens=cached_n_l,
+            echo_prefix_text=sanitize_utf8_text_strict(resolved_l.echo_prefix_text),
+            logprobs_payload=empty_lp_l,
+        )
+        if idem_scope_l is not None:
+            raw_l = json.dumps(resp_payload_l, ensure_ascii=False).encode("utf-8")
+            idempotency_registry.complete_success(idem_scope_l, status_code=200, response_bytes=raw_l)
+            return Response(content=raw_l, status_code=200, media_type="application/json")
+        return resp_payload_l
 
     @app.post("/v1/responses")
     async def openai_responses(request: Request):

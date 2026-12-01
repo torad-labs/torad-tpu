@@ -24,7 +24,7 @@ def _run(*args, **kwargs):
 
 def test_dispatch_uses_only_the_first_nonempty_argument():
     assert fleet_ops_cli.OPS_SUBCOMMANDS == (
-        "gateway", "e2e-check", "inspect-incident", "warm-state-info",
+        "gateway", "e2e-check", "inspect-incident", "warm-state-info", "simulate-capacity",
     )
     for command in fleet_ops_cli.OPS_SUBCOMMANDS:
         assert fleet_ops_cli.is_ops_subcommand(["", command, "--help"])
@@ -287,6 +287,39 @@ def test_e2e_check_wave_21_suite_runs_and_emits_json_and_markdown():
     assert (code_md, err_md) == (0, ""), out_md
     assert "# Wave 21 protocol and Spot evacuation verification" in out_md
     assert "**PASS**" in out_md
+
+
+def test_e2e_check_waves_22_23_suite_runs_and_emits_json_and_markdown():
+    code, out, err = _run("e2e-check", "--suite", "waves22-23", "--json")
+    assert (code, err) == (0, ""), out
+    payload = json.loads(out)
+    assert payload["passed"] is True
+    assert set(payload["suites"]) == {"waves22-23"}
+    assert len(payload["suites"]["waves22-23"]["phases"]) == 4
+
+    code_md, out_md, err_md = _run("e2e-check", "--suite", "waves22-23")
+    assert (code_md, err_md) == (0, ""), out_md
+    assert "# Waves 22–23 Verification" in out_md
+    assert "**PASS**" in out_md
+
+
+def test_simulate_capacity_subcommand_emits_json_markdown_and_rejects_bad_trace(tmp_path):
+    code, out, err = _run("simulate-capacity", "--preset", "coding-swarm-16", "--seed", "7", "--json")
+    assert (code, err) == (0, ""), out
+    study = json.loads(out)
+    assert study["recommended_config"] is not None
+    assert len(study["ranked_reports"]) == 4
+
+    code_md, out_md, err_md = _run("simulate-capacity", "--preset", "mixed-interactive-64", "--seed", "7")
+    assert (code_md, err_md) == (0, ""), out_md
+    assert "recommended_config:" in out_md
+
+    bad_trace = tmp_path / "bad.jsonl"
+    bad_trace.write_text("{not-json}\n", encoding="utf-8")
+    code_bad, out_bad, err_bad = _run("simulate-capacity", "--trace", str(bad_trace))
+    assert code_bad == 1
+    assert not out_bad
+    assert "simulate-capacity:" in err_bad
 
 
 def test_cython_translates_fleet_ops_cli(tmp_path):

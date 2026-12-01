@@ -17,7 +17,9 @@ from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 
-OPS_SUBCOMMANDS: tuple[str, ...] = ("gateway", "e2e-check", "inspect-incident", "warm-state-info")
+OPS_SUBCOMMANDS: tuple[str, ...] = (
+    "gateway", "e2e-check", "inspect-incident", "warm-state-info", "simulate-capacity",
+)
 
 
 def is_ops_subcommand(argv: Sequence[str]) -> bool:
@@ -81,7 +83,10 @@ def _build_parser(stdout: TextIO | None = None, stderr: TextIO | None = None) ->
     e2e = subcommands.add_parser("e2e-check", help="Run the offline CPU serving checks")
     e2e.add_argument(
         "--suite",
-        choices=("all", "lifecycle", "fleet", "scorecard", "governance", "waves16-18", "waves19-20", "wave21"),
+        choices=(
+            "all", "lifecycle", "fleet", "scorecard", "governance",
+            "waves16-18", "waves19-20", "wave21", "waves22-23",
+        ),
         default="all",
     )
     e2e.add_argument("--json", action="store_true", help="Write a JSON report instead of Markdown")
@@ -94,6 +99,21 @@ def _build_parser(stdout: TextIO | None = None, stderr: TextIO | None = None) ->
     warm = subcommands.add_parser("warm-state-info", help="Verify a warm-state bundle without updating caches")
     warm.add_argument("bundle_path", type=Path)
     warm.add_argument("--hmac-secret-env", metavar="ENV_VAR", help="Read the HMAC key from this environment variable")
+
+    cap = subcommands.add_parser("simulate-capacity", help="Rank v5p-8 fleet topologies against a trace or preset")
+    cap.add_argument(
+        "--preset",
+        choices=("coding-swarm-16", "mixed-interactive-64", "rag-250k-burst"),
+        default="coding-swarm-16",
+    )
+    cap.add_argument("--trace", type=Path, help="Optional JSONL request trace overriding --preset")
+    cap.add_argument("--min-slo", type=float, default=0.95)
+    cap.add_argument("--ttft-slo-ms", type=float, default=1500.0)
+    cap.add_argument("--itl-slo-ms", type=float, default=250.0)
+    cap.add_argument("--anchor-hourly-usd", type=float, default=16.80)
+    cap.add_argument("--spot-hourly-usd", type=float, default=5.04)
+    cap.add_argument("--seed", type=int, default=42)
+    cap.add_argument("--json", action="store_true", help="Write the ranked study as JSON")
     return parser
 
 
@@ -193,6 +213,14 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_wave_21_markdown(report))
 
+    if args.suite == "waves22-23":
+        from .waves_22_23_e2e_harness import Waves22To23RuntimeHarnessV3, format_waves_22_23_markdown
+
+        report = Waves22To23RuntimeHarnessV3().run_all_phases()
+        reports["waves22-23"] = report
+        if not args.json:
+            markdown.append(format_waves_22_23_markdown(report))
+
     passed = all(report.passed for report in reports.values())
     if args.json:
         print(json.dumps({"passed": passed, "suites": {key: asdict(report) for key, report in reports.items()}},
@@ -260,6 +288,38 @@ def _warm_state_info(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -
     return 0
 
 
+def _simulate_capacity(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    from .fleet_capacity_cli_runner import run_capacity_study
+
+    try:
+        study = run_capacity_study(
+            preset=args.preset,
+            trace_path=args.trace,
+            min_slo_attainment=args.min_slo,
+            ttft_slo_ms=args.ttft_slo_ms,
+            itl_slo_ms=args.itl_slo_ms,
+            anchor_hourly_usd=args.anchor_hourly_usd,
+            spot_hourly_usd=args.spot_hourly_usd,
+            seed=args.seed,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"simulate-capacity: {exc}", file=stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(study, indent=2), file=stdout)
+    else:
+        stdout.write(study["markdown"])
+        if not study["markdown"].endswith("\n"):
+            stdout.write("\n")
+        print(
+            f"recommended_config: {study['recommended_config']}\n"
+            f"meets_slo_target: {study['meets_slo_target']}",
+            file=stdout,
+        )
+    return 0
+
+
 def run_fleet_ops_command(
     argv: Sequence[str],
     *,
@@ -296,6 +356,8 @@ def run_fleet_ops_command(
         return _e2e_check(args, out)
     if args.command == "inspect-incident":
         return _inspect_incident(args, out, err)
+    if args.command == "simulate-capacity":
+        return _simulate_capacity(args, out, err)
     return _warm_state_info(args, out, err)
 
 

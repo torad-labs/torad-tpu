@@ -530,6 +530,29 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
     "models.inkling2_small.serving.anthropic_message_batches_bridge": (
         "AnthropicMessageBatchesAdapterV3",
     ),
+    "models.inkling2_small.serving.fleet_capacity_cli_runner": (
+        "WORKLOAD_PRESETS",
+        "build_default_candidate_topologies",
+        "build_preset_trace",
+        "load_trace_jsonl",
+        "parse_trace_jsonl",
+        "run_capacity_study",
+    ),
+    "models.inkling2_small.serving.openai_legacy_completions_fim_bridge": (
+        "LegacyCompletionsAndFIMBridgeV3",
+        "ResolvedCompletionRequestV3",
+    ),
+    "models.inkling2_small.serving.qos_aging_admission_queue": (
+        "PoppedAdmissionDecisionV3",
+        "QueuedAdmissionTicketV3",
+        "StarvationFreeQoSAdmissionQueueV3",
+    ),
+    "models.inkling2_small.serving.waves_22_23_e2e_harness": (
+        "Wave23PhaseResult",
+        "Waves22To23RuntimeHarnessV3",
+        "Waves22To23VerificationReportV3",
+        "format_waves_22_23_markdown",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

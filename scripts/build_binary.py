@@ -121,6 +121,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/dspark_calibration_monitor.py",
         "models/inkling2_small/serving/engine.py",
         "models/inkling2_small/serving/fair_batch_prefill.py",
+        "models/inkling2_small/serving/fleet_capacity_cli_runner.py",
         "models/inkling2_small/serving/fleet_capacity_replay_simulator.py",
         "models/inkling2_small/serving/fleet_kv_aware_router_bridge.py",
         "models/inkling2_small/serving/fleet_ops_cli.py",
@@ -151,6 +152,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/numerical_canary.py",
         "models/inkling2_small/serving/nvme_kv_tier.py",
         "models/inkling2_small/serving/offline_batch_idle_filler.py",
+        "models/inkling2_small/serving/openai_legacy_completions_fim_bridge.py",
         "models/inkling2_small/serving/openai_responses_stateful_bridge.py",
         "models/inkling2_small/serving/parallel_fork_beam_planner.py",
         "models/inkling2_small/serving/prefill_ici.py",
@@ -164,6 +166,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/prompt_lookup_drafter.py",
         "models/inkling2_small/serving/quest_and_h2d_bridge.py",
         "models/inkling2_small/serving/quest_page_budget_calibrator.py",
+        "models/inkling2_small/serving/qos_aging_admission_queue.py",
         "models/inkling2_small/serving/radix_subpage_cache.py",
         "models/inkling2_small/serving/repo_span_drafter.py",
         "models/inkling2_small/serving/request_admission_token_estimator.py",
@@ -197,6 +200,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/waves_16_18_e2e_harness.py",
         "models/inkling2_small/serving/waves_19_20_e2e_harness.py",
         "models/inkling2_small/serving/waves_21_spot_and_protocol_e2e.py",
+        "models/inkling2_small/serving/waves_22_23_e2e_harness.py",
     )
 
     targets = list(pkg_inits)
