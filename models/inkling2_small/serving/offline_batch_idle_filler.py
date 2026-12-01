@@ -152,6 +152,8 @@ class OfflineBatchIdleSpoolerV3:
         self._clock = clock
         self._lock = Lock()
         self._warm_group: str | None = None
+        self._closed: bool = False
+        self._closed_stats: dict[str, Any] | None = None
 
         database = ":memory:"
         if spool_dir is not None:
@@ -355,23 +357,46 @@ class OfflineBatchIdleSpoolerV3:
             }))
         return "".join(line + "\n" for line in lines)
 
+    def _stats_locked(self) -> dict[str, Any]:
+        batches = dict.fromkeys(_BATCH_STATUSES, 0)
+        batches.update(dict(self._db.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status")))
+        items = dict(self._db.execute("SELECT state, COUNT(*) FROM items GROUP BY state"))
+        return {
+            "total_batches": sum(batches.values()),
+            "batches_by_status": batches,
+            "queued_items": items.get("queued", 0),
+            "in_flight_items": items.get("dispatched", 0),
+            "completed_items": items.get("completed", 0),
+            "failed_items": items.get("failed", 0),
+            "cancelled_items": items.get("cancelled", 0),
+            "last_dispatched_prefix_group": self._warm_group,
+        }
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            batches = dict.fromkeys(_BATCH_STATUSES, 0)
-            batches.update(dict(self._db.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status")))
-            items = dict(self._db.execute("SELECT state, COUNT(*) FROM items GROUP BY state"))
-            return {
-                "total_batches": sum(batches.values()),
-                "batches_by_status": batches,
-                "queued_items": items.get("queued", 0),
-                "in_flight_items": items.get("dispatched", 0),
-                "completed_items": items.get("completed", 0),
-                "failed_items": items.get("failed", 0),
-                "cancelled_items": items.get("cancelled", 0),
-                "last_dispatched_prefix_group": self._warm_group,
-            }
+            if self._closed:
+                if self._closed_stats is not None:
+                    return dict(self._closed_stats)
+                return {
+                    "total_batches": 0,
+                    "batches_by_status": dict.fromkeys(_BATCH_STATUSES, 0),
+                    "queued_items": 0,
+                    "in_flight_items": 0,
+                    "completed_items": 0,
+                    "failed_items": 0,
+                    "cancelled_items": 0,
+                    "last_dispatched_prefix_group": self._warm_group,
+                }
+            return self._stats_locked()
 
     def close(self) -> None:
         """Close the connection; a new owner will recover any unfinished leases."""
         with self._lock:
+            if self._closed:
+                return
+            try:
+                self._closed_stats = self._stats_locked()
+            except sqlite3.Error:
+                self._closed_stats = None
+            self._closed = True
             self._db.close()

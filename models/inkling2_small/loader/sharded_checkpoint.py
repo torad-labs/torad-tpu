@@ -21,6 +21,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import gc
 import hashlib
 import http.client
 import io
@@ -1038,50 +1039,58 @@ def get_conn(scheme, host, port, force_new=False):
         conns[key] = c
     return c
 
-def fetch_range_into(scheme, host, port, path, start, end_incl, dst_mv, is_gcs):
+def fetch_range_into(scheme, host, port, path, start, end_incl, dst_mv, is_gcs, release_mv=False):
     need = end_incl - start + 1
     force_new = False
     force_tok = False
     last_err = None
-    for attempt in range(8):
-        c = get_conn(scheme, host, port, force_new=force_new)
-        force_new = False
-        headers = {
-            "Host": host,
-            "User-Agent": "curl/8.5.0",
-            "Range": f"bytes={start}-{end_incl}",
-            "Connection": "keep-alive",
-        }
-        if is_gcs:
-            tok = get_gcs_token(force=force_tok)
-            force_tok = False
-            if tok:
-                headers["Authorization"] = f"Bearer {tok}"
-        try:
-            c.request("GET", path, headers=headers)
-            r = c.getresponse()
-            if r.status not in (200, 206):
-                st = r.status
-                r.read()
-                if st == 401 and is_gcs:
-                    force_tok = True
-                    force_new = True
-                    continue
-                raise IOError(f"HTTP {st} for range {start}-{end_incl}")
-            got = 0
-            while got < need:
-                n = r.readinto(dst_mv[got:need])
-                if not n:
-                    break
-                got += n
-            if got == need:
-                return need
-            raise IOError(f"Short read {got} != {need}")
-        except Exception as exc:
-            last_err = exc
-            force_new = True
-            time.sleep(min(0.2 * (2 ** attempt), 4.0))
-    raise IOError(f"Range {start}-{end_incl} failed: {last_err}")
+    try:
+        for attempt in range(8):
+            c = get_conn(scheme, host, port, force_new=force_new)
+            force_new = False
+            headers = {
+                "Host": host,
+                "User-Agent": "curl/8.5.0",
+                "Range": f"bytes={start}-{end_incl}",
+                "Connection": "keep-alive",
+            }
+            if is_gcs:
+                tok = get_gcs_token(force=force_tok)
+                force_tok = False
+                if tok:
+                    headers["Authorization"] = f"Bearer {tok}"
+            try:
+                c.request("GET", path, headers=headers)
+                r = c.getresponse()
+                if r.status not in (200, 206):
+                    st = r.status
+                    r.read()
+                    if st == 401 and is_gcs:
+                        force_tok = True
+                        force_new = True
+                        continue
+                    raise IOError(f"HTTP {st} for range {start}-{end_incl}")
+                got = 0
+                while got < need:
+                    sub = dst_mv[got:need]
+                    try:
+                        n = r.readinto(sub)
+                    finally:
+                        sub.release()
+                    if not n:
+                        break
+                    got += n
+                if got == need:
+                    return need
+                raise IOError(f"Short read {got} != {need}")
+            except Exception as exc:
+                last_err = exc
+                force_new = True
+                time.sleep(min(0.2 * (2 ** attempt), 4.0))
+        raise IOError(f"Range {start}-{end_incl} failed: {last_err}")
+    finally:
+        if release_mv:
+            dst_mv.release()
 
 pool = None
 pool_size = 0
@@ -1093,6 +1102,7 @@ try:
         job = json.loads(line)
         shm = None
         mv = None
+        slice_mvs = []
         try:
             nbytes = int(job["nbytes"])
             rw = max(1, int(job.get("range_workers", 8)))
@@ -1114,7 +1124,7 @@ try:
                 resource_tracker.unregister(shm._name, "shared_memory")
             except Exception:
                 pass
-            mv = memoryview(shm.buf)[:nbytes]
+            mv = shm.buf[:nbytes]
             if nbytes > 0:
                 if nbytes <= chunk_b or rw == 1:
                     fetch_range_into(scheme, host, port, path, 0, nbytes - 1, mv, is_gcs)
@@ -1123,10 +1133,13 @@ try:
                     off = 0
                     while off < nbytes:
                         end = min(nbytes, off + chunk_b)
-                        futs.append(pool.submit(fetch_range_into, scheme, host, port, path, off, end - 1, mv[off:end], is_gcs))
+                        smv = mv[off:end]
+                        slice_mvs.append(smv)
+                        futs.append(pool.submit(fetch_range_into, scheme, host, port, path, off, end - 1, smv, is_gcs, True))
                         off = end
                     for f in futs:
                         f.result()
+                    futs.clear()
             exp_sha = str(job.get("sha256") or "")
             if exp_sha:
                 got_sha = hashlib.sha256(mv).hexdigest()
@@ -1138,6 +1151,9 @@ try:
             sys.stdout.write(json.dumps({"ok": False, "err": str(exc)}) + "\n")
             sys.stdout.flush()
         finally:
+            for smv in slice_mvs:
+                smv.release()
+            slice_mvs.clear()
             if mv is not None:
                 mv.release()
             if shm is not None:
@@ -1221,6 +1237,7 @@ class _ShmParallelFetcher:
                 except Exception:
                     pass
         self._procs.clear()
+        gc.collect()
         for shm in self._shms:
             try:
                 shm.close()
@@ -1306,7 +1323,7 @@ class _ShmParallelFetcher:
                 tag, nbytes = active.pop(wid)
                 if not resp.get("ok"):
                     raise IOError(f"SharedMemory fetch failed for {tag!r}: {resp.get('err')}")
-                mv = memoryview(self._shms[wid].buf)[:nbytes]
+                mv = self._shms[wid].buf[:nbytes]
                 try:
                     on_ready(tag, mv, nbytes)
                 finally:
@@ -1517,6 +1534,8 @@ def _load_sharded_weights(
                     chip_bufs[c].block_until_ready()
                 dev_slice.delete()
                 dev_lo.delete()
+                sub_np = None
+        host_np = None
 
     try:
         # 1. Load chunked tensors largest-first, strictly one tensor at a time, so HBM3

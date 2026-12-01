@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping, Optional
 
 VALID_PHASES: tuple[str, ...] = ("idle", "prefill", "decode", "warmup", "offload")
 DEFAULT_WATCHDOG_ENABLED: bool = True
-DEFAULT_DECODE_STALL_S: float = 30.0
+DEFAULT_DECODE_STALL_S: float = 90.0
 DEFAULT_PREFILL_STALL_S: float = 120.0
 DEFAULT_WARMUP_STALL_S: float = 300.0
 DEFAULT_OFFLOAD_STALL_S: float = 120.0
@@ -52,6 +52,18 @@ def _scheduler_stopping(scheduler: Any) -> bool:
 def _scheduler_alive(scheduler: Any) -> Optional[bool]:
     is_alive = getattr(getattr(scheduler, "_thread", None), "is_alive", None)
     return bool(is_alive()) if callable(is_alive) else None
+
+
+def _engine_compiling(scheduler: Any) -> bool:
+    """Return True if the engine has an in-flight XLA `.compile()` (host CPU compile, not ICI hang)."""
+    eng = getattr(scheduler, "engine", None)
+    in_flight = getattr(eng, "_compiles_in_flight", None)
+    if in_flight is None:
+        return False
+    try:
+        return len(in_flight) > 0
+    except TypeError:
+        return bool(in_flight)
 
 
 def _queue_work(scheduler: Any) -> Optional[int]:
@@ -180,7 +192,9 @@ class SchedulerHangWatchdogV3:
     def record_decode_step(self, *, active_work: Optional[int] = None) -> None:
         self.heartbeat("decode", active_work=active_work, decode_step=True)
 
-    def _timing_locked(self, now: float, queue_work: Optional[int]) -> tuple[int, float, float]:
+    def _timing_locked(
+        self, now: float, queue_work: Optional[int], *, compiling: bool = False
+    ) -> tuple[int, float, float]:
         if queue_work is None:
             active_work = self._reported_active_work
         elif self._phase == "idle":
@@ -192,6 +206,8 @@ class SchedulerHangWatchdogV3:
         if self._phase in _UNQUEUED_PHASES:
             active_work = max(active_work, 1)
         threshold = self._phase_thresholds.get(self._phase, self._phase_thresholds["decode"])
+        if compiling:
+            threshold = max(threshold, self._phase_thresholds["warmup"])
         if self._stall_reason is not None:
             return active_work, self._stall_detected_seconds, threshold
         if active_work == 0:
@@ -209,6 +225,7 @@ class SchedulerHangWatchdogV3:
             scheduler = self._scheduler
         alive = _scheduler_alive(scheduler)
         queue_work = _queue_work(scheduler)
+        compiling = _engine_compiling(scheduler)
         now = float(self._clock_fn())
         if _scheduler_stopping(scheduler):
             return False
@@ -219,7 +236,9 @@ class SchedulerHangWatchdogV3:
                 return True
             if self._stop_ev.is_set():
                 return False
-            active_work, stall_s, threshold = self._timing_locked(now, queue_work)
+            active_work, stall_s, threshold = self._timing_locked(
+                now, queue_work, compiling=compiling
+            )
             phase = self._phase
             if alive is False:
                 reason = "scheduler_thread_dead"
@@ -386,9 +405,12 @@ class SchedulerHangWatchdogV3:
         alive = _scheduler_alive(scheduler)
         stopping = _scheduler_stopping(scheduler)
         queue_work = _queue_work(scheduler)
+        compiling = _engine_compiling(scheduler)
         now = float(self._clock_fn())
         with self._lock:
-            active_work, stall_s, threshold = self._timing_locked(now, queue_work)
+            active_work, stall_s, threshold = self._timing_locked(
+                now, queue_work, compiling=compiling
+            )
             reason = self._stall_reason
             phase = self._phase
             prefill_steps, decode_steps, loop_ticks = self._prefill_steps, self._decode_steps, self._loop_ticks

@@ -95,7 +95,7 @@ def test_long_idle_does_not_count_toward_busy_stall():
 def test_watchdog_env_defaults_invalid_values_and_override(monkeypatch):
     keys = {
         "ENABLED": "1",
-        "DECODE_STALL_S": "30",
+        "DECODE_STALL_S": "90",
         "PREFILL_STALL_S": "120",
         "WARMUP_STALL_S": "300",
         "OFFLOAD_STALL_S": "120",
@@ -103,7 +103,7 @@ def test_watchdog_env_defaults_invalid_values_and_override(monkeypatch):
         "POLL_INTERVAL_S": "1.0",
     }
     defaults = {
-        "decode_stall_s": 30.0, "prefill_stall_s": 120.0, "warmup_stall_s": 300.0,
+        "decode_stall_s": 90.0, "prefill_stall_s": 120.0, "warmup_stall_s": 300.0,
         "offload_stall_s": 120.0, "exit_grace_s": 10.0, "poll_interval_s": 1.0,
     }
     for key in keys:
@@ -393,3 +393,32 @@ def test_binary_manifest_includes_watchdog_module():
     root = Path(__file__).resolve().parents[3]
     targets = _collect_module_targets(root)
     assert "models.inkling2_small.serving.hang_watchdog" in {target.dotted_name for target in targets}
+
+
+def test_active_xla_compile_uses_warmup_threshold_without_false_decode_stall():
+    clock = _Clock()
+    in_flight = {"decode_top_p_b1": object()}
+    scheduler = SimpleNamespace(
+        _active=[object()],
+        _inbox=Queue(),
+        engine=SimpleNamespace(_compiles_in_flight=in_flight),
+    )
+    watchdog = SchedulerHangWatchdogV3(
+        scheduler,
+        environ={},
+        clock_fn=clock,
+        decode_stall_s=30.0,
+        warmup_stall_s=300.0,
+        dump_stream=io.StringIO(),
+    )
+    watchdog.heartbeat("decode", active_work=1)
+    clock.advance(120.0)
+    assert not watchdog.check_once()
+    assert watchdog.healthy
+    assert watchdog.status()["threshold_seconds"] == 300.0
+
+    # Once the compile finishes (or exceeds warmup_stall_s), normal decode stall detection resumes.
+    in_flight.clear()
+    assert watchdog.status()["threshold_seconds"] == 30.0
+    assert watchdog.check_once()
+    assert watchdog.stall_reason == "phase_decode_stalled"

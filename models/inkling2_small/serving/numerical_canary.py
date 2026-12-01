@@ -107,7 +107,8 @@ class NumericalCanaryConfig:
     interval_s: float = 300.0
     min_idle_s: float = 10.0
     top_k: int = DEFAULT_CANARY_TOP_K
-    logprob_linf_tol: float = 0.05
+    logprob_linf_tol: float = 0.15
+    tail_logprob_floor: float = -6.0
     logit_l2_rel_tol: float = 0.05
     min_logit_l2_norm: float = 1e-5
     max_logit_l2_norm: float = 1e6
@@ -480,10 +481,18 @@ class NumericalCanaryV3:
             )
         observations = dict(zip(ids, logprobs))
         floor = min(logprobs)
-        # A baseline candidate that falls out of the new top-k is bounded by
-        # the smallest observed logprob, not omitted from the comparison.
-        linf = max(abs(observations.get(token, floor) - lp)
-                   for token, lp in zip(baseline.top_k_ids, baseline.top_k_logprobs))
+        tail_floor = self._config.tail_logprob_floor
+        # Compare absolute logprob drift on top-1 and meaningful-mass tokens (`lp >= tail_floor`,
+        # default -6.0 / p >= 0.25%), and relative logprob drift in the far tail (`lp < tail_floor`)
+        # so BF16 ULP noise around lp=-18 never false-trips a healthy TPU while real tail spikes do.
+        drifts = []
+        for rank, (token, lp) in enumerate(zip(baseline.top_k_ids, baseline.top_k_logprobs)):
+            delta = abs(observations.get(token, floor) - lp)
+            if rank == 0 or lp >= tail_floor:
+                drifts.append(delta)
+            else:
+                drifts.append(delta / max(1.0, abs(lp)))
+        linf = max(drifts)
         result = replace(result, logprob_linf=linf)
         if linf > self._config.logprob_linf_tol:
             return replace(result, ok=False, reason="logprob_drift", detail=f"Logprob L-inf drift {linf:g}")

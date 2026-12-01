@@ -598,3 +598,28 @@ def test_numerical_canary_idle_probe_supports_keyword_only_top_k():
     assert canary.run_boot_probe().ok
     periodic = canary.run_probe_once(check_idle=True)
     assert periodic.ok and not periodic.skipped
+
+
+def test_numerical_canary_tolerates_far_tail_bf16_jitter_but_catches_real_drift():
+    # Sharp prompt: rank 0 near p=1, ranks 6-8 deep in the far tail (p ~ 1e-8, logprob ~ -18.4).
+    sharp_base = ((11, 22, 33, 44), (-0.001, -7.5, -18.4, -19.2), False, 20.0)
+    # Normal BF16 ULP jitter in the far tail (~0.15-0.30 absolute, <2% relative) must NOT trip.
+    far_tail_jitter = ((11, 22, 33, 55), (-0.002, -7.65, -18.65, -19.5), False, 20.0)
+    # Real corruption: far-tail candidate spikes to high probability (delta=16.4, rel=0.89).
+    far_tail_spike = ((11, 33, 22, 44), (-0.001, -2.0, -7.5, -19.2), False, 20.0)
+    # Real corruption: rank-0 logprob drops materially (raw abs delta=0.25 > 0.15).
+    top1_drift = ((11, 22, 33, 44), (-0.251, -7.5, -18.4, -19.2), False, 20.0)
+
+    seq = iter((sharp_base, far_tail_jitter, far_tail_spike))
+    canary = NumericalCanaryV3(lambda *_: next(seq), config=NumericalCanaryConfig(top_k=4))
+    assert canary.run_boot_probe().ok
+    jitter_res = canary.run_probe_once()
+    assert jitter_res.ok and jitter_res.logprob_linf < 0.05
+    spike_res = canary.run_probe_once()
+    assert not spike_res.ok and spike_res.reason == "logprob_drift"
+
+    seq2 = iter((sharp_base, top1_drift))
+    canary2 = NumericalCanaryV3(lambda *_: next(seq2), config=NumericalCanaryConfig(top_k=4))
+    assert canary2.run_boot_probe().ok
+    top1_res = canary2.run_probe_once()
+    assert not top1_res.ok and top1_res.reason == "logprob_drift"

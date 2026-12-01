@@ -101,8 +101,9 @@ def build_tiered_warmup_plan(
                 essential_decode.append(DecodeShape(b, "full_vocab", plain=True))
             if include_shared_prefix and b >= 2:
                 secondary_decode.append(DecodeShape(b, "full_vocab", shared_prefix=True))
-        if include_top_p and (b == 1 or b >= 8):
-            secondary_decode.append(DecodeShape(b, "top_p"))
+        if include_top_p and (b in _ESSENTIAL_DECODE or b >= 8):
+            top_p_shapes = essential_decode if b in _ESSENTIAL_DECODE else secondary_decode
+            top_p_shapes.append(DecodeShape(b, "top_p"))
         if include_greedy and b == 1:
             secondary_decode.append(DecodeShape(b, "greedy"))
 

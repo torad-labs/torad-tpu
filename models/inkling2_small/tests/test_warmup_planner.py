@@ -24,6 +24,7 @@ def test_first_traffic_waits_only_for_essential_shapes():
     assert _decode(plan.essential) == {
         *((b, "full_vocab", False, False) for b in (1, 4, 8, 12)),
         (1, "full_vocab", False, True),
+        *((b, "top_p", False, False) for b in (1, 4, 8, 12)),
     }
 
 
@@ -36,7 +37,7 @@ def test_secondary_covers_remaining_live_shapes_without_dead_none_variants():
     assert _decode(plan.secondary) == {
         *((b, "full_vocab", False, False) for b in (2, 16, 24, 32)),
         *((b, "full_vocab", True, False) for b in (2, 4, 8, 12, 16, 24, 32)),
-        *((b, "top_p", False, False) for b in (1, 8, 12, 16, 24, 32)),
+        *((b, "top_p", False, False) for b in (16, 24, 32)),
         (1, "greedy", False, False),
     }
     combined = plan.select("all")
@@ -290,5 +291,5 @@ def test_essential_dummy_dispatch_warms_helpers_and_leaves_reserved_state_unchan
     assert helpers == [True]
     assert summary["ran_slot_page_helpers"]
     assert summary["workers"] == 1
-    assert summary["compiled"] == 5  # two prefill modes, one commit, and two B=1 decode programs
+    assert summary["compiled"] == 6  # two prefill modes, one commit, and three B=1 decode programs (full_vocab, plain, top_p)
     assert tuple(int(arr[0]) for arr in (engine.gkv, engine.slots, engine.dkv)) == (0, 0, 0)
