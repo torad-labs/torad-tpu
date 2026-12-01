@@ -3234,12 +3234,12 @@ class LiveTPUv3Engine:
     """Complete live 4-chip TPU `v5p-8` engine for abliterated Inkling 2 Small + Tuned DSpark."""
 
     PREFILL_CHUNKS: tuple[int, ...] = PADDED_PREFILL_BUCKETS
-    BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64)
-    # Single static full-context page-table width (288 * 1024 = 294,912 tokens):
+    BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+    # Single static full-context page-table width (320 * 1024 = 327,680 tokens, +32K compaction headroom):
     # `blockspec_far_splitk_pallas` drives its loop dynamically via SMEM `active_pages_per_split`
     # and skips far attention entirely when `num_far_pages == 0`, so eliminating smaller buckets
-    # prevents mid-conversation XLA compile stalls across 4K/16K/64K/128K->291K at zero runtime cost.
-    PAGE_BUCKETS: tuple[int, ...] = (288,)
+    # prevents mid-conversation XLA compile stalls across 4K/16K/64K/128K->320K at zero runtime cost.
+    PAGE_BUCKETS: tuple[int, ...] = (320,)
     supports_stochastic_dspark: bool = True
 
     def __init__(
@@ -3248,7 +3248,7 @@ class LiveTPUv3Engine:
         *,
         dspark_weights: TunedDSparkWeightsV3 | None = None,
         mesh: Mesh | None = None,
-        max_context: int = 294_912,
+        max_context: int = 327_680,
         max_slots: int = 32,
         global_kv_pages: int = 1280,
         global_kv_dtype: jnp.dtype = jnp.int8,
@@ -3341,6 +3341,9 @@ class LiveTPUv3Engine:
         self.v_loc = int(weights.token_embd.shape[1])
         self.max_context = int(max_context)
         self.max_pages_per_seq = (self.max_context + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+        # Keep one dynamic full-context bucket matching `max_pages_per_seq` so custom `--max-context`
+        # (including 320K physical headroom above 288K) never truncates block tables or adds extra buckets.
+        self.PAGE_BUCKETS = (max(1, self.max_pages_per_seq),)
         # Reserve slot 0 & page 0 as dummy sinks OUTSIDE `max_slots` / `global_kv_pages`
         # so the full advertised capacity (`1..max_slots` & `1..global_kv_pages`) is usable!
         self.max_slots = int(max_slots)
@@ -4735,10 +4738,12 @@ class LiveTPUv3Engine:
 
                 if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
                     if self._async_snapshotter is not None and self._async_snapshotter.pending_count > 0:
-                        self._async_snapshotter.flush()
+                        self._async_snapshotter.wait_for_hashes(plan.page_hashes)
                     if self._async_turn_parker is not None and self._async_turn_parker.pending_count > 0:
-                        self._async_turn_parker.flush()
-                        self._drain_async_reclaims()
+                        if self._async_turn_parker.wait_if_matching(
+                            prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE
+                        ):
+                            self._drain_async_reclaims()
                     pmatch = self.prefix_cache.match_prompt(prompt_tokens)
                     if pmatch.matched_tokens > 0 and pmatch.boundary_snapshot is not None:
                         sess.page_table = list(pmatch.phys_pages)
@@ -5126,12 +5131,16 @@ class LiveTPUv3Engine:
             spent_tokens = 0
 
         for sl in rest_group:
+            if spent_tokens > 0 and spent_tokens >= int(max_total_tokens):
+                # Never stall decode with degenerate 16-token full-weight passes once token budget is spent.
+                results[idx_by_sid[sl.session_id]] = (0, None)
+                continue
             rem_budget = max(16, int(max_total_tokens) - spent_tokens)
             cn, ftok = self.prefill_one_chunk(
                 sl.session_id,
                 temperature=sl.temperature,
                 top_p=sl.top_p,
-                max_chunk_tokens=rem_budget if spent_tokens > 0 else None,
+                max_chunk_tokens=rem_budget if spent_tokens > 0 else min(int(max_total_tokens), 2048),
             )
             spent_tokens += cn
             results[idx_by_sid[sl.session_id]] = (cn, ftok)

@@ -59,7 +59,13 @@ from models.inkling2_small.serving.admission import (
     PrefixAwareAdmissionControllerV3,
     decompose_engine_page_pool_v3,
     engine_tracks_kv_pages_v3,
+    inspect_prefix_match_v3,
     partition_batch_by_sampling_regime_v3,
+)
+from models.inkling2_small.serving.prefill_storm_guard import (
+    PrefillStormGuard,
+    choose_prefill_pass_indices,
+    filter_two_lane_admission_indices,
 )
 from models.inkling2_small.serving.async_decode_pipeline import (
     AsyncDecodePipelineController,
@@ -551,6 +557,9 @@ class AsyncLiveTPUv3Scheduler:
         from models.inkling2_small.serving.live_preemption import LivePreemptionCoordinatorV3
 
         self._preemptor = LivePreemptionCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
+        self._storm_guard = PrefillStormGuard(
+            min_decode_steps_per_prefill=self.active_decode_steps_per_prefill,
+        )
         self._autopin_queue: "queue.SimpleQueue[Tuple[list[int], str]]" = queue.SimpleQueue()
         self.decode_steps_dispatched: int = 0
         self.last_host_post_step_us: float = 0.0
@@ -618,6 +627,10 @@ class AsyncLiveTPUv3Scheduler:
     def preemption_stats(self) -> dict[str, int]:
         """Return live mid-decode preemption & resume counters."""
         return self._preemptor.stats()
+
+    def prefill_storm_stats(self) -> dict[str, float | int]:
+        """Return wall-time prefill pacing and two-lane admission counters."""
+        return self._storm_guard.stats()
 
     def _drain_autopin_queue(self) -> None:
         """Execute at most one queued system-prefix pin per idle scheduler tick on the TPU thread."""
@@ -961,13 +974,14 @@ class AsyncLiveTPUv3Scheduler:
         else:
             pending_list = pending_raw
         free_unpinned, evictable_cached = decompose_engine_page_pool_v3(self.engine)
+        pc = getattr(self.engine, "prefix_cache", None)
         admitted_idx = self._admission_ctrl.select_from_requests(
             pending_list,
             free_unpinned_pages=free_unpinned,
             evictable_cached_pages=evictable_cached,
             active_decode_count=len(self._active),
             max_batch_slots_available=slots_avail,
-            prefix_cache=getattr(self.engine, "prefix_cache", None),
+            prefix_cache=pc,
         )
         # Preserve idle fail-fast contract: if completely idle and head prompt exceeds total pool,
         # admit index 0 so `begin_prefill` immediately returns a clean capacity error to the caller.
@@ -976,6 +990,35 @@ class AsyncLiveTPUv3Scheduler:
 
         if not admitted_idx:
             return
+
+        # Two-lane prefill storm admission: warm/cached turns enter immediately while heavy cold
+        # prefills (`> 2048` uncached tokens) stay bounded so cold bursts never flood active slots.
+        if len(admitted_idx) > 1 or self._prefilling:
+            warm_thresh = self._storm_guard.warm_cold_tokens_threshold
+            active_heavy = sum(
+                1 for j in self._prefilling if self._remaining_prefill_tokens(j) > warm_thresh
+            )
+            cold_ests: list[int] = []
+            for idx in admitted_idx:
+                ptoks = pending_list[idx].prompt_tokens
+                if pc is not None:
+                    try:
+                        info = inspect_prefix_match_v3(pc, ptoks, page_size=BLOCKSPEC_PAGE_SIZE)
+                        cold_ests.append(max(0, len(ptoks) - int(info.replay_start_tokens)))
+                    except Exception:
+                        cold_ests.append(len(ptoks))
+                else:
+                    cold_ests.append(len(ptoks))
+            admitted_idx, deferred_heavy = filter_two_lane_admission_indices(
+                admitted_idx,
+                cold_ests,
+                active_heavy_prefills=active_heavy,
+                max_concurrent_heavy_prefills=self._storm_guard.max_concurrent_heavy_prefills,
+                warm_cold_tokens_threshold=warm_thresh,
+            )
+            self._storm_guard.heavy_admission_deferrals += deferred_heavy
+            if not admitted_idx:
+                return
 
         admitted_set = set(admitted_idx)
         self._pending = deque(r for i, r in enumerate(pending_list) if i not in admitted_set)
@@ -1074,37 +1117,46 @@ class AsyncLiveTPUv3Scheduler:
 
     def _step_prefill_chunk(self, token_budget: int) -> None:
         spent = 0
-        max_ctx = int(getattr(self.engine, "max_context", 294_912))
+        max_ctx = int(getattr(self.engine, "max_context", 327_680))
         batched_fn = getattr(self.engine, "prefill_batched_chunks", None)
         detok_entries: list[PackedDetokEntry] = []
 
         while self._prefilling and spent < token_budget:
-            # Drop any cancelled prefill jobs at head
-            while self._prefilling and self._prefilling[0].req.cancelled.is_set():
-                cancelled_job = self._prefilling.popleft()
-                self.engine.close_session(cancelled_job.session_id)
-                cancelled_job.req.out_queue.put(None)
-            if not self._prefilling:
-                break
-
-            # Optional multi-prompt prefill coalescing when engine exposes `prefill_batched_chunks`
-            if batched_fn is not None and len(self._prefilling) > 1:
-                rem_budget = max(1, token_budget - spent)
-                max_coalesce = (
-                    self.max_batch_size
-                    if not self._active
-                    else max(2, min(self.max_batch_size, max(2, rem_budget // 256)))
-                )
-                batch_jobs: list[_PrefillJob] = []
-                while self._prefilling and len(batch_jobs) < max_coalesce:
+            # Drop any cancelled prefill jobs cleanly before selecting the next pass
+            if any(j.req.cancelled.is_set() for j in self._prefilling):
+                kept_pf: "deque[_PrefillJob]" = deque()
+                while self._prefilling:
                     cand = self._prefilling.popleft()
                     if cand.req.cancelled.is_set():
                         self.engine.close_session(cand.session_id)
                         cand.req.out_queue.put(None)
-                        continue
-                    batch_jobs.append(cand)
-                if not batch_jobs:
-                    break
+                    else:
+                        kept_pf.append(cand)
+                self._prefilling = kept_pf
+            if not self._prefilling:
+                break
+
+            rem_list = [self._remaining_prefill_tokens(j) for j in self._prefilling]
+            head_skips = self._prefilling[0].hol_skips
+            sel = choose_prefill_pass_indices(
+                rem_list,
+                has_active_decode=bool(self._active),
+                active_token_budget=min(token_budget - spent, self.active_prefill_token_budget),
+                idle_token_budget=max(1, token_budget - spent),
+                coalesced_max_chunk=512,
+                coalesced_batch_size=4,
+                head_hol_skips=head_skips,
+                max_hol_skips=8,
+            )
+            if sel.mode == "none":
+                break
+
+            # Coalesced warm-suffix pass (`2..4` jobs each <= 512 remaining tokens -> ONE TPU pass!)
+            if sel.mode == "coalesced_warm" and batched_fn is not None:
+                chosen_set = set(sel.indices)
+                pf_list = list(self._prefilling)
+                batch_jobs = [pf_list[i] for i in sel.indices]
+                self._prefilling = deque(j for i, j in enumerate(pf_list) if i not in chosen_set)
                 try:
                     batch_out = batched_fn(
                         [j.session_id for j in batch_jobs],
@@ -1126,13 +1178,20 @@ class AsyncLiveTPUv3Scheduler:
                     else:
                         self._activate_after_prefill(j, int(first_tok), max_ctx, detok_entries)
 
-                # If an active decode is now waiting, cap burst to `active_prefill_token_budget`
-                if self._active and spent >= self.active_prefill_token_budget:
+                # While decodes are active, yield strictly after ONE bounded TPU prefill pass.
+                if self._active:
                     break
                 continue
 
-            self._promote_shortest_prefill_to_head()
+            # Single-session SRTF pass (strictly ONE bounded chunk; never loops rest_group!)
+            best_idx = sel.indices[0]
+            if best_idx == 0 and head_skips >= 8:
+                self._prefilling[0].hol_skips = 0
+            elif best_idx > 0:
+                self._prefilling[0].hol_skips += 1
+                self._prefilling.rotate(-best_idx)
             job = self._prefilling[0]
+            chunk_cap = max(1, min(token_budget - spent, sel.token_budget))
             try:
                 if hasattr(self.engine, "prefill_one_chunk"):
                     if self._prefill_accepts_max_chunk:
@@ -1140,7 +1199,7 @@ class AsyncLiveTPUv3Scheduler:
                             job.session_id,
                             temperature=job.req.temperature,
                             top_p=job.req.top_p,
-                            max_chunk_tokens=max(1, token_budget - spent),
+                            max_chunk_tokens=chunk_cap,
                         )
                     else:
                         chunk_n, first_tok = self.engine.prefill_one_chunk(
@@ -1163,11 +1222,10 @@ class AsyncLiveTPUv3Scheduler:
 
             spent += max(int(chunk_n), 1)
             if first_tok is None:
-                # Admit newly arrived short requests BEFORE rotating so they step ahead of long docs!
                 if not self._inbox.empty():
                     self._admit_pending()
                 self._prefilling.rotate(-1)
-                if self._active and spent >= self.active_prefill_token_budget:
+                if self._active:
                     break
                 continue
 
@@ -1175,8 +1233,7 @@ class AsyncLiveTPUv3Scheduler:
             self._activate_after_prefill(job, int(first_tok), max_ctx, detok_entries)
             if not self._inbox.empty():
                 self._admit_pending()
-            # As soon as a stream enters `_active`, cap prefill burst so TTFT/ITL stays tight
-            if self._active and spent >= self.active_prefill_token_budget:
+            if self._active:
                 break
 
         if detok_entries:
@@ -1369,19 +1426,19 @@ class AsyncLiveTPUv3Scheduler:
         detok_entries.append(PackedDetokEntry(act=act, token_ids=tuple(kept)))
         return True
 
+    def _has_warm_waiting_prefill(self) -> bool:
+        return any(self._remaining_prefill_tokens(j) <= 512 for j in self._prefilling)
+
     def _is_prefill_interleave_due(self) -> bool:
-        """Return True if admission or a prefill slice should run after the current decode step."""
+        """Return True if admission or a wall-time-paced prefill slice should run after this decode step."""
         if self._pending or (not self._inbox.empty()):
             return True
         if self._prefilling:
-            n_wait = len(self._prefilling)
-            eff_steps = (
-                max(1, self.active_decode_steps_per_prefill // 2)
-                if n_wait >= 2
-                else self.active_decode_steps_per_prefill
+            return self._storm_guard.should_interleave_prefill(
+                has_active_decode=True,
+                has_warm_prefill=self._has_warm_waiting_prefill(),
+                extra_decode_steps=1,
             )
-            if (self._decode_steps_since_prefill + 1) >= eff_steps:
-                return True
         return False
 
     def _process_materialized_pipeline_step(
@@ -1524,11 +1581,13 @@ class AsyncLiveTPUv3Scheduler:
                             # submissions enter `_pending` together before first TPU dispatch.
                             time.sleep(0.00005)
 
-                    max_ctx = int(getattr(self.engine, "max_context", 294_912))
+                    max_ctx = int(getattr(self.engine, "max_context", 327_680))
 
                     # 0. Warm 1-step async host<->TPU decode pipeline steady-state fast path:
                     #    Dispatch step `t+1` from on-device `next_meta` BEFORE blocking to
                     #    materialize step `t`, eliminating the ~0.9-1.16 ms inter-step host bubble!
+                    t_dec_iter0 = time.perf_counter()
+                    ran_decode_step = False
                     if self._pipeline.has_in_flight:
                         self._drain_inbox()
                         detok_entries: list[PackedDetokEntry] = []
@@ -1599,6 +1658,10 @@ class AsyncLiveTPUv3Scheduler:
                                 self.last_host_post_step_us = (
                                     time.perf_counter() - t_post0
                                 ) * 1e6
+                                self._storm_guard.record_decode_step(
+                                    time.perf_counter() - t_dec_iter0,
+                                    has_waiting_prefill=bool(self._prefilling or self._pending),
+                                )
                                 if self._prefilling:
                                     self._decode_steps_since_prefill += 1
                                 else:
@@ -1639,6 +1702,7 @@ class AsyncLiveTPUv3Scheduler:
 
                         # Drain in-flight step cleanly before prefill, admission, or batch/regime change
                         self._flush_pipeline_if_active(max_ctx, detok_entries)
+                        ran_decode_step = True
                         if detok_entries:
                             self._detok_queue.put(
                                 PackedDetokBatch(entries=tuple(detok_entries))
@@ -1882,42 +1946,57 @@ class AsyncLiveTPUv3Scheduler:
                                             )
 
                             self._active = still_active
+                            ran_decode_step = True
                             if detok_entries:
                                 self._detok_queue.put(PackedDetokBatch(entries=tuple(detok_entries)))
                             self.last_host_post_step_us = (time.perf_counter() - t_post0) * 1e6
 
-                    # 2. Admit newly arrived requests & interleave prefill ONLY when pipeline is idle!
+                    dec_wall_s = time.perf_counter() - t_dec_iter0
+
+                    # 2. Admit newly arrived requests & interleave wall-time-paced prefill when pipeline is idle!
                     if not self._pipeline.has_in_flight:
                         self._admit_pending()
+                        if ran_decode_step:
+                            self._storm_guard.record_decode_step(
+                                dec_wall_s,
+                                has_waiting_prefill=bool(self._prefilling),
+                            )
                         if self._prefilling:
                             if self._active:
                                 self._decode_steps_since_prefill += 1
-                                n_wait = len(self._prefilling)
-                                eff_steps = (
-                                    max(1, self.active_decode_steps_per_prefill // 2)
-                                    if n_wait >= 2
-                                    else self.active_decode_steps_per_prefill
-                                )
-                                if self._decode_steps_since_prefill >= eff_steps:
+                                if self._storm_guard.should_interleave_prefill(
+                                    has_active_decode=True,
+                                    has_warm_prefill=self._has_warm_waiting_prefill(),
+                                ):
                                     self._decode_steps_since_prefill = 0
-                                    eff_budget = (
-                                        min(
-                                            self.idle_prefill_token_budget,
-                                            self.active_prefill_token_budget * min(4, n_wait),
-                                        )
-                                        if n_wait >= 2
-                                        else self.active_prefill_token_budget
+                                    t_pf0 = time.perf_counter()
+                                    self._step_prefill_chunk(self.active_prefill_token_budget)
+                                    self._storm_guard.record_prefill_slice(
+                                        time.perf_counter() - t_pf0,
+                                        while_decode_active=True,
                                     )
-                                    self._step_prefill_chunk(eff_budget)
                             else:
                                 self._decode_steps_since_prefill = 0
+                                t_pf0 = time.perf_counter()
                                 self._step_prefill_chunk(self.idle_prefill_token_budget)
+                                self._storm_guard.record_prefill_slice(
+                                    time.perf_counter() - t_pf0,
+                                    while_decode_active=False,
+                                )
                         else:
                             self._decode_steps_since_prefill = 0
-                    elif self._prefilling:
-                        self._decode_steps_since_prefill += 1
+                            self._storm_guard.reset_idle()
                     else:
-                        self._decode_steps_since_prefill = 0
+                        if ran_decode_step or self._active:
+                            self._storm_guard.record_decode_step(
+                                dec_wall_s,
+                                has_waiting_prefill=bool(self._prefilling or self._pending),
+                            )
+                        if self._prefilling:
+                            self._decode_steps_since_prefill += 1
+                        else:
+                            self._decode_steps_since_prefill = 0
+                            self._storm_guard.reset_idle()
                 except Exception as exc:
                     print(
                         f"[tpu-v3-scheduler] Unexpected scheduler loop error: {exc}",

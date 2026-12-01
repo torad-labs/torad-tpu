@@ -479,3 +479,63 @@ def test_anthropic_messages_sse_streams_tool_call_deltas_live_and_records_turn_t
     m = client.get("/metrics").json()
     assert m["turn_token_cache"]["hits"] >= 1
 
+
+def test_async_turn_parker_wait_if_matching_skips_unrelated_sessions():
+    """Verify `wait_if_matching` returns immediately for unrelated prompts while awaiting matching ones."""
+    import threading
+    from models.inkling2_small.serving.turn_continuity import AsyncTurnParker, PendingTurnParkJob
+
+    gate = threading.Event()
+    started = threading.Event()
+
+    def _slow_commit(job: PendingTurnParkJob):
+        started.set()
+        gate.wait(timeout=5.0)
+        return job.slot_id, []
+
+    parker = AsyncTurnParker(_slow_commit)
+    try:
+        sess_a_toks = list(range(10, 120))
+        parker.submit(
+            PendingTurnParkJob(
+                session_id="sess-a",
+                slot_id=0,
+                token_ids=sess_a_toks,
+                page_table=[0],
+                cached_page_hashes=[],
+                device_boundary_tuple=(),
+                device_tail_tuple=None,
+                tail_phys_page=None,
+                submitted_at=0.0,
+            )
+        )
+        assert started.wait(timeout=2.0)
+
+        # Unrelated session B must NOT stall waiting on sess-a's D2H copy!
+        sess_b_toks = list(range(500, 620))
+        t0 = time.monotonic()
+        waited_b = parker.wait_if_matching(sess_b_toks, timeout=2.0)
+        dt_b = time.monotonic() - t0
+        assert waited_b is False
+        assert dt_b < 0.25
+
+        # Follow-up turn of session A MUST wait until sess-a finishes committing
+        done_a = threading.Event()
+        waited_a_box: list[bool] = []
+
+        def _waiter():
+            waited_a_box.append(parker.wait_if_matching(sess_a_toks + [999, 1000], timeout=3.0))
+            done_a.set()
+
+        th = threading.Thread(target=_waiter, daemon=True)
+        th.start()
+        time.sleep(0.05)
+        assert not done_a.is_set()
+        gate.set()
+        assert done_a.wait(timeout=2.0)
+        assert waited_a_box == [True]
+    finally:
+        gate.set()
+        parker.close(timeout=2.0)
+
+

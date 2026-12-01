@@ -12,10 +12,16 @@ from dataclasses import dataclass
 import os
 from typing import Mapping, Optional, Sequence, Tuple
 
+from models.inkling2_small.serving.compaction_guard import (
+    DEFAULT_ADVERTISED_CONTEXT,
+    DEFAULT_PHYSICAL_MAX_CONTEXT,
+    resolve_advertised_context,
+)
+
 KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
-DEFAULT_MAX_CONTEXT = 294912  # 288 * 1024 tokens
+DEFAULT_MAX_CONTEXT = DEFAULT_PHYSICAL_MAX_CONTEXT  # 320 * 1024 = 327,680 (+32K compaction headroom)
 DEFAULT_MAX_BATCH_SIZE = 32
 DEFAULT_GLOBAL_KV_PAGES = 1280
 DEFAULT_DRAFT_DEPTH = 7
@@ -36,6 +42,7 @@ class ServerConfig:
     draft_depth: int = DEFAULT_DRAFT_DEPTH
     kv_mode: str = "int8"
     max_context: int = DEFAULT_MAX_CONTEXT
+    advertised_context: int = DEFAULT_ADVERTISED_CONTEXT
     max_batch_size: int = DEFAULT_MAX_BATCH_SIZE
     global_kv_pages: int = DEFAULT_GLOBAL_KV_PAGES
     system_prefix_file: Optional[str] = None
@@ -123,7 +130,20 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         dest="max_context",
         type=int,
         default=_env_int(env, "TORAD_TPU_MAX_CONTEXT", DEFAULT_MAX_CONTEXT),
-        help=f"Maximum context window in tokens (env TORAD_TPU_MAX_CONTEXT, default {DEFAULT_MAX_CONTEXT}).",
+        help=(
+            f"Physical maximum context window in tokens (env TORAD_TPU_MAX_CONTEXT, "
+            f"default {DEFAULT_MAX_CONTEXT} = 320K with +32K compaction headroom above 288K)."
+        ),
+    )
+    parser.add_argument(
+        "--advertised-context",
+        dest="advertised_context",
+        type=int,
+        default=_env_int(env, "TORAD_TPU_ADVERTISED_CONTEXT", 0),
+        help=(
+            f"Context window advertised on /v1/models (env TORAD_TPU_ADVERTISED_CONTEXT, "
+            f"default 0 = auto {DEFAULT_ADVERTISED_CONTEXT} when --max-context > {DEFAULT_ADVERTISED_CONTEXT})."
+        ),
     )
     parser.add_argument(
         "--max-batch-size",
@@ -222,6 +242,12 @@ def parse_server_args(
         raise ValueError(f"--port must be in [0, 65535], got {ns.port}")
     if ns.max_context <= 0:
         raise ValueError(f"--max-context must be positive, got {ns.max_context}")
+    if ns.advertised_context < 0:
+        raise ValueError(f"--advertised-context must be >= 0, got {ns.advertised_context}")
+    resolved_advertised = resolve_advertised_context(
+        int(ns.max_context),
+        int(ns.advertised_context) if int(ns.advertised_context) > 0 else None,
+    )
     if ns.max_batch_size <= 0:
         raise ValueError(f"--max-batch-size must be positive, got {ns.max_batch_size}")
     if ns.draft_depth < 0 or ns.draft_depth > 15:
@@ -240,6 +266,7 @@ def parse_server_args(
         draft_depth=int(ns.draft_depth),
         kv_mode=str(ns.kv_mode),
         max_context=int(ns.max_context),
+        advertised_context=resolved_advertised,
         max_batch_size=int(ns.max_batch_size),
         global_kv_pages=int(ns.global_kv_pages),
         system_prefix_file=ns.system_prefix_file,
@@ -255,6 +282,19 @@ def parse_server_args(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI & native ELF launcher entrypoint for `torad-tpu-serve`."""
+    import multiprocessing
+    from pathlib import Path
+    import sys
+
+    # When launched via our embedded ELF binary (`torad-tpu-serve`), `sys.executable` points to
+    # the ELF binary rather than `python`, causing `multiprocessing.resource_tracker` to re-exec
+    # `torad-tpu-serve -B -I -c ...`. Point multiprocessing at `$VIRTUAL_ENV/bin/python` when present.
+    venv_dir = os.environ.get("VIRTUAL_ENV", "").strip()
+    if venv_dir:
+        venv_py = Path(venv_dir) / "bin" / "python"
+        if venv_py.is_file() and Path(sys.executable).name != venv_py.name:
+            multiprocessing.set_executable(str(venv_py))
+
     from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
 
     ensure_v5p_libtpu_flags()
@@ -272,6 +312,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         port=config.port,
         model_id=config.model_id,
         max_context=config.max_context,
+        advertised_context=config.advertised_context,
         max_batch_size=config.max_batch_size,
         global_kv_pages=config.global_kv_pages,
         kv_mode=config.kv_mode,
@@ -287,6 +328,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 __all__ = [
+    "DEFAULT_ADVERTISED_CONTEXT",
     "DEFAULT_DRAFT_DEPTH",
     "DEFAULT_GLOBAL_KV_PAGES",
     "DEFAULT_HOST",

@@ -49,6 +49,10 @@ from models.inkling2_small.serving.scheduler import (
     resolve_stop_token_ids,
 )
 from models.inkling2_small.serving.compact_snapshot_and_autopin import AutoSystemPrefixDetectorV3
+from models.inkling2_small.serving.compaction_guard import (
+    fit_compaction_messages_to_budget,
+    resolve_advertised_context,
+)
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
 
@@ -337,6 +341,7 @@ def build_v3_app(
     *,
     model_id: str,
     max_context: int,
+    advertised_context: Optional[int] = None,
     api_key: Optional[str] = None,
     boot_bench: Optional[dict[str, Any]] = None,
     default_temperature: float = V3_DEFAULT_TEMPERATURE,
@@ -346,6 +351,8 @@ def build_v3_app(
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)")
+    eff_advertised_context = resolve_advertised_context(max_context, advertised_context)
+    compaction_self_heals_box = [0]
     activity = _ActivityTracker(clock=clock_fn)
     preempt_watcher = _GCPPreemptionWatcher(
         enabled=enable_preemption_watcher,
@@ -449,9 +456,15 @@ def build_v3_app(
         preempt_fn = getattr(scheduler, "preemption_stats", None)
         if callable(preempt_fn):
             out_metrics["live_preemption"] = preempt_fn()
+        storm_fn = getattr(scheduler, "prefill_storm_stats", None)
+        if callable(storm_fn):
+            out_metrics["prefill_storm_guard"] = storm_fn()
         pld_fn = getattr(eng, "pld_stats", None)
         if callable(pld_fn):
             out_metrics["pld_drafter"] = pld_fn()
+        out_metrics["max_context"] = max_context
+        out_metrics["advertised_context"] = eff_advertised_context
+        out_metrics["compaction_self_heals"] = compaction_self_heals_box[0]
         return out_metrics
 
     @app.get("/v1/models")
@@ -467,7 +480,7 @@ def build_v3_app(
                     "object": "model",
                     "created": int(time.time()),
                     "owned_by": "torad-labs",
-                    "context_window": max_context,
+                    "context_window": eff_advertised_context,
                 }
             ],
         }
@@ -546,6 +559,28 @@ def build_v3_app(
         _maybe_observe_autopin(messages, tools, reasoning_effort, out_toks)
         return out_toks
 
+    def _render_and_encode_guarded(
+        messages: list[dict[str, Any]],
+        tools: Any,
+        reasoning_effort: Any,
+    ) -> Tuple[list[dict[str, Any]], list[int]]:
+        """Encode prompt; if a genuine compaction overrun exceeds budget, self-heal by trimming oldest turns."""
+        fit = fit_compaction_messages_to_budget(
+            messages,
+            encode_fn=lambda ms: _render_and_encode(list(ms), tools, reasoning_effort),
+            max_context=max_context,
+        )
+        if fit.trimmed_messages > 0:
+            compaction_self_heals_box[0] += 1
+            print(
+                f"[torad-tpu-serve] Self-healed compaction overflow: trimmed {fit.trimmed_messages} "
+                f"oldest messages ({fit.original_tokens:,} -> {len(fit.prompt_tokens):,} tokens, "
+                f"max_context={max_context:,})",
+                file=sys.stderr,
+                flush=True,
+            )
+        return fit.messages, fit.prompt_tokens
+
     def _maybe_record_turn_tokens(
         messages: list[dict[str, Any]],
         tools: Any,
@@ -622,9 +657,11 @@ def build_v3_app(
             else ()
         )
 
-        # Offload large prompt rendering + BPE encoding off the asyncio event loop so 294K prompts
+        # Offload large prompt rendering + BPE encoding off the asyncio event loop so 294K-320K prompts
         # never stall concurrent SSE token streams under 20-30 active sessions.
-        prompt_tokens = await asyncio.to_thread(_render_and_encode, messages, tools, reasoning_effort)
+        messages, prompt_tokens = await asyncio.to_thread(
+            _render_and_encode_guarded, messages, tools, reasoning_effort
+        )
         if len(prompt_tokens) >= max_context:
             max_prompt = max(1, max_context - 1)
             return JSONResponse(
@@ -857,7 +894,9 @@ def build_v3_app(
         raw_stop = body.get("stop_sequences")
         stop_strings = tuple(str(s) for s in raw_stop) if isinstance(raw_stop, list) else ()
 
-        prompt_tokens = await asyncio.to_thread(_render_and_encode, messages, tools, reasoning_effort)
+        messages, prompt_tokens = await asyncio.to_thread(
+            _render_and_encode_guarded, messages, tools, reasoning_effort
+        )
         if len(prompt_tokens) >= max_context:
             max_prompt = max(1, max_context - 1)
             return JSONResponse(
@@ -1183,6 +1222,7 @@ def run_v3_gguf_server(
     port: int,
     model_id: str,
     max_context: int,
+    advertised_context: Optional[int] = None,
     max_batch_size: int,
     global_kv_pages: int,
     kv_mode: str,
@@ -1314,7 +1354,7 @@ def run_v3_gguf_server(
         quest_top_k_pages=(quest_topk_pages if quest_topk_pages > 0 else None),
     )
     engine.warmup_shapes(
-        decode_batches=tuple(b for b in (1, 2, 4, 8, 16, 24, 32) if b <= max_batch_size),
+        decode_batches=tuple(b for b in (1, 2, 4, 8, 12, 16, 24, 32) if b <= max_batch_size),
         include_stochastic=True,
         include_top_p=True,
         include_greedy=True,
@@ -1347,6 +1387,7 @@ def run_v3_gguf_server(
         tokenizer,
         model_id=model_id,
         max_context=max_context,
+        advertised_context=advertised_context,
         api_key=api_key,
     )
     print(

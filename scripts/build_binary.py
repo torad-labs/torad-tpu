@@ -101,12 +101,14 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/chat_format.py",
         "models/inkling2_small/serving/cli.py",
         "models/inkling2_small/serving/compact_snapshot_and_autopin.py",
+        "models/inkling2_small/serving/compaction_guard.py",
         "models/inkling2_small/serving/engine.py",
         "models/inkling2_small/serving/fair_batch_prefill.py",
         "models/inkling2_small/serving/http_app.py",
         "models/inkling2_small/serving/kv_ab_evaluator.py",
         "models/inkling2_small/serving/live_preemption.py",
         "models/inkling2_small/serving/prefill_ici.py",
+        "models/inkling2_small/serving/prefill_storm_guard.py",
         "models/inkling2_small/serving/prefix_cache.py",
         "models/inkling2_small/serving/prompt_lookup_drafter.py",
         "models/inkling2_small/serving/quest_and_h2d_bridge.py",
@@ -655,7 +657,7 @@ def build_bundle(
                 "VIRTUAL_ENV=~/tpu_venv ./torad-tpu-serve --host 127.0.0.1 --port 8090 "
                 "--model https://packs.torad.ai/packs/afb72c67dad0c1c34424de631a9290595b6d1db55e346c001fc38db3efc59e2d.gguf "
                 "--dspark https://packs.torad.ai/packs/6b33335f190d39ffb57ce04a13ffeb11c6b162dfb55f0bfec037aab1ff27e7fa.gguf "
-                "--kv-mode int8 --max-context 294912 --max-batch-size 32 --draft-depth 7"
+                "--kv-mode int8 --max-context 327680 --max-batch-size 32 --draft-depth 7"
             ),
         },
         "timings_sec": {

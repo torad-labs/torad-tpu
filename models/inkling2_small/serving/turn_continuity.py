@@ -475,6 +475,8 @@ class AsyncTurnParker:
         self._completed_count: int = 0
         self._errors: int = 0
         self._closed: bool = False
+        self._next_job_id: int = 0
+        self._inflight_jobs: dict[int, PendingTurnParkJob] = {}
         self._worker = threading.Thread(
             target=self._worker_loop, name="tpu-async-turn-parker", daemon=True
         )
@@ -506,8 +508,67 @@ class AsyncTurnParker:
         with self._cond:
             if self._closed:
                 raise RuntimeError("AsyncTurnParker is closed")
+            self._next_job_id += 1
+            job_id = self._next_job_id
+            self._inflight_jobs[job_id] = job
             self._pending_count += 1
-        self._q.put(job)
+        self._q.put((job_id, job))  # type: ignore[arg-type]
+
+    @staticmethod
+    def _job_could_match(
+        job: PendingTurnParkJob,
+        prompt_tokens: Sequence[int],
+        page_size: int = 1024,
+    ) -> bool:
+        """O(1) check whether an in-flight parked turn could supply cached prefix tokens for `prompt_tokens`."""
+        n_p = len(prompt_tokens)
+        j_toks = job.token_ids
+        n_j = len(j_toks)
+        if n_p <= 1 or n_j <= 0:
+            return False
+        base = len(job.cached_page_hashes) * max(1, int(page_size))
+        if n_p <= base:
+            return False
+        head_n = min(32, n_p, n_j)
+        for i in range(head_n):
+            if int(prompt_tokens[i]) != int(j_toks[i]):
+                return False
+        if base < n_j:
+            chk_n = min(16, n_p - base, n_j - base)
+            for i in range(chk_n):
+                if int(prompt_tokens[base + i]) != int(j_toks[base + i]):
+                    return False
+        return True
+
+    def wait_if_matching(
+        self,
+        prompt_tokens: Sequence[int],
+        *,
+        page_size: int = 1024,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Wait ONLY for in-flight turn parks whose prefix could match `prompt_tokens`.
+
+        Returns `True` if at least one matching in-flight job was waited on, `False` if none matched
+        (zero TPU-thread stall for unrelated sessions!).
+        """
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        waited = False
+        with self._cond:
+            target_ids = [
+                jid
+                for jid, job in self._inflight_jobs.items()
+                if self._job_could_match(job, prompt_tokens, page_size=page_size)
+            ]
+            if not target_ids:
+                return False
+            waited = True
+            while not self._closed and any(jid in self._inflight_jobs for jid in target_ids):
+                rem = (deadline - time.monotonic()) if deadline is not None else None
+                if rem is not None and rem <= 0:
+                    break
+                self._cond.wait(timeout=rem)
+        return waited
 
     def drain_reclaimed(self) -> tuple[list[int], list[int]]:
         """Return `(freed_slot_ids, freed_phys_pages)` ready to return to engine free pools."""
@@ -551,11 +612,12 @@ class AsyncTurnParker:
 
     def _worker_loop(self) -> None:
         while True:
-            job = self._q.get()
-            if job is None:
+            item = self._q.get()
+            if item is None:
                 with self._cond:
                     self._cond.notify_all()
                 break
+            job_id, job = item  # type: ignore[misc]
             try:
                 slot_id, freed_pages = self._commit_fn(job)
                 with self._reclaim_lock:
@@ -570,6 +632,7 @@ class AsyncTurnParker:
                     self._errors += 1
             finally:
                 with self._cond:
+                    self._inflight_jobs.pop(job_id, None)
                     self._pending_count -= 1
                     self._completed_count += 1
                     self._cond.notify_all()

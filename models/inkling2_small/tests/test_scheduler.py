@@ -989,5 +989,74 @@ def test_http_context_overflow_payload_matches_splice_and_openai_parsers():
         sched.stop()
 
 
+def test_http_self_heals_compaction_overflow_and_advertises_landing_strip():
+    """Verify /v1/models advertises 294912 under 327680 physical ceiling and compaction overruns self-heal."""
+    from fastapi.testclient import TestClient
+    from models.inkling2_small.serving.http_app import build_v3_app
+
+    eng = _ScriptedEngine(max_slots=4, default_burst=[2, 99])
+    eng.num_chips = 4
+    eng.devices = []
+    tok = _CountingVocabTokenizer(
+        pieces={1: "<|message_model|><|content_text|>", 2: "summary", 99: "<|content_model_end_sampling|>"}
+    )
+
+    class _EncResult:
+        def __init__(self, ids: list[int]) -> None:
+            self.ids = ids
+
+    tok.encode = lambda text, add_special_tokens=False: _EncResult(  # type: ignore[attr-defined]
+        [2] * max(1, len(str(text).split()))
+    )
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=4)
+    try:
+        # 1) 320K physical advertises 288K landing strip automatically
+        app_320 = build_v3_app(
+            sched,
+            tok,
+            model_id="Inkling-2-Small-Test",
+            max_context=327_680,
+            enable_preemption_watcher=False,
+        )
+        c320 = TestClient(app_320)
+        models_d = c320.get("/v1/models").json()["data"][0]
+        assert models_d["context_window"] == 294_912
+        m320 = c320.get("/metrics").json()
+        assert m320["max_context"] == 327_680
+        assert m320["advertised_context"] == 294_912
+        assert "prefill_storm_guard" in m320
+
+        # 2) Small max_context=80: compaction prompt with 120 words self-heals by trimming oldest turns!
+        app_small = build_v3_app(
+            sched,
+            tok,
+            model_id="Inkling-2-Small-Test",
+            max_context=80,
+            enable_preemption_watcher=False,
+        )
+        cs = TestClient(app_small)
+        r_cmp = cs.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [
+                    {"role": "system", "content": "You are Claude Code."},
+                    {"role": "user", "content": " ".join(["old_work"] * 60)},
+                    {"role": "assistant", "content": " ".join(["old_ans"] * 60)},
+                    {"role": "user", "content": "recent turn"},
+                    {
+                        "role": "user",
+                        "content": "Your task is to create a detailed summary of the conversation so far.",
+                    },
+                ],
+                "max_tokens": 8,
+            },
+        )
+        assert r_cmp.status_code == 200, r_cmp.text
+        assert cs.get("/metrics").json()["compaction_self_heals"] == 1
+    finally:
+        sched.stop()
+
+
+
 
 

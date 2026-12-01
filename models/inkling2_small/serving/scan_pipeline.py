@@ -1351,6 +1351,23 @@ class AsyncBoundarySnapshotter:
         entry = self.prefix_cache.get_entry(page_hash)
         return None if entry is None else entry.snapshot
 
+    def wait_for_hashes(
+        self,
+        page_hashes: Sequence[bytes],
+        *,
+        timeout: float | None = None,
+    ) -> int:
+        """Await ONLY in-flight snapshots matching `page_hashes` (never stalls on unrelated sessions)."""
+        if not page_hashes:
+            return 0
+        with self._cond:
+            if not self._inflight:
+                return 0
+            to_wait = [self._inflight[h] for h in page_hashes if h in self._inflight]
+        for pending in to_wait:
+            pending.wait(timeout=timeout)
+        return len(to_wait)
+
     def match_prefix(
         self,
         token_ids: Sequence[int],
@@ -1365,10 +1382,7 @@ class AsyncBoundarySnapshotter:
         max_pages = (n_tok - 1) // ps if n_tok > ps else 0
         if max_pages > 0:
             cand_hashes = self.prefix_cache.compute_page_hashes(token_ids[: max_pages * ps])
-            with self._cond:
-                to_wait = [self._inflight[h] for h in cand_hashes if h in self._inflight]
-            for pending in to_wait:
-                pending.wait(timeout=timeout)
+            self.wait_for_hashes(cand_hashes, timeout=timeout)
         return self.prefix_cache.match_prefix(token_ids)
 
     def flush(self, timeout: float | None = None) -> None:
