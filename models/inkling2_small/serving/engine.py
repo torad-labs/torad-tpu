@@ -4880,16 +4880,17 @@ class LiveTPUv3Engine:
     ):
         """Return (executable or in-flight future, owned by this caller)."""
         compiled = cache.get(key)
+        aud = getattr(self, "warmup_auditor", None)
         if compiled is not None:
-            if shape_desc is not None:
-                self.warmup_auditor.check_before_dispatch(shape_desc)
+            if shape_desc is not None and aud is not None:
+                aud.check_before_dispatch(shape_desc)
             return compiled, False
         pending_key = (id(cache), key)
         with self._compile_lock:
             compiled = cache.get(key)
             if compiled is not None:
-                if shape_desc is not None:
-                    self.warmup_auditor.check_before_dispatch(shape_desc)
+                if shape_desc is not None and aud is not None:
+                    aud.check_before_dispatch(shape_desc)
                 return compiled, False
             pending = self._compiles_in_flight.get(pending_key)
             if pending is not None:
@@ -4913,9 +4914,9 @@ class LiveTPUv3Engine:
                 with self._compile_lock:
                     cache[key] = compiled
                     del self._compiles_in_flight[pending_key]
-                if shape_desc is not None:
+                if shape_desc is not None and aud is not None:
                     try:
-                        self.warmup_auditor.mark_warm(shape_desc, compile_ms=comp_ms)
+                        aud.mark_warm(shape_desc, compile_ms=comp_ms)
                     except Exception:
                         pass
                 pending.set_result(compiled)
@@ -4979,7 +4980,7 @@ class LiveTPUv3Engine:
             shape_desc = XLAShapeDescriptor(
                 program_kind="dspark_decode",
                 batch_bucket=max(1, int(batch)),
-                q_len=max(1, int(self._verify_q)),
+                q_len=max(1, int(getattr(self, "_verify_q", int(getattr(self, "draft_depth", 0)) + 1))),
                 page_bucket=max(0, int(pages)),
                 stochastic_mode=str(mode),
                 adaptive_verify=bool(adaptive),
