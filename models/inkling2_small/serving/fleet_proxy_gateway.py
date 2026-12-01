@@ -18,6 +18,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 from .canary_shadow_gate import CanaryShadowGateV3, ShadowComparisonSample
+from .fleet_kv_aware_router_bridge import KVAwareSpilloverCoordinatorV3
+from .multi_replica_kv_directory import FleetKVPageDirectoryV3, ReplicaKVDigestV3
 from .prefix_fleet_router import (
     BoundedLoadConsistentHashRingV3,
     NoHealthyReplicaError,
@@ -57,6 +59,8 @@ class FleetGatewayStateV3:
     slo_recorder: RollingSLORecorderV3
     canary_gate: CanaryShadowGateV3 | None = None
     candidate_url: str | None = None
+    kv_directory: FleetKVPageDirectoryV3 = field(default_factory=FleetKVPageDirectoryV3)
+    kv_spillover: KVAwareSpilloverCoordinatorV3 | None = None
     requests_total: int = 0
     failover_retries: int = 0
     spot_503_rescues: int = 0
@@ -450,9 +454,12 @@ def build_fleet_gateway_app(
     for rid, url in urls.items():
         if rid not in known_ids:
             ring.upsert_replica(ReplicaHealthSnapshot(rid, url))
+    kv_dir = FleetKVPageDirectoryV3(clock=clock_fn, wall_clock=time.time)
+    kv_spill = KVAwareSpilloverCoordinatorV3(ring, kv_dir)
     state = FleetGatewayStateV3(
         ring, urls, RollingSLORecorderV3(clock=clock_fn),
         canary_gate, candidate_url.rstrip("/") if candidate_url else None,
+        kv_directory=kv_dir, kv_spillover=kv_spill,
     )
 
     @asynccontextmanager
@@ -486,7 +493,22 @@ def build_fleet_gateway_app(
             "ring": state.ring.stats(),
             "slo": state.slo_recorder.snapshot(),
             "canary": state.canary_gate.stats() if state.canary_gate is not None else None,
+            "kv_directory": state.kv_directory.stats(),
+            "kv_spillover": state.kv_spillover.stats() if state.kv_spillover is not None else None,
         }
+
+    @app.post("/internal/kv-directory/ingest")
+    async def ingest_kv_digest(request: Request) -> Response:
+        if not _matches_key(request, api_key):
+            return JSONResponse(_error_body("Invalid API key.", "authentication_error"),
+                                status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        try:
+            payload = await request.json()
+            digest = ReplicaKVDigestV3.from_dict(payload)
+        except ValueError as exc:
+            return JSONResponse(_error_body(str(exc), "invalid_request_error"), status_code=400)
+        accepted = state.kv_directory.ingest_digest(digest)
+        return JSONResponse({"accepted": accepted, "replica_id": digest.replica_id, "epoch": digest.epoch})
 
     @app.get("/metrics/prometheus")
     async def prometheus() -> PlainTextResponse:

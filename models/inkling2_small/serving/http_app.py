@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
+from models.inkling2_small.serving.anthropic_prompt_cache_breakpoints import AnthropicCacheBreakpointPlannerV3
 from models.inkling2_small.serving.batch_sampling_entropy_governor import parse_request_sampling_params
 from models.inkling2_small.serving.chat_format import (
     END_SAMPLING,
@@ -107,6 +108,7 @@ from models.inkling2_small.serving.spot_fleet_autoscaler import SpotFleetAutosca
 from models.inkling2_small.serving.sse_responses_event_streamer import ResponsesStreamAssemblerV3
 from models.inkling2_small.serving.streaming_backpressure_mux import merge_stream_delta_dicts
 from models.inkling2_small.serving.tenant_qos_shaper import TenantQoSShaperV3, classify_qos_tier
+from models.inkling2_small.serving.tool_call_schema_healer import DeterministicToolCallHealerV3
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
 
 V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
@@ -721,6 +723,10 @@ def build_v3_app(
     kv_page_directory = FleetKVPageDirectoryV3(clock=clock_fn, wall_clock=time.time)
     app.state.kv_page_directory = kv_page_directory
     kv_digest_epoch_box = [0]
+    anthropic_cache_planner = AnthropicCacheBreakpointPlannerV3()
+    app.state.anthropic_cache_planner = anthropic_cache_planner
+    tool_call_healer = DeterministicToolCallHealerV3()
+    app.state.tool_call_healer = tool_call_healer
     _tok_vocab_n = 0
     try:
         _vs_fn = getattr(tokenizer, "get_vocab_size", None)
@@ -887,6 +893,10 @@ def build_v3_app(
         out_metrics["offline_batches"] = offline_batch_spooler.stats()
         out_metrics["responses_bridge"] = responses_bridge.stats()
         out_metrics["kv_page_directory"] = kv_page_directory.stats()
+        out_metrics["tool_call_healer"] = tool_call_healer.stats()
+        draft_arb = getattr(eng, "draft_arbitrator", None)
+        if draft_arb is not None:
+            out_metrics["draft_arbitrator"] = draft_arb.stats()
         ici_mon = getattr(eng, "ici_straggler_monitor", None)
         if ici_mon is not None:
             out_metrics["ici_straggler"] = ici_mon.stats()
@@ -1752,6 +1762,8 @@ def build_v3_app(
         if reason_parts:
             msg["reasoning_content"] = "".join(reason_parts)
         if tool_calls:
+            if tools:
+                tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)
             msg["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
 
         return {
@@ -2093,6 +2105,13 @@ def build_v3_app(
         body, body_err = await _parse_json_body(request, anthropic=True)
         if body_err is not None or body is None:
             return body_err
+        try:
+            anth_breakpoints = anthropic_cache_planner.extract_breakpoints(body)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
+            )
         messages, tools, reasoning_effort = _anthropic_to_openai_messages(body)
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_tokens") or 4096)
@@ -2371,6 +2390,7 @@ def build_v3_app(
         tool_calls: list[dict[str, Any]] = []
         finish_reason = "stop"
         prompt_n = len(prompt_tokens)
+        cached_n_a = 0
         comp_n = 0
         gen_before_eos_a: Any = None
         stopped_tid_a: Optional[int] = None
@@ -2384,12 +2404,13 @@ def build_v3_app(
                 if item.get("done"):
                     finish_reason = item["finish_reason"]
                     prompt_n = item["prompt_tokens"]
+                    cached_n_a = int(item.get("cached_tokens", 0))
                     comp_n = item["completion_tokens"]
                     gen_before_eos_a = item.get("generated_tokens_before_eos")
                     stopped_tid_a = item.get("stopped_token_id")
                     slo_span_a.finish(
                         prompt_tokens=prompt_n,
-                        cached_tokens=int(item.get("cached_tokens", 0)),
+                        cached_tokens=cached_n_a,
                         completion_tokens=comp_n,
                         finish_reason=finish_reason,
                     )
@@ -2424,6 +2445,8 @@ def build_v3_app(
             blocks.append({"type": "thinking", "thinking": "".join(reason_parts)})
         if content_parts:
             blocks.append({"type": "text", "text": "".join(content_parts)})
+        if tool_calls and tools:
+            tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)
         for tc in tool_calls:
             fn = tc.get("function") or {}
             raw_args = fn.get("arguments")
@@ -2447,6 +2470,30 @@ def build_v3_app(
             "tool_use" if finish_reason == "tool_calls"
             else ("max_tokens" if finish_reason == "length" else "end_turn")
         )
+        if anth_breakpoints:
+            bp_iter = iter(anth_breakpoints)
+
+            def _enc_bp_len(pref_msgs: Sequence[dict[str, Any]], inc_tools: bool) -> int:
+                spec_cur = next(bp_iter)
+                sub_tools = (tools[:spec_cur.tool_prefix_count] if tools and inc_tools else None)
+                rendered_bp = render_inkling2_prompt(
+                    list(pref_msgs), tools=sub_tools, reasoning_effort=reasoning_effort
+                )
+                return len(tokenizer.encode(rendered_bp, add_special_tokens=False).ids)
+
+            bp_plan = await asyncio.to_thread(
+                anthropic_cache_planner.resolve_token_offsets,
+                anth_breakpoints,
+                encode_prefix_len_fn=_enc_bp_len,
+                total_prompt_tokens=prompt_n,
+            )
+            anth_usage = anthropic_cache_planner.attribute_usage(
+                total_prompt_tokens=prompt_n,
+                matched_cached_tokens=cached_n_a,
+                token_plan=bp_plan,
+            ).to_anthropic_usage_dict(comp_n)
+        else:
+            anth_usage = {"input_tokens": prompt_n, "output_tokens": comp_n}
         return {
             "id": msg_id,
             "type": "message",
@@ -2455,7 +2502,7 @@ def build_v3_app(
             "content": blocks,
             "stop_reason": stop_reason,
             "stop_sequence": None,
-            "usage": {"input_tokens": prompt_n, "output_tokens": comp_n},
+            "usage": anth_usage,
         }
 
     return app

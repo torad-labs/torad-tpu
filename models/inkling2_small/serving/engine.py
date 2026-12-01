@@ -129,6 +129,7 @@ from models.inkling2_small.serving.memory_pressure_governor import (
     probe_linux_host_memory_and_vmas,
 )
 from models.inkling2_small.serving.moe_expert_load_tracker import EP4ExpertLoadAnalyzerV3
+from models.inkling2_small.serving.multi_source_draft_arbitrator import MultiSourceDraftArbitratorV3
 from models.inkling2_small.serving.repo_span_drafter import SharedRepoSpanCorpusV3
 from models.inkling2_small.serving.spec_depth_autotuner import OnlineSpecDepthAutotunerV3
 from models.inkling2_small.serving.structured_tool_grammar import ToolJumpForwardDrafterV3
@@ -3744,6 +3745,9 @@ class LiveTPUv3Engine:
             num_chips=self.num_chips,
         )
         self.ici_straggler_monitor = ICIStragglerAndJitterMonitorV3(num_chips=self.num_chips)
+        self.draft_arbitrator = MultiSourceDraftArbitratorV3(
+            max_draft_depth=max(1, int(self.draft_depth or 7))
+        )
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0

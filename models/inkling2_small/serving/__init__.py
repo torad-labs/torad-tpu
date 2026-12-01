@@ -460,6 +460,25 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "Waves16To18VerificationReportV3",
         "format_waves_16_18_markdown",
     ),
+    "models.inkling2_small.serving.anthropic_prompt_cache_breakpoints": (
+        "AnthropicCacheBreakpointPlannerV3",
+        "AnthropicCacheUsageBreakdownV3",
+        "CacheBreakpointSpecV3",
+        "ResolvedBreakpointTokenPlanV3",
+    ),
+    "models.inkling2_small.serving.fleet_kv_aware_router_bridge": (
+        "KVAwareRoutePlanV3",
+        "KVAwareSpilloverCoordinatorV3",
+    ),
+    "models.inkling2_small.serving.multi_source_draft_arbitrator": (
+        "BatchArbitrationPlanV3",
+        "MultiSourceDraftArbitratorV3",
+        "SlotDraftCandidate",
+    ),
+    "models.inkling2_small.serving.tool_call_schema_healer": (
+        "DeterministicToolCallHealerV3",
+        "ToolCallAuditOutcome",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {
