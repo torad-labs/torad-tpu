@@ -130,6 +130,7 @@ from models.inkling2_small.serving.memory_pressure_governor import (
 )
 from models.inkling2_small.serving.moe_expert_load_tracker import EP4ExpertLoadAnalyzerV3
 from models.inkling2_small.serving.multi_source_draft_arbitrator import MultiSourceDraftArbitratorV3
+from models.inkling2_small.serving.quest_page_budget_calibrator import AdaptiveQuestBudgetCalibratorV3
 from models.inkling2_small.serving.repo_span_drafter import SharedRepoSpanCorpusV3
 from models.inkling2_small.serving.spec_depth_autotuner import OnlineSpecDepthAutotunerV3
 from models.inkling2_small.serving.structured_tool_grammar import ToolJumpForwardDrafterV3
@@ -3748,6 +3749,7 @@ class LiveTPUv3Engine:
         self.draft_arbitrator = MultiSourceDraftArbitratorV3(
             max_draft_depth=max(1, int(self.draft_depth or 7))
         )
+        self.quest_budget_calibrator = AdaptiveQuestBudgetCalibratorV3()
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0
@@ -4778,6 +4780,9 @@ class LiveTPUv3Engine:
         ds_guard = getattr(self, "dspark_speedup_guard", None)
         if ds_guard is not None:
             ds_guard.drop_session(session_id)
+        quest_cal = getattr(self, "quest_budget_calibrator", None)
+        if quest_cal is not None:
+            quest_cal.close_session(session_id)
         n_cached = len(sess.cached_page_hashes)
         if (
             commit_turn

@@ -499,6 +499,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "Waves19To20VerificationReportV3",
         "format_waves_19_20_markdown",
     ),
+    "models.inkling2_small.serving.quest_page_budget_calibrator": (
+        "AdaptiveQuestBudgetCalibratorV3",
+        "COMPILED_QUEST_PAGE_BUCKETS",
+        "QuestBudgetDecisionV3",
+    ),
+    "models.inkling2_small.serving.utf8_byte_piece_and_surrogate_healer": (
+        "StreamingUTF8AndSurrogateHealerV3",
+        "UTF8StreamChunkResult",
+        "sanitize_utf8_text_strict",
+    ),
+    "models.inkling2_small.serving.waves_21_spot_and_protocol_e2e": (
+        "Wave21PhaseResult",
+        "Wave21ProtocolAndEvacuationHarnessV3",
+        "Wave21VerificationReportV3",
+        "format_wave_21_markdown",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

@@ -113,6 +113,7 @@ from models.inkling2_small.serving.streaming_stop_sequence_holdback import Strea
 from models.inkling2_small.serving.tenant_qos_shaper import TenantQoSShaperV3, classify_qos_tier
 from models.inkling2_small.serving.tool_call_schema_healer import DeterministicToolCallHealerV3
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
+from models.inkling2_small.serving.utf8_byte_piece_and_surrogate_healer import sanitize_utf8_text_strict
 
 V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
 # Thinking Machines' official recommended sampling for Inkling 2 Small (agentic non-greedy default)
@@ -906,6 +907,9 @@ def build_v3_app(
         draft_arb = getattr(eng, "draft_arbitrator", None)
         if draft_arb is not None:
             out_metrics["draft_arbitrator"] = draft_arb.stats()
+        quest_cal = getattr(eng, "quest_budget_calibrator", None)
+        if quest_cal is not None:
+            out_metrics["quest_budget_calibrator"] = quest_cal.stats()
         ici_mon = getattr(eng, "ici_straggler_monitor", None)
         if ici_mon is not None:
             out_metrics["ici_straggler"] = ici_mon.stats()
@@ -1766,10 +1770,14 @@ def build_v3_app(
 
         msg: dict[str, Any] = {
             "role": "assistant",
-            "content": "".join(content_parts) if content_parts else (None if tool_calls else ""),
+            "content": (
+                sanitize_utf8_text_strict("".join(content_parts))
+                if content_parts
+                else (None if tool_calls else "")
+            ),
         }
         if reason_parts:
-            msg["reasoning_content"] = "".join(reason_parts)
+            msg["reasoning_content"] = sanitize_utf8_text_strict("".join(reason_parts))
         if tool_calls:
             if tools:
                 tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)

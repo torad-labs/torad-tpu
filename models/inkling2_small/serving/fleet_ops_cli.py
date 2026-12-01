@@ -81,7 +81,7 @@ def _build_parser(stdout: TextIO | None = None, stderr: TextIO | None = None) ->
     e2e = subcommands.add_parser("e2e-check", help="Run the offline CPU serving checks")
     e2e.add_argument(
         "--suite",
-        choices=("all", "lifecycle", "fleet", "scorecard", "governance", "waves16-18", "waves19-20"),
+        choices=("all", "lifecycle", "fleet", "scorecard", "governance", "waves16-18", "waves19-20", "wave21"),
         default="all",
     )
     e2e.add_argument("--json", action="store_true", help="Write a JSON report instead of Markdown")
@@ -184,6 +184,14 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         reports["waves19-20"] = report
         if not args.json:
             markdown.append(format_waves_19_20_markdown(report))
+
+    if args.suite == "wave21":
+        from .waves_21_spot_and_protocol_e2e import Wave21ProtocolAndEvacuationHarnessV3, format_wave_21_markdown
+
+        report = Wave21ProtocolAndEvacuationHarnessV3().run_all_phases()
+        reports["wave21"] = report
+        if not args.json:
+            markdown.append(format_wave_21_markdown(report))
 
     passed = all(report.passed for report in reports.values())
     if args.json:
