@@ -371,6 +371,8 @@ class _PendingRequest:
 class _PrefillJob:
     req: _PendingRequest
     session_id: str
+    cached_tokens: int = 0
+    hol_skips: int = 0
 
 
 @dataclass
@@ -381,6 +383,7 @@ class _ActiveDecode:
     decoder: IncrementalTokenizerDecoder
     parser: Inkling2StreamParser
     is_stochastic: bool = False
+    cached_tokens: int = 0
     # Tracked in O(1) on the TPU scheduler thread:
     tpu_emitted_tokens: int = 0
     finished: bool = False
@@ -458,6 +461,7 @@ class AsyncLiveTPUv3Scheduler:
         prefill_token_budget: int = 512,
         active_prefill_token_budget: Optional[int] = None,
         idle_prefill_token_budget: Optional[int] = None,
+        active_decode_steps_per_prefill: int = 4,
     ) -> None:
         self.engine = engine
         self.tokenizer = tokenizer
@@ -475,6 +479,18 @@ class AsyncLiveTPUv3Scheduler:
             if idle_prefill_token_budget is not None
             else max(self.active_prefill_token_budget, 2048)
         )
+        self.active_decode_steps_per_prefill = max(1, int(active_decode_steps_per_prefill))
+        self._decode_steps_since_prefill: int = 0
+        self._prefill_accepts_max_chunk: bool = False
+        pf_fn = getattr(engine, "prefill_one_chunk", None)
+        if pf_fn is not None:
+            try:
+                import inspect as _inspect
+
+                sig = _inspect.signature(pf_fn)
+                self._prefill_accepts_max_chunk = "max_chunk_tokens" in sig.parameters
+            except (TypeError, ValueError):
+                self._prefill_accepts_max_chunk = False
 
         # Precompute stop token IDs ONCE at scheduler init (0 `get_vocab()` calls per request!)
         self._stop_token_ids: frozenset[int] = resolve_stop_token_ids(tokenizer)
@@ -551,6 +567,7 @@ class AsyncLiveTPUv3Scheduler:
         reasoning = delta.reasoning_delta
         content = delta.content_delta
         tcs = delta.tool_calls
+        tc_deltas = delta.tool_call_deltas
         parser_stopped = delta.stopped
         stops = act.req.stop_strings
 
@@ -560,12 +577,13 @@ class AsyncLiveTPUv3Scheduler:
                 emit_content, hold_suffix, hit_stop_str = _filter_stop_strings(combined, stops)
                 if hit_stop_str:
                     act._stop_hold_buf = ""
-                    if reasoning or emit_content or tcs:
+                    if reasoning or emit_content or tcs or tc_deltas:
                         act.req.out_queue.put(
                             {
                                 "reasoning": reasoning,
                                 "content": emit_content,
                                 "tool_calls": tcs,
+                                "tool_call_deltas": tc_deltas,
                             }
                         )
                     act._detok_stopped = True
@@ -583,12 +601,13 @@ class AsyncLiveTPUv3Scheduler:
             else:
                 emit_content = ""
 
-            if reasoning or emit_content or tcs:
+            if reasoning or emit_content or tcs or tc_deltas:
                 act.req.out_queue.put(
                     {
                         "reasoning": reasoning,
                         "content": emit_content,
                         "tool_calls": tcs,
+                        "tool_call_deltas": tc_deltas,
                     }
                 )
             if parser_stopped:
@@ -597,12 +616,13 @@ class AsyncLiveTPUv3Scheduler:
                 act.async_stopped = True
             return
 
-        if reasoning or content or tcs:
+        if reasoning or content or tcs or tc_deltas:
             act.req.out_queue.put(
                 {
                     "reasoning": reasoning,
                     "content": content,
                     "tool_calls": tcs,
+                    "tool_call_deltas": tc_deltas,
                 }
             )
         if parser_stopped:
@@ -683,6 +703,7 @@ class AsyncLiveTPUv3Scheduler:
                     "done": True,
                     "finish_reason": final_reason,
                     "prompt_tokens": len(act.req.prompt_tokens),
+                    "cached_tokens": act.cached_tokens,
                     "completion_tokens": act.emitted_tokens,
                 }
             )
@@ -758,9 +779,11 @@ class AsyncLiveTPUv3Scheduler:
                 req = self._pending.popleft()
                 sid = f"sess-{req.req_id}"
                 try:
+                    cached_toks = 0
                     if hasattr(self.engine, "begin_prefill"):
-                        self.engine.begin_prefill(sid, req.prompt_tokens)
-                    self._prefilling.append(_PrefillJob(req=req, session_id=sid))
+                        sess = self.engine.begin_prefill(sid, req.prompt_tokens)
+                        cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
+                    self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
                 except Exception as exc:
                     self._fail_unstarted_request(req, sid, exc)
             return
@@ -789,11 +812,39 @@ class AsyncLiveTPUv3Scheduler:
             req = pending_list[idx]
             sid = f"sess-{req.req_id}"
             try:
+                cached_toks = 0
                 if hasattr(self.engine, "begin_prefill"):
-                    self.engine.begin_prefill(sid, req.prompt_tokens)
-                self._prefilling.append(_PrefillJob(req=req, session_id=sid))
+                    sess = self.engine.begin_prefill(sid, req.prompt_tokens)
+                    cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
+                self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
             except Exception as exc:
                 self._fail_unstarted_request(req, sid, exc)
+
+    def _remaining_prefill_tokens(self, job: _PrefillJob) -> int:
+        sess = getattr(self.engine, "sessions", {}).get(job.session_id)
+        if sess is not None and getattr(sess, "prefill_tokens", None):
+            return max(0, len(sess.prefill_tokens) - int(getattr(sess, "prefill_pos", 0)))
+        return len(job.req.prompt_tokens)
+
+    def _promote_shortest_prefill_to_head(self) -> None:
+        """Shortest-Remaining-Prefill-First (SRTF) with starvation guard so short cached turns
+        never stall behind a 250K-291K cold prefill under 20-30 concurrent sessions."""
+        if len(self._prefilling) <= 1:
+            return
+        head = self._prefilling[0]
+        if head.hol_skips >= 8:
+            head.hol_skips = 0
+            return
+        best_idx = 0
+        best_rem = self._remaining_prefill_tokens(head)
+        for idx in range(1, len(self._prefilling)):
+            rem = self._remaining_prefill_tokens(self._prefilling[idx])
+            if rem < best_rem:
+                best_rem = rem
+                best_idx = idx
+        if best_idx > 0:
+            head.hol_skips += 1
+            self._prefilling.rotate(-best_idx)
 
     def _session_len(self, session_id: str) -> int:
         sess = getattr(self.engine, "sessions", {}).get(session_id)
@@ -814,6 +865,7 @@ class AsyncLiveTPUv3Scheduler:
             decoder=IncrementalTokenizerDecoder(self.tokenizer, stop_ids=self._stop_token_ids),
             parser=Inkling2StreamParser(),
             is_stochastic=(job.req.temperature > 1e-5),
+            cached_tokens=job.cached_tokens,
             tpu_emitted_tokens=1,
         )
         if ti in self._stop_token_ids:
@@ -899,14 +951,23 @@ class AsyncLiveTPUv3Scheduler:
                     break
                 continue
 
+            self._promote_shortest_prefill_to_head()
             job = self._prefilling[0]
             try:
                 if hasattr(self.engine, "prefill_one_chunk"):
-                    chunk_n, first_tok = self.engine.prefill_one_chunk(
-                        job.session_id,
-                        temperature=job.req.temperature,
-                        top_p=job.req.top_p,
-                    )
+                    if self._prefill_accepts_max_chunk:
+                        chunk_n, first_tok = self.engine.prefill_one_chunk(
+                            job.session_id,
+                            temperature=job.req.temperature,
+                            top_p=job.req.top_p,
+                            max_chunk_tokens=max(1, token_budget - spent),
+                        )
+                    else:
+                        chunk_n, first_tok = self.engine.prefill_one_chunk(
+                            job.session_id,
+                            temperature=job.req.temperature,
+                            top_p=job.req.top_p,
+                        )
                 else:
                     first_tok = self.engine.prefill(
                         job.session_id,
@@ -1207,15 +1268,19 @@ class AsyncLiveTPUv3Scheduler:
                             self._detok_queue.put(PackedDetokBatch(entries=tuple(detok_entries)))
                         self.last_host_post_step_us = (time.perf_counter() - t_post0) * 1e6
 
-                    # 2. Admit newly arrived requests & interleave prefill with adaptive token budget
+                    # 2. Admit newly arrived requests & interleave prefill with decode-priority pacing
                     self._admit_pending()
                     if self._prefilling:
-                        budget = (
-                            self.active_prefill_token_budget
-                            if self._active
-                            else self.idle_prefill_token_budget
-                        )
-                        self._step_prefill_chunk(budget)
+                        if self._active:
+                            self._decode_steps_since_prefill += 1
+                            if self._decode_steps_since_prefill >= self.active_decode_steps_per_prefill:
+                                self._decode_steps_since_prefill = 0
+                                self._step_prefill_chunk(self.active_prefill_token_budget)
+                        else:
+                            self._decode_steps_since_prefill = 0
+                            self._step_prefill_chunk(self.idle_prefill_token_budget)
+                    else:
+                        self._decode_steps_since_prefill = 0
                 except Exception as exc:
                     print(
                         f"[tpu-v3-scheduler] Unexpected scheduler loop error: {exc}",
@@ -1248,29 +1313,47 @@ def compute_v3_hbm_kv_budget(
     hidden_size: int = HIDDEN_SIZE,
     swa_ring_size: int = SWA_RING_SIZE_DEFAULT,
     page_multiple: int = 64,
+    include_hybrid_near_ring: bool = False,
+    shard_post_conv: bool = False,
+    hybrid_near_ring_size: int = 2048,
 ) -> dict[str, Any]:
     """Compute exact per-chip TPU HBM3 byte accounting and recommended `global_kv_pages`.
 
     Matches `LiveTPUv3Engine.__init__` allocations 1:1 (`slot_table_size = max_slots + 1`,
     `page_pool_size = global_kv_pages + 1`, `SessionSlotStatesV3`, `DSparkSlotKVStateV3`, and
-    `GlobalKVPoolV3` `k_pages + v_pages + k_scales(8x) + v_scales(8x)`).
+    `GlobalKVPoolV3` `k_pages + v_pages + k_scales(8x) + v_scales(8x)` + optional `hybrid_int4`
+    `2048`-token `INT8` Near ring).
     """
     fallback = max(1, int(fallback_pages))
     multiple = max(1, int(page_multiple))
     slot_table_size = max(1, int(max_slots)) + 1
+    num_chips = max(1, len(devices)) if devices else 1
+    eff_post_conv_chans = (
+        (int(hidden_size) // num_chips)
+        if (bool(shard_post_conv) and num_chips > 1 and int(hidden_size) % num_chips == 0)
+        else int(hidden_size)
+    )
 
     # 1. Exact per-chip SessionSlotStatesV3 bytes:
     #    - swa_k_ring + swa_v_ring: 2 * (num_swa_layers, slot_table_size, h_kv, swa_ring_size, head_dim) int8 (1B)
     #    - swa_k_sc   + swa_v_sc:   2 * (num_swa_layers, slot_table_size, h_kv, swa_ring_size) bf16 (2B)
     #    - swa_ring_pos:            (slot_table_size, swa_ring_size) int32 (4B)
     #    - conv_k     + conv_v:     2 * (num_layers, slot_table_size, 3, h_kv * head_dim) bf16 (2B)
-    #    - conv_attn_post + ffn:    2 * (num_layers, slot_table_size, 3, hidden_size) bf16 (2B)
+    #    - conv_attn_post + ffn:    2 * (num_layers, slot_table_size, 3, eff_post_conv_chans) bf16 (2B)
     swa_kv_bytes = 2 * int(num_swa_layers) * slot_table_size * int(h_kv) * int(swa_ring_size) * int(head_dim)
     swa_sc_bytes = 2 * int(num_swa_layers) * slot_table_size * int(h_kv) * int(swa_ring_size) * 2
     swa_pos_bytes = slot_table_size * int(swa_ring_size) * 4
     conv_kv_bytes = 2 * int(num_layers) * slot_table_size * 3 * (int(h_kv) * int(head_dim)) * 2
-    conv_post_bytes = 2 * int(num_layers) * slot_table_size * 3 * int(hidden_size) * 2
+    conv_post_bytes = 2 * int(num_layers) * slot_table_size * 3 * eff_post_conv_chans * 2
     slot_state_bytes = swa_kv_bytes + swa_sc_bytes + swa_pos_bytes + conv_kv_bytes + conv_post_bytes
+    if include_hybrid_near_ring:
+        near_ring_sz = max(1, int(hybrid_near_ring_size))
+        hybrid_near_bytes = (
+            2 * int(num_global_layers) * slot_table_size * int(h_kv) * near_ring_sz * int(head_dim)
+            + 2 * int(num_global_layers) * slot_table_size * int(h_kv) * near_ring_sz * 2
+            + slot_table_size * near_ring_sz * 4
+        )
+        slot_state_bytes += hybrid_near_bytes
 
     # 2. Exact per-chip DSparkSlotKVStateV3 bytes (when has_dspark=True):
     #    - k_ctx_swa + v_ctx_swa: 2 * (4, slot_table_size, h_kv, dspark_swa_len, head_dim) bf16 (2B)
@@ -1372,6 +1455,9 @@ def recommend_global_kv_pages(
     hidden_size: int = HIDDEN_SIZE,
     swa_ring_size: int = SWA_RING_SIZE_DEFAULT,
     page_multiple: int = 64,
+    include_hybrid_near_ring: bool = False,
+    shard_post_conv: bool = False,
+    hybrid_near_ring_size: int = 2048,
 ) -> int:
     """Recommend `global_kv_pages` from post-weight `devices[0].memory_stats()` HBM3 headroom.
 
@@ -1395,6 +1481,9 @@ def recommend_global_kv_pages(
         hidden_size=hidden_size,
         swa_ring_size=swa_ring_size,
         page_multiple=page_multiple,
+        include_hybrid_near_ring=include_hybrid_near_ring,
+        shard_post_conv=shard_post_conv,
+        hybrid_near_ring_size=hybrid_near_ring_size,
     )
     return int(budget["recommended_pages"])
 

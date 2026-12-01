@@ -49,6 +49,9 @@ END_SAMPLING = "<|content_model_end_sampling|>"
 ENDOFTEXT = "<|endoftext|>"
 
 STOP_CONTROL_STRINGS: tuple[str, ...] = (END_SAMPLING, ENDOFTEXT)
+# Longest Inkling 2 control token is `<|content_model_end_sampling|>` (30 chars, no whitespace).
+# Bounding the partial-tag holdback prevents a literal `<|` in prose/code from stalling the stream.
+MAX_CONTROL_TAG_LEN: int = 36
 
 
 def _tojson_compact(obj: Any, *, sort_keys: bool = True) -> str:
@@ -185,6 +188,7 @@ class ParsedDelta:
     reasoning_delta: str = ""
     content_delta: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_call_deltas: list[dict[str, Any]] = field(default_factory=list)
     stopped: bool = False
 
 
@@ -193,14 +197,211 @@ class Inkling2StreamParser:
 
     def __init__(self) -> None:
         self._buf: str = ""
-        self._mode: str = "idle"  # "idle" | "thinking" | "text" | "tool"
+        self._mode: str = "idle"  # "idle" | "header" | "thinking" | "text" | "tool"
         self._tool_name_hint: str = ""
         self._tool_buf: str = ""
         self._tool_index: int = 0
+        self._cur_tool_id: str = ""
+        self._cur_tool_started: bool = False
+        self._cur_tool_args_start: int = -1
+        self._cur_tool_args_pos: int = 0
+        self._cur_tool_args_depth: int = 0
+        self._cur_tool_args_in_str: bool = False
+        self._cur_tool_args_esc: bool = False
+        self._cur_tool_args_done: bool = False
         self.stopped: bool = False
         self.full_reasoning: list[str] = []
         self.full_content: list[str] = []
         self.all_tool_calls: list[dict[str, Any]] = []
+
+    def _reset_cur_tool(self) -> None:
+        self._cur_tool_id = ""
+        self._cur_tool_started = False
+        self._cur_tool_args_start = -1
+        self._cur_tool_args_pos = 0
+        self._cur_tool_args_depth = 0
+        self._cur_tool_args_in_str = False
+        self._cur_tool_args_esc = False
+        self._cur_tool_args_done = False
+
+    def _extract_tool_name_so_far(self) -> str:
+        name = self._tool_name_hint.strip()
+        if name:
+            return name
+        buf = self._tool_buf
+        # Scan top-level JSON object for `"name": "..."` without breaking on nested keys.
+        depth = 0
+        in_str = False
+        esc = False
+        i = 0
+        n = len(buf)
+        while i < n:
+            ch = buf[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                i += 1
+                continue
+            if ch == "{":
+                depth += 1
+                i += 1
+                continue
+            if ch == "}":
+                depth -= 1
+                i += 1
+                continue
+            if ch == '"':
+                if depth == 1 and buf.startswith('"name"', i):
+                    j = i + 6
+                    while j < n and buf[j].isspace():
+                        j += 1
+                    if j < n and buf[j] == ":":
+                        j += 1
+                        while j < n and buf[j].isspace():
+                            j += 1
+                        if j < n and buf[j] == '"':
+                            k = j + 1
+                            e2 = False
+                            while k < n:
+                                c2 = buf[k]
+                                if e2:
+                                    e2 = False
+                                elif c2 == "\\":
+                                    e2 = True
+                                elif c2 == '"':
+                                    try:
+                                        val = json.loads(buf[j : k + 1])
+                                        if isinstance(val, str) and val.strip():
+                                            return val.strip()
+                                    except json.JSONDecodeError:
+                                        pass
+                                    break
+                                k += 1
+                in_str = True
+                i += 1
+                continue
+            i += 1
+        return ""
+
+    def _find_top_level_args_obj_start(self) -> int:
+        buf = self._tool_buf
+        depth = 0
+        in_str = False
+        esc = False
+        i = 0
+        n = len(buf)
+        while i < n:
+            ch = buf[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                i += 1
+                continue
+            if ch == "{":
+                depth += 1
+                i += 1
+                continue
+            if ch == "}":
+                depth -= 1
+                i += 1
+                continue
+            if ch == '"':
+                if depth == 1:
+                    for key in ('"args"', '"arguments"', '"input"'):
+                        if buf.startswith(key, i):
+                            j = i + len(key)
+                            while j < n and buf[j].isspace():
+                                j += 1
+                            if j < n and buf[j] == ":":
+                                j += 1
+                                while j < n and buf[j].isspace():
+                                    j += 1
+                                if j < n:
+                                    return j if buf[j] == "{" else -2
+                in_str = True
+                i += 1
+                continue
+            i += 1
+        return -1
+
+    def _stream_tool_progress(self, delta: ParsedDelta) -> None:
+        if self._cur_tool_args_done:
+            return
+        name = self._extract_tool_name_so_far()
+        if not name:
+            return
+        if self._cur_tool_args_start == -1:
+            pos = self._find_top_level_args_obj_start()
+            if pos < 0:
+                return
+            self._cur_tool_args_start = pos
+            self._cur_tool_args_pos = pos
+            self._cur_tool_args_depth = 0
+            self._cur_tool_args_in_str = False
+            self._cur_tool_args_esc = False
+
+        if not self._cur_tool_id:
+            self._cur_tool_id = f"call_{uuid.uuid4().hex[:12]}"
+        if not self._cur_tool_started:
+            self._cur_tool_started = True
+            delta.tool_call_deltas.append(
+                {
+                    "index": self._tool_index,
+                    "id": self._cur_tool_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": ""},
+                }
+            )
+
+        buf = self._tool_buf
+        start = self._cur_tool_args_pos
+        i = start
+        n = len(buf)
+        while i < n:
+            ch = buf[i]
+            if self._cur_tool_args_in_str:
+                if self._cur_tool_args_esc:
+                    self._cur_tool_args_esc = False
+                elif ch == "\\":
+                    self._cur_tool_args_esc = True
+                elif ch == '"':
+                    self._cur_tool_args_in_str = False
+                i += 1
+                continue
+            if ch == '"':
+                self._cur_tool_args_in_str = True
+                i += 1
+                continue
+            if ch == "{":
+                self._cur_tool_args_depth += 1
+                i += 1
+                continue
+            if ch == "}":
+                self._cur_tool_args_depth -= 1
+                i += 1
+                if self._cur_tool_args_depth == 0:
+                    self._cur_tool_args_done = True
+                    break
+                continue
+            i += 1
+
+        if i > start:
+            piece = buf[start:i]
+            self._cur_tool_args_pos = i
+            delta.tool_call_deltas.append(
+                {
+                    "index": self._tool_index,
+                    "function": {"arguments": piece},
+                }
+            )
 
     def _emit_tool(self, raw_json: str, delta: ParsedDelta) -> None:
         raw_s = raw_json.strip()
@@ -220,15 +421,20 @@ class Inkling2StreamParser:
         except json.JSONDecodeError:
             args = {"raw": raw_s}
         args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+        cid = self._cur_tool_id or f"call_{uuid.uuid4().hex[:12]}"
         tc = {
             "index": self._tool_index,
-            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "id": cid,
             "type": "function",
             "function": {"name": name, "arguments": args_str},
         }
+        was_streamed = self._cur_tool_started
         self._tool_index += 1
+        self._reset_cur_tool()
         self.all_tool_calls.append(tc)
         delta.tool_calls.append(tc)
+        if not was_streamed:
+            delta.tool_call_deltas.append(tc)
 
     def feed(self, piece: str) -> ParsedDelta:
         delta = ParsedDelta()
@@ -252,15 +458,23 @@ class Inkling2StreamParser:
                     delta.reasoning_delta += sub.reasoning_delta
                     delta.content_delta += sub.content_delta
                     delta.tool_calls.extend(sub.tool_calls)
+                    delta.tool_call_deltas.extend(sub.tool_call_deltas)
                 self.stopped = True
                 delta.stopped = True
                 return delta
 
-            # Hold back any trailing partial `<|...` control tag (or single trailing `<`) until complete!
+            # Hold back any trailing partial `<|...` control tag (or single trailing `<`) until complete,
+            # bounded by MAX_CONTROL_TAG_LEN and no whitespace so literal `<|` in prose/code never stalls!
             lt = self._buf.rfind("<|")
-            if lt != -1 and "|>" not in self._buf[lt:]:
+            tail = self._buf[lt:] if lt != -1 else ""
+            if (
+                lt != -1
+                and "|>" not in tail
+                and len(tail) < MAX_CONTROL_TAG_LEN
+                and not any(ch.isspace() for ch in tail)
+            ):
                 ready = self._buf[:lt]
-                self._buf = self._buf[lt:]
+                self._buf = tail
                 if not ready:
                     break
             elif self._buf.endswith("<"):
@@ -276,6 +490,7 @@ class Inkling2StreamParser:
             delta.reasoning_delta += sub.reasoning_delta
             delta.content_delta += sub.content_delta
             delta.tool_calls.extend(sub.tool_calls)
+            delta.tool_call_deltas.extend(sub.tool_call_deltas)
             if self._buf:
                 break
 
@@ -319,6 +534,7 @@ class Inkling2StreamParser:
                 self._mode = next_mode
                 if next_mode == "tool":
                     self._tool_buf = ""
+                    self._reset_cur_tool()
                 pos = idx + tag_len
             else:
                 end_i = text.find(END_MESSAGE, pos)
@@ -332,7 +548,9 @@ class Inkling2StreamParser:
                         delta.content_delta += chunk
                         self.full_content.append(chunk)
                 elif self._mode == "tool":
-                    self._tool_buf += chunk
+                    if chunk:
+                        self._tool_buf += chunk
+                        self._stream_tool_progress(delta)
                 if end_i != -1:
                     if self._mode == "tool":
                         self._emit_tool(self._tool_buf, delta)
@@ -353,6 +571,7 @@ class Inkling2StreamParser:
             delta.reasoning_delta += sub.reasoning_delta
             delta.content_delta += sub.content_delta
             delta.tool_calls.extend(sub.tool_calls)
+            delta.tool_call_deltas.extend(sub.tool_call_deltas)
         if self._mode == "tool" and self._tool_buf.strip():
             self._emit_tool(self._tool_buf, delta)
             self._tool_buf = ""

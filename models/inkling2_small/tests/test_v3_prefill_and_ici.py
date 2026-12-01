@@ -59,19 +59,20 @@ def test_ensure_v5p_libtpu_flags_presets_and_precedence():
         "--xla_tpu_enable_async_collective_fusion=true",
         "--xla_tpu_enable_async_collective_fusion_fuse_all_gather=true",
         "--xla_tpu_enable_async_collective_fusion_multiple_steps=true",
+        "--xla_enable_async_all_reduce=true",
         "--xla_tpu_megacore_fusion_allow_ags=true",
         "--xla_tpu_enable_data_parallel_all_reduce_opt=true",
-        "--xla_tpu_scoped_vmem_limit_kib=61440",
     )
     for flag in expected_flags:
         assert flag in V5P_PRODUCTION_LIBTPU_FLAGS
+    assert "--xla_tpu_scoped_vmem_limit_kib" not in V5P_PRODUCTION_LIBTPU_FLAGS
 
-    # Default preset ("megacore_vmem60m") on empty env
+    # Default preset ("lhs_async_v5p") on empty env
     env: dict[str, str] = {}
     out = ensure_v5p_libtpu_flags(env)
     assert out == V5P_PRODUCTION_LIBTPU_FLAGS
     assert env[LIBTPU_INIT_ARGS_ENV_VAR] == V5P_PRODUCTION_LIBTPU_FLAGS
-    assert DEFAULT_V5P_XLA_PRESET == "megacore_vmem60m"
+    assert DEFAULT_V5P_XLA_PRESET == "lhs_async_v5p"
 
     # Existing non-empty LIBTPU_INIT_ARGS is respected unless overwrite=True
     custom = "--xla_tpu_scoped_vmem_limit_kib=32768"

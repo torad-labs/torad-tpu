@@ -91,9 +91,9 @@ class TestV3ScanUnrollController:
         assert plan.unrolled_layers_per_iter == 6
         assert not plan.enables_two_stage_weight_prefetch
 
-    @pytest.mark.parametrize("batch_size", [1, 8, 16, 24])
+    @pytest.mark.parametrize("batch_size", [1, 2, 4])
     @pytest.mark.parametrize("q_len", [1, 8])
-    def test_decode_and_verify8_default_to_outer2_swa5(
+    def test_small_batch_decode_and_verify8_default_to_outer8_swa5(
         self, monkeypatch: pytest.MonkeyPatch, batch_size: int, q_len: int
     ) -> None:
         monkeypatch.delenv(OUTER_UNROLL_ENV_VAR, raising=False)
@@ -106,6 +106,22 @@ class TestV3ScanUnrollController:
         assert plan.unrolled_global_layers == 8
         assert plan.unrolled_layers_per_iter == 48
         assert plan.enables_two_stage_weight_prefetch
+
+    @pytest.mark.parametrize("batch_size", [8, 16, 24])
+    @pytest.mark.parametrize("q_len", [1, 8])
+    def test_large_batch_decode_and_verify8_default_to_outer1_swa5(
+        self, monkeypatch: pytest.MonkeyPatch, batch_size: int, q_len: int
+    ) -> None:
+        monkeypatch.delenv(OUTER_UNROLL_ENV_VAR, raising=False)
+        monkeypatch.delenv(SWA_UNROLL_ENV_VAR, raising=False)
+        plan = choose_v3_scan_unroll(
+            is_prefill=False, batch_size=batch_size, q_len=q_len, num_blocks=8
+        )
+        assert (plan.outer_unroll, plan.swa_unroll) == (1, 5)
+        assert plan.unrolled_swa_layers == 5
+        assert plan.unrolled_global_layers == 1
+        assert plan.unrolled_layers_per_iter == 6
+        assert not plan.enables_two_stage_weight_prefetch
 
     @pytest.mark.parametrize("sweep_outer", VALID_OUTER_UNROLL_SWEEP)
     @pytest.mark.parametrize("is_prefill", [True, False])

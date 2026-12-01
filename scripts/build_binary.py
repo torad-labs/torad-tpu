@@ -343,6 +343,11 @@ def _collect_module_targets(repo_root: Path, *, quick: bool) -> list[ModuleTarge
             repo_root / "models/inkling2_small/kernels/v3_ici_collective_overlap.py",
         ),
         (
+            "models.inkling2_small.kernels.v3_flash_swa_and_prefill",
+            "models/inkling2_small/kernels/v3_flash_swa_and_prefill",
+            repo_root / "models/inkling2_small/kernels/v3_flash_swa_and_prefill.py",
+        ),
+        (
             "models.inkling2_small.serving.v3_long_context_admission",
             "models/inkling2_small/serving/v3_long_context_admission",
             repo_root / "models/inkling2_small/serving/v3_long_context_admission.py",
@@ -487,8 +492,8 @@ def compile_cython_modules(
             quiet=True,
         )
 
-        # Compile generated C files to stripped ELF .so (bounded worker count keeps host snappy)
-        max_workers = max(1, min(int(jobs), 2))
+        # Compile generated C files to stripped ELF .so (caller controls concurrency via --jobs)
+        max_workers = max(1, min(int(jobs), os.cpu_count() or 2))
         tasks = [
             (ext_obj.name, ext_obj.sources[0], so_outputs[ext_obj.name])
             for ext_obj in cythonized
@@ -683,14 +688,15 @@ DEFAULT_V5P_LIBTPU_INIT_ARGS: str = (
     "--xla_tpu_enable_async_collective_fusion=true "
     "--xla_tpu_enable_async_collective_fusion_fuse_all_gather=true "
     "--xla_tpu_enable_async_collective_fusion_multiple_steps=true "
+    "--xla_enable_async_all_reduce=true "
     "--xla_tpu_megacore_fusion_allow_ags=true "
-    "--xla_tpu_enable_data_parallel_all_reduce_opt=true "
-    "--xla_tpu_scoped_vmem_limit_kib=61440"
+    "--xla_tpu_enable_data_parallel_all_reduce_opt=true"
 )
 
 _LAUNCHER_C_TEMPLATE = r'''
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <ctype.h>
 #include <libgen.h>
 #include <limits.h>
 #include <stdio.h>
@@ -713,10 +719,52 @@ _LAUNCHER_C_TEMPLATE = r'''
     "--xla_tpu_enable_async_collective_fusion=true " \
     "--xla_tpu_enable_async_collective_fusion_fuse_all_gather=true " \
     "--xla_tpu_enable_async_collective_fusion_multiple_steps=true " \
+    "--xla_enable_async_all_reduce=true " \
     "--xla_tpu_megacore_fusion_allow_ags=true " \
-    "--xla_tpu_enable_data_parallel_all_reduce_opt=true " \
-    "--xla_tpu_scoped_vmem_limit_kib=61440"
+    "--xla_tpu_enable_data_parallel_all_reduce_opt=true"
 #endif
+
+/* Resolve base Python home from VIRTUAL_ENV/pyvenv.cfg ("home = .../bin" -> parent). */
+static int resolve_pyhome_from_venv(const char *venv, char *out, size_t out_sz) {
+    if (!venv || venv[0] == '\0') {
+        return 0;
+    }
+    char cfg_path[PATH_MAX];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/pyvenv.cfg", venv);
+    FILE *fp = fopen(cfg_path, "r");
+    if (!fp) {
+        return 0;
+    }
+    char line[PATH_MAX];
+    int found = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (strncmp(p, "home", 4) != 0) continue;
+        p += 4;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (*p != '=') continue;
+        ++p;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        size_t n = strlen(p);
+        while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r' || isspace((unsigned char)p[n - 1]))) {
+            p[--n] = '\0';
+        }
+        /* Strip trailing "/bin" or "/bin/" to yield Python prefix */
+        while (n > 1 && p[n - 1] == '/') p[--n] = '\0';
+        if (n > 4 && strcmp(p + n - 4, "/bin") == 0) {
+            p[n - 4] = '\0';
+            n -= 4;
+        }
+        if (n > 0 && access(p, R_OK | X_OK) == 0) {
+            snprintf(out, out_sz, "%s", p);
+            found = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
 
 static int is_truthy_env(const char *name) {
     const char *val = getenv(name);
@@ -779,9 +827,17 @@ int main(int argc, char **argv) {
     config.safe_path = 1;
     config.write_bytecode = 0;
 
+    char venv_pyhome[PATH_MAX];
     const char *py_home = getenv("TORAD_TPU_PYTHON_HOME");
     if (!py_home || py_home[0] == '\0') {
-        py_home = DEFAULT_PYTHON_HOME;
+        const char *venv_env = getenv("VIRTUAL_ENV");
+        if (resolve_pyhome_from_venv(venv_env, venv_pyhome, sizeof(venv_pyhome))) {
+            py_home = venv_pyhome;
+        } else if (access(DEFAULT_PYTHON_HOME, R_OK | X_OK) == 0) {
+            py_home = DEFAULT_PYTHON_HOME;
+        } else {
+            py_home = "/usr";
+        }
     }
 
     PyStatus status = PyConfig_SetBytesString(&config, &config.home, py_home);
@@ -945,8 +1001,8 @@ def build_native_launcher(bundle_dir: Path) -> Path:
             str(c_path),
             f"-L{lib_dir}",
             f"-lpython{py_ver}",
-            f"-Wl,-rpath,{lib_dir}",
             "-Wl,-rpath,$ORIGIN/lib",
+            f"-Wl,-rpath,{lib_dir}",
             *libs,
             *syslibs,
             "-o",
@@ -954,6 +1010,19 @@ def build_native_launcher(bundle_dir: Path) -> Path:
         ]
         subprocess.run(cmd, check=True)
         subprocess.run(["strip", str(bin_path)], check=True)
+
+    # Bundle libpython shared library alongside launcher ($ORIGIN/lib) for Ubuntu 22.04/24.04 portability
+    ldlibrary = sysconfig.get_config_var("LDLIBRARY") or f"libpython{py_ver}.so.1.0"
+    instsoname = sysconfig.get_config_var("INSTSONAME") or ldlibrary
+    for cand_name in dict.fromkeys((instsoname, ldlibrary, f"libpython{py_ver}.so.1.0")):
+        src_lib = Path(lib_dir) / cand_name
+        if src_lib.is_file():
+            dst_lib_dir = bundle_dir / "lib"
+            dst_lib_dir.mkdir(parents=True, exist_ok=True)
+            dst_lib = dst_lib_dir / src_lib.name
+            dst_lib.write_bytes(src_lib.read_bytes())
+            os.chmod(dst_lib, 0o755)
+            break
 
     os.chmod(bin_path, 0o755)
     return bin_path
@@ -1083,15 +1152,16 @@ def build_bundle(
     total_jexp_bytes = sum(v["bytes"] for v in export_manifest["kernels"].values())
     launcher_bytes = launcher_path.stat().st_size
 
-    r2_key = "inkling2-small/torad-tpu-serve-linux-x86_64.tar.gz"
+    r2_key = "releases/torad-tpu-serve/torad-tpu-serve-linux-x86_64.tar.gz"
     r2_upload_cmd = (
-        f"wrangler r2 object put {r2_bucket}/{r2_key} "
-        f"--file {tar_path if tar_path else out_path / 'torad-tpu-serve-linux-x86_64.tar.gz'}"
+        f"rclone copyto {tar_path if tar_path else out_path / 'torad-tpu-serve-linux-x86_64.tar.gz'} "
+        f"rig-r2:{r2_bucket}/{r2_key}"
     )
     start_cmd = (
-        "./torad-tpu-serve --host 172.17.0.1 --port 8090 "
-        "--model /mnt/weights/inkling2-small.gguf --dspark /mnt/weights/dspark_tuned.gguf "
-        "--tokenizer /mnt/weights/tokenizer.json --kv-mode int8 --max-context 294912"
+        "VIRTUAL_ENV=~/tpu_venv ./torad-tpu-serve --host 127.0.0.1 --port 8090 "
+        "--model https://packs.torad.ai/packs/afb72c67dad0c1c34424de631a9290595b6d1db55e346c001fc38db3efc59e2d.gguf "
+        "--dspark https://packs.torad.ai/packs/6b33335f190d39ffb57ce04a13ffeb11c6b162dfb55f0bfec037aab1ff27e7fa.gguf "
+        "--kv-mode int8 --max-context 294912 --max-batch-size 32"
     )
 
     deploy_manifest: dict[str, Any] = {

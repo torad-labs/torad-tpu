@@ -5,14 +5,11 @@ Cloud TPU `v5p-8`:
 
 1. **I-Cache-Aware Outer/Inner `jax.lax.scan` Unroll Policy (`choose_v3_scan_unroll`,
    `estimate_hlo_icache_footprint`)**:
-   - Replaces full 48-layer decode unrolling (`swa_unroll=5` × `outer_unroll=8` = 48 unrolled layer
-     bodies, overflowing TPU `v5p` TensorCore instruction cache and inflating XLA compile latency)
-     with `swa_unroll=5` and `outer_unroll = 1 if is_prefill else 2`.
-   - `outer_unroll=2` fuses 2 AttnRes blocks (`12` layers: `10` SWA + `2` Global) per outer loop
-     body, enabling XLA 2-stage cross-block weight DMA double-buffering while shrinking HLO loop
-     code size and compile time **4x** vs `outer_unroll=8`.
-   - Honors `TORAD_TPU_OUTER_UNROLL` and `TORAD_TPU_SWA_UNROLL` overrides so operators and
-     autotuners can sweep `{1, 2, 4, 8}`.
+   - Uses `swa_unroll=5` with `outer_unroll=1` on prefill (`is_prefill=True`, keeping chunked
+     prefill XLA compile time and VMEM live ranges compact) and `outer_unroll=num_blocks` (`8`)
+     on decode & verify-8 (`is_prefill=False`, eliminating outer `while` loop latch overhead on
+     TPU `v5p-8`), while honoring `TORAD_TPU_OUTER_UNROLL` and `TORAD_TPU_SWA_UNROLL` overrides
+     so operators and autotuners can sweep `{1, 2, 4, 8}`.
 
 2. **Zero-Delta Per-Block Carry Updater & Compact Verify-8 ShortConv Selector
    (`apply_block_local_state_updates_v3`, `pack_compact_verify_conv_ring_v3`,
@@ -203,11 +200,14 @@ def choose_v3_scan_unroll(
     Default hardware-optimal policy when no override is set:
       - `swa_unroll = 5` (fuses all 5 homogeneous SWA layers inside one AttnRes block body,
         eliminating inner `while` loop latch and carry copies).
-      - `outer_unroll = 1` on prefill (`is_prefill=True`, compute-bound inside chunked attention
-        and MoE GEMMs; keeps per-bucket XLA compile latency and VMEM live ranges minimal).
-      - `outer_unroll = 2` on decode & speculative verify-8 (`is_prefill=False`; fuses 2 AttnRes
-        blocks = 12 layers per loop iteration so XLA's Latency Hiding Scheduler overlaps Block `b+1`
-        weight DMAs with Block `b` MXU compute while cutting HLO loop code **4x** vs `unroll=8`).
+      - `outer_unroll = 1` on prefill (`is_prefill=True`) and large-batch decode/verify
+        (`batch_size >= 8`), where real `v5p-8` silicon benchmarks show `outer_unroll=1`
+        beats `outer_unroll=8` (`68.29 ms` vs `68.80 ms` at `B=24` DSpark) and compiles
+        `5.7x` faster (`7.8s` vs `44.6s`).
+      - `outer_unroll = num_blocks` (`8`) on small-batch decode & speculative verify-8
+        (`is_prefill=False, batch_size < 8`), where full static block unroll eliminates outer
+        `while` loop latch overhead (`5.11 ms` vs `5.28 ms` `B=1` plain, `13.57 ms` vs `13.99 ms`
+        `B=1` DSpark on TPU `v5p-8`).
 
     Overrides (in decreasing precedence):
       1. Explicit `env_override` string (`"4"`, `"2,5"`, `"outer=4,swa=1"`) if provided.
@@ -225,7 +225,7 @@ def choose_v3_scan_unroll(
     if n_swa < 1:
         raise ValueError(f"num_swa_per_block must be >= 1, got {num_swa_per_block}")
 
-    outer_unroll = 1 if bool(is_prefill) else n_blk
+    outer_unroll = 1 if (bool(is_prefill) or int(batch_size) >= 8) else n_blk
     swa_unroll = min(5, n_swa)
 
     env_map: Mapping[str, str] = env_override if isinstance(env_override, Mapping) else os.environ

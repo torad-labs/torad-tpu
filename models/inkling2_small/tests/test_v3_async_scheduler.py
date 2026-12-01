@@ -652,3 +652,64 @@ def test_tpu_thread_zero_bubble_under_slow_detokenizer():
     finally:
         sched.stop()
 
+
+def test_srtf_prefill_priority_starvation_guard_and_cached_tokens():
+    """Short prompts overtake long cold prefills (SRTF), starvation guard prevents indefinite skips, and cached_tokens propagates."""
+
+    class _PrefixHitEngine(_ScriptedEngine):
+        def __init__(self) -> None:
+            super().__init__(max_slots=8, default_burst=[2, 3])
+
+        def begin_prefill(self, sid: str, prompt_tokens: list[int]) -> _FakeSession:
+            sess = super().begin_prefill(sid, prompt_tokens)
+            # Simulate a 2048-token prefix cache hit on tagged prompts starting with token 77
+            if prompt_tokens and prompt_tokens[0] == 77 and len(prompt_tokens) > 2048:
+                sess.prefill_pos = 2048
+            return sess
+
+    eng = _PrefixHitEngine()
+    tok = _CountingVocabTokenizer(pieces={1: "<|message_model|><|content_text|>hi ", 2: "ok ", 3: "done"})
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=True, max_batch_size=8)
+    assert sched.active_decode_steps_per_prefill == 4
+
+    try:
+        # Hold scheduler briefly on a slow decode so a long (4096-tok) and short cached (2048 hit + 128 tail) queue together
+        gate = threading.Event()
+        eng.slow_decode_ev = gate
+        _, q_hold = sched.submit([1, 2], max_tokens=2, temperature=1.0, top_p=1.0)
+        assert q_hold.get(timeout=2.0) is not None
+
+        sid_long, q_long = sched.submit([9] * 4096, max_tokens=2, temperature=1.0, top_p=1.0)
+        sid_short, q_short = sched.submit([77] * 2176, max_tokens=2, temperature=1.0, top_p=1.0)
+        time.sleep(0.02)
+        gate.set()
+        eng.slow_decode_ev = None
+
+        short_done = None
+        long_done = None
+        while True:
+            item = q_short.get(timeout=3.0)
+            if item is None:
+                break
+            if item.get("done"):
+                short_done = item
+        while True:
+            item = q_long.get(timeout=3.0)
+            if item is None:
+                break
+            if item.get("done"):
+                long_done = item
+        while q_hold.get(timeout=3.0) is not None:
+            pass
+
+        assert short_done is not None and short_done["cached_tokens"] == 2048
+        assert long_done is not None and long_done["cached_tokens"] == 0
+
+        # Short cached job (128 remaining) must prefill BEFORE the 4096-token cold prompt finishes!
+        first_short_pf = next(i for i, e in enumerate(eng.events) if e.startswith(f"prefill:sess-{sid_short}:"))
+        last_long_pf = max(i for i, e in enumerate(eng.events) if e.startswith(f"prefill:sess-{sid_long}:"))
+        assert first_short_pf < last_long_pf, f"Expected SRTF to run short cached prompt first: {eng.events}"
+    finally:
+        sched.stop()
+
+

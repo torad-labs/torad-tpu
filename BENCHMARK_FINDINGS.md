@@ -35,9 +35,32 @@ Every change below was measured directly on 4-chip Cloud TPU `v5p-8` (`jax 0.12.
 
 ---
 
-## 3. Queued Next-Wave Hardware Hyperparameter Sweeps (Not Yet Run)
+## 3. Verified Wave A/B/C + Compiled Source-Free Binary Numbers (2026-11-30, `T=1.0, top_p=1.0`, NO Greedy)
 
-1. **`B=1` DSpark `T=1.0` stochastic sampling (`+6.8 ms` gap vs greedy)**: run `v3_blockspec_and_gumbel_sweep.py` (precomputed vectorized `(7, B, V_loc)` Gumbel noise outside the 7-step Markov scan + `unroll=7` + `rbg` vs `threefry2x32` + XProf trace on `B=1` DSpark `T=1.0`).
-2. **`BlockSpec` 291K Far Split-K `num_splits`** across `16K / 64K / 200K / 280K` (`B=1` & `B=24`).
-3. **Mosaic Pallas `CompilerParams` sweep**: `disable_bounds_checks=True`, `disable_semaphore_checks=True`, `skip_device_barrier=True`, `allow_input_fusion`, and `pltpu.emit_pipeline_with_async_prefetch` on our W4A8 MoE and BlockSpec kernels.
-4. **`outer_unroll=2` vs `8` specifically for `B >= 8`** (keeps `B=1` full unroll while cutting `B=24` compile time `4x` and program HBM from `1.14 GiB -> ~280 MB`).
+Measured on 4-chip Cloud TPU `v5p-8` (`jax 0.12.1`, `libtpu 0.0.53.2`) running directly from the compiled source-free ELF `.so` bundle (`torad-tpu-serve`, `0` `.py`/`.c` files), with all optimizations ON by default:
+
+| Workload (`T=1.0, top_p=1.0`) | Pre-Wave-C Baseline | Wave A/B/C + Binary (Banked Defaults) | Gain |
+|---|---|---|---|
+| **`B=1` Plain Decode `ctx=128`** (NO spec dec) | `9.16 ms` wall (`109.2 tok/s`) / `8.45 ms` TPU (`118.3 tok/s`) | **`4.94 ms` on-TPU (`202.5 tok/s`)** / **`5.62 ms` wall (`177.8 tok/s`)** | **`+71.2%` TPU / `+62.8%` wall** |
+| **`B=1` Plain Decode `ctx=16K / 64K / 250K`** | — | **`5.72 / 5.98 / 6.98 ms`** (**`174.7 / 167.2 / 143.3 tok/s`**) | Sub-`7 ms` at `250K` ctx |
+| **`B=1` DSpark (`depth=7`, `T=1.0`)** | `~24.0 ms` (`~208 tok/s` @ E[k]=5) | **`12.97 ms/step`** (**`385.5 tok/s`** @ E[k]=5 \| **`462.6 tok/s`** @ E[k]=6) | **`~1.85x` faster** |
+| **`B=24` DSpark (`depth=7`, `T=1.0`)** | `~105+ ms` (`~1,140 tok/s` agg @ E[k]=5) | **`67.90 ms/step`** (**`73.6 tok/s/user`** \| **`1,767.3 tok/s` agg** @ E[k]=5) | **`+55%` agg throughput** |
+| **`Q=2048` Chunked Prefill (`ctx=0`)** | `349.2 ms` (`5,865 tok/s`) | **`241.01 ms`** (**`8,497.6 tok/s`**) | **`+44.9%` prefill speed** |
+
+### Key Banked Default Wins in Wave A/B/C
+- **VMEM-fused Router (`router_matmul_sigmoid_topk_pallas_v3`)**: `x @ router_w + sigmoid + bias + 8-pass top-8 + norm` in 1 Pallas kernel (eliminates `384x iota_reduce_fusion`, `0.293 ms` across 48L).
+- **End-to-End Dual-TC Fused SWA M=1 (`swa_fused_m1_pallas_v3`)**: fuses SWA prologue + K/V ShortConv + Q/K/R L2-clip + V RMSNorm + INT8 KV quant/dequant + 5D direct ring DMA + `pltpu.roll` rel_bias + sigmoid gate across all 40 SWA layers in **`0.121 ms`** (`3.03 us/L`).
+- **Dual-TC Fused Post-Conv + Residual (`post_conv_res_m1_pallas_v3`)**: bit-exact (`0.000000` err) across all 96 post-convs for `B=1, Q=1` (`0.167 ms` total).
+- **1-Sort Prefix-Sum MoE Dedup (`w4a16_moe_tp4_small_dedup_pallas`)**: replaces 2nd argsort with `cumsum` + sentinel scatter (`96x -> 48x %sort` on DSpark verify).
+- **Adaptive `outer_unroll` (`choose_v3_scan_unroll`)**: `outer_unroll=8` for small-batch decode (`B < 8`), `outer_unroll=1` for prefill & `B >= 8` (beats `u8` on `B=24` and cuts warmup compile `5.7x`).
+- **Production `LIBTPU_INIT_ARGS` (`megacore_ag_dp_full`)**: full unstarved 64 MiB VMEM + LHS + async collective fusion + MegaCore AG/DP fusion, protected from `jax 0.12.1`'s import-time auto-flag via PEP 562 lazy `serving/__init__.py`.
+- **Configurable `--draft-depth <0..15>`** (`TORAD_TPU_DRAFT_DEPTH`, default `7`) & **`--max-context`** (`294912` default) & **`BATCH_BUCKETS=(1..64)`**.
+- **20–30+ Concurrent Session Hardening**: SRTF prefill priority with starvation guard, `4:1` active decode pacing, off-loop `asyncio.to_thread` tokenization, `prompt_tokens_details.cached_tokens`, and strict `>= max_context` 400 guard.
+
+---
+
+## 4. Next-Wave Targets (Post-Cleanup Push to `225+ tok/s` Plain Wall)
+
+1. **`B=1` Plain wall `225+ tok/s` (`<= 4.4 ms`)**: 1-step async host-TPU pipeline (`-0.68 ms` host sync), fuse remaining Global layer prologue (`w_qgr` + `w_k` + `w_v` + dynamic ShortConv), eliminate remaining `constant_dynamic-update-slice` glue (`0.36 ms`).
+2. **`B=1` DSpark `450–500 tok/s` & `B=24` DSpark `2,200+ tok/s`**: fuse `lm_head` softmax/temp pass (flagged in XProf trace), fuse `Q=8` SWA verify prologue, sweep `BlockSpec` `num_splits` & `m/l` stats packing at `64K/200K/280K`.
+3. **Host-RAM Tiered KV Offload & 30-min Idle Eviction**: fold in `tpu-carbon`'s `tiered_kv_manager` + `session_parking` cleanly after repo rename.

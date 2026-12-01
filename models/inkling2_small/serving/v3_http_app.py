@@ -46,7 +46,7 @@ from models.inkling2_small.serving.v3_async_scheduler import (
     recommend_global_kv_pages,
 )
 
-V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4")
+V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
 # Thinking Machines' official recommended sampling for Inkling 2 Small (agentic non-greedy default)
 V3_DEFAULT_TEMPERATURE: float = 1.0
 V3_DEFAULT_TOP_P: float = 1.0
@@ -301,6 +301,15 @@ def build_v3_app(
         th = getattr(scheduler, "_thread", None)
         return True if th is None else bool(th.is_alive())
 
+    def _render_and_encode(
+        messages: list[dict[str, Any]],
+        tools: Any,
+        reasoning_effort: Any,
+    ) -> list[int]:
+        prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
+        toks = tokenizer.encode(prompt_str, add_special_tokens=False).ids
+        return list(toks) if toks else [0]
+
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
         auth_err = _check_api_key(request, api_key)
@@ -327,14 +336,19 @@ def build_v3_app(
             else ()
         )
 
-        prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
-        prompt_tokens = tokenizer.encode(prompt_str, add_special_tokens=False).ids
-        if not prompt_tokens:
-            prompt_tokens = [0]
-        if len(prompt_tokens) > max_context:
+        # Offload large prompt rendering + BPE encoding off the asyncio event loop so 294K prompts
+        # never stall concurrent SSE token streams under 20-30 active sessions.
+        prompt_tokens = await asyncio.to_thread(_render_and_encode, messages, tools, reasoning_effort)
+        if len(prompt_tokens) >= max_context:
             return JSONResponse(
                 status_code=400,
-                content={"error": {"message": f"Prompt length {len(prompt_tokens)} > max_context {max_context}"}},
+                content={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                        "message": f"prompt is too long: {len(prompt_tokens)} tokens >= {max_context} maximum",
+                    }
+                },
             )
 
         loop = asyncio.get_running_loop()
@@ -381,6 +395,7 @@ def build_v3_app(
                             yield f"data: {json.dumps({'error': {'message': item['error']}})}\n\n".encode("utf-8")
                             break
                         if item.get("done"):
+                            cached_n = int(item.get("cached_tokens", 0))
                             fin = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -391,6 +406,7 @@ def build_v3_app(
                                     "prompt_tokens": item["prompt_tokens"],
                                     "completion_tokens": item["completion_tokens"],
                                     "total_tokens": item["prompt_tokens"] + item["completion_tokens"],
+                                    "prompt_tokens_details": {"cached_tokens": cached_n},
                                 },
                             }
                             yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n".encode("utf-8")
@@ -400,7 +416,10 @@ def build_v3_app(
                             delta_obj["reasoning_content"] = item["reasoning"]
                         if item.get("content"):
                             delta_obj["content"] = item["content"]
-                        if item.get("tool_calls"):
+                        stream_tcs = item.get("tool_call_deltas")
+                        if stream_tcs:
+                            delta_obj["tool_calls"] = stream_tcs
+                        elif "tool_call_deltas" not in item and item.get("tool_calls"):
                             delta_obj["tool_calls"] = item["tool_calls"]
                         if delta_obj:
                             chunk = {
@@ -424,6 +443,7 @@ def build_v3_app(
         tool_calls: list[dict[str, Any]] = []
         finish_reason = "stop"
         prompt_n = len(prompt_tokens)
+        cached_n = 0
         comp_n = 0
         while True:
             item = await aget_stream_item(out_q, loop)
@@ -434,6 +454,7 @@ def build_v3_app(
             if item.get("done"):
                 finish_reason = item["finish_reason"]
                 prompt_n = item["prompt_tokens"]
+                cached_n = int(item.get("cached_tokens", 0))
                 comp_n = item["completion_tokens"]
                 continue
             if item.get("reasoning"):
@@ -462,6 +483,7 @@ def build_v3_app(
                 "prompt_tokens": prompt_n,
                 "completion_tokens": comp_n,
                 "total_tokens": prompt_n + comp_n,
+                "prompt_tokens_details": {"cached_tokens": cached_n},
             },
         }
 
@@ -483,14 +505,16 @@ def build_v3_app(
         raw_stop = body.get("stop_sequences")
         stop_strings = tuple(str(s) for s in raw_stop) if isinstance(raw_stop, list) else ()
 
-        prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
-        prompt_tokens = tokenizer.encode(prompt_str, add_special_tokens=False).ids
-        if not prompt_tokens:
-            prompt_tokens = [0]
-        if len(prompt_tokens) > max_context:
+        prompt_tokens = await asyncio.to_thread(_render_and_encode, messages, tools, reasoning_effort)
+        if len(prompt_tokens) >= max_context:
             return JSONResponse(
                 status_code=400,
-                content={"error": {"type": "invalid_request_error", "message": f"Prompt length {len(prompt_tokens)} > max_context {max_context}"}},
+                content={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": f"prompt is too long: {len(prompt_tokens)} tokens >= {max_context} maximum",
+                    }
+                },
             )
 
         loop = asyncio.get_running_loop()
@@ -721,6 +745,7 @@ def run_v3_gguf_server(
     kv_mode: str,
     api_key: Optional[str],
     log_level: str,
+    draft_depth: int = 7,
 ) -> int:
     """Boot the direct-GGUF 4-chip TPU v5p-8 v3 engine directly from a local `.gguf` or HTTPS URL."""
     if kv_mode not in V3_DIRECT_GGUF_KV_MODES:
@@ -728,6 +753,8 @@ def run_v3_gguf_server(
             f"Unsupported --kv-mode={kv_mode!r} for direct-GGUF v3 serving; "
             f"supported modes are {V3_DIRECT_GGUF_KV_MODES}."
         )
+    if draft_depth < 0 or draft_depth > 15:
+        raise ValueError(f"--draft-depth must be in [0, 15], got {draft_depth}")
 
     from models.inkling2_small.serving.v3_prefill_and_ici import ensure_v5p_libtpu_flags
 
@@ -774,14 +801,15 @@ def run_v3_gguf_server(
     if dspark_source:
         dspark_w = load_tuned_dspark_v3(dspark_source, cache_path=cache_dir / "dspark_tuned.gguf")
 
-    kv_dt = jnp.int4 if kv_mode == "int4" else jnp.int8
+    kv_dt = jnp.int4 if kv_mode in ("int4", "hybrid_int4") else jnp.int8
     if global_kv_pages <= 0 or global_kv_pages == 1280:
         global_kv_pages = recommend_global_kv_pages(
             jax.devices(),
             max_slots=max_batch_size,
             has_dspark=(dspark_w is not None),
-            kv_dtype_bytes=(0.5 if kv_mode == "int4" else 1.0),
+            kv_dtype_bytes=(0.5 if kv_mode in ("int4", "hybrid_int4") else 1.0),
             fallback_pages=max(1280, int(global_kv_pages)),
+            include_hybrid_near_ring=(kv_mode == "hybrid_int4"),
         )
     engine = LiveTPUv3Engine(
         weights,
@@ -790,16 +818,18 @@ def run_v3_gguf_server(
         max_slots=max_batch_size,
         global_kv_pages=global_kv_pages,
         global_kv_dtype=kv_dt,
+        global_kv_mode=kv_mode,
+        draft_depth=draft_depth,
     )
     engine.warmup_shapes(
-        decode_batches=tuple(b for b in (1, 8, 16, 24) if b <= max_batch_size),
+        decode_batches=tuple(b for b in (1, 2, 4, 8, 16, 24, 32) if b <= max_batch_size),
         include_stochastic=True,
-        include_greedy=True,
+        include_greedy=False,
     )
     scheduler = LiveTPUv3Scheduler(
         engine,
         tokenizer,
-        use_dspark=(dspark_w is not None),
+        use_dspark=(dspark_w is not None and draft_depth > 0),
         max_batch_size=max_batch_size,
     )
     app = build_v3_app(
@@ -811,8 +841,8 @@ def run_v3_gguf_server(
     )
     print(
         f"[torad-tpu-serve] Direct-GGUF v3 listening on http://{host}:{port} "
-        f"(model_id={model_id}, kv_mode={kv_mode}, dspark={dspark_w is not None}, "
-        f"default_temp={V3_DEFAULT_TEMPERATURE}, default_top_p={V3_DEFAULT_TOP_P})",
+        f"(model_id={model_id}, kv_mode={kv_mode}, dspark={dspark_w is not None and draft_depth > 0}, "
+        f"draft_depth={draft_depth}, default_temp={V3_DEFAULT_TEMPERATURE}, default_top_p={V3_DEFAULT_TOP_P})",
         flush=True,
     )
     uvicorn.run(app, host=host, port=port, log_level=log_level)

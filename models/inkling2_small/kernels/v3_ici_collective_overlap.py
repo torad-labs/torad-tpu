@@ -392,20 +392,25 @@ def depthwise_short_conv_1d(
         raise ValueError(
             f"Expected past shape ({bsz}, {SCONV_KERNEL_SIZE - 1}, {chans}), got {past.shape}"
         )
-    if w_static.shape != (chans, SCONV_KERNEL_SIZE):
+    is_8c = (w_static.ndim == 2) and (w_static.shape == (8, chans))
+    if (not is_8c) and (w_static.shape != (chans, SCONV_KERNEL_SIZE)):
         raise ValueError(
-            f"Expected w_static shape ({chans}, {SCONV_KERNEL_SIZE}), got {w_static.shape}"
+            f"Expected w_static shape ({chans}, {SCONV_KERNEL_SIZE}) or (8, {chans}), got {w_static.shape}"
         )
 
     win_dtype = jnp.float32 if preserve_fp32 else jnp.bfloat16
     x_win = jnp.concatenate([past.astype(win_dtype), x_in.astype(win_dtype)], axis=1)
     xf = x_win.astype(jnp.float32)
     ws = w_static.astype(jnp.float32)
+    if is_8c:
+        w0, w1, w2, w3 = ws[0], ws[1], ws[2], ws[3]
+    else:
+        w0, w1, w2, w3 = ws[:, 0], ws[:, 1], ws[:, 2], ws[:, 3]
     out = (
-        xf[:, 0:q_len, :] * ws[None, None, :, 0]
-        + xf[:, 1 : q_len + 1, :] * ws[None, None, :, 1]
-        + xf[:, 2 : q_len + 2, :] * ws[None, None, :, 2]
-        + xf[:, 3 : q_len + 3, :] * ws[None, None, :, 3]
+        xf[:, 0:q_len, :] * w0[None, None, :]
+        + xf[:, 1 : q_len + 1, :] * w1[None, None, :]
+        + xf[:, 2 : q_len + 2, :] * w2[None, None, :]
+        + xf[:, 3 : q_len + 3, :] * w3[None, None, :]
     )
     if dyn_taps is not None:
         h_kv = dyn_taps.shape[2]
@@ -481,13 +486,15 @@ def psum_scatter_depthwise_conv_allgather_v3(
             f"Expected past_conv shape ({bsz}, 3, {d_shard}) or ({bsz}, 3, {d_full}), got {past_conv.shape}"
         )
 
-    if w_static.shape == (d_shard, SCONV_KERNEL_SIZE):
+    if w_static.shape == (d_shard, SCONV_KERNEL_SIZE) or w_static.shape == (8, d_shard):
         w_shard = w_static
     elif w_static.shape == (d_full, SCONV_KERNEL_SIZE):
         w_shard = lax.dynamic_slice_in_dim(w_static, rank * d_shard, d_shard, axis=0)
+    elif w_static.shape == (8, d_full):
+        w_shard = lax.dynamic_slice_in_dim(w_static, rank * d_shard, d_shard, axis=1)
     else:
         raise ValueError(
-            f"Expected w_static shape ({d_shard}, 4) or ({d_full}, 4), got {w_static.shape}"
+            f"Expected w_static shape ({d_shard}, 4), ({d_full}, 4), (8, {d_shard}), or (8, {d_full}), got {w_static.shape}"
         )
 
     dyn_shard = None

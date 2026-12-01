@@ -39,15 +39,20 @@ from models.inkling2_small.kernels.blockspec_paged_attention import (
     global_paged_attention_v3,
     quantize_kv_tokens,
     scatter_global_kv_pages,
+    swa_fused_m1_pallas_v3,
     swa_ring_attention_v3,
+    swa_ring_m1_pallas_v3,
 )
 from models.inkling2_small.kernels.moe_w4a8_int4 import (
     W4A8_DEFAULT_GROUP_SIZE,
+    W4A8TP4ExpertWeights,
     W8A8DenseWeight,
     choose_moe_max_tiles,
     dynamic_quantize_activations_i8,
     moe_ep4_w4a8_forward,
+    moe_tp4_w4a8_forward,
     w8a8_dense_linear,
+    w8a8_dense_pallas_v3,
 )
 from models.inkling2_small.kernels.v3_fused_ops import (
     GLOB_KV_DYN_PADDED_COLS,
@@ -57,17 +62,21 @@ from models.inkling2_small.kernels.v3_fused_ops import (
     dspark_qk_rms_rope_v3,
     dspark_rms_rope_v3,
     dspark_two_way_attn_v3,
+    post_conv_res_m1_pallas_v3,
     split_glob_kv_dyn,
     split_glob_qgrs,
     split_swa_qkvgrs,
 )
 from models.inkling2_small.kernels.v3_fwht_kv_and_mixed_step import (
     fwht_rotate_128,
+    quantize_kv_fwht_native_int4_v3,
 )
 from models.inkling2_small.kernels.v3_ici_collective_overlap import (
+    psum_scatter_depthwise_conv_allgather_v3,
     w8a8_row_parallel_overlapped_psum_v3,
 )
 from models.inkling2_small.kernels.v3_inplace_kv_and_router import (
+    router_matmul_sigmoid_topk_pallas_v3,
     router_sigmoid_topk_v3,
     update_global_kv_pages_v3,
     update_shortconv_slots_v3,
@@ -106,6 +115,7 @@ from models.inkling2_small.serving.v3_prefill_and_ici import (
 from models.inkling2_small.serving.v3_prefix_cache import (
     BoundarySnapshot,
     V3PagePrefixCache,
+    copy_payload_to_host,
     hash_page,
 )
 from models.inkling2_small.serving.v3_scan_pipeline_and_async_snap import (
@@ -133,6 +143,7 @@ from models.inkling2_small.spec import (
 
 # 1024-slot SWA ring (exact sliding window! Read-only during attention via `k_new`/`v_new` + post-accept scatter -> 0 wrap/rollback hazard!)
 SWA_RING_SIZE = 1024
+GLOBAL_NEAR_RING_SIZE = 2048
 DSPARK_SWA_RING_SIZE = 1024
 DSPARK_SINK_LEN = 512
 _DSPARK_LOCAL_LAYERS: tuple[int, ...] = (0, 1, 3, 4)
@@ -222,14 +233,30 @@ def _short_conv_1d(
         New past after accepting `n_acc` tokens is `x_win[:, n_acc : n_acc + 3, :]`!
     """
     bsz, q_len, chans = x_in.shape
-    x_win = jnp.concatenate([past.astype(jnp.bfloat16), x_in.astype(jnp.bfloat16)], axis=1)  # (B, 3+Q, C)
+    ws = w_static.astype(jnp.float32)
+    if ws.ndim == 2 and ws.shape == (8, chans):
+        w0, w1, w2, w3 = ws[0], ws[1], ws[2], ws[3]
+    else:
+        w0, w1, w2, w3 = ws[:, 0], ws[:, 1], ws[:, 2], ws[:, 3]
+    p_bf16 = past.astype(jnp.bfloat16)
+    x_bf16 = x_in.astype(jnp.bfloat16)
+    x_win = jnp.concatenate([p_bf16, x_bf16], axis=1)  # (B, 3+Q, C)
+    if q_len == 1 and dyn_taps is None:
+        # Compute directly from `past` slices + `x_in` so critical-path `out` does NOT wait on `concatenate`!
+        out = (
+            p_bf16[:, 0:1, :].astype(jnp.float32) * w0[None, None, :]
+            + p_bf16[:, 1:2, :].astype(jnp.float32) * w1[None, None, :]
+            + p_bf16[:, 2:3, :].astype(jnp.float32) * w2[None, None, :]
+            + x_bf16.astype(jnp.float32) * w3[None, None, :]
+        )
+        res = (x_bf16.astype(jnp.float32) + out) * (1.0 / math.sqrt(5.0))
+        return res.astype(jnp.bfloat16), x_win
     xf = x_win.astype(jnp.float32)
-    ws = w_static.astype(jnp.float32)  # (C, 4)
     out = (
-        xf[:, 0:q_len, :] * ws[None, None, :, 0]
-        + xf[:, 1 : q_len + 1, :] * ws[None, None, :, 1]
-        + xf[:, 2 : q_len + 2, :] * ws[None, None, :, 2]
-        + xf[:, 3 : q_len + 3, :] * ws[None, None, :, 3]
+        xf[:, 0:q_len, :] * w0[None, None, :]
+        + xf[:, 1 : q_len + 1, :] * w1[None, None, :]
+        + xf[:, 2 : q_len + 2, :] * w2[None, None, :]
+        + xf[:, 3 : q_len + 3, :] * w3[None, None, :]
     )
     if dyn_taps is not None:
         h_kv = dyn_taps.shape[2]
@@ -270,11 +297,16 @@ def _rope_neox(x: jax.Array, positions: jax.Array, freq_base: float = 1_000_000.
 # Per-Chip Resident KV & ShortConv State Containers (sharded along axis 0 = C)
 # ---------------------------------------------------------------------------
 class GlobalKVPoolV3(NamedTuple):
-    """8-layer paged global KV pool per chip (`axis 0 = chip rank 0..3`)."""
+    """8-layer paged global KV pool per chip (`axis 0 = chip rank 0..3`), plus optional 2048-slot Near INT8 ring."""
     k_pages: jax.Array   # (C, 8, num_pages, H_kv=2, 1024, 128) int8 or int4
     v_pages: jax.Array   # (C, 8, num_pages, H_kv=2, 1024, 128) int8 or int4
     k_scales: jax.Array  # (C, 8, num_pages, H_kv=2, 8, 1024) bf16
     v_scales: jax.Array  # (C, 8, num_pages, H_kv=2, 8, 1024) bf16
+    near_k_ring: jax.Array | None = None    # optional (C, 8, slot_table_size, H_kv=2, 2048, 128) int8
+    near_v_ring: jax.Array | None = None    # optional (C, 8, slot_table_size, H_kv=2, 2048, 128) int8
+    near_k_sc: jax.Array | None = None      # optional (C, 8, slot_table_size, H_kv=2, 2048) bf16
+    near_v_sc: jax.Array | None = None      # optional (C, 8, slot_table_size, H_kv=2, 2048) bf16
+    near_ring_pos: jax.Array | None = None  # optional (C, slot_table_size, 2048) int32 (-1 if empty)
 
 
 class SessionSlotStatesV3(NamedTuple):
@@ -380,6 +412,56 @@ def _sharded_softmax_and_gumbel_sample(
     return tok, prob, probs_loc
 
 
+def _sharded_zero_z_gumbel_argmax(
+    logits_loc: jax.Array,
+    temps: jax.Array,
+    is_greedy: jax.Array,
+    key: jax.Array | None,
+    rank: jax.Array,
+    v_loc: int,
+    *,
+    greedy_tok: jax.Array | None = None,
+    gumbel_noise: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Zero-`Z` distributed Gumbel-max sampler (`argmax_v(logits_v / T + g_v)`).
+
+    Because `-log Z` is constant across `v`, `argmax_v(log p_v + g_v) == argmax_v(logits_v / T + g_v)`
+    identically, eliminating per-step `pmax`, `exp2`, and `psum` completely (1 tiny 8-byte/row
+    `all_gather` total, supporting mixed greedy + stochastic batches seamlessly).
+
+    Returns:
+        `(next_tok: (B,) i32, scaled_loc: (B, V_loc) f32)`
+    """
+    valid_v = logits_loc > (NEG_INF * 0.5)
+    safe_t = jnp.where(is_greedy, 1.0, temps)
+    scaled_loc = jnp.where(valid_v, logits_loc / safe_t[:, None], NEG_INF)
+
+    if gumbel_noise is None:
+        assert key is not None
+        chip_key = jax.random.fold_in(key, rank)
+        u = jax.random.uniform(
+            chip_key, logits_loc.shape, dtype=jnp.float32, minval=1e-7, maxval=1.0 - 1e-7
+        )
+        gumbel_noise = -jnp.log(-jnp.log(u))
+
+    if greedy_tok is None:
+        score_loc = jnp.where(
+            valid_v,
+            jnp.where(is_greedy[:, None], logits_loc, scaled_loc + gumbel_noise),
+            NEG_INF,
+        )
+    else:
+        score_loc = jnp.where(valid_v, scaled_loc + gumbel_noise, NEG_INF)
+
+    loc_sv = jnp.max(score_loc, axis=-1)
+    loc_gid = rank * v_loc + jnp.argmax(score_loc, axis=-1).astype(jnp.int32)
+    all_sv, all_gid = all_gather_f32_i32_tp(loc_sv, loc_gid, axis_name="tp", axis=-1)
+    win_s = jnp.argmax(all_sv, axis=-1, keepdims=True)
+    samp_tok = jnp.take_along_axis(all_gid, win_s, axis=-1)[:, 0]
+    next_tok = samp_tok if greedy_tok is None else jnp.where(is_greedy, greedy_tok, samp_tok)
+    return next_tok, scaled_loc
+
+
 def _sample_from_gathered_topk_on_device(
     top_vals: jax.Array,
     top_ids: jax.Array,
@@ -461,6 +543,7 @@ def _target_forward_core(
     moe_max_tiles: int,
     is_prefill: bool,
     global_num_splits: int = 16,
+    compute_greedy: bool = True,
     compute_topk: bool = True,
     return_logits_loc: bool = False,
     logits_mode: str = "all",
@@ -493,14 +576,52 @@ def _target_forward_core(
     safe_ids = jnp.where(in_shard, local_ids, 0)
     emb_loc = jnp.where(in_shard[..., None], token_embd[safe_ids], jnp.bfloat16(0.0))
     emb = jax.lax.psum(emb_loc, axis_name="tp")
-    cur = _rms_norm(emb, token_embd_norm, RMS_NORM_EPS)  # (B, Q, D)
+    cur_raw = _rms_norm(emb, token_embd_norm, RMS_NORM_EPS)  # (B, Q, D)
 
-    blocks_normed = jnp.zeros((8, bsz, q_len, HIDDEN_SIZE), dtype=jnp.bfloat16)
-    taps = jnp.zeros((8, bsz, q_len, HIDDEN_SIZE), dtype=jnp.bfloat16)
+    # For B=1, Q=1 decode on TPU: keep `cur` natively 8-row-aligned (`(8, D)`, row 0 = live token,
+    # rows 1..7 = 0) and `blocks_normed` compact 8-sublane `(8, D)` (`72 KiB` vs `576 KiB` = 8x less HBM!)
+    # so all 97 `AttnRes` calls run in ONE vectorized 8-sublane pass and `w8a8_dense` / `MoE` have 0 pad!
+    pad_m1_to_8 = (bsz == 1) and (q_len == 1) and (not is_prefill) and (jax.default_backend() == "tpu")
+    if pad_m1_to_8:
+        cur = jnp.pad(cur_raw.reshape(1, HIDDEN_SIZE), ((0, 7), (0, 0)))
+        blocks_normed = jnp.zeros((8, HIDDEN_SIZE), dtype=jnp.bfloat16)
+    else:
+        cur = cur_raw
+        blocks_normed = jnp.zeros((8, bsz, q_len, HIDDEN_SIZE), dtype=jnp.bfloat16)
+    taps = (
+        jnp.zeros((8, bsz, q_len, HIDDEN_SIZE), dtype=jnp.bfloat16)
+        if compute_taps
+        else jnp.zeros((1,), dtype=jnp.bfloat16)
+    )
 
     # Strictly READ-ONLY prior SWA ring_pos (ring_pos < q_pos_min); current tokens are passed via k_new/v_new!
     swa_ring_pos_ro = slots.swa_ring_pos  # (slot_table_size, 1024)
     cur_ring_pos = swa_ring_pos_ro[slot_ids]  # (B, 1024)
+
+    # Hoist SWA ring validity mask ONCE across all 40 SWA layers for B=1, Q=1!
+    # When `swa_w.rel_bias_rev_t` `(40, 16, 1024)` is present, `swa_ring_m1_pallas_v3` rolls in VMEM
+    # via hardware `pltpu.roll`, eliminating the `60 MiB/step` hoisted `_rbw_2x` HBM copy!
+    swa_rev_t_all = getattr(swa_w, "rel_bias_rev_t", None)
+    if pad_m1_to_8 and swa_w.rel_bias.shape[1] == SWA_RING_SIZE:
+        _rp0 = cur_ring_pos[0]
+        _qp0 = q_positions[0, 0]
+        _sdist = _qp0 - _rp0
+        _svalid = (_rp0 >= 0) & (_rp0 < _qp0) & (_sdist >= 0) & (_sdist < SLIDING_WINDOW_SIZE)
+        swa_valid_f32_hoisted: jax.Array | None = jnp.broadcast_to(
+            _svalid.astype(jnp.float32)[None, :], (8, SWA_RING_SIZE)
+        )
+        if swa_rev_t_all is None:
+            _rbw_rev = swa_w.rel_bias.astype(jnp.bfloat16)[:, ::-1, :]
+            _rbw_2x = jnp.concatenate([_rbw_rev, _rbw_rev], axis=1)
+            _swa_off = (SWA_RING_SIZE - 1 - (_qp0 % SWA_RING_SIZE)) % SWA_RING_SIZE
+            swa_rbw_aligned_all: jax.Array | None = jax.lax.dynamic_slice(
+                _rbw_2x, (0, _swa_off, 0), (swa_w.rel_bias.shape[0], SWA_RING_SIZE, D_REL)
+            )
+        else:
+            swa_rbw_aligned_all = None
+    else:
+        swa_valid_f32_hoisted = None
+        swa_rbw_aligned_all = None
 
     # Keep compact new-token conv windows `(B, Q, C)` only when Q > 1 on decode/verify (DSpark rollback);
     # Otherwise yield only the 3-step trailing state `(B, 3, C)`!
@@ -508,17 +629,85 @@ def _target_forward_core(
 
     # Keep large KV pools & conv state tables READ-ONLY inside `lax.scan`!
     g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro = gkv.k_pages, gkv.v_pages, gkv.k_scales, gkv.v_scales
+    has_hybrid_near = gkv.near_k_ring is not None
+    g_nkr_ro = gkv.near_k_ring
+    g_nvr_ro = gkv.near_v_ring
+    g_nks_ro = gkv.near_k_sc
+    g_nvs_ro = gkv.near_v_sc
+    g_nrp_ro = gkv.near_ring_pos
     swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro = (
         slots.swa_k_ring, slots.swa_v_ring, slots.swa_k_sc, slots.swa_v_sc,
     )
     ck_ro, cv_ro, cap_ro, cfp_ro = (
         slots.conv_k, slots.conv_v, slots.conv_attn_post, slots.conv_ffn_post,
     )
+    # Hoist all 48 layers' ShortConv slot slices ONCE before the loop (4 slices instead of 192 gathers!)
+    ck_b = ck_ro[:, slot_ids]    # (48, B, 3, 256)
+    cv_b = cv_ro[:, slot_ids]    # (48, B, 3, 256)
+    cap_b = cap_ro[:, slot_ids]  # (48, B, 3, c_post)
+    cfp_b = cfp_ro[:, slot_ids]  # (48, B, 3, c_post)
+    c_post = int(cap_ro.shape[-1])
+    post_conv_is_sharded = c_post < HIDDEN_SIZE
+    tp_post = HIDDEN_SIZE // c_post
     tok_mask_2d = (
         jnp.broadcast_to(valid_batch[:, None], (bsz, q_len))
         if valid_tok_mask is None
         else (valid_batch[:, None] & valid_tok_mask.astype(jnp.bool_))
     )
+    if pad_m1_to_8:
+        v0_m1 = valid_batch[0] & (
+            valid_tok_mask[0, 0].astype(jnp.bool_) if valid_tok_mask is not None else jnp.bool_(True)
+        )
+        valid_tok_8_hoisted: jax.Array | None = jnp.pad(v0_m1[None], ((0, 7),), constant_values=False)
+        row0_mask_8_f32: jax.Array | None = (jnp.arange(8, dtype=jnp.int32) == 0).astype(jnp.float32)[:, None]
+    else:
+        v0_m1 = None
+        valid_tok_8_hoisted = None
+        row0_mask_8_f32 = None
+
+    n_swa_layers_init = int(swa_w.w_qkvgr_i8.shape[0])
+    use_fused_swa_m1 = bool(
+        pad_m1_to_8
+        and (swa_w.w_qkvgr_i8.shape[-1] == SWA_QKVGRS_PADDED_COLS)
+        and (swa_kr_ro.shape[-2] == SLIDING_WINDOW_SIZE)
+        and (swa_w.rel_bias.shape[1] == SLIDING_WINDOW_SIZE)
+        and (swa_rev_t_all is not None)
+        and (swa_w.k_conv.ndim == 3 and swa_w.k_conv.shape[-2] == 8 and swa_w.k_conv.shape[-1] == 256)
+        and (swa_w.v_conv.ndim == 3 and swa_w.v_conv.shape[-2] == 8 and swa_w.v_conv.shape[-1] == 256)
+        and (swa_valid_f32_hoisted is not None)
+    )
+    if use_fused_swa_m1:
+        ck_b_8: jax.Array | None = jnp.pad(ck_b[:, 0], ((0, 0), (0, 5), (0, 0)))
+        cv_b_8: jax.Array | None = jnp.pad(cv_b[:, 0], ((0, 0), (0, 5), (0, 0)))
+        swa_q_clip_8: jax.Array | None = jnp.pad(
+            swa_w.q_clip.reshape(n_swa_layers_init, 2, 6, HEAD_DIM), ((0, 0), (0, 0), (0, 2), (0, 0))
+        )
+        swa_rel_clip_8: jax.Array | None = jnp.pad(
+            swa_w.rel_clip.reshape(n_swa_layers_init, 2, 6, D_REL), ((0, 0), (0, 0), (0, 2), (0, 128 - D_REL))
+        )
+        swa_ks_slot_8: jax.Array | None = jnp.broadcast_to(
+            swa_ks_ro[:, slot_ids[0], :, None, :], (n_swa_layers_init, 2, 8, SWA_RING_SIZE)
+        )
+        swa_vs_slot_8: jax.Array | None = jnp.broadcast_to(
+            swa_vs_ro[:, slot_ids[0], :, None, :], (n_swa_layers_init, 2, 8, SWA_RING_SIZE)
+        )
+    else:
+        ck_b_8 = cv_b_8 = swa_q_clip_8 = swa_rel_clip_8 = swa_ks_slot_8 = swa_vs_slot_8 = None
+
+    use_fused_post_conv_m1 = bool(
+        pad_m1_to_8
+        and (not post_conv_is_sharded)
+        and isinstance(moe_w, W4A8TP4ExpertWeights)
+        and (swa_w.attn_post_conv.ndim == 3 and swa_w.attn_post_conv.shape[-2] == 8 and swa_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
+        and (swa_w.ffn_post_conv.ndim == 3 and swa_w.ffn_post_conv.shape[-2] == 8 and swa_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
+        and (glob_w.attn_post_conv.ndim == 3 and glob_w.attn_post_conv.shape[-2] == 8 and glob_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
+        and (glob_w.ffn_post_conv.ndim == 3 and glob_w.ffn_post_conv.shape[-2] == 8 and glob_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
+    )
+    if use_fused_post_conv_m1:
+        cap_b_8: jax.Array | None = jnp.pad(cap_b[:, 0], ((0, 0), (0, 5), (0, 0)))
+        cfp_b_8: jax.Array | None = jnp.pad(cfp_b[:, 0], ((0, 0), (0, 5), (0, 0)))
+    else:
+        cap_b_8 = cfp_b_8 = None
 
     def _conv_out(win):
         if save_conv_win:
@@ -527,55 +716,132 @@ def _target_forward_core(
             return extract_trailing_conv_state(win, n_valid_tokens)
         return win[:, q_len : q_len + 3, :]
 
-    # Helper: shared MoE + post-conv + residual add for layer `il` (read-only on `cfp_ro`)
+    # Helper: shared MoE + post-conv + residual add for layer `il` (read-only on hoisted `cfp_b`)
     def _run_moe_ffn(
-        cur_in, blocks_n, n_blks, il, ffn_res_q, ffn_norm_w, router_w, router_b, ffn_pconv_w,
+        cur_in, blocks_n, n_blks, il, ffn_res_q, ffn_norm_w, router_w_stack, router_b_stack, router_l_idx, ffn_pconv_stack,
     ):
         res_ffn = cur_in
         x_ffn = attn_res_mix_norm_v3(
             blocks_n, n_blks, cur_in, ffn_res_q, ffn_norm_w,
             eps=RMS_NORM_EPS, squeeze_single=True,
-        )  # (B, Q, D), 0 B temp!
+        )  # (8, D) if pad_m1_to_8 else (B, Q, D), 0 B temp!
         # Zero padded batch slots and padded/trimmed tokens before MoE so they activate 0 expert tiles
-        x_ffn_masked, valid_tok_moe = mask_padded_moe_tokens(x_ffn, valid_batch, valid_tok_mask)
-        x_flat = x_ffn_masked.reshape(n_tok, HIDDEN_SIZE)
+        if pad_m1_to_8:
+            assert v0_m1 is not None and valid_tok_8_hoisted is not None and row0_mask_8_f32 is not None
+            x_ffn_8: jax.Array | None = jnp.where(v0_m1, x_ffn, jnp.bfloat16(0.0))
+            x_flat = x_ffn_8[0:1]
+            # Fused VMEM Pallas Router (`x @ router_w + sigmoid + bias + 8-pass top-k + norm`, kills 384x iota_reduce!)
+            topk_ids_8, topk_w_8 = router_matmul_sigmoid_topk_pallas_v3(
+                x_ffn_8,
+                router_w_stack,
+                router_b_stack,
+                valid_tok=valid_tok_8_hoisted,
+                layer_idx=jnp.int32(router_l_idx),
+                topk=NUM_EXPERTS_PER_TOK,
+                route_scale=route_scale,
+                invalid_expert_id=-1,
+            )
+            topk_ids, topk_w = topk_ids_8[0:1], topk_w_8[0:1]
+        else:
+            x_ffn_8 = None
+            x_ffn_masked, valid_tok_moe = mask_padded_moe_tokens(x_ffn, valid_batch, valid_tok_mask)
+            x_flat = x_ffn_masked.reshape(n_tok, HIDDEN_SIZE)
+            if n_tok <= 64 and jax.default_backend() == "tpu":
+                topk_ids, topk_w = router_matmul_sigmoid_topk_pallas_v3(
+                    x_flat,
+                    router_w_stack,
+                    router_b_stack,
+                    valid_tok=valid_tok_moe,
+                    layer_idx=jnp.int32(router_l_idx),
+                    topk=NUM_EXPERTS_PER_TOK,
+                    route_scale=route_scale,
+                    invalid_expert_id=-1,
+                )
+            else:
+                # Large-T (`T > 64`): XLA matmul reads `router_w` once + sort-free top-8!
+                r_logits = jnp.dot(
+                    x_flat.astype(jnp.bfloat16),
+                    router_w_stack[router_l_idx].astype(jnp.bfloat16),
+                    preferred_element_type=jnp.float32,
+                )  # (T, E_total) f32
+                topk_ids, topk_w = router_sigmoid_topk_v3(
+                    r_logits,
+                    router_b_stack[router_l_idx],
+                    valid_tok=valid_tok_moe,
+                    topk=NUM_EXPERTS_PER_TOK,
+                    route_scale=route_scale,
+                    invalid_expert_id=-1,
+                )
 
-        # Replicated BF16 Router + Sort-Free VMEM Top-8 (`router_sigmoid_topk_v3`: 0 bitonic sorts, 0 router ICI!)
-        r_logits = jnp.dot(
-            x_flat.astype(jnp.bfloat16),
-            router_w.astype(jnp.bfloat16),
-            preferred_element_type=jnp.float32,
-        )  # (T, E_total) f32
-        topk_ids, topk_w = router_sigmoid_topk_v3(
-            r_logits,
-            router_b,
-            valid_tok=valid_tok_moe,
-            topk=NUM_EXPERTS_PER_TOK,
-            route_scale=route_scale,
-            invalid_expert_id=-1,
-        )
+        if post_conv_is_sharded:
+            moe_axis = None
+        else:
+            moe_axis = "tp" if (ici_wire_mode == "bf16" or (ici_wire_mode == "auto" and n_tok < 32)) else None
+        if isinstance(moe_w, W4A8TP4ExpertWeights):
+            moe_raw = moe_tp4_w4a8_forward(
+                x_flat, topk_ids, topk_w, moe_w,
+                layer_idx=jnp.int32(il),
+                group_size=group_size,
+                max_tiles=moe_max_tiles,
+                axis_name=moe_axis,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                x_padded8=x_ffn_8,
+                return_padded8=use_fused_post_conv_m1,
+            )
+        else:
+            moe_raw = moe_ep4_w4a8_forward(
+                x_flat, topk_ids, topk_w, moe_w,
+                chip_rank=rank,
+                layer_idx=jnp.int32(il),
+                group_size=group_size,
+                max_tiles=moe_max_tiles,
+                axis_name=moe_axis,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                # Real v5p-8 sweep: fused FFN wins at n_tok==1 (B=1 plain), while split_q2(bk=2304,bn=2304)
+                # beats fused FFN by -3.93 ms at B=1 verify-8 (n_tok=8) and -7.22 ms at B=2 verify-8 (n_tok=16)!
+                prefer_fused_ffn=(n_tok == 1),
+            )
 
-        moe_axis = "tp" if (ici_wire_mode == "bf16" or (ici_wire_mode == "auto" and n_tok < 32)) else None
-        moe_raw = moe_ep4_w4a8_forward(
-            x_flat, topk_ids, topk_w, moe_w,
-            chip_rank=rank,
-            layer_idx=il,
-            group_size=group_size,
-            max_tiles=moe_max_tiles,
-            axis_name=moe_axis,
-            situ_beta=situ_beta,
-            situ_linear_beta=situ_linear_beta,
-            # Real v5p-8 sweep: fused FFN wins at n_tok==1 (B=1 plain), while split_q2(bk=2304,bn=2304)
-            # beats fused FFN by -3.93 ms at B=1 verify-8 (n_tok=8) and -7.22 ms at B=2 verify-8 (n_tok=16)!
-            prefer_fused_ffn=(n_tok == 1),
-        )
-        if moe_axis is None:
-            moe_raw = _psum_tp(moe_raw)
-        moe_out = moe_raw.reshape(bsz, q_len, HIDDEN_SIZE)
+        if use_fused_post_conv_m1:
+            assert cfp_b_8 is not None
+            if moe_axis is None:
+                moe_raw = _psum_tp(moe_raw)
+            cur_next, fp_win_8 = post_conv_res_m1_pallas_v3(
+                res_ffn,
+                moe_raw,
+                cfp_b_8,
+                ffn_pconv_stack,
+                layer_idx=jnp.int32(il),
+                w_idx=jnp.int32(router_l_idx),
+                add_residual=True,
+            )
+            return cur_next, fp_win_8[0:3][None, :, :]
 
-        past_fp = cfp_ro[il, slot_ids]  # (B, 3, D) read-only!
-        ffn_out, fp_win = _short_conv_1d(moe_out, past_fp, ffn_pconv_w, None)
-        cur_next = (res_ffn.astype(jnp.float32) + ffn_out.astype(jnp.float32)).astype(jnp.bfloat16)
+        ffn_pconv_w = ffn_pconv_stack[router_l_idx]
+        past_fp = cfp_b[il]  # (B, 3, c_post) hoisted before loop!
+        if post_conv_is_sharded:
+            ffn_out, fp_win = psum_scatter_depthwise_conv_allgather_v3(
+                moe_raw.reshape(bsz, q_len, HIDDEN_SIZE),
+                past_fp,
+                ffn_pconv_w,
+                axis_name="tp",
+                tp_size=tp_post,
+            )
+        else:
+            if moe_axis is None:
+                moe_raw = _psum_tp(moe_raw)
+            moe_out = moe_raw.reshape(bsz, q_len, HIDDEN_SIZE)
+            ffn_out, fp_win = _short_conv_1d(moe_out, past_fp, ffn_pconv_w, None)
+        if pad_m1_to_8:
+            assert row0_mask_8_f32 is not None
+            cur_next = (
+                (res_ffn.astype(jnp.float32) + ffn_out.reshape(1, HIDDEN_SIZE).astype(jnp.float32))
+                * row0_mask_8_f32
+            ).astype(jnp.bfloat16)
+        else:
+            cur_next = (res_ffn.astype(jnp.float32) + ffn_out.astype(jnp.float32)).astype(jnp.bfloat16)
         return cur_next, _conv_out(fp_win)
 
     # ---- SWA layer body (runs 5 times per AttnRes block; tiny carry!) ----
@@ -585,96 +851,220 @@ def _target_forward_core(
         il = blk_idx * 6 + sub_idx
         res = cur_x
 
-        # Single-pass VMEM AttnRes #1 + RMSNorm (skipped on layer 0 via has_attn_res; 0 B temp!)
+        # Single-pass VMEM AttnRes #1 + RMSNorm (static False on layer 0 -> 0 blocks DMA; static True on 1..39!)
+        has_ar_arg = (
+            (swa_i > 0)
+            if (isinstance(swa_i, int) and num_layers == NUM_LAYERS)
+            else swa_w.has_attn_res[swa_i]
+        )
         inp = attn_res_mix_norm_v3(
             blocks_n, n_blks, cur_x,
             swa_w.attn_res_query[swa_i],
             swa_w.attn_norm[swa_i],
-            has_attn_res=swa_w.has_attn_res[swa_i],
+            has_attn_res=has_ar_arg,
             eps=RMS_NORM_EPS,
             squeeze_single=True,
         )
 
-        # Fused SWA W8A8 Mega-GEMM (`3840` packed w/ 2-slice w_sink -> 0 extra GEMMs, or `3776` legacy)
-        qkvgr = w8a8_dense_linear(inp, W8A8DenseWeight(swa_w.w_qkvgr_i8[swa_i], swa_w.w_qkvgr_sc[swa_i]))
-        if swa_w.w_qkvgr_i8.shape[-1] == SWA_QKVGRS_PADDED_COLS:
-            q_p, g_p, k_p, v_p, r_p, sinks = split_swa_qkvgrs(qkvgr)
+        # Fused SWA Pallas W8A8 Mega-GEMM (fixes XLA 409 GB/s M=8..192 cliff; 0-pad at M=1 & M=8!)
+        swa_i_arr = jnp.int32(swa_i)
+        qkvgr_raw = w8a8_dense_pallas_v3(inp, swa_w.w_qkvgr_i8, swa_w.w_qkvgr_sc, layer_idx=swa_i_arr)
+
+        if use_fused_swa_m1:
+            # End-to-end Dual-TC VMEM-fused SWA prologue + ring attention + gating (`w_qkvgr -> w_o` with 0 XLA glue!)
+            assert (
+                ck_b_8 is not None and cv_b_8 is not None
+                and swa_q_clip_8 is not None and swa_rel_clip_8 is not None
+                and swa_rev_t_all is not None
+                and swa_ks_slot_8 is not None and swa_vs_slot_8 is not None
+                and swa_valid_f32_hoisted is not None
+            )
+            gated, kq_8, vq_8, kv_sc_8, k_win_8, v_win_8 = swa_fused_m1_pallas_v3(
+                qkvgr_raw,
+                ck_b_8,
+                cv_b_8,
+                swa_w.k_conv,
+                swa_w.v_conv,
+                swa_q_clip_8,
+                swa_rel_clip_8,
+                swa_rev_t_all,
+                swa_kr_ro,
+                swa_vr_ro,
+                swa_ks_slot_8,
+                swa_vs_slot_8,
+                swa_valid_f32_hoisted,
+                q_positions,
+                swa_idx=swa_i_arr,
+                layer_idx=jnp.int32(il),
+                slot_id=slot_ids[0],
+                qk_clip=qk_clip,
+                rel_clip_thr=rel_clip_thr,
+                rms_norm_eps=RMS_NORM_EPS,
+            )
+            kq_t = kq_8[:, 0:1, :][None, :, :, :]  # (1, 2, 1, 128) int8
+            vq_t = vq_8[:, 0:1, :][None, :, :, :]  # (1, 2, 1, 128) int8
+            ks_t = kv_sc_8[:, 0:1, 0][None, :, :]  # (1, 2, 1) bf16
+            vs_t = kv_sc_8[:, 0:1, 1][None, :, :]  # (1, 2, 1) bf16
+            k_conv_delta = k_win_8[0:3][None, :, :]  # (1, 3, 256) bf16
+            v_conv_delta = v_win_8[0:3][None, :, :]  # (1, 3, 256) bf16
+            o_loc_raw = w8a8_dense_pallas_v3(gated, swa_w.w_o_i8, swa_w.w_o_sc, layer_idx=swa_i_arr)  # (8, D)
+            o_loc = o_loc_raw[0:1].reshape(1, 1, HIDDEN_SIZE) if (not use_fused_post_conv_m1) else o_loc_raw
         else:
-            q_p = qkvgr[..., 0:1536]
-            g_p = qkvgr[..., 1536:3072]
-            k_p = qkvgr[..., 3072:3328]
-            v_p = qkvgr[..., 3328:3584]
-            r_p = qkvgr[..., 3584:3776]
-            sinks = jnp.dot(inp.astype(jnp.float32), swa_w.w_sink[swa_i].astype(jnp.float32)).astype(jnp.bfloat16)
+            qkvgr = qkvgr_raw[0:1].reshape(1, 1, -1) if pad_m1_to_8 else qkvgr_raw
+            if swa_w.w_qkvgr_i8.shape[-1] == SWA_QKVGRS_PADDED_COLS:
+                q_p, g_p, k_p, v_p, r_p, sinks = split_swa_qkvgrs(qkvgr)
+            else:
+                q_p = qkvgr[..., 0:1536]
+                g_p = qkvgr[..., 1536:3072]
+                k_p = qkvgr[..., 3072:3328]
+                v_p = qkvgr[..., 3328:3584]
+                r_p = qkvgr[..., 3584:3776]
+                inp_3d = inp[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp
+                sinks = jnp.dot(inp_3d.astype(jnp.float32), swa_w.w_sink[swa_i].astype(jnp.float32)).astype(jnp.bfloat16)
 
-        # K/V Static ShortConv (read-only from ck_ro/cv_ro)
-        past_k = ck_ro[il, slot_ids]
-        past_v = cv_ro[il, slot_ids]
-        k_c, k_win = _short_conv_1d(k_p, past_k, swa_w.k_conv[swa_i], None)
-        v_c, v_win = _short_conv_1d(v_p, past_v, swa_w.v_conv[swa_i], None)
+            # K/V Static ShortConv (hoisted slot slices -> 0 per-layer gather_fusion!)
+            past_k = ck_b[il]
+            past_v = cv_b[il]
+            k_c, k_win = _short_conv_1d(k_p, past_k, swa_w.k_conv[swa_i], None)
+            v_c, v_win = _short_conv_1d(v_p, past_v, swa_w.v_conv[swa_i], None)
+            k_conv_delta = _conv_out(k_win)
+            v_conv_delta = _conv_out(v_win)
 
-        # Q/K/R L2-clip & V gamma-free RMSNorm
-        q_h = _l2_clip(q_p.reshape(bsz, q_len, 12, HEAD_DIM), swa_w.q_clip[swa_i], qk_clip)
-        k_h = _l2_clip(k_c.reshape(bsz, q_len, 2, HEAD_DIM), None, qk_clip)
-        v_h = _rms_norm(v_c.reshape(bsz, q_len, 2, HEAD_DIM), None, RMS_NORM_EPS)
-        r_h = _l2_clip(r_p.reshape(bsz, q_len, 12, D_REL), swa_w.rel_clip[swa_i], rel_clip_thr)
+            # Q/K/R L2-clip & V gamma-free RMSNorm
+            q_h = _l2_clip(q_p.reshape(bsz, q_len, 12, HEAD_DIM), swa_w.q_clip[swa_i], qk_clip)
+            k_h = _l2_clip(k_c.reshape(bsz, q_len, 2, HEAD_DIM), None, qk_clip)
+            v_h = _rms_norm(v_c.reshape(bsz, q_len, 2, HEAD_DIM), None, RMS_NORM_EPS)
+            r_h = _l2_clip(r_p.reshape(bsz, q_len, 12, D_REL), swa_w.rel_clip[swa_i], rel_clip_thr)
 
-        # Quantize K/V & pass strictly READ-ONLY 1024-slot prior ring + dequantized k_new/v_new!
-        kq, ksc, vq, vsc = quantize_kv_tokens(k_h, v_h, dtype=jnp.int8)  # (B, Q, 2, 128), (B, Q, 2)
-        k_new_q = kq.astype(jnp.bfloat16) * ksc.astype(jnp.bfloat16)[..., None]  # (B, Q, 2, 128) bf16
-        v_new_q = vq.astype(jnp.bfloat16) * vsc.astype(jnp.bfloat16)[..., None]  # (B, Q, 2, 128) bf16
-        kq_t = kq.transpose(0, 2, 1, 3)  # (B, 2, Q, 128)
-        vq_t = vq.transpose(0, 2, 1, 3)
-        ks_t = ksc.transpose(0, 2, 1)    # (B, 2, Q)
-        vs_t = vsc.transpose(0, 2, 1)
+            # Quantize K/V & pass strictly READ-ONLY 1024-slot prior ring + dequantized k_new/v_new!
+            kq, ksc, vq, vsc = quantize_kv_tokens(k_h, v_h, dtype=jnp.int8)  # (B, Q, 2, 128), (B, Q, 2)
+            k_new_q = kq.astype(jnp.bfloat16) * ksc.astype(jnp.bfloat16)[..., None]  # (B, Q, 2, 128) bf16
+            v_new_q = vq.astype(jnp.bfloat16) * vsc.astype(jnp.bfloat16)[..., None]  # (B, Q, 2, 128) bf16
+            kq_t = kq.transpose(0, 2, 1, 3)  # (B, 2, Q, 128)
+            vq_t = vq.transpose(0, 2, 1, 3)
+            ks_t = ksc.transpose(0, 2, 1)    # (B, 2, Q)
+            vs_t = vsc.transpose(0, 2, 1)
 
-        kr_cur = swa_kr_ro[swa_i, slot_ids]  # (B, 2, 1024, 128) contiguous read-only HBM DMA!
-        vr_cur = swa_vr_ro[swa_i, slot_ids]
-        ks_cur = swa_ks_ro[swa_i, slot_ids]  # (B, 2, 1024)
-        vs_cur = swa_vs_ro[swa_i, slot_ids]
-        attn_out = swa_ring_attention_v3(
-            q_h, r_h, sinks, swa_w.rel_bias[swa_i],
-            kr_cur, vr_cur, ks_cur, vs_cur, cur_ring_pos, q_positions,
-            k_new=k_new_q, v_new=v_new_q,
-        )  # (B, Q, 12, 128)
+            if pad_m1_to_8 and swa_kr_ro.shape[-2] == SLIDING_WINDOW_SIZE and swa_w.rel_bias.shape[1] == SLIDING_WINDOW_SIZE:
+                gated = swa_ring_m1_pallas_v3(
+                    q_h, r_h, sinks, swa_w.rel_bias[swa_i],
+                    swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro, cur_ring_pos, q_positions,
+                    k_new=k_new_q, v_new=v_new_q,
+                    rbw_aligned=(swa_rbw_aligned_all[swa_i] if swa_rbw_aligned_all is not None else None),
+                    valid_f32=swa_valid_f32_hoisted,
+                    layer_idx=swa_i_arr,
+                    slot_id=slot_ids[0],
+                    rel_bias_rev_t=swa_rev_t_all,
+                    gate=g_p,
+                    return_padded8=True,
+                )  # (8, 1536) bf16
+                o_loc_raw = w8a8_dense_pallas_v3(gated, swa_w.w_o_i8, swa_w.w_o_sc, layer_idx=swa_i_arr)  # (8, D)
+                o_loc = o_loc_raw[0:1].reshape(1, 1, HIDDEN_SIZE) if (not use_fused_post_conv_m1) else o_loc_raw
+            else:
+                kr_cur = swa_kr_ro[swa_i, slot_ids]  # (B, 2, 1024, 128) contiguous read-only HBM DMA!
+                vr_cur = swa_vr_ro[swa_i, slot_ids]
+                ks_cur = swa_ks_ro[swa_i, slot_ids]  # (B, 2, 1024)
+                vs_cur = swa_vs_ro[swa_i, slot_ids]
+                attn_out = swa_ring_attention_v3(
+                    q_h, r_h, sinks, swa_w.rel_bias[swa_i],
+                    kr_cur, vr_cur, ks_cur, vs_cur, cur_ring_pos, q_positions,
+                    k_new=k_new_q, v_new=v_new_q,
+                    rbw_aligned=(swa_rbw_aligned_all[swa_i] if swa_rbw_aligned_all is not None else None),
+                    valid_f32=swa_valid_f32_hoisted,
+                    ring_is_modulo=True,
+                    gate=g_p,
+                )  # (B, Q, 12, 128) — fused VMEM sigmoid(gate)!
+                gated = attn_out.reshape(bsz, q_len, 1536)
+                o_loc = w8a8_dense_pallas_v3(gated, swa_w.w_o_i8, swa_w.w_o_sc, layer_idx=swa_i_arr)
 
-        # Output gate * attn -> Overlapped chunk-pipelined W_o + ICI psum -> attn_post_conv
-        gated = (attn_out.reshape(bsz, q_len, 1536).astype(jnp.float32) * jax.nn.sigmoid(g_p.astype(jnp.float32))).astype(jnp.bfloat16)
-        o_sum = w8a8_row_parallel_overlapped_psum_v3(
-            gated,
-            W8A8DenseWeight(swa_w.w_o_i8[swa_i], swa_w.w_o_sc[swa_i]),
-            axis_name="tp",
-            num_chunks=o_psum_chunks,
-            psum_fn=_psum_tp,
-        )
+        is_static_sub = isinstance(sub_idx, int)
+        if use_fused_post_conv_m1 and is_static_sub:
+            assert cap_b_8 is not None
+            o_sum_8 = _psum_tp(o_loc)
+            if sub_idx == 0:
+                res_norm_1 = _rms_norm(res[0:1], None, RMS_NORM_EPS)[0]
+                blocks_n = blocks_n.at[blk_idx].set(res_norm_1)
+                n_blks = n_blks + 1
+            cur_after_attn, ap_win_8 = post_conv_res_m1_pallas_v3(
+                res,
+                o_sum_8,
+                cap_b_8,
+                swa_w.attn_post_conv,
+                layer_idx=jnp.int32(il),
+                w_idx=swa_i_arr,
+                add_residual=(sub_idx != 0),
+            )
+            ap_conv_delta = ap_win_8[0:3][None, :, :]
+        else:
+            past_ap = cap_b[il]
+            if post_conv_is_sharded:
+                o_conv, ap_win = psum_scatter_depthwise_conv_allgather_v3(
+                    o_loc.reshape(bsz, q_len, HIDDEN_SIZE),
+                    past_ap,
+                    swa_w.attn_post_conv[swa_i],
+                    axis_name="tp",
+                    tp_size=tp_post,
+                )
+            else:
+                o_loc_1 = o_loc[0:1].reshape(1, 1, HIDDEN_SIZE) if (pad_m1_to_8 and o_loc.ndim == 2) else o_loc
+                o_sum = _psum_tp(o_loc_1)
+                o_conv, ap_win = _short_conv_1d(o_sum, past_ap, swa_w.attn_post_conv[swa_i], None)
+            ap_conv_delta = _conv_out(ap_win)
 
-        past_ap = cap_ro[il, slot_ids]
-        o_conv, ap_win = _short_conv_1d(o_sum, past_ap, swa_w.attn_post_conv[swa_i], None)
-
-        # Exact 6-layer block commit (`inkling2.cpp` L908-915):
-        # sub_idx == 0 <=> il % 6 == 0: commit `res` onto `blocks_n[blk_idx]` & start new stream!
-        is_block_start = (sub_idx == 0)
-        res_norm = _rms_norm(res, None, RMS_NORM_EPS)
-        blocks_n = jnp.where(
-            is_block_start,
-            blocks_n.at[blk_idx].set(res_norm),
-            blocks_n,
-        )
-        n_blks = jnp.where(is_block_start, n_blks + 1, n_blks)
-        cur_after_attn = jnp.where(
-            is_block_start,
-            o_conv,
-            (res.astype(jnp.float32) + o_conv.astype(jnp.float32)).astype(jnp.bfloat16),
-        )
+            # Exact 6-layer block commit (`inkling2.cpp` L908-915):
+            # sub_idx == 0 <=> il % 6 == 0: commit `res` onto `blocks_n[blk_idx]` & start new stream!
+            # When `sub_idx` is a static Python int (unrolled 5-iter loop), dead RMSNorms & copies are elided!
+            if is_static_sub:
+                if sub_idx == 0:
+                    if pad_m1_to_8:
+                        assert row0_mask_8_f32 is not None
+                        res_norm_1 = _rms_norm(res[0:1], None, RMS_NORM_EPS)[0]
+                        blocks_n = blocks_n.at[blk_idx].set(res_norm_1)
+                        cur_after_attn = (o_conv.reshape(1, HIDDEN_SIZE).astype(jnp.float32) * row0_mask_8_f32).astype(jnp.bfloat16)
+                    else:
+                        res_norm = _rms_norm(res, None, RMS_NORM_EPS)
+                        blocks_n = blocks_n.at[blk_idx].set(res_norm)
+                        cur_after_attn = o_conv
+                    n_blks = n_blks + 1
+                else:
+                    if pad_m1_to_8:
+                        assert row0_mask_8_f32 is not None
+                        cur_after_attn = (
+                            (res.astype(jnp.float32) + o_conv.reshape(1, HIDDEN_SIZE).astype(jnp.float32))
+                            * row0_mask_8_f32
+                        ).astype(jnp.bfloat16)
+                    else:
+                        cur_after_attn = (res.astype(jnp.float32) + o_conv.astype(jnp.float32)).astype(jnp.bfloat16)
+            else:
+                is_block_start = (sub_idx == 0)
+                if pad_m1_to_8:
+                    assert row0_mask_8_f32 is not None
+                    res_norm_1 = _rms_norm(res[0:1], None, RMS_NORM_EPS)[0]
+                    blocks_n = jnp.where(is_block_start, blocks_n.at[blk_idx].set(res_norm_1), blocks_n)
+                else:
+                    res_norm = _rms_norm(res, None, RMS_NORM_EPS)
+                    blocks_n = jnp.where(is_block_start, blocks_n.at[blk_idx].set(res_norm), blocks_n)
+                n_blks = jnp.where(is_block_start, n_blks + 1, n_blks)
+                if pad_m1_to_8:
+                    assert row0_mask_8_f32 is not None
+                    o_conv_f32 = o_conv.reshape(1, HIDDEN_SIZE).astype(jnp.float32)
+                    after_f32 = jnp.where(is_block_start, o_conv_f32, res.astype(jnp.float32) + o_conv_f32)
+                    cur_after_attn = (after_f32 * row0_mask_8_f32).astype(jnp.bfloat16)
+                else:
+                    cur_after_attn = jnp.where(
+                        is_block_start,
+                        o_conv,
+                        (res.astype(jnp.float32) + o_conv.astype(jnp.float32)).astype(jnp.bfloat16),
+                    )
 
         # MoE FFN
         cur_next, fp_out = _run_moe_ffn(
             cur_after_attn, blocks_n, n_blks, il,
             swa_w.ffn_res_query[swa_i], swa_w.ffn_norm[swa_i],
-            swa_w.router_w[swa_i], swa_w.router_bias[swa_i], swa_w.ffn_post_conv[swa_i],
+            swa_w.router_w, swa_w.router_bias, swa_i, swa_w.ffn_post_conv,
         )
 
-        swa_delta = (kq_t, vq_t, ks_t, vs_t, _conv_out(k_win), _conv_out(v_win), _conv_out(ap_win), fp_out)
+        swa_delta = (kq_t, vq_t, ks_t, vs_t, k_conv_delta, v_conv_delta, ap_conv_delta, fp_out)
         return (cur_next, blocks_n, n_blks, blk_idx), swa_delta
 
     unroll_plan = choose_v3_scan_unroll(is_prefill, bsz, q_len, num_blocks)
@@ -683,24 +1073,40 @@ def _target_forward_core(
     def _attn_res_block(carry, blk_idx):
         cur_x, blocks_n, n_blks, taps_arr = carry
 
-        # 1. Run 5 SWA layers (sub_idx = 0..4)
-        (cur_x, blocks_n, n_blks, _), swa_deltas = jax.lax.scan(
-            _swa_layer,
-            (cur_x, blocks_n, n_blks, blk_idx),
-            jnp.arange(5, dtype=jnp.int32),
-            unroll=unroll_plan.swa_unroll,
-        )
+        # 1. Run 5 SWA layers (sub_idx = 0..4): static Python loop when swa_unroll==5 elides 32 dead RMSNorms!
+        if unroll_plan.swa_unroll >= 5:
+            swa_carry = (cur_x, blocks_n, n_blks, blk_idx)
+            swa_delta_list = []
+            for _sub in range(5):
+                swa_carry, _sd = _swa_layer(swa_carry, _sub)
+                swa_delta_list.append(_sd)
+            cur_x, blocks_n, n_blks, _ = swa_carry
+            swa_deltas = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *swa_delta_list)
+        else:
+            (cur_x, blocks_n, n_blks, _), swa_deltas = jax.lax.scan(
+                _swa_layer,
+                (cur_x, blocks_n, n_blks, blk_idx),
+                jnp.arange(5, dtype=jnp.int32),
+                unroll=unroll_plan.swa_unroll,
+            )
 
         # 2. Capture DSpark target tap at entry to Global layer il = blk_idx*6 + 5
         # Target layers are [5, 11, 17, 23, 29, 35, 41] => blk_idx in 0..6!
-        taps_arr = jnp.where(
-            blk_idx < 7,
-            taps_arr.at[blk_idx].set(cur_x),
-            taps_arr,
-        )
+        if compute_taps:
+            tap_val = cur_x[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else cur_x
+            if isinstance(blk_idx, int):
+                if blk_idx < 7:
+                    taps_arr = taps_arr.at[blk_idx].set(tap_val)
+            else:
+                taps_arr = jnp.where(
+                    blk_idx < 7,
+                    taps_arr.at[blk_idx].set(tap_val),
+                    taps_arr,
+                )
 
         # 3. Global layer (il = blk_idx*6 + 5): Single-pass 3-query VMEM AttnRes + 3 norms (0 B temp!)
         il = blk_idx * 6 + 5
+        blk_idx_arr = jnp.int32(blk_idx)
         res = cur_x
         inp_qkv = attn_res_mix_norm_v3(
             blocks_n, n_blks, cur_x,
@@ -710,35 +1116,39 @@ def _target_forward_core(
                 axis=0,
             ),
             eps=RMS_NORM_EPS,
-        )  # (3, B, Q, D)
+        )  # (3, 8, D) if pad_m1_to_8 else (3, B, Q, D)
         inp_q, inp_k, inp_v = inp_qkv[0], inp_qkv[1], inp_qkv[2]
 
-        # Fused Global Q-branch W8A8 Mega-GEMM (`3328` w/ packed w_sink -> 0 extra GEMMs, or `3264` legacy)
-        qgr = w8a8_dense_linear(inp_q, W8A8DenseWeight(glob_w.w_qgr_i8[blk_idx], glob_w.w_qgr_sc[blk_idx]))
+        # Fused Global Q-branch Pallas W8A8 Mega-GEMM (`3328` w/ packed w_sink -> 0 extra GEMMs)
+        qgr_raw = w8a8_dense_pallas_v3(inp_q, glob_w.w_qgr_i8, glob_w.w_qgr_sc, layer_idx=blk_idx_arr)
+        qgr = qgr_raw[0:1].reshape(1, 1, -1) if pad_m1_to_8 else qgr_raw
         if glob_w.w_qgr_i8.shape[-1] == GLOB_QGRS_PADDED_COLS:
             q_p, g_p, r_p, sinks = split_glob_qgrs(qgr)
         else:
             q_p = qgr[..., 0:1536]
             g_p = qgr[..., 1536:3072]
             r_p = qgr[..., 3072:3264]
-            sinks = jnp.dot(inp_q.astype(jnp.float32), glob_w.w_sink[blk_idx].astype(jnp.float32)).astype(jnp.bfloat16)
+            inp_q_3d = inp_q[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp_q
+            sinks = jnp.dot(inp_q_3d.astype(jnp.float32), glob_w.w_sink[blk_idx].astype(jnp.float32)).astype(jnp.bfloat16)
 
-        k_raw = w8a8_dense_linear(inp_k, W8A8DenseWeight(glob_w.w_k_i8[blk_idx], glob_w.w_k_sc[blk_idx]))
-        v_raw = w8a8_dense_linear(inp_v, W8A8DenseWeight(glob_w.w_v_i8[blk_idx], glob_w.w_v_sc[blk_idx]))
+        inp_k_3d = inp_k[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp_k
+        inp_v_3d = inp_v[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp_v
+        k_raw = w8a8_dense_linear(inp_k_3d, W8A8DenseWeight(glob_w.w_k_i8[blk_idx], glob_w.w_k_sc[blk_idx]))
+        v_raw = w8a8_dense_linear(inp_v_3d, W8A8DenseWeight(glob_w.w_v_i8[blk_idx], glob_w.w_v_sc[blk_idx]))
         if glob_w.w_k_i8.shape[-1] == GLOB_KV_DYN_PADDED_COLS:
             k_p, k_dyn = split_glob_kv_dyn(k_raw)
             v_p, v_dyn = split_glob_kv_dyn(v_raw)
         else:
             k_p, v_p = k_raw, v_raw
-            k_dyn = jnp.dot(inp_k.astype(jnp.float32), glob_w.k_conv_proj[blk_idx].astype(jnp.float32)).reshape(
+            k_dyn = jnp.dot(inp_k_3d.astype(jnp.float32), glob_w.k_conv_proj[blk_idx].astype(jnp.float32)).reshape(
                 bsz, q_len, 2, SCONV_KERNEL_SIZE
             )
-            v_dyn = jnp.dot(inp_v.astype(jnp.float32), glob_w.v_conv_proj[blk_idx].astype(jnp.float32)).reshape(
+            v_dyn = jnp.dot(inp_v_3d.astype(jnp.float32), glob_w.v_conv_proj[blk_idx].astype(jnp.float32)).reshape(
                 bsz, q_len, 2, SCONV_KERNEL_SIZE
             )
 
-        past_k = ck_ro[il, slot_ids]
-        past_v = cv_ro[il, slot_ids]
+        past_k = ck_b[il]
+        past_v = cv_b[il]
         k_c, k_win = _short_conv_1d(k_p, past_k, glob_w.k_conv[blk_idx], k_dyn)
         v_c, v_win = _short_conv_1d(v_p, past_v, glob_w.v_conv[blk_idx], v_dyn)
 
@@ -754,93 +1164,182 @@ def _target_forward_core(
         q_h = (q_h.astype(jnp.float32) * tau[:, :, None, None]).astype(jnp.bfloat16)
         r_h = (r_h.astype(jnp.float32) * tau[:, :, None, None]).astype(jnp.bfloat16)
 
-        # When Global KV runs in INT4, orthogonal 128-dim Walsh-Hadamard rotation on (q_h, k_h)
-        # preserves q·k identically while cutting INT4 key quantization MSE by 9.04x at 0 layout change.
-        if g_kp_ro.dtype == jnp.int4:
-            q_h = fwht_rotate_128(q_h)
-            k_h = fwht_rotate_128(k_h)
-
-        # Quantize current tokens & dequantize to match cached KV precision identically between Q=1 & Q=8!
-        gkq, gksc, gvq, gvsc = quantize_kv_tokens(
-            k_h.reshape(n_tok, 2, HEAD_DIM),
-            v_h.reshape(n_tok, 2, HEAD_DIM),
-            dtype=g_kp_ro.dtype,
-        )
-        k_new_q = (gkq.astype(jnp.bfloat16) * gksc.astype(jnp.bfloat16)[..., None]).reshape(
-            bsz, q_len, 2, HEAD_DIM
-        )
-        v_new_q = (gvq.astype(jnp.bfloat16) * gvsc.astype(jnp.bfloat16)[..., None]).reshape(
-            bsz, q_len, 2, HEAD_DIM
-        )
+        # Global KV quantization:
+        #   - `hybrid_int4`: Near 2048-token unrotated INT8 ring + Far FWHT-INT4 (K & V + 5-pt MSE clip search)!
+        #   - `int4`: FWHT-rotated (q_h, k_h) + INT4 paged pool.
+        #   - `int8`: lossless symmetric INT8 paged pool.
+        if has_hybrid_near:
+            assert (
+                g_nkr_ro is not None
+                and g_nvr_ro is not None
+                and g_nks_ro is not None
+                and g_nvs_ro is not None
+                and g_nrp_ro is not None
+            )
+            q_for_far = fwht_rotate_128(q_h)
+            gkq, gvq, gksc, gvsc = quantize_kv_fwht_native_int4_v3(
+                k_h.reshape(n_tok, 2, HEAD_DIM),
+                v_h.reshape(n_tok, 2, HEAD_DIM),
+                rotate_k=True,
+                rotate_v=True,
+                mse_clip_search=True,
+            )
+            nkq, nksc, nvq, nvsc = quantize_kv_tokens(k_h, v_h, dtype=jnp.int8)
+            k_new_q = nkq.astype(jnp.bfloat16) * nksc.astype(jnp.bfloat16)[..., None]
+            v_new_q = nvq.astype(jnp.bfloat16) * nvsc.astype(jnp.bfloat16)[..., None]
+            nkq_t = nkq.transpose(0, 2, 1, 3)  # (B, 2, Q, 128) int8
+            nvq_t = nvq.transpose(0, 2, 1, 3)
+            nks_t = nksc.transpose(0, 2, 1)    # (B, 2, Q) bf16
+            nvs_t = nvsc.transpose(0, 2, 1)
+        else:
+            if g_kp_ro.dtype == jnp.int4:
+                q_for_far = fwht_rotate_128(q_h)
+                k_for_far = fwht_rotate_128(k_h)
+            else:
+                q_for_far = q_h
+                k_for_far = k_h
+            gkq, gksc, gvq, gvsc = quantize_kv_tokens(
+                k_for_far.reshape(n_tok, 2, HEAD_DIM),
+                v_h.reshape(n_tok, 2, HEAD_DIM),
+                dtype=g_kp_ro.dtype,
+            )
+            k_new_q = (gkq.astype(jnp.bfloat16) * gksc.astype(jnp.bfloat16)[..., None]).reshape(
+                bsz, q_len, 2, HEAD_DIM
+            )
+            v_new_q = (gvq.astype(jnp.bfloat16) * gvsc.astype(jnp.bfloat16)[..., None]).reshape(
+                bsz, q_len, 2, HEAD_DIM
+            )
+            nkq_t = nvq_t = jnp.zeros((1,), dtype=jnp.int8)
+            nks_t = nvs_t = jnp.zeros((1,), dtype=jnp.bfloat16)
 
         # Global Paged Attention (strictly read-only on 5D `g_kp_ro/g_vp_ro` + quantized `k_new_q/v_new_q`!)
         if is_prefill:
             attn_out_1 = chunked_prefill_attention_v3(
-                q_h[0], r_h[0], sinks[0], glob_w.rel_bias[blk_idx],
+                q_for_far[0], r_h[0], sinks[0], glob_w.rel_bias[blk_idx],
                 k_new_q[0], v_new_q[0],
                 g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro,
                 block_tables[0], q_positions[0, 0],
                 is_swa=False,
-                layer_idx=blk_idx,
+                layer_idx=blk_idx_arr,
+                gate=g_p[0],
+                q_unrotated=(q_h[0] if has_hybrid_near else None),
+                unrotate_far_acc_fwht=has_hybrid_near,
+                near_k_ring=(g_nkr_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
+                near_v_ring=(g_nvr_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
+                near_k_sc=(g_nks_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
+                near_v_sc=(g_nvs_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
+                near_ring_pos=(g_nrp_ro[slot_ids[0]] if has_hybrid_near else None),
             )
             attn_out = attn_out_1[None, ...]
         else:
             attn_out = global_paged_attention_v3(
-                q_h, r_h, sinks, glob_w.rel_bias[blk_idx],
+                q_for_far, r_h, sinks, glob_w.rel_bias[blk_idx],
                 g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro,
                 block_tables, q_positions, seq_lens,
                 k_new=k_new_q, v_new=v_new_q,
-                layer_idx=blk_idx,
+                layer_idx=blk_idx_arr,
                 num_splits=global_num_splits,
                 shared_prefix_pages=shared_prefix_pages,
+                gate=g_p,
+                q_unrotated=(q_h if has_hybrid_near else None),
+                unrotate_far_acc_fwht=has_hybrid_near,
+                near_k_ring=(g_nkr_ro[blk_idx, slot_ids] if has_hybrid_near else None),
+                near_v_ring=(g_nvr_ro[blk_idx, slot_ids] if has_hybrid_near else None),
+                near_k_sc=(g_nks_ro[blk_idx, slot_ids] if has_hybrid_near else None),
+                near_v_sc=(g_nvs_ro[blk_idx, slot_ids] if has_hybrid_near else None),
+                near_ring_pos=(g_nrp_ro[slot_ids] if has_hybrid_near else None),
             )
 
-        gated = (attn_out.reshape(bsz, q_len, 1536).astype(jnp.float32) * jax.nn.sigmoid(g_p.astype(jnp.float32))).astype(jnp.bfloat16)
-        o_sum = w8a8_row_parallel_overlapped_psum_v3(
-            gated,
-            W8A8DenseWeight(glob_w.w_o_i8[blk_idx], glob_w.w_o_sc[blk_idx]),
-            axis_name="tp",
-            num_chunks=o_psum_chunks,
-            psum_fn=_psum_tp,
-        )
+        gated = attn_out.reshape(bsz, q_len, 1536)
+        if use_fused_post_conv_m1:
+            assert cap_b_8 is not None
+            gated_8 = jnp.pad(gated.reshape(1, 1536), ((0, 7), (0, 0)))
+            o_loc_8 = w8a8_dense_pallas_v3(gated_8, glob_w.w_o_i8, glob_w.w_o_sc, layer_idx=blk_idx_arr)
+            o_sum_8 = _psum_tp(o_loc_8)
+            cur_after_attn, ap_win_8 = post_conv_res_m1_pallas_v3(
+                res,
+                o_sum_8,
+                cap_b_8,
+                glob_w.attn_post_conv,
+                layer_idx=jnp.int32(il),
+                w_idx=blk_idx_arr,
+                add_residual=True,
+            )
+            g_ap_delta = ap_win_8[0:3][None, :, :]
+        else:
+            o_loc = w8a8_dense_pallas_v3(gated, glob_w.w_o_i8, glob_w.w_o_sc, layer_idx=blk_idx_arr)
 
-        past_ap = cap_ro[il, slot_ids]
-        o_conv, ap_win = _short_conv_1d(o_sum, past_ap, glob_w.attn_post_conv[blk_idx], None)
+            past_ap = cap_b[il]
+            if post_conv_is_sharded:
+                o_conv, ap_win = psum_scatter_depthwise_conv_allgather_v3(
+                    o_loc.reshape(bsz, q_len, HIDDEN_SIZE),
+                    past_ap,
+                    glob_w.attn_post_conv[blk_idx],
+                    axis_name="tp",
+                    tp_size=tp_post,
+                )
+            else:
+                o_sum = _psum_tp(o_loc)
+                o_conv, ap_win = _short_conv_1d(o_sum, past_ap, glob_w.attn_post_conv[blk_idx], None)
+            g_ap_delta = _conv_out(ap_win)
 
-        cur_after_attn = (res.astype(jnp.float32) + o_conv.astype(jnp.float32)).astype(jnp.bfloat16)
+            if pad_m1_to_8:
+                assert row0_mask_8_f32 is not None
+                cur_after_attn = (
+                    (res.astype(jnp.float32) + o_conv.reshape(1, HIDDEN_SIZE).astype(jnp.float32))
+                    * row0_mask_8_f32
+                ).astype(jnp.bfloat16)
+            else:
+                cur_after_attn = (res.astype(jnp.float32) + o_conv.astype(jnp.float32)).astype(jnp.bfloat16)
 
         cur_next, fp_out = _run_moe_ffn(
             cur_after_attn, blocks_n, n_blks, il,
             glob_w.ffn_res_query[blk_idx], glob_w.ffn_norm[blk_idx],
-            glob_w.router_w[blk_idx], glob_w.router_bias[blk_idx], glob_w.ffn_post_conv[blk_idx],
+            glob_w.router_w, glob_w.router_bias, blk_idx, glob_w.ffn_post_conv,
         )
 
         blk_delta = (
             swa_deltas,
             gkq, gvq, gksc, gvsc,
-            _conv_out(k_win), _conv_out(v_win), _conv_out(ap_win), fp_out,
+            nkq_t, nvq_t, nks_t, nvs_t,
+            _conv_out(k_win), _conv_out(v_win), g_ap_delta, fp_out,
         )
         return (cur_next, blocks_n, n_blks, taps_arr), blk_delta
 
     init_carry = (cur, blocks_normed, jnp.int32(0), taps)
-    final_carry, all_deltas = jax.lax.scan(
-        _attn_res_block,
-        init_carry,
-        jnp.arange(num_blocks, dtype=jnp.int32),
-        unroll=unroll_plan.outer_unroll,
-    )
-    cur, blocks_normed, n_blks, taps = final_carry
-
-    # ---- Donated in-place KV & ShortConv updates AFTER scan (zero read-before-write HBM gathers!) ----
+    n_swa_layers = num_blocks * 5
+    if unroll_plan.outer_unroll >= num_blocks:
+        carry = init_carry
+        blk_delta_list = []
+        for _blk in range(num_blocks):
+            carry, _bd = _attn_res_block(carry, _blk)
+            blk_delta_list.append(_bd)
+        final_carry = carry
+        all_deltas = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *blk_delta_list)
+    else:
+        final_carry, all_deltas = jax.lax.scan(
+            _attn_res_block,
+            init_carry,
+            jnp.arange(num_blocks, dtype=jnp.int32),
+            unroll=unroll_plan.outer_unroll,
+        )
     (
         all_swa_deltas,
         all_gkq, all_gvq, all_gksc, all_gvsc,
+        all_nkq, all_nvq, all_nks, all_nvs,
         all_g_ck, all_g_cv, all_g_cap, all_g_cfp,
     ) = all_deltas
     (
         all_swa_kq, all_swa_vq, all_swa_ks, all_swa_vs,
         all_swa_ck, all_swa_cv, all_swa_cap, all_swa_cfp,
     ) = all_swa_deltas
+    swa_kq_40 = all_swa_kq.reshape(n_swa_layers, bsz, 2, q_len, HEAD_DIM)
+    swa_vq_40 = all_swa_vq.reshape(n_swa_layers, bsz, 2, q_len, HEAD_DIM)
+    swa_ks_40 = all_swa_ks.reshape(n_swa_layers, bsz, 2, q_len)
+    swa_vs_40 = all_swa_vs.reshape(n_swa_layers, bsz, 2, q_len)
+    cur, blocks_normed, n_blks, taps = final_carry
+
+    # ---- Donated in-place KV & ShortConv updates AFTER scan (zero read-before-write HBM gathers!) ----
 
     # 1) Hardware-calibrated in-place Global KV pool update:
     #    - Decode / verify-8 (`n_tok <= 256`): aliased Pallas DMA (wins t=1..192 on TPU v5p).
@@ -859,14 +1358,9 @@ def _target_forward_core(
             write_phys_pages, write_page_offs, tok_mask_2d,
         )
 
-    # 2) Hardware-calibrated in-place SWA 1024-token ring update (wrap-safe up to Q = 2048!):
+    # 2) Hardware-calibrated in-place SWA 1024-token ring update (+ optional 2048-token Global Near INT8 ring):
     #    - Small decode (`n_tok <= 16`, B=1..2): aliased Pallas DMA (1.3-1.8x faster on v5p).
     #    - Batched decode / prefill (`n_tok > 16`): donated XLA scatter (+2ms at B=24, +44ms at Q=2048).
-    n_swa_layers = num_blocks * 5
-    swa_kq_40 = all_swa_kq.reshape(n_swa_layers, bsz, 2, q_len, HEAD_DIM)
-    swa_vq_40 = all_swa_vq.reshape(n_swa_layers, bsz, 2, q_len, HEAD_DIM)
-    swa_ks_40 = all_swa_ks.reshape(n_swa_layers, bsz, 2, q_len)
-    swa_vs_40 = all_swa_vs.reshape(n_swa_layers, bsz, 2, q_len)
     if update_swa_slots:
         if n_tok <= 16:
             swa_kr, swa_vr, swa_ks, swa_vs, swa_ring_pos = update_swa_ring_v3(
@@ -875,18 +1369,59 @@ def _target_forward_core(
                 slot_ids, q_positions, tok_mask_2d,
                 swa_ring_pos=swa_ring_pos_ro,
             )
+            if has_hybrid_near:
+                assert (
+                    g_nkr_ro is not None
+                    and g_nvr_ro is not None
+                    and g_nks_ro is not None
+                    and g_nvs_ro is not None
+                    and g_nrp_ro is not None
+                )
+                g_nkr, g_nvr, g_nks, g_nvs, g_nrp = update_swa_ring_v3(
+                    g_nkr_ro, g_nvr_ro, g_nks_ro, g_nvs_ro,
+                    all_nkq, all_nvq, all_nks, all_nvs,
+                    slot_ids, q_positions, tok_mask_2d,
+                    swa_ring_pos=g_nrp_ro,
+                )
+            else:
+                g_nkr, g_nvr, g_nks, g_nvs, g_nrp = None, None, None, None, None
         else:
             swa_kr, swa_vr, swa_ks, swa_vs, swa_ring_pos = scatter_swa_ring_masked(
                 swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro, swa_ring_pos_ro,
                 swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40,
                 slot_ids, q_positions, tok_mask_2d,
             )
+            if has_hybrid_near:
+                assert (
+                    g_nkr_ro is not None
+                    and g_nvr_ro is not None
+                    and g_nks_ro is not None
+                    and g_nvs_ro is not None
+                    and g_nrp_ro is not None
+                )
+                g_nkr, g_nvr, g_nks, g_nvs, g_nrp = scatter_swa_ring_masked(
+                    g_nkr_ro, g_nvr_ro, g_nks_ro, g_nvs_ro, g_nrp_ro,
+                    all_nkq, all_nvq, all_nks, all_nvs,
+                    slot_ids, q_positions, tok_mask_2d,
+                    ring_size=GLOBAL_NEAR_RING_SIZE,
+                )
+            else:
+                g_nkr, g_nvr, g_nks, g_nvs, g_nrp = None, None, None, None, None
         swa_kv_deltas = None
     else:
         swa_kr, swa_vr, swa_ks, swa_vs, swa_ring_pos = (
             swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro, swa_ring_pos_ro,
         )
-        swa_kv_deltas = (swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40)
+        g_nkr, g_nvr, g_nks, g_nvs, g_nrp = (
+            g_nkr_ro, g_nvr_ro, g_nks_ro, g_nvs_ro, g_nrp_ro,
+        )
+        if has_hybrid_near:
+            swa_kv_deltas = (
+                swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40,
+                all_nkq, all_nvq, all_nks, all_nvs,
+            )
+        else:
+            swa_kv_deltas = (swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40)
 
     # 3) ShortConv updates:
     #    - Verify-8 (`save_conv_win=True`): return compact `CompactVerifyConvRingV3` (eliminates `986.6 MB` concat!)
@@ -900,8 +1435,8 @@ def _target_forward_core(
     else:
         ck_h = jnp.concatenate([all_swa_ck, all_g_ck[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, 256)
         cv_h = jnp.concatenate([all_swa_cv, all_g_cv[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, 256)
-        cap_h = jnp.concatenate([all_swa_cap, all_g_cap[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, HIDDEN_SIZE)
-        cfp_h = jnp.concatenate([all_swa_cfp, all_g_cfp[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, HIDDEN_SIZE)
+        cap_h = jnp.concatenate([all_swa_cap, all_g_cap[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, c_post)
+        cfp_h = jnp.concatenate([all_swa_cfp, all_g_cfp[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, c_post)
         if update_conv_slots:
             ck = update_shortconv_slots_v3(ck_ro, slot_ids, ck_h, valid_batch)
             cv = update_shortconv_slots_v3(cv_ro, slot_ids, cv_h, valid_batch)
@@ -923,7 +1458,8 @@ def _target_forward_core(
                 blocks_normed, n_blks, cur, output_res_query, output_norm,
                 eps=RMS_NORM_EPS, squeeze_single=True,
             )  # (B, Q, D), 0 B temp!
-            taps = taps.at[7].set(cur_out)
+            cur_out_3d = cur_out[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else cur_out
+            taps = taps.at[7].set(cur_out_3d)
         greedy_ids = jnp.zeros((bsz, 1), dtype=jnp.int32)
         top_vals = None
         top_ids = None
@@ -935,23 +1471,33 @@ def _target_forward_core(
                     blocks_normed, n_blks, cur, output_res_query, output_norm,
                     eps=RMS_NORM_EPS, squeeze_single=True,
                 )
-                taps = taps.at[7].set(cur_out)
-                h_for_logits = _pick_last_tok(cur_out)  # (B, 1, D)
+                cur_out_3d = cur_out[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else cur_out
+                taps = taps.at[7].set(cur_out_3d)
+                h_for_logits = _pick_last_tok(cur_out_3d)  # (B, 1, D)
             else:
                 # Slice last valid token BEFORE output_res_query & output_norm (up to 2048x less work!)
-                cur_last = _pick_last_tok(cur)
-                blocks_last = _pick_last_tok(blocks_normed)
-                h_for_logits = attn_res_mix_norm_v3(
-                    blocks_last, n_blks, cur_last, output_res_query, output_norm,
-                    eps=RMS_NORM_EPS, squeeze_single=True,
-                )
+                if pad_m1_to_8:
+                    cur_out = attn_res_mix_norm_v3(
+                        blocks_normed, n_blks, cur, output_res_query, output_norm,
+                        eps=RMS_NORM_EPS, squeeze_single=True,
+                    )
+                    h_for_logits = cur_out[0:1].reshape(1, 1, HIDDEN_SIZE)
+                else:
+                    cur_last = _pick_last_tok(cur)
+                    blocks_last = _pick_last_tok(blocks_normed)
+                    h_for_logits = attn_res_mix_norm_v3(
+                        blocks_last, n_blks, cur_last, output_res_query, output_norm,
+                        eps=RMS_NORM_EPS, squeeze_single=True,
+                    )
         else:
             cur_out = attn_res_mix_norm_v3(
                 blocks_normed, n_blks, cur, output_res_query, output_norm,
                 eps=RMS_NORM_EPS, squeeze_single=True,
             )
-            taps = taps.at[7].set(cur_out)
-            h_for_logits = cur_out
+            cur_out_3d = cur_out[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else cur_out
+            if compute_taps:
+                taps = taps.at[7].set(cur_out_3d)
+            h_for_logits = cur_out_3d
 
         logits_loc = _w8a8_dense_linear_f32(h_for_logits, lm_head_i8, lm_head_sc)  # (B, Q_out, V_loc) f32
         if final_logit_softcapping > 0.0:
@@ -961,12 +1507,15 @@ def _target_forward_core(
         global_v = rank * v_loc + jnp.arange(v_loc, dtype=jnp.int32)
         logits_loc = jnp.where(global_v[None, None, :] < unpadded_vocab_size, logits_loc, NEG_INF)
 
-        # Fast on-device greedy argmax across chips (single bitcast u32 all_gather!)
-        loc_max_val = jnp.max(logits_loc, axis=-1)                            # (B, Q_out)
-        loc_max_id = rank * v_loc + jnp.argmax(logits_loc, axis=-1).astype(jnp.int32)
-        all_vals, all_ids = all_gather_f32_i32_tp(loc_max_val, loc_max_id, axis_name="tp", axis=-1)
-        best_chip = jnp.argmax(all_vals, axis=-1)
-        greedy_ids = jnp.take_along_axis(all_ids, best_chip[..., None], axis=-1)[..., 0]  # (B, Q_out)
+        # Fast on-device greedy argmax across chips (skipped when full_vocab Gumbel sampler runs directly!)
+        if compute_greedy:
+            loc_max_val = jnp.max(logits_loc, axis=-1)                            # (B, Q_out)
+            loc_max_id = rank * v_loc + jnp.argmax(logits_loc, axis=-1).astype(jnp.int32)
+            all_vals, all_ids = all_gather_f32_i32_tp(loc_max_val, loc_max_id, axis_name="tp", axis=-1)
+            best_chip = jnp.argmax(all_vals, axis=-1)
+            greedy_ids = jnp.take_along_axis(all_ids, best_chip[..., None], axis=-1)[..., 0]  # (B, Q_out)
+        else:
+            greedy_ids = jnp.zeros((bsz, logits_loc.shape[1]), dtype=jnp.int32)
 
         # Top-64 per chip -> single bitcast tiled gather `(B, Q_out, 64 * C)` for top-p sampling!
         if compute_topk and not return_logits_loc:
@@ -982,15 +1531,26 @@ def _target_forward_core(
 
         logits_loc_out = logits_loc if return_logits_loc else None
 
-    new_gkv = GlobalKVPoolV3(k_pages=g_kp, v_pages=g_vp, k_scales=g_ks, v_scales=g_vs)
+    new_gkv = GlobalKVPoolV3(
+        k_pages=g_kp,
+        v_pages=g_vp,
+        k_scales=g_ks,
+        v_scales=g_vs,
+        near_k_ring=g_nkr,
+        near_v_ring=g_nvr,
+        near_k_sc=g_nks,
+        near_v_sc=g_nvs,
+        near_ring_pos=g_nrp,
+    )
     new_slots = SessionSlotStatesV3(
         swa_k_ring=swa_kr, swa_v_ring=swa_vr, swa_k_sc=swa_ks, swa_v_sc=swa_vs,
         swa_ring_pos=swa_ring_pos,
         conv_k=ck, conv_v=cv, conv_attn_post=cap, conv_ffn_post=cfp,
     )
+    taps_ret = taps.transpose(1, 2, 0, 3) if compute_taps else taps
     return (
         new_gkv, new_slots, greedy_ids, top_vals, top_ids,
-        taps.transpose(1, 2, 0, 3), ck_h, cv_h, cap_h, cfp_h, swa_kv_deltas, logits_loc_out,
+        taps_ret, ck_h, cv_h, cap_h, cfp_h, swa_kv_deltas, logits_loc_out,
     )
 
 
@@ -1320,6 +1880,13 @@ def _make_dspark_commit_fn(mesh: Mesh, *, rope_freq_base: float):
     )
 
 
+# Packed single-array host->TPU decode metadata layouts (1 PCIe transfer instead of 11!)
+# Plain decode:  [tok, qpos, sid, valid, sl, wp, wo, temp_bits, top_p_bits, rng_seed, shared_p, bt...]
+_PLAIN_META_HDR = 11
+# DSpark decode: [anc, anc_pos, sid, valid, wp8(8), wo8(8), temp_bits, top_p_bits, rng_seed, min_surv_bits, shared_p, bt...]
+_DSPARK_META_HDR = 25
+
+
 def _make_plain_decode_step_fn(
     mesh: Mesh,
     *,
@@ -1335,7 +1902,7 @@ def _make_plain_decode_step_fn(
     final_logit_softcapping: float,
     unpadded_vocab_size: int,
     moe_max_tiles: int,
-    global_num_splits: int = 16,
+    global_num_splits: int = 1,
     has_dspark: bool = True,
     dspark_rope_freq_base: float = 1_000_000.0,
     stochastic_mode: str = "greedy",
@@ -1344,10 +1911,8 @@ def _make_plain_decode_step_fn(
 ):
     """Single-dispatch compiled 4-chip plain decode step: target Q=1 (+ fused DSpark commit + sampling).
 
-    - `stochastic_mode == "greedy"`: skips `top_k` + PRNG, returns `greedy_ids[:, 0]`.
-    - `stochastic_mode == "full_vocab"`: skips `top_k` + `argsort`, runs zero-`top_k` distributed Gumbel-max!
-    - `stochastic_mode == "top_p"`: exact on-device top-256 nucleus (`top_p`) sampling.
-    Host receives ONLY `(B,) int32` (4 bytes at `B=1`!) in ONE single TPU dispatch!
+    Packs all host per-step metadata + block tables into ONE single `(B, 11 + pb) int32` transfer
+    (eliminating 10 extra per-step host->4-chip RPCs!) and receives ONLY `(B,) int32` back.
     """
     if stochastic_mode not in ("greedy", "full_vocab", "top_p"):
         raise ValueError(f"Unsupported stochastic_mode={stochastic_mode!r}")
@@ -1365,20 +1930,9 @@ def _make_plain_decode_step_fn(
         moe_w,
         gkv,
         slots,
-        tok_ids,
-        q_positions,
-        slot_ids,
-        valid_batch,
-        block_tables,
-        seq_lens,
-        write_phys_pages,
-        write_page_offs,
+        packed_meta,
         dw=None,
         dkv=None,
-        temps=None,
-        top_ps=None,
-        rng_seed=None,
-        shared_prefix_pages=0,
     ):
         token_embd = token_embd[0]
         token_embd_norm = token_embd_norm[0]
@@ -1392,6 +1946,19 @@ def _make_plain_decode_step_fn(
         gkv = jax.tree.map(lambda a: a[0], gkv)
         slots = jax.tree.map(lambda a: a[0], slots)
         v_loc = int(token_embd.shape[0])
+
+        tok_ids = packed_meta[:, 0:1]
+        q_positions = packed_meta[:, 1:2]
+        slot_ids = packed_meta[:, 2]
+        valid_batch = packed_meta[:, 3] != 0
+        seq_lens = packed_meta[:, 4]
+        write_phys_pages = packed_meta[:, 5:6]
+        write_page_offs = packed_meta[:, 6:7]
+        temps = jax.lax.bitcast_convert_type(packed_meta[:, 7], jnp.float32)
+        top_ps = jax.lax.bitcast_convert_type(packed_meta[:, 8], jnp.float32)
+        rng_seed = jax.lax.bitcast_convert_type(packed_meta[0, 9], jnp.uint32)
+        shared_prefix_pages = packed_meta[0, 10] if enable_shared_prefix else 0
+        block_tables = packed_meta[:, _PLAIN_META_HDR:]
 
         (
             new_gkv, new_slots, greedy_ids, top_vals, top_ids,
@@ -1432,31 +1999,32 @@ def _make_plain_decode_step_fn(
             moe_max_tiles=moe_max_tiles,
             is_prefill=False,
             global_num_splits=global_num_splits,
+            compute_greedy=(stochastic_mode != "full_vocab"),
             compute_topk=(stochastic_mode == "top_p"),
             return_logits_loc=(stochastic_mode == "full_vocab"),
+            compute_taps=has_dspark,
             update_conv_slots=True,
             update_swa_slots=True,
-            shared_prefix_pages=(shared_prefix_pages if enable_shared_prefix else 0),
+            shared_prefix_pages=shared_prefix_pages,
             ici_wire_mode=ici_wire_mode,
         )
 
         if stochastic_mode == "greedy":
             next_tokens = greedy_ids[:, 0]
         elif stochastic_mode == "full_vocab":
-            assert logits_loc is not None and temps is not None and rng_seed is not None
+            assert logits_loc is not None
             rank = jax.lax.axis_index("tp")
-            next_tokens, _, _ = _sharded_softmax_and_gumbel_sample(
+            next_tokens, _ = _sharded_zero_z_gumbel_argmax(
                 logits_loc[:, 0, :],
                 temps,
                 temps <= 1e-5,
                 jax.random.key(rng_seed, impl="rbg"),
                 rank,
                 v_loc,
-                greedy_tok=greedy_ids[:, 0],
+                greedy_tok=None,
             )
         else:
             assert top_vals is not None and top_ids is not None
-            assert temps is not None and top_ps is not None and rng_seed is not None
             next_tokens = _sample_from_gathered_topk_on_device(
                 top_vals[:, 0, :],
                 top_ids[:, 0, :],
@@ -1493,113 +2061,36 @@ def _make_plain_decode_step_fn(
 
     sh = P("tp")
     rep = P()
-    extra_rep = (rep,) if enable_shared_prefix else ()
     if has_dspark:
-        out_specs = (sh, sh, sh, rep)
-        if stochastic_mode == "greedy":
-            def _body_dg(
-                token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-                swa_w, glob_w, moe_w,
-                gkv, slots, dw, dkv,
-                tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys, write_offs,
-                *opt_args,
-            ):
-                sh_pages = opt_args[0] if enable_shared_prefix else 0
-                return _run_plain(
-                    token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-                    swa_w, glob_w, moe_w, gkv, slots,
-                    tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys, write_offs,
-                    dw=dw, dkv=dkv, shared_prefix_pages=sh_pages,
-                )
-
-            in_specs = (
-                sh, sh, sh, sh, sh, sh, sh, sh, sh,
-                sh, sh, sh, sh,
-                rep, rep, rep, rep, rep, rep, rep, rep,
-            ) + extra_rep
-            return jax.jit(
-                jax.shard_map(_body_dg, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
-                donate_argnums=(9, 10, 12),
-            )
-
-        def _body_ds(
+        def _body_d(
             token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
             swa_w, glob_w, moe_w,
-            gkv, slots, dw, dkv,
-            tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys, write_offs,
-            temps, top_ps, rng_seed,
-            *opt_args,
+            gkv, slots, dw, dkv, packed_meta,
         ):
-            sh_pages = opt_args[0] if enable_shared_prefix else 0
             return _run_plain(
                 token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-                swa_w, glob_w, moe_w, gkv, slots,
-                tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys, write_offs,
-                dw=dw, dkv=dkv, temps=temps, top_ps=top_ps, rng_seed=rng_seed, shared_prefix_pages=sh_pages,
+                swa_w, glob_w, moe_w, gkv, slots, packed_meta, dw=dw, dkv=dkv,
             )
 
-        in_specs = (
-            sh, sh, sh, sh, sh, sh, sh, sh, sh,
-            sh, sh, sh, sh,
-            rep, rep, rep, rep, rep, rep, rep, rep,
-            rep, rep, rep,
-        ) + extra_rep
+        in_specs = (sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, rep)
         return jax.jit(
-            jax.shard_map(_body_ds, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+            jax.shard_map(_body_d, mesh=mesh, in_specs=in_specs, out_specs=(sh, sh, sh, rep), check_vma=False),
             donate_argnums=(9, 10, 12),
         )
 
-    out_specs = (sh, sh, rep)
-    if stochastic_mode == "greedy":
-        def _body_pg(
-            token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-            swa_w, glob_w, moe_w,
-            gkv, slots,
-            tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys, write_offs,
-            *opt_args,
-        ):
-            sh_pages = opt_args[0] if enable_shared_prefix else 0
-            return _run_plain(
-                token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-                swa_w, glob_w, moe_w, gkv, slots,
-                tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys, write_offs,
-                shared_prefix_pages=sh_pages,
-            )
-
-        in_specs = (
-            sh, sh, sh, sh, sh, sh, sh, sh, sh,
-            sh, sh,
-            rep, rep, rep, rep, rep, rep, rep, rep,
-        ) + extra_rep
-        return jax.jit(
-            jax.shard_map(_body_pg, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
-            donate_argnums=(9, 10),
-        )
-
-    def _body_ps(
+    def _body_p(
         token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
         swa_w, glob_w, moe_w,
-        gkv, slots,
-        tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys, write_offs,
-        temps, top_ps, rng_seed,
-        *opt_args,
+        gkv, slots, packed_meta,
     ):
-        sh_pages = opt_args[0] if enable_shared_prefix else 0
         return _run_plain(
             token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-            swa_w, glob_w, moe_w, gkv, slots,
-            tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys, write_offs,
-            temps=temps, top_ps=top_ps, rng_seed=rng_seed, shared_prefix_pages=sh_pages,
+            swa_w, glob_w, moe_w, gkv, slots, packed_meta,
         )
 
-    in_specs = (
-        sh, sh, sh, sh, sh, sh, sh, sh, sh,
-        sh, sh,
-        rep, rep, rep, rep, rep, rep, rep, rep,
-        rep, rep, rep,
-    ) + extra_rep
+    in_specs = (sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, rep)
     return jax.jit(
-        jax.shard_map(_body_ps, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+        jax.shard_map(_body_p, mesh=mesh, in_specs=in_specs, out_specs=(sh, sh, rep), check_vma=False),
         donate_argnums=(9, 10),
     )
 
@@ -1624,15 +2115,31 @@ def _dspark_draft7_core(
     draft_key: jax.Array | None = None,
     compute_confidences: bool = False,
     ici_wire_mode: str = "bf16",
+    gumbel_draft7_override: jax.Array | None = None,
+    draft_depth: int = 7,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None]:
-    """Per-chip 5-layer Tuned DSpark (fused W8A8 + 2-way online softmax) + 7-step recurrent Markov head."""
+    """Per-chip 5-layer Tuned DSpark (fused W8A8 + 2-way online softmax) + `draft_depth`-step Markov head."""
+    draft_k = int(draft_depth)
+    if draft_k < 1 or draft_k > 15:
+        raise ValueError(f"draft_depth must be in [1, 15], got {draft_k}")
     rank = jax.lax.axis_index("tp")
     v_loc = int(token_embd.shape[0])
     bsz = anchor_tokens.shape[0]
-    block = 8
+    block = draft_k + 1
     ds_ntok = bsz * block
     scale = 1.0 / math.sqrt(HEAD_DIM)
     d_ff = int(dw.w_gate_up_i8.shape[-1]) // 2
+
+    # Pre-generate `(draft_k, B, V_loc)` Gumbel noise early on small batches (`B <= 4`)
+    # so XLA's Latency Hiding Scheduler overlaps RBG + `-log(-log(u))` with the 5-layer DSpark trunk!
+    early_gumbel7: jax.Array | None = gumbel_draft7_override
+    if early_gumbel7 is None and stochastic_mode == "full_vocab" and bsz <= 4:
+        assert draft_key is not None
+        chip_dkey = jax.random.fold_in(draft_key, rank)
+        u_early7 = jax.random.uniform(
+            chip_dkey, (draft_k, bsz, v_loc), dtype=jnp.float32, minval=1e-7, maxval=1.0 - 1e-7
+        )
+        early_gumbel7 = -jnp.log(-jnp.log(u_early7))
 
     def _ds_psum_tp(arr: jax.Array) -> jax.Array:
         if ici_wire_mode == "bf16" or (ici_wire_mode == "auto" and ds_ntok < 32):
@@ -1659,11 +2166,11 @@ def _dspark_draft7_core(
     ctx_valid_glob = (ctx_pos_glob >= 0) & (ctx_pos_glob < anchor_pos[:, None])
     f_rnn = dkv.last_f_rnn[slot_ids]  # (B, D) bf16 (resident on TPU!)
 
-    # 2. 5 Dense Transformer Layers with Fused W8A8 Linears + VMEM RoPE + 2-Way Online Softmax + Overlapped ICI
+    # 2. 5 Dense Transformer Layers with Pallas W8A8 Linears (fixes XLA M=8 cliff!) + VMEM RoPE + 2-Way Online Softmax
     for il in range(5):
         res = cur
         h = _rms_norm(cur, dw.attn_norm[il], RMS_NORM_EPS)
-        qkv = w8a8_dense_linear(h, W8A8DenseWeight(dw.w_qkv_i8[il], dw.w_qkv_sc[il]))
+        qkv = w8a8_dense_pallas_v3(h, dw.w_qkv_i8, dw.w_qkv_sc, layer_idx=il)
         q_raw = qkv[..., 0:1536].reshape(bsz, block, 12, HEAD_DIM)
         k_raw = qkv[..., 1536:1792].reshape(bsz, block, 2, HEAD_DIM)
         v_blk = qkv[..., 1792:2048].reshape(bsz, block, 2, HEAD_DIM)
@@ -1687,30 +2194,24 @@ def _dspark_draft7_core(
             scale=scale, flatten_heads=True,
         )  # (B, block, 1536) bf16
 
-        ds_chunks = 1
-        o_sum = w8a8_row_parallel_overlapped_psum_v3(
-            a_out, W8A8DenseWeight(dw.w_o_i8[il], dw.w_o_sc[il]),
-            axis_name="tp", num_chunks=ds_chunks, psum_fn=_ds_psum_tp,
-        )
+        o_loc = w8a8_dense_pallas_v3(a_out, dw.w_o_i8, dw.w_o_sc, layer_idx=il)
+        o_sum = _ds_psum_tp(o_loc)
         cur = (res.astype(jnp.float32) + o_sum.astype(jnp.float32)).astype(jnp.bfloat16)
 
         res2 = cur
         h2 = _rms_norm(cur, dw.ffn_norm[il], RMS_NORM_EPS)
-        gu = _w8a8_dense_linear_f32(h2, dw.w_gate_up_i8[il], dw.w_gate_up_sc[il])
+        gu = w8a8_dense_pallas_v3(h2, dw.w_gate_up_i8, dw.w_gate_up_sc, layer_idx=il, out_dtype=jnp.float32)
         ffn_act = (jax.nn.silu(gu[..., :d_ff]) * gu[..., d_ff:]).astype(jnp.bfloat16)
-        # dw.w_down_i8 is only ~1.18 MB (0.43 us); keep num_chunks=1 to save 5 ICI launches/step!
-        d_sum = w8a8_row_parallel_overlapped_psum_v3(
-            ffn_act, W8A8DenseWeight(dw.w_down_i8[il], dw.w_down_sc[il]),
-            axis_name="tp", num_chunks=1, psum_fn=_ds_psum_tp,
-        )
+        d_loc = w8a8_dense_pallas_v3(ffn_act, dw.w_down_i8, dw.w_down_sc, layer_idx=il)
+        d_sum = _ds_psum_tp(d_loc)
         cur = (res2.astype(jnp.float32) + d_sum.astype(jnp.float32)).astype(jnp.bfloat16)
 
-    hidden = _rms_norm(cur, dw.output_norm, RMS_NORM_EPS)[:, 1:, :]  # (B, 7, D)
+    hidden = _rms_norm(cur, dw.output_norm, RMS_NORM_EPS)[:, 1:, :]  # (B, draft_k, D)
 
-    # 3. Precompute base logits (B, 7, V_loc) via W8A8 lm_head & Markov context projection (B, 7, 768)
-    base_logits = _w8a8_dense_linear_f32(hidden, lm_head_i8, lm_head_sc)  # (B, 7, V_loc) f32
-    f_rnn_b = jnp.broadcast_to(f_rnn[:, None, :], (bsz, 7, HIDDEN_SIZE))
-    ctx_in = jnp.concatenate([hidden, f_rnn_b], axis=-1).astype(jnp.bfloat16)  # (B, 7, 9216)
+    # 3. Precompute base logits (B, draft_k, V_loc) via W8A8 lm_head & Markov context projection
+    base_logits = _w8a8_dense_linear_f32(hidden, lm_head_i8, lm_head_sc)  # (B, draft_k, V_loc) f32
+    f_rnn_b = jnp.broadcast_to(f_rnn[:, None, :], (bsz, draft_k, HIDDEN_SIZE))
+    ctx_in = jnp.concatenate([hidden, f_rnn_b], axis=-1).astype(jnp.bfloat16)  # (B, draft_k, 9216)
     ctx_proj = (
         jnp.dot(ctx_in, dw.joint_proj_ctx_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
         + dw.joint_proj_b[None, None, :]
@@ -1755,25 +2256,45 @@ def _dspark_draft7_core(
                 return (state_new, next_tok), (next_tok, top1_conf)
             return (state_new, next_tok), next_tok
 
-        _, out_g = jax.lax.scan(_markov_step_greedy, (init_state, anchor_tokens), jnp.arange(7, dtype=jnp.int32))
+        _, out_g = jax.lax.scan(
+            _markov_step_greedy, (init_state, anchor_tokens), jnp.arange(draft_k, dtype=jnp.int32), unroll=draft_k
+        )
         if compute_confidences:
             draft_toks, conf_g = out_g
             return draft_toks.T, None, None, None, conf_g.T
-        return out_g.T, None, None, None, None  # (B, 7) int32
+        return out_g.T, None, None, None, None  # (B, draft_k) int32
 
     if stochastic_mode == "full_vocab":
-        assert temps is not None and draft_key is not None
+        # Zero-`Z` Batched Gumbel Markov Draft:
+        #   - Pre-generates `(draft_k, B, V_loc)` Gumbel draws ONCE via hardware RBG (0 per-step PRNG).
+        #   - Inside the `draft_k`-step recurrent scan: selects `next_tok = argmax_v(scaled_v + g_v)` via
+        #     1 tiny 8-byte/row `all_gather_f32_i32_tp`.
+        #   - After the scan: computes all `draft_k` steps' `q_probs_loc` + `q_draft` (+ `conf = 1 / Z`)
+        #     in ONE vectorized `(B, draft_k, V_loc)` pass with only 2 collectives!
+        assert temps is not None and (draft_key is not None or early_gumbel7 is not None)
         is_greedy = temps <= 1e-5
-        step_keys = jax.random.split(draft_key, 7)
+        if early_gumbel7 is not None:
+            gumbel7 = early_gumbel7
+        else:
+            assert draft_key is not None
+            chip_dkey = jax.random.fold_in(draft_key, rank)
+            u_d7 = jax.random.uniform(
+                chip_dkey, (draft_k, bsz, v_loc), dtype=jnp.float32, minval=1e-7, maxval=1.0 - 1e-7
+            )
+            gumbel7 = -jnp.log(-jnp.log(u_d7))
 
-        def _markov_step_full_vocab(carry, step_pack):
-            step_idx, step_key = step_pack
+        ctx_steps = jnp.swapaxes(ctx_proj, 0, 1)      # (draft_k, B, 768) f32
+        base_steps = jnp.swapaxes(base_logits, 0, 1)  # (draft_k, B, V_loc) f32
+        valid_v = global_v[None, :] < unpadded_vocab_size
+
+        def _markov_step_full_vocab_zero_z(carry, step_inputs):
+            ctx_step, base_step, g_step = step_inputs
             state, prev_tok = carry
             w1_prev = dw.markov_w1[prev_tok].astype(jnp.float32)
             step_in = jnp.concatenate([state, w1_prev], axis=-1).astype(jnp.bfloat16)
             j_all = (
                 jnp.dot(step_in, dw.joint_proj_step_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
-                + ctx_proj[:, step_idx, :]
+                + ctx_step
             )
             gate = jax.nn.sigmoid(j_all[:, :256])
             cand = jnp.tanh(j_all[:, 256:512])
@@ -1783,33 +2304,57 @@ def _dspark_draft7_core(
                 jnp.dot(latent, dw.fold_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
                 + dw.fold_b.astype(jnp.float32)[None, :]
             )
-            logits_loc = base_logits[:, step_idx, :] + bias_loc
+            logits_loc = base_step + bias_loc
             if cap > 0.0:
                 logits_loc = cap * jnp.tanh(logits_loc / cap)
-            logits_loc = jnp.where(global_v[None, :] < unpadded_vocab_size, logits_loc, NEG_INF)
-            next_tok, q_prob, q_probs_loc = _sharded_softmax_and_gumbel_sample(
-                logits_loc, temps, is_greedy, step_key, rank, v_loc
+            logits_loc = jnp.where(valid_v, logits_loc, NEG_INF)
+            next_tok, scaled_loc = _sharded_zero_z_gumbel_argmax(
+                logits_loc,
+                temps,
+                is_greedy,
+                None,
+                rank,
+                v_loc,
+                gumbel_noise=g_step,
             )
-            if compute_confidences:
-                conf_s = jax.lax.pmax(jnp.max(q_probs_loc, axis=-1), axis_name="tp")
-                return (state_new, next_tok), (next_tok, q_prob, q_probs_loc.astype(jnp.bfloat16), conf_s)
-            return (state_new, next_tok), (next_tok, q_prob, q_probs_loc.astype(jnp.bfloat16))
+            return (state_new, next_tok), (next_tok, scaled_loc)
 
-        _, out_fv = jax.lax.scan(
-            _markov_step_full_vocab,
+        _, (draft_toks, scaled_all) = jax.lax.scan(
+            _markov_step_full_vocab_zero_z,
             (init_state, anchor_tokens),
-            (jnp.arange(7, dtype=jnp.int32), step_keys),
+            (ctx_steps, base_steps, gumbel7),
+            unroll=draft_k,
         )
-        if compute_confidences:
-            draft_toks, q_probs, q_probs_loc, conf_fv = out_fv
-            conf7 = conf_fv.T
-        else:
-            draft_toks, q_probs, q_probs_loc = out_fv
-            conf7 = None
+        draft7 = draft_toks.T                          # (B, draft_k) i32
+        scaled_b7 = jnp.swapaxes(scaled_all, 0, 1)     # (B, draft_k, V_loc) f32
+        valid_b7 = scaled_b7 > (NEG_INF * 0.5)
+
+        m_glob7 = jax.lax.pmax(jnp.max(scaled_b7, axis=-1), axis_name="tp")  # (B, draft_k) f32
+        exp_loc7 = jnp.where(
+            valid_b7,
+            jnp.exp2((scaled_b7 - m_glob7[..., None]) * LOG2E),
+            0.0,
+        )  # (B, draft_k, V_loc) f32
+
+        loc_d7 = draft7 - rank * v_loc
+        in_s7 = (loc_d7 >= 0) & (loc_d7 < v_loc)
+        b_2d = jnp.arange(bsz, dtype=jnp.int32)[:, None]
+        j_2d = jnp.arange(draft_k, dtype=jnp.int32)[None, :]
+        sum_exp7 = jnp.sum(exp_loc7, axis=-1)  # (B, draft_k) f32
+        exp_d7 = jnp.where(
+            in_s7,
+            exp_loc7[b_2d, j_2d, jnp.where(in_s7, loc_d7, 0)],
+            0.0,
+        )  # (B, draft_k) f32
+        packed_z_qd = jax.lax.psum(jnp.stack([sum_exp7, exp_d7], axis=0), axis_name="tp")
+        z_glob7 = jnp.maximum(packed_z_qd[0], 1e-12)
+        q_probs_loc7 = exp_loc7 / z_glob7[..., None]
+        q_draft7 = jnp.where(is_greedy[:, None], 1.0, packed_z_qd[1] / z_glob7)
+        conf7 = (1.0 / z_glob7) if compute_confidences else None
         return (
-            draft_toks.T,                          # (B, 7) i32
-            q_probs.T,                             # (B, 7) f32
-            jnp.swapaxes(q_probs_loc, 0, 1),       # (B, 7, V_loc) bf16 (chip-local!)
+            draft7,                                # (B, draft_k) i32
+            q_draft7,                              # (B, draft_k) f32
+            q_probs_loc7,                          # (B, draft_k, V_loc) f32 (chip-local, exact residual!)
             None,
             conf7,
         )
@@ -1820,7 +2365,7 @@ def _dspark_draft7_core(
     b_1d = jnp.arange(bsz, dtype=jnp.int32)
     is_greedy = temps <= 1e-5
     safe_t = jnp.where(is_greedy, 1.0, temps)[:, None]  # (B, 1)
-    step_keys = jax.random.split(draft_key, 7)
+    step_keys = jax.random.split(draft_key, draft_k)
 
     def _markov_step_stochastic(carry, step_pack):
         step_idx, step_key = step_pack
@@ -1877,15 +2422,16 @@ def _dspark_draft7_core(
     _, (draft_toks, q_probs, q_nucs, q_ids) = jax.lax.scan(
         _markov_step_stochastic,
         (init_state, anchor_tokens),
-        (jnp.arange(7, dtype=jnp.int32), step_keys),
+        (jnp.arange(draft_k, dtype=jnp.int32), step_keys),
+        unroll=draft_k,
     )
-    q_nucs_sw = jnp.swapaxes(q_nucs, 0, 1)  # (B, 7, K) f32
+    q_nucs_sw = jnp.swapaxes(q_nucs, 0, 1)  # (B, draft_k, K) f32
     conf7_tp = q_nucs_sw[:, :, 0] if compute_confidences else None
     return (
-        draft_toks.T,                       # (B, 7) i32
-        q_probs.T,                          # (B, 7) f32
-        q_nucs_sw,                          # (B, 7, K) f32
-        jnp.swapaxes(q_ids, 0, 1),          # (B, 7, K) i32
+        draft_toks.T,                       # (B, draft_k) i32
+        q_probs.T,                          # (B, draft_k) f32
+        q_nucs_sw,                          # (B, draft_k, K) f32
+        jnp.swapaxes(q_ids, 0, 1),          # (B, draft_k, K) i32
         conf7_tp,
     )
 
@@ -1913,10 +2459,17 @@ def _make_fused_dspark_step_fn(
     enable_adaptive_verify: bool = False,
     enable_shared_prefix: bool = False,
     ici_wire_mode: str = "bf16",
+    draft_depth: int = 7,
 ):
-    """Single compiled 4-chip TPU step: draft7 -> verify8 -> accept -> post-accept scatter -> DSpark commit."""
+    """Single compiled 4-chip TPU step: draft K -> verify K+1 -> accept -> post-accept scatter -> DSpark commit."""
     if stochastic_mode not in ("greedy", "full_vocab", "top_p"):
         raise ValueError(f"Unsupported stochastic_mode={stochastic_mode!r}")
+    draft_k = int(draft_depth)
+    if draft_k < 1 or draft_k > 15:
+        raise ValueError(f"draft_depth must be in [1, 15], got {draft_k}")
+    verify_q = draft_k + 1
+    meta_c_base = 4 + 2 * verify_q
+    meta_hdr = meta_c_base + 5
     num_blocks = num_layers // N_LAYERS_PER_ATTN_RES_BLOCK
 
     def _run_fused(
@@ -1933,18 +2486,7 @@ def _make_fused_dspark_step_fn(
         slots,
         dw,
         dkv,
-        anchor_tokens,    # (B,) i32
-        anchor_pos,       # (B,) i32
-        slot_ids,         # (B,) i32
-        valid_batch,      # (B,) bool
-        block_tables,     # (B, max_pages) i32
-        write_phys8,      # (B, 8) i32
-        write_offs8,      # (B, 8) i32
-        temps=None,       # optional (B,) f32 (stochastic modes only)
-        top_ps=None,      # optional (B,) f32 (top_p mode only)
-        rng_seed=None,    # optional scalar u32/i32 replicated across TP (stochastic modes only)
-        min_survival=0.0, # optional scalar f32 when enable_adaptive_verify=True
-        shared_prefix_pages=0,  # optional scalar i32 when enable_shared_prefix=True
+        packed_meta,      # (B, meta_hdr + max_pages) i32 (single host->TPU transfer!)
     ):
         token_embd = token_embd[0]
         token_embd_norm = token_embd_norm[0]
@@ -1960,6 +2502,35 @@ def _make_fused_dspark_step_fn(
         dw = jax.tree.map(lambda a: a[0], dw)
         dkv = jax.tree.map(lambda a: a[0], dkv)
 
+        anchor_tokens = packed_meta[:, 0]
+        anchor_pos = packed_meta[:, 1]
+        slot_ids = packed_meta[:, 2]
+        valid_batch = packed_meta[:, 3] != 0
+        write_phys8 = packed_meta[:, 4 : 4 + verify_q]
+        write_offs8 = packed_meta[:, 4 + verify_q : meta_c_base]
+        temps = (
+            jax.lax.bitcast_convert_type(packed_meta[:, meta_c_base + 0], jnp.float32)
+            if stochastic_mode != "greedy"
+            else None
+        )
+        top_ps = (
+            jax.lax.bitcast_convert_type(packed_meta[:, meta_c_base + 1], jnp.float32)
+            if stochastic_mode != "greedy"
+            else None
+        )
+        rng_seed = (
+            jax.lax.bitcast_convert_type(packed_meta[0, meta_c_base + 2], jnp.uint32)
+            if stochastic_mode != "greedy"
+            else None
+        )
+        min_survival = (
+            jax.lax.bitcast_convert_type(packed_meta[0, meta_c_base + 3], jnp.float32)
+            if enable_adaptive_verify
+            else 0.0
+        )
+        shared_prefix_pages = packed_meta[0, meta_c_base + 4] if enable_shared_prefix else 0
+        block_tables = packed_meta[:, meta_hdr:]
+
         v_loc = int(token_embd.shape[0])
         bsz = anchor_tokens.shape[0]
         b_1d = jnp.arange(bsz, dtype=jnp.int32)
@@ -1970,7 +2541,7 @@ def _make_fused_dspark_step_fn(
         else:
             k_draft = k_acc = k_res = None
 
-        # 1. On-device 5-layer Tuned DSpark + 7-step Markov draft (reads `dkv.last_f_rnn` on-device!)
+        # 1. On-device 5-layer Tuned DSpark + `draft_k`-step Markov draft (reads `dkv.last_f_rnn` on-device!)
         draft7, q_draft7, q_aux7, q_ids7, conf7 = _dspark_draft7_core(
             token_embd,
             token_embd_norm,
@@ -1990,19 +2561,20 @@ def _make_fused_dspark_step_fn(
             draft_key=k_draft,
             compute_confidences=enable_adaptive_verify,
             ici_wire_mode=ici_wire_mode,
-        )  # draft7: (B, 7) i32
+            draft_depth=draft_k,
+        )  # draft7: (B, draft_k) i32
 
         if enable_adaptive_verify and conf7 is not None:
             valid_verify_tok = build_in_graph_verify_mask(
                 valid_batch, conf7, min_survival=min_survival
-            )  # (B, 8) bool
+            )  # (B, verify_q) bool
         else:
             valid_verify_tok = None
 
-        # 2. Assemble 8-token target verification inputs directly on-device
-        toks8 = jnp.concatenate([anchor_tokens[:, None], draft7], axis=1)           # (B, 8)
-        qpos8 = anchor_pos[:, None] + jnp.arange(8, dtype=jnp.int32)[None, :]       # (B, 8)
-        seq_lens = jnp.where(valid_batch, anchor_pos + 8, anchor_pos + 8)           # (B,)
+        # 2. Assemble `verify_q`-token target verification inputs directly on-device
+        toks8 = jnp.concatenate([anchor_tokens[:, None], draft7], axis=1)           # (B, verify_q)
+        qpos8 = anchor_pos[:, None] + jnp.arange(verify_q, dtype=jnp.int32)[None, :]  # (B, verify_q)
+        seq_lens = jnp.where(valid_batch, anchor_pos + verify_q, anchor_pos + verify_q)  # (B,)
 
         # 3. 48-layer target verify-8 (`update_conv_slots=False`, `update_swa_slots=False`!)
         (
@@ -2055,7 +2627,7 @@ def _make_fused_dspark_step_fn(
 
         # 4. On-device exact verification (greedy OR zero-top_k full_vocab OR top-256 top_p Leviathan!)
         if stochastic_mode == "greedy":
-            matches = (greedy8[:, :7] == draft7)                                        # (B, 7)
+            matches = (greedy8[:, :draft_k] == draft7)                                  # (B, draft_k)
             if valid_verify_tok is not None:
                 matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
                 accepted_drafts = n_accepts - 1
@@ -2063,7 +2635,7 @@ def _make_fused_dspark_step_fn(
                 emitted8 = emitted8.at[b_1d, accepted_drafts].set(greedy8[b_1d, accepted_drafts])
             else:
                 prefix_ok = jnp.cumprod(matches.astype(jnp.int32), axis=1).astype(jnp.bool_)
-                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..7]
+                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..draft_k]
                 n_accepts = jnp.where(valid_batch, jnp.int32(1) + accepted_drafts, jnp.int32(1))
                 emitted8 = greedy8
         elif stochastic_mode == "full_vocab":
@@ -2071,49 +2643,50 @@ def _make_fused_dspark_step_fn(
             assert logits_loc8 is not None and q_draft7 is not None and q_aux7 is not None
             assert temps is not None and k_acc is not None and k_res is not None
             rank = jax.lax.axis_index("tp")
-            q_probs_loc7 = q_aux7                                                       # (B, 7, V_loc) bf16
+            q_probs_loc7 = q_aux7                                                       # (B, draft_k, V_loc) f32
             is_greedy = temps <= 1e-5                                                   # (B,)
             safe_t = jnp.where(is_greedy, 1.0, temps)[:, None, None]                    # (B, 1, 1)
 
-            valid_v8 = logits_loc8 > (NEG_INF * 0.5)                                    # (B, 8, V_loc)
+            valid_v8 = logits_loc8 > (NEG_INF * 0.5)                                    # (B, verify_q, V_loc)
             scaled8 = jnp.where(valid_v8, logits_loc8 / safe_t, NEG_INF)
-            m_loc8 = jnp.max(scaled8, axis=-1)                                          # (B, 8)
-            m_glob8 = jax.lax.pmax(m_loc8, axis_name="tp")                              # (B, 8)
+            m_loc8 = jnp.max(scaled8, axis=-1)                                          # (B, verify_q)
+            m_glob8 = jax.lax.pmax(m_loc8, axis_name="tp")                              # (B, verify_q)
             exp_loc8 = jnp.exp2((scaled8 - m_glob8[..., None]) * LOG2E)
             exp_loc8 = jnp.where(valid_v8, exp_loc8, 0.0)
-            z_glob8 = jnp.maximum(
-                jax.lax.psum(jnp.sum(exp_loc8, axis=-1), axis_name="tp"), 1e-12
-            )                                                                           # (B, 8)
-            p_loc8 = exp_loc8 / z_glob8[..., None]                                      # (B, 8, V_loc) f32
 
-            loc_d = draft7 - rank * v_loc                                               # (B, 7) i32
-            in_s = (loc_d >= 0) & (loc_d < v_loc)                                       # (B, 7) bool
-            j_7 = jnp.arange(7, dtype=jnp.int32)[None, :]                               # (1, 7)
-            p_d_loc = jnp.where(
+            loc_d = draft7 - rank * v_loc                                               # (B, draft_k) i32
+            in_s = (loc_d >= 0) & (loc_d < v_loc)                                       # (B, draft_k) bool
+            j_7 = jnp.arange(draft_k, dtype=jnp.int32)[None, :]                         # (1, draft_k)
+            exp_d_loc7 = jnp.where(
                 in_s,
-                p_loc8[b_1d[:, None], j_7, jnp.where(in_s, loc_d, 0)],
+                exp_loc8[b_1d[:, None], j_7, jnp.where(in_s, loc_d, 0)],
                 0.0,
-            )                                                                           # (B, 7) f32
-            p_draft = jax.lax.psum(p_d_loc, axis_name="tp")                             # (B, 7) f32
+            )                                                                           # (B, draft_k) f32
+            exp_d_loc8 = jnp.pad(exp_d_loc7, ((0, 0), (0, 1)))                          # (B, verify_q) f32
+            sum_exp_loc8 = jnp.sum(exp_loc8, axis=-1)                                   # (B, verify_q) f32
+            packed8 = jax.lax.psum(jnp.stack([sum_exp_loc8, exp_d_loc8], axis=0), axis_name="tp")
+            z_glob8 = jnp.maximum(packed8[0], 1e-12)                                    # (B, verify_q) f32
+            p_loc8 = exp_loc8 / z_glob8[..., None]                                      # (B, verify_q, V_loc) f32
+            p_draft = packed8[1, :, :draft_k] / z_glob8[:, :draft_k]                    # (B, draft_k) f32
 
-            acc_prob = jnp.minimum(1.0, p_draft / jnp.maximum(q_draft7, 1e-12))         # (B, 7)
-            u_acc = jax.random.uniform(k_acc, (bsz, 7), dtype=jnp.float32)
+            acc_prob = jnp.minimum(1.0, p_draft / jnp.maximum(q_draft7, 1e-12))         # (B, draft_k)
+            u_acc = jax.random.uniform(k_acc, (bsz, draft_k), dtype=jnp.float32)
             matches_stoch = u_acc < acc_prob
-            matches_greedy = (greedy8[:, :7] == draft7)
-            matches = jnp.where(is_greedy[:, None], matches_greedy, matches_stoch)      # (B, 7)
+            matches_greedy = (greedy8[:, :draft_k] == draft7)
+            matches = jnp.where(is_greedy[:, None], matches_greedy, matches_stoch)      # (B, draft_k)
             if valid_verify_tok is not None:
                 matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
                 accepted_drafts = n_accepts - 1
                 has_rej = is_residual_rejection_v3(accepted_drafts, valid_verify_tok)
             else:
                 prefix_ok = jnp.cumprod(matches.astype(jnp.int32), axis=1).astype(jnp.bool_)
-                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..7]
+                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..draft_k]
                 n_accepts = jnp.where(valid_batch, jnp.int32(1) + accepted_drafts, jnp.int32(1))
-                has_rej = accepted_drafts < 7
+                has_rej = accepted_drafts < draft_k
 
             # Exact Leviathan residual on verified rejection (`max(0, p_k - q_k)`) or direct `p_k` on full accept / trim!
             p_k_loc = p_loc8[b_1d, accepted_drafts, :]                                  # (B, V_loc) f32
-            q_k_loc = q_probs_loc7[b_1d, jnp.minimum(accepted_drafts, 6), :].astype(jnp.float32)
+            q_k_loc = q_probs_loc7[b_1d, jnp.minimum(accepted_drafts, draft_k - 1), :].astype(jnp.float32)
             p_res_loc = jnp.where(has_rej[:, None], jnp.maximum(0.0, p_k_loc - q_k_loc), p_k_loc)
             res_sum = jax.lax.psum(jnp.sum(p_res_loc, axis=-1), axis_name="tp")         # (B,) f32
             p_final_loc = jnp.where(res_sum[:, None] > 1e-12, p_res_loc, p_k_loc)       # (B, V_loc) f32
@@ -2146,7 +2719,7 @@ def _make_fused_dspark_step_fn(
             is_greedy = temps <= 1e-5                                                   # (B,)
             safe_t = jnp.where(is_greedy, 1.0, temps)[:, None, None]                    # (B, 1, 1)
 
-            v_f32 = top_vals.astype(jnp.float32)                                        # (B, 8, K)
+            v_f32 = top_vals.astype(jnp.float32)                                        # (B, verify_q, K)
             order = jnp.argsort(-v_f32, axis=-1)
             v_s = jnp.take_along_axis(v_f32, order, axis=-1)
             ids_s = jnp.take_along_axis(top_ids, order, axis=-1)
@@ -2157,32 +2730,32 @@ def _make_fused_dspark_step_fn(
             cdf_excl = jnp.cumsum(p_raw, axis=-1) - p_raw
             keep = (cdf_excl < top_ps[:, None, None]) | (jnp.arange(k_total, dtype=jnp.int32)[None, None, :] == 0)
             p_nuc = jnp.where(keep, p_raw, 0.0)
-            p_nuc = p_nuc / jnp.maximum(jnp.sum(p_nuc, axis=-1, keepdims=True), 1e-12)  # (B, 8, K)
+            p_nuc = p_nuc / jnp.maximum(jnp.sum(p_nuc, axis=-1, keepdims=True), 1e-12)  # (B, verify_q, K)
 
             assert q_draft7 is not None and q_nuc7 is not None and q_ids7 is not None
             assert k_acc is not None and k_res is not None
             p_draft = jnp.sum(
-                jnp.where(ids_s[:, :7, :] == draft7[:, :, None], p_nuc[:, :7, :], 0.0),
+                jnp.where(ids_s[:, :draft_k, :] == draft7[:, :, None], p_nuc[:, :draft_k, :], 0.0),
                 axis=-1,
-            )                                                                           # (B, 7)
-            acc_prob = jnp.minimum(1.0, p_draft / jnp.maximum(q_draft7, 1e-12))         # (B, 7)
-            u_acc = jax.random.uniform(k_acc, (bsz, 7), dtype=jnp.float32)
+            )                                                                           # (B, draft_k)
+            acc_prob = jnp.minimum(1.0, p_draft / jnp.maximum(q_draft7, 1e-12))         # (B, draft_k)
+            u_acc = jax.random.uniform(k_acc, (bsz, draft_k), dtype=jnp.float32)
             matches_stoch = u_acc < acc_prob
-            matches_greedy = (greedy8[:, :7] == draft7)
-            matches = jnp.where(is_greedy[:, None], matches_greedy, matches_stoch)      # (B, 7)
+            matches_greedy = (greedy8[:, :draft_k] == draft7)
+            matches = jnp.where(is_greedy[:, None], matches_greedy, matches_stoch)      # (B, draft_k)
             if valid_verify_tok is not None:
                 matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
                 accepted_drafts = n_accepts - 1
                 has_rej = is_residual_rejection_v3(accepted_drafts, valid_verify_tok)
             else:
                 prefix_ok = jnp.cumprod(matches.astype(jnp.int32), axis=1).astype(jnp.bool_)
-                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..7]
+                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..draft_k]
                 n_accepts = jnp.where(valid_batch, jnp.int32(1) + accepted_drafts, jnp.int32(1))
-                has_rej = accepted_drafts < 7
+                has_rej = accepted_drafts < draft_k
 
             p_k = p_nuc[b_1d, accepted_drafts, :]                                       # (B, K)
             ids_k = ids_s[b_1d, accepted_drafts, :]                                     # (B, K)
-            rej_step = jnp.minimum(accepted_drafts, 6)
+            rej_step = jnp.minimum(accepted_drafts, draft_k - 1)
             q_nuc_k = q_nuc7[b_1d, rej_step, :]                                         # (B, K)
             q_ids_k = q_ids7[b_1d, rej_step, :]                                         # (B, K)
             q_at_p = jnp.sum(
@@ -2205,18 +2778,46 @@ def _make_fused_dspark_step_fn(
             emitted8 = jnp.concatenate([draft7, jnp.zeros((bsz, 1), dtype=jnp.int32)], axis=1)
             emitted8 = emitted8.at[b_1d, accepted_drafts].set(final_tok)
 
-        # 5. Post-accept ONLY SWA 1024-slot ring scatter (`mode="drop"`, 0 prior HBM reads!) &
+        # 5. Post-accept ONLY SWA 1024-slot ring scatter (+ optional 2048-slot Global Near INT8 ring) &
         #    compact ShortConv `[n_accepts : n_accepts + 3]` selection (`-986.6 MB` cluster peak HBM!)
-        accept_mask = valid_batch[:, None] & (jnp.arange(8, dtype=jnp.int32)[None, :] < n_accepts[:, None])  # (B, 8)
+        accept_mask = valid_batch[:, None] & (jnp.arange(verify_q, dtype=jnp.int32)[None, :] < n_accepts[:, None])  # (B, verify_q)
         assert swa_kv_deltas is not None
-        swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40 = swa_kv_deltas
-        if bsz * 8 <= 16:
+        if len(swa_kv_deltas) == 8:
+            swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40, near_kq_8, near_vq_8, near_ks_8, near_vs_8 = swa_kv_deltas
+        else:
+            swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40 = swa_kv_deltas
+            near_kq_8 = near_vq_8 = near_ks_8 = near_vs_8 = None
+        if bsz * verify_q <= 16:
             new_swa_kr, new_swa_vr, new_swa_ks, new_swa_vs, new_swa_ring_pos = update_swa_ring_v3(
                 new_slots.swa_k_ring, new_slots.swa_v_ring, new_slots.swa_k_sc, new_slots.swa_v_sc,
                 swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40,
                 slot_ids, qpos8, accept_mask,
                 swa_ring_pos=new_slots.swa_ring_pos,
             )
+            if near_kq_8 is not None:
+                assert (
+                    new_gkv.near_k_ring is not None
+                    and new_gkv.near_v_ring is not None
+                    and new_gkv.near_k_sc is not None
+                    and new_gkv.near_v_sc is not None
+                    and new_gkv.near_ring_pos is not None
+                    and near_vq_8 is not None
+                    and near_ks_8 is not None
+                    and near_vs_8 is not None
+                )
+                upd_nkr, upd_nvr, upd_nks, upd_nvs, upd_nrp = update_swa_ring_v3(
+                    new_gkv.near_k_ring, new_gkv.near_v_ring, new_gkv.near_k_sc, new_gkv.near_v_sc,
+                    near_kq_8, near_vq_8, near_ks_8, near_vs_8,
+                    slot_ids, qpos8, accept_mask,
+                    swa_ring_pos=new_gkv.near_ring_pos,
+                )
+                new_gkv = new_gkv._replace(
+                    near_k_ring=upd_nkr,
+                    near_v_ring=upd_nvr,
+                    near_k_sc=upd_nks,
+                    near_v_sc=upd_nvs,
+                    near_ring_pos=upd_nrp,
+                )
         else:
             new_swa_kr, new_swa_vr, new_swa_ks, new_swa_vs, new_swa_ring_pos = scatter_swa_ring_masked(
                 new_slots.swa_k_ring, new_slots.swa_v_ring, new_slots.swa_k_sc, new_slots.swa_v_sc,
@@ -2224,6 +2825,31 @@ def _make_fused_dspark_step_fn(
                 swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40,
                 slot_ids, qpos8, accept_mask,
             )
+            if near_kq_8 is not None:
+                assert (
+                    new_gkv.near_k_ring is not None
+                    and new_gkv.near_v_ring is not None
+                    and new_gkv.near_k_sc is not None
+                    and new_gkv.near_v_sc is not None
+                    and new_gkv.near_ring_pos is not None
+                    and near_vq_8 is not None
+                    and near_ks_8 is not None
+                    and near_vs_8 is not None
+                )
+                upd_nkr, upd_nvr, upd_nks, upd_nvs, upd_nrp = scatter_swa_ring_masked(
+                    new_gkv.near_k_ring, new_gkv.near_v_ring, new_gkv.near_k_sc, new_gkv.near_v_sc,
+                    new_gkv.near_ring_pos,
+                    near_kq_8, near_vq_8, near_ks_8, near_vs_8,
+                    slot_ids, qpos8, accept_mask,
+                    ring_size=GLOBAL_NEAR_RING_SIZE,
+                )
+                new_gkv = new_gkv._replace(
+                    near_k_ring=upd_nkr,
+                    near_v_ring=upd_nvr,
+                    near_k_sc=upd_nks,
+                    near_v_sc=upd_nvs,
+                    near_ring_pos=upd_nrp,
+                )
 
         # If Global KV wrote unaccepted tail slots beyond `n_accepts` that won't be overwritten on a
         # subsequent step? Note next step's `anchor_pos = old_anchor_pos + n_accepts` ALWAYS overwrites
@@ -2255,70 +2881,10 @@ def _make_fused_dspark_step_fn(
 
     sh = P("tp")
     rep = P()
+    in_specs = (sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, rep)
     out_specs = (sh, sh, sh, rep, rep)
-    extra_rep = (() if not enable_adaptive_verify else (rep,)) + (() if not enable_shared_prefix else (rep,))
-
-    if stochastic_mode == "greedy":
-        def _body_greedy(
-            token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-            swa_w, glob_w, moe_w,
-            gkv, slots, dw, dkv,
-            anchor_tokens, anchor_pos, slot_ids, valid_batch, block_tables, write_phys8, write_offs8,
-            *opt_args,
-        ):
-            idx = 0
-            min_surv = opt_args[idx] if enable_adaptive_verify else 0.0
-            if enable_adaptive_verify:
-                idx += 1
-            sh_pages = opt_args[idx] if enable_shared_prefix else 0
-            return _run_fused(
-                token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-                swa_w, glob_w, moe_w,
-                gkv, slots, dw, dkv,
-                anchor_tokens, anchor_pos, slot_ids, valid_batch, block_tables, write_phys8, write_offs8,
-                min_survival=min_surv, shared_prefix_pages=sh_pages,
-            )
-
-        in_specs = (
-            sh, sh, sh, sh, sh, sh, sh, sh, sh,
-            sh, sh, sh, sh,
-            rep, rep, rep, rep, rep, rep, rep,
-        ) + extra_rep
-        return jax.jit(
-            jax.shard_map(_body_greedy, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
-            donate_argnums=(9, 10, 12),
-        )
-
-    def _body_stochastic(
-        token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-        swa_w, glob_w, moe_w,
-        gkv, slots, dw, dkv,
-        anchor_tokens, anchor_pos, slot_ids, valid_batch, block_tables, write_phys8, write_offs8,
-        temps, top_ps, rng_seed,
-        *opt_args,
-    ):
-        idx = 0
-        min_surv = opt_args[idx] if enable_adaptive_verify else 0.0
-        if enable_adaptive_verify:
-            idx += 1
-        sh_pages = opt_args[idx] if enable_shared_prefix else 0
-        return _run_fused(
-            token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
-            swa_w, glob_w, moe_w,
-            gkv, slots, dw, dkv,
-            anchor_tokens, anchor_pos, slot_ids, valid_batch, block_tables, write_phys8, write_offs8,
-            temps=temps, top_ps=top_ps, rng_seed=rng_seed,
-            min_survival=min_surv, shared_prefix_pages=sh_pages,
-        )
-
-    in_specs = (
-        sh, sh, sh, sh, sh, sh, sh, sh, sh,
-        sh, sh, sh, sh,
-        rep, rep, rep, rep, rep, rep, rep,
-        rep, rep, rep,
-    ) + extra_rep
     return jax.jit(
-        jax.shard_map(_body_stochastic, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+        jax.shard_map(_run_fused, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
         donate_argnums=(9, 10, 12),
     )
 
@@ -2344,7 +2910,7 @@ class LiveTPUv3Engine:
     """Complete live 4-chip TPU `v5p-8` engine for abliterated Inkling 2 Small + Tuned DSpark."""
 
     PREFILL_CHUNKS: tuple[int, ...] = PADDED_PREFILL_BUCKETS
-    BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32)
+    BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64)
     # Single static full-context page-table width (288 * 1024 = 294,912 tokens):
     # `blockspec_far_splitk_pallas` drives its loop dynamically via SMEM `active_pages_per_split`
     # and skips far attention entirely when `num_far_pages == 0`, so eliminating smaller buckets
@@ -2362,6 +2928,7 @@ class LiveTPUv3Engine:
         max_slots: int = 32,
         global_kv_pages: int = 1280,
         global_kv_dtype: jnp.dtype = jnp.int8,
+        global_kv_mode: str | None = None,
         dspark_ctx_len: int = 4096,
         enable_prefix_cache: bool = True,
         prefix_cache_max_snapshots: int = 32,
@@ -2371,15 +2938,69 @@ class LiveTPUv3Engine:
         enable_adaptive_verify: bool | None = None,
         adaptive_min_survival: float = 0.15,
         async_prefix_snapshots: bool = True,
+        shard_post_conv: bool = False,
+        draft_depth: int = 7,
     ) -> None:
+        self.draft_depth = int(draft_depth)
+        if self.draft_depth < 0 or self.draft_depth > 15:
+            raise ValueError(f"draft_depth must be in [0, 15], got {self.draft_depth}")
+        self._verify_q = self.draft_depth + 1
+        self._dspark_meta_c_base = 4 + 2 * self._verify_q
+        self._dspark_meta_hdr = self._dspark_meta_c_base + 5
         self.devices = list(jax.devices())
         self.num_chips = len(self.devices)
         self.mesh = mesh or Mesh(np.array(self.devices), axis_names=("tp",))
         self.sharding_tp = NamedSharding(self.mesh, P("tp"))
+        self.shard_post_conv = (
+            bool(shard_post_conv)
+            and (self.num_chips > 1)
+            and (HIDDEN_SIZE % self.num_chips == 0)
+        )
+        self.post_conv_chans = (
+            (HIDDEN_SIZE // self.num_chips) if self.shard_post_conv else HIDDEN_SIZE
+        )
+        _pconv_is_8c = (
+            weights.swa.attn_post_conv.shape[-2] == 8
+            and weights.swa.attn_post_conv.shape[-1] == HIDDEN_SIZE
+        )
+        _pconv_is_c4 = weights.swa.attn_post_conv.shape[-2] == HIDDEN_SIZE
+        if self.shard_post_conv and (_pconv_is_8c or _pconv_is_c4):
+            d_sh = self.post_conv_chans
+            _slice_ax = 2 if _pconv_is_8c else 1
+
+            @jax.jit
+            def _shard_pconv_fn(w_rep: jax.Array) -> jax.Array:
+                def _slice_chip(w_loc: jax.Array) -> jax.Array:
+                    rk = jax.lax.axis_index("tp")
+                    sl = jax.lax.dynamic_slice_in_dim(w_loc[0], rk * d_sh, d_sh, axis=_slice_ax)
+                    return sl[None, ...]
+
+                return jax.shard_map(
+                    _slice_chip,
+                    mesh=self.mesh,
+                    in_specs=P("tp"),
+                    out_specs=P("tp"),
+                    check_vma=False,
+                )(w_rep)
+
+            weights = weights._replace(
+                swa=weights.swa._replace(
+                    attn_post_conv=_shard_pconv_fn(weights.swa.attn_post_conv),
+                    ffn_post_conv=_shard_pconv_fn(weights.swa.ffn_post_conv),
+                ),
+                glob=weights.glob._replace(
+                    attn_post_conv=_shard_pconv_fn(weights.glob.attn_post_conv),
+                    ffn_post_conv=_shard_pconv_fn(weights.glob.ffn_post_conv),
+                ),
+            )
         self.weights = weights
         self.dspark_weights = dspark_weights
-        self.num_layers = int(weights.moe.w_gate_i4.shape[1])
-        self.experts_per_chip = int(weights.moe.w_gate_i4.shape[2])
+        if isinstance(weights.moe, W4A8TP4ExpertWeights):
+            self.num_layers = int(weights.moe.w_gu_i4.shape[1])
+            self.experts_per_chip = int(weights.moe.w_gu_i4.shape[2])
+        else:
+            self.num_layers = int(weights.moe.w_gate_i4.shape[1])
+            self.experts_per_chip = int(weights.moe.w_gate_i4.shape[2])
         self.num_global_layers = int(weights.glob.w_qgr_i8.shape[1])
         self.num_swa_layers = int(weights.swa.w_qkvgr_i8.shape[1])
         self.v_loc = int(weights.token_embd.shape[1])
@@ -2391,6 +3012,14 @@ class LiveTPUv3Engine:
         self.slot_table_size = self.max_slots + 1
         self.global_kv_pages = int(global_kv_pages)
         self.page_pool_size = self.global_kv_pages + 1
+        if global_kv_mode is None:
+            resolved_kv_mode = "int4" if jnp.dtype(global_kv_dtype) == jnp.dtype(jnp.int4) else "int8"
+        else:
+            resolved_kv_mode = str(global_kv_mode).strip().lower()
+            if resolved_kv_mode not in ("int8", "int4", "hybrid_int4"):
+                raise ValueError(f"Unsupported global_kv_mode={global_kv_mode!r}")
+        self.global_kv_mode = resolved_kv_mode
+        eff_kv_dtype = jnp.int4 if self.global_kv_mode in ("int4", "hybrid_int4") else jnp.int8
         self.dspark_ctx_len = int(dspark_ctx_len)
         self.dspark_swa_len = min(DSPARK_SWA_RING_SIZE, self.dspark_ctx_len)
         self.ici_wire_mode = str(ici_wire_mode).strip().lower()
@@ -2415,12 +3044,38 @@ class LiveTPUv3Engine:
                 (self.num_chips,) + per_chip_shape, self.sharding_tp, arrs
             )
 
-        # Allocate resident Global Paged KV pool + 1024-slot SWA ring + ShortConv states in HBM3
+        # Allocate resident Global Paged KV pool (+ optional 2048-slot Near INT8 ring) + SWA ring + 4-way sharded ShortConv
+        is_hyb = self.global_kv_mode == "hybrid_int4"
         self.gkv = GlobalKVPoolV3(
-            k_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), global_kv_dtype),
-            v_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), global_kv_dtype),
+            k_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), eff_kv_dtype),
+            v_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), eff_kv_dtype),
             k_scales=_alloc((self.num_global_layers, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
             v_scales=_alloc((self.num_global_layers, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
+            near_k_ring=(
+                _alloc((self.num_global_layers, self.slot_table_size, 2, GLOBAL_NEAR_RING_SIZE, HEAD_DIM), jnp.int8)
+                if is_hyb
+                else None
+            ),
+            near_v_ring=(
+                _alloc((self.num_global_layers, self.slot_table_size, 2, GLOBAL_NEAR_RING_SIZE, HEAD_DIM), jnp.int8)
+                if is_hyb
+                else None
+            ),
+            near_k_sc=(
+                _alloc((self.num_global_layers, self.slot_table_size, 2, GLOBAL_NEAR_RING_SIZE), jnp.bfloat16)
+                if is_hyb
+                else None
+            ),
+            near_v_sc=(
+                _alloc((self.num_global_layers, self.slot_table_size, 2, GLOBAL_NEAR_RING_SIZE), jnp.bfloat16)
+                if is_hyb
+                else None
+            ),
+            near_ring_pos=(
+                _alloc((self.slot_table_size, GLOBAL_NEAR_RING_SIZE), jnp.int32, fill_val=-1)
+                if is_hyb
+                else None
+            ),
         )
         self.slots = SessionSlotStatesV3(
             swa_k_ring=_alloc((self.num_swa_layers, self.slot_table_size, 2, SWA_RING_SIZE, HEAD_DIM), jnp.int8),
@@ -2430,8 +3085,8 @@ class LiveTPUv3Engine:
             swa_ring_pos=_alloc((self.slot_table_size, SWA_RING_SIZE), jnp.int32, fill_val=-1),
             conv_k=_alloc((self.num_layers, self.slot_table_size, 3, 256), jnp.bfloat16),
             conv_v=_alloc((self.num_layers, self.slot_table_size, 3, 256), jnp.bfloat16),
-            conv_attn_post=_alloc((self.num_layers, self.slot_table_size, 3, HIDDEN_SIZE), jnp.bfloat16),
-            conv_ffn_post=_alloc((self.num_layers, self.slot_table_size, 3, HIDDEN_SIZE), jnp.bfloat16),
+            conv_attn_post=_alloc((self.num_layers, self.slot_table_size, 3, self.post_conv_chans), jnp.bfloat16),
+            conv_ffn_post=_alloc((self.num_layers, self.slot_table_size, 3, self.post_conv_chans), jnp.bfloat16),
         )
         self.dkv: DSparkSlotKVStateV3 | None = None
         self._dspark_arrs: _DSparkArraysV3 | None = None
@@ -2472,6 +3127,15 @@ class LiveTPUv3Engine:
         self._fwd_fns: dict[tuple[Any, ...], Callable] = {}
         self._plain_decode_fns: dict[tuple[Any, ...], Callable] = {}
         self._fused_dspark_fns: dict[tuple[Any, ...], Callable] = {}
+        self._plain_decode_compiled: dict[tuple[Any, ...], Callable] = {}
+        self._fused_dspark_compiled: dict[tuple[Any, ...], Callable] = {}
+        self._sharding_rep = NamedSharding(self.mesh, P())
+        w_init = self.weights
+        self._w_common = (
+            w_init.token_embd, w_init.token_embd_norm, w_init.output_res_query, w_init.output_norm,
+            w_init.lm_head_i8, w_init.lm_head_sc,
+            w_init.swa, w_init.glob, w_init.moe,
+        )
         self._dspark_commit_fn = (
             _make_dspark_commit_fn(self.mesh, rope_freq_base=dspark_weights.rope_freq_base)
             if dspark_weights is not None
@@ -2480,9 +3144,18 @@ class LiveTPUv3Engine:
 
         # Zero-copy donated slot reset / fused boundary extract / restore helpers + async D2H snapshotter
         self._reset_slot_fn = self._build_reset_slot_fn()
+        self._reset_gkv_near_slot_fn = (
+            self._build_reset_gkv_near_slot_fn() if is_hyb else None
+        )
         self._reset_dkv_slot_fn = self._build_reset_dkv_slot_fn() if self.dkv is not None else None
         self._extract_slot_fn = self._build_extract_slot_fn()
         self._restore_slot_fn = self._build_restore_slot_fn()
+        self._extract_gkv_near_slot_fn = (
+            self._build_extract_gkv_near_slot_fn() if is_hyb else None
+        )
+        self._restore_gkv_near_slot_fn = (
+            self._build_restore_gkv_near_slot_fn() if is_hyb else None
+        )
         self._extract_dkv_slot_fn = self._build_extract_dkv_slot_fn() if self.dkv is not None else None
         self._restore_dkv_slot_fn = self._build_restore_dkv_slot_fn() if self.dkv is not None else None
         self._fused_extract_boundary_fn = build_extract_slot_boundary_tuple_fn(self.mesh)
@@ -2492,7 +3165,7 @@ class LiveTPUv3Engine:
                 mesh=self.mesh,
                 extract_fn=self._fused_extract_boundary_fn,
             )
-            if (self.prefix_cache is not None and async_prefix_snapshots)
+            if (self.prefix_cache is not None and async_prefix_snapshots and not is_hyb)
             else None
         )
 
@@ -2507,9 +3180,10 @@ class LiveTPUv3Engine:
         m_lim = m_stats.get("bytes_limit", 0) / 1024**3
         print(
             f"[live_v3] Initialized {self.num_chips}-chip TPU engine ({self.num_layers}L, max_ctx={self.max_context:,}, "
-            f"max_slots={self.max_slots}, global_pages={self.global_kv_pages}, "
-            f"dspark={dspark_weights is not None}, prefix_cache={self.prefix_cache is not None}, "
-            f"ici_wire={self.ici_wire_mode}, chip0_HBM={m_gib:.2f}/{m_lim:.2f} GiB)",
+            f"max_slots={self.max_slots}, global_pages={self.global_kv_pages}, kv_mode={self.global_kv_mode}, "
+            f"post_conv_ch={self.post_conv_chans}, dspark={dspark_weights is not None}, "
+            f"prefix_cache={self.prefix_cache is not None}, ici_wire={self.ici_wire_mode}, "
+            f"chip0_HBM={m_gib:.2f}/{m_lim:.2f} GiB)",
             flush=True,
         )
 
@@ -2653,6 +3327,72 @@ class LiveTPUv3Engine:
             donate_argnums=(0,),
         )
 
+    def _build_reset_gkv_near_slot_fn(self):
+        def _body(gkv, slot_id):
+            g = jax.tree.map(lambda a: a[0], gkv)
+            assert g.near_ring_pos is not None
+            out = g._replace(near_ring_pos=g.near_ring_pos.at[slot_id].set(jnp.int32(-1)))
+            return jax.tree.map(lambda a: a[None, ...], out)
+
+        return jax.jit(
+            jax.shard_map(_body, mesh=self.mesh, in_specs=(P("tp"), P()), out_specs=P("tp"), check_vma=False),
+            donate_argnums=(0,),
+        )
+
+    def _build_extract_gkv_near_slot_fn(self):
+        def _body(gkv, slot_id):
+            g = jax.tree.map(lambda a: a[0], gkv)
+            assert (
+                g.near_k_ring is not None
+                and g.near_v_ring is not None
+                and g.near_k_sc is not None
+                and g.near_v_sc is not None
+                and g.near_ring_pos is not None
+            )
+            near = (
+                g.near_k_ring[:, slot_id],
+                g.near_v_ring[:, slot_id],
+                g.near_k_sc[:, slot_id],
+                g.near_v_sc[:, slot_id],
+                g.near_ring_pos[slot_id],
+            )
+            return jax.tree.map(lambda a: a[None, ...], near)
+
+        return jax.jit(
+            jax.shard_map(_body, mesh=self.mesh, in_specs=(P("tp"), P()), out_specs=P("tp"), check_vma=False)
+        )
+
+    def _build_restore_gkv_near_slot_fn(self):
+        def _body(gkv, slot_id, near):
+            g = jax.tree.map(lambda a: a[0], gkv)
+            nkr, nvr, nks, nvs, nrp = jax.tree.map(lambda a: a[0], near)
+            assert (
+                g.near_k_ring is not None
+                and g.near_v_ring is not None
+                and g.near_k_sc is not None
+                and g.near_v_sc is not None
+                and g.near_ring_pos is not None
+            )
+            out = g._replace(
+                near_k_ring=g.near_k_ring.at[:, slot_id].set(nkr),
+                near_v_ring=g.near_v_ring.at[:, slot_id].set(nvr),
+                near_k_sc=g.near_k_sc.at[:, slot_id].set(nks),
+                near_v_sc=g.near_v_sc.at[:, slot_id].set(nvs),
+                near_ring_pos=g.near_ring_pos.at[slot_id].set(nrp),
+            )
+            return jax.tree.map(lambda a: a[None, ...], out)
+
+        return jax.jit(
+            jax.shard_map(
+                _body,
+                mesh=self.mesh,
+                in_specs=(P("tp"), P(), P("tp")),
+                out_specs=P("tp"),
+                check_vma=False,
+            ),
+            donate_argnums=(0,),
+        )
+
     def _put_sharded_np_tree(self, tree: Any) -> Any:
         def _put(arr: np.ndarray) -> jax.Array:
             shards = [jax.device_put(arr[i : i + 1], d) for i, d in enumerate(self.devices)]
@@ -2662,13 +3402,23 @@ class LiveTPUv3Engine:
 
     def _capture_slot_boundary(self, slot_id: int, boundary_tokens: int) -> BoundarySnapshot:
         """Capture detached host-RAM snapshot via 1 fused JIT slice + async D2H + 1 `device_get`."""
-        return capture_slot_boundary_batched(
+        snap = capture_slot_boundary_batched(
             self.slots,
             self.dkv,
             slot_id,
             boundary_tokens,
             extract_fn=self._fused_extract_boundary_fn,
         )
+        if self._extract_gkv_near_slot_fn is not None:
+            near_dev = self._extract_gkv_near_slot_fn(self.gkv, jnp.int32(slot_id))
+            near_host = copy_payload_to_host(jax.device_get(near_dev))
+            return BoundarySnapshot(
+                swa_state=tuple(snap.swa_state) + tuple(near_host),
+                conv_state=snap.conv_state,
+                dspark_state=snap.dspark_state,
+                boundary_tokens=snap.boundary_tokens,
+            )
+        return snap
 
     def flush_prefix_snapshots(self, timeout: float | None = None) -> None:
         """Wait for any in-flight async `BoundarySnapshot` D2H copies to attach to `prefix_cache`."""
@@ -2690,9 +3440,17 @@ class LiveTPUv3Engine:
 
     def _restore_slot_boundary(self, slot_id: int, snapshot: BoundarySnapshot) -> None:
         """Restore a host-RAM `BoundarySnapshot` back into TPU slot `slot_id` (zero ICI traffic)."""
-        swa_dev = self._put_sharded_np_tree(snapshot.swa_state)
+        raw_swa = snapshot.swa_state
+        if isinstance(raw_swa, tuple) and len(raw_swa) == 10:
+            swa_host, near_host = raw_swa[:5], raw_swa[5:]
+        else:
+            swa_host, near_host = raw_swa, None
+        swa_dev = self._put_sharded_np_tree(swa_host)
         conv_dev = self._put_sharded_np_tree(snapshot.conv_state)
         self.slots = self._restore_slot_fn(self.slots, jnp.int32(slot_id), swa_dev, conv_dev)
+        if near_host is not None and self._restore_gkv_near_slot_fn is not None:
+            near_dev = self._put_sharded_np_tree(near_host)
+            self.gkv = self._restore_gkv_near_slot_fn(self.gkv, jnp.int32(slot_id), near_dev)
         if (
             self.dkv is not None
             and self._restore_dkv_slot_fn is not None
@@ -2815,7 +3573,7 @@ class LiveTPUv3Engine:
                 final_logit_softcapping=self.weights.final_logit_softcapping,
                 unpadded_vocab_size=self.weights.unpadded_vocab_size,
                 moe_max_tiles=max_tiles,
-                global_num_splits=min(16, max(1, page_bucket)),
+                global_num_splits=(1 if batch_size == 1 else min(2, max(1, page_bucket))),
                 has_dspark=has_dspark,
                 dspark_rope_freq_base=(
                     self.dspark_weights.rope_freq_base if self.dspark_weights is not None else 1_000_000.0
@@ -2842,7 +3600,7 @@ class LiveTPUv3Engine:
         )
         if key not in self._fused_dspark_fns:
             assert self.dspark_weights is not None
-            n_tok = batch_size * 8
+            n_tok = batch_size * self._verify_q
             max_tiles = choose_moe_max_tiles(n_tok, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
             self._fused_dspark_fns[key] = _make_fused_dspark_step_fn(
                 self.mesh,
@@ -2861,11 +3619,12 @@ class LiveTPUv3Engine:
                 dspark_rope_freq_base=self.dspark_weights.rope_freq_base,
                 dspark_final_logit_softcapping=self.dspark_weights.final_logit_softcapping,
                 dspark_unpadded_vocab_size=self.dspark_weights.unpadded_vocab_size,
-                global_num_splits=min(16, max(1, page_bucket)),
+                global_num_splits=(1 if batch_size == 1 else min(2, max(1, page_bucket))),
                 stochastic_mode=stochastic_mode,
                 enable_adaptive_verify=enable_adaptive_verify,
                 enable_shared_prefix=enable_shared_prefix,
                 ici_wire_mode=self.ici_wire_mode,
+                draft_depth=self.draft_depth,
             )
         return self._fused_dspark_fns[key]
 
@@ -2896,6 +3655,8 @@ class LiveTPUv3Engine:
             raise RuntimeError(f"All {self.max_slots} session slots are occupied")
         slot_id = self._free_slots.pop()
         self.slots = self._reset_slot_fn(self.slots, jnp.int32(slot_id))
+        if self._reset_gkv_near_slot_fn is not None:
+            self.gkv = self._reset_gkv_near_slot_fn(self.gkv, jnp.int32(slot_id))
         if self.dkv is not None and self._reset_dkv_slot_fn is not None:
             self.dkv = self._reset_dkv_slot_fn(self.dkv, jnp.int32(slot_id))
         sess = LiveSession(session_id=session_id, slot_id=slot_id)
@@ -3064,6 +3825,7 @@ class LiveTPUv3Engine:
         *,
         temperature: float = 0.0,
         top_p: float = 0.95,
+        max_chunk_tokens: int | None = None,
     ) -> tuple[int, int | None]:
         """Run ONE padded prefill chunk (`16..2048` tokens; tails complete in 1 pass!).
 
@@ -3077,6 +3839,9 @@ class LiveTPUv3Engine:
             raise RuntimeError(f"Session {session_id!r} has no remaining prefill tokens")
 
         step_buckets = self.PREFILL_CHUNKS
+        if max_chunk_tokens is not None and max_chunk_tokens > 0:
+            capped = tuple(b for b in step_buckets if b <= int(max_chunk_tokens))
+            step_buckets = capped if capped else (min(step_buckets),)
         if (
             self.prefix_cache is not None
             and (pos % BLOCKSPEC_PAGE_SIZE == 0)
@@ -3251,81 +4016,47 @@ class LiveTPUv3Engine:
         for b in decode_batches:
             if b > self.max_slots:
                 continue
-            bt_b = np.zeros((b, pb), dtype=np.int32)
-            sids_b = np.zeros((b,), dtype=np.int32)
-            valid_b = np.zeros((b,), dtype=np.bool_)
             # Warm single-dispatch plain Q=1 for B=1 (fallback path)
             if b == 1:
-                p_common = [
-                    w.token_embd, w.token_embd_norm, w.output_res_query, w.output_norm,
-                    w.lm_head_i8, w.lm_head_sc,
-                    w.swa, w.glob, w.moe,
-                ]
-                p_rt = [
-                    jnp.zeros((b, 1), dtype=jnp.int32),
-                    jnp.zeros((b, 1), dtype=jnp.int32),
-                    jnp.asarray(sids_b),
-                    jnp.asarray(valid_b),
-                    jnp.asarray(bt_b),
-                    jnp.ones((b,), dtype=jnp.int32),
-                    jnp.zeros((b, 1), dtype=jnp.int32),
-                    jnp.zeros((b, 1), dtype=jnp.int32),
-                ]
-                if include_stochastic:
-                    fn_ps = self._get_plain_decode_fn(b, pb, stochastic_mode="full_vocab")
-                    s_tail = [jnp.ones((b,), dtype=jnp.float32), jnp.ones((b,), dtype=jnp.float32), jnp.uint32(0)]
+                meta_p = np.zeros((b, _PLAIN_META_HDR + pb), dtype=np.int32)
+                meta_p[:, 4] = 1  # seq_lens = 1
+                meta_p[:, 7] = np.float32(1.0).view(np.int32)  # temps = 1.0
+                meta_p[:, 8] = np.float32(1.0).view(np.int32)  # top_ps = 1.0
+                meta_p_j = jax.device_put(meta_p, self._sharding_rep)
+                for _sm, _en in (("full_vocab", include_stochastic), ("greedy", include_greedy)):
+                    if not _en:
+                        continue
+                    fn_p = self._get_plain_decode_fn(b, pb, stochastic_mode=_sm)
+                    ck = (b, pb, _sm, False, has_dspark)
                     if has_dspark:
-                        self.gkv, self.slots, self.dkv, _ = fn_ps(
-                            *p_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, *p_rt, *s_tail
+                        comp_p = fn_p.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_p_j).compile()
+                        self._plain_decode_compiled[ck] = comp_p
+                        self.gkv, self.slots, self.dkv, _ = comp_p(
+                            *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_p_j
                         )
                     else:
-                        self.gkv, self.slots, _ = fn_ps(*p_common, self.gkv, self.slots, *p_rt, *s_tail)
-                if include_greedy:
-                    fn_pg = self._get_plain_decode_fn(b, pb, stochastic_mode="greedy")
-                    if has_dspark:
-                        self.gkv, self.slots, self.dkv, _ = fn_pg(
-                            *p_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, *p_rt
-                        )
-                    else:
-                        self.gkv, self.slots, _ = fn_pg(*p_common, self.gkv, self.slots, *p_rt)
-            if has_dspark:
-                anc = jnp.zeros((b,), dtype=jnp.int32)
-                apos = jnp.zeros((b,), dtype=jnp.int32)
-                wp8 = jnp.zeros((b, 8), dtype=jnp.int32)
-                wo8 = jnp.zeros((b, 8), dtype=jnp.int32)
+                        comp_p = fn_p.lower(*self._w_common, self.gkv, self.slots, meta_p_j).compile()
+                        self._plain_decode_compiled[ck] = comp_p
+                        self.gkv, self.slots, _ = comp_p(*self._w_common, self.gkv, self.slots, meta_p_j)
+            if has_dspark and self.draft_depth > 0:
                 use_adaptive = (b >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
-                opt_warm: list[Any] = []
-                if use_adaptive:
-                    opt_warm.append(jnp.float32(self.adaptive_min_survival))
-                if include_stochastic:
-                    # Warm zero-top_k full_vocab Leviathan DSpark (official default: T=1.0, top_p=1.0)
-                    fn_s = self._get_fused_dspark_fn(
-                        b, pb, stochastic_mode="full_vocab", enable_adaptive_verify=use_adaptive
+                c_base = self._dspark_meta_c_base
+                meta_d = np.zeros((b, self._dspark_meta_hdr + pb), dtype=np.int32)
+                meta_d[:, c_base + 0] = np.float32(1.0).view(np.int32)  # temps = 1.0
+                meta_d[:, c_base + 1] = np.float32(1.0).view(np.int32)  # top_ps = 1.0
+                meta_d[0, c_base + 3] = np.float32(self.adaptive_min_survival).view(np.int32)
+                meta_d_j = jax.device_put(meta_d, self._sharding_rep)
+                for _sm, _en in (("full_vocab", include_stochastic), ("greedy", include_greedy)):
+                    if not _en:
+                        continue
+                    fn_d = self._get_fused_dspark_fn(
+                        b, pb, stochastic_mode=_sm, enable_adaptive_verify=use_adaptive
                     )
-                    self.gkv, self.slots, self.dkv, _, _ = fn_s(
-                        w.token_embd, w.token_embd_norm, w.output_res_query, w.output_norm,
-                        w.lm_head_i8, w.lm_head_sc,
-                        w.swa, w.glob, w.moe,
-                        self.gkv, self.slots, self._dspark_arrs, self.dkv,
-                        anc, apos, jnp.asarray(sids_b), jnp.asarray(valid_b),
-                        jnp.asarray(bt_b), wp8, wo8,
-                        jnp.ones((b,), dtype=jnp.float32),
-                        jnp.ones((b,), dtype=jnp.float32),
-                        jnp.uint32(0),
-                        *opt_warm,
-                    )
-                if include_greedy:
-                    fn_g = self._get_fused_dspark_fn(
-                        b, pb, stochastic_mode="greedy", enable_adaptive_verify=use_adaptive
-                    )
-                    self.gkv, self.slots, self.dkv, _, _ = fn_g(
-                        w.token_embd, w.token_embd_norm, w.output_res_query, w.output_norm,
-                        w.lm_head_i8, w.lm_head_sc,
-                        w.swa, w.glob, w.moe,
-                        self.gkv, self.slots, self._dspark_arrs, self.dkv,
-                        anc, apos, jnp.asarray(sids_b), jnp.asarray(valid_b),
-                        jnp.asarray(bt_b), wp8, wo8,
-                        *opt_warm,
+                    ck = (b, pb, _sm, use_adaptive, False)
+                    comp_d = fn_d.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_d_j).compile()
+                    self._fused_dspark_compiled[ck] = comp_d
+                    self.gkv, self.slots, self.dkv, _, _ = comp_d(
+                        *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_d_j
                     )
         print(
             f"[live_v3] Warmed shapes in {time.perf_counter() - t0:.1f}s "
@@ -3358,7 +4089,7 @@ class LiveTPUv3Engine:
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
     ) -> list[int]:
-        """Single-dispatch batched 1-token decode across `B` sessions (fused DSpark commit + on-device sampling)."""
+        """Single-dispatch batched 1-token decode across `B` sessions (1 packed host->TPU transfer!)."""
         n_act = len(session_ids)
         b_pad = next((b for b in self.BATCH_BUCKETS if b >= n_act), ((n_act + 7) // 8) * 8)
         temps = list(temperatures) if temperatures is not None else [0.0] * n_act
@@ -3366,36 +4097,42 @@ class LiveTPUv3Engine:
 
         active_sess = [self.sessions[sid] for sid in session_ids]
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
-        toks = np.zeros((b_pad, 1), dtype=np.int32)
-        qpos = np.zeros((b_pad, 1), dtype=np.int32)
-        sids = np.zeros((b_pad,), dtype=np.int32)
-        valid = np.zeros((b_pad,), dtype=np.bool_)
-        sl = np.ones((b_pad,), dtype=np.int32)
-        wp = np.zeros((b_pad, 1), dtype=np.int32)
-        wo = np.zeros((b_pad, 1), dtype=np.int32)
+        for i in range(n_act):
+            s = active_sess[i]
+            self._ensure_pages(s, len(s.token_ids) + 1)
+
+        pb = self._choose_page_bucket(sess_list)
+        meta = np.zeros((b_pad, _PLAIN_META_HDR + pb), dtype=np.int32)
+        meta[:, 4] = 1  # default seq_lens = 1 for padded rows
+        one_bits = int(np.float32(1.0).view(np.int32))
+        meta[:, 8] = one_bits  # default top_ps = 1.0
 
         for i in range(n_act):
             s = active_sess[i]
             p = len(s.token_ids)
-            self._ensure_pages(s, p + 1)
-            toks[i, 0] = int(input_tokens[i])
-            qpos[i, 0] = p
-            sids[i] = s.slot_id
-            valid[i] = True
-            sl[i] = p + 1
-            wp[i, 0] = s.page_table[p // BLOCKSPEC_PAGE_SIZE]
-            wo[i, 0] = p % BLOCKSPEC_PAGE_SIZE
+            meta[i, 0] = int(input_tokens[i])
+            meta[i, 1] = p
+            meta[i, 2] = s.slot_id
+            meta[i, 3] = 1
+            meta[i, 4] = p + 1
+            meta[i, 5] = s.page_table[p // BLOCKSPEC_PAGE_SIZE]
+            meta[i, 6] = p % BLOCKSPEC_PAGE_SIZE
+            meta[i, 7] = int(np.float32(temps[i]).view(np.int32))
+            meta[i, 8] = int(np.float32(tps[i]).view(np.int32))
+            n_pt = min(len(s.page_table), pb)
+            if n_pt:
+                meta[i, _PLAIN_META_HDR : _PLAIN_META_HDR + n_pt] = s.page_table[:n_pt]
 
-        pb = self._choose_page_bucket(sess_list)
-        bt = self._build_bt_array(sess_list, pb)
         shared_p = self._compute_shared_far_pages(active_sess)
         use_shared_prefix = shared_p > 0
         if use_shared_prefix and b_pad > n_act:
             pad_pos = (shared_p + 1) * BLOCKSPEC_PAGE_SIZE
             for i in range(n_act, b_pad):
-                bt[i, :shared_p] = bt[0, :shared_p]
-                qpos[i, 0] = pad_pos
-                sl[i] = pad_pos + 1
+                meta[i, _PLAIN_META_HDR : _PLAIN_META_HDR + shared_p] = meta[
+                    0, _PLAIN_META_HDR : _PLAIN_META_HDR + shared_p
+                ]
+                meta[i, 1] = pad_pos
+                meta[i, 4] = pad_pos + 1
 
         if not any(t > 1e-5 for t in temps):
             stochastic_mode = "greedy"
@@ -3403,6 +4140,11 @@ class LiveTPUv3Engine:
             stochastic_mode = "full_vocab"
         else:
             stochastic_mode = "top_p"
+
+        if stochastic_mode != "greedy":
+            rng_seed = int(self._rng.integers(0, 2**31 - 1))
+            meta[0, 9] = int(np.uint32(rng_seed).view(np.int32))
+        meta[0, 10] = int(shared_p)
 
         has_dspark = (
             self.dspark_weights is not None
@@ -3415,44 +4157,23 @@ class LiveTPUv3Engine:
             stochastic_mode=stochastic_mode,
             enable_shared_prefix=use_shared_prefix,
         )
-        w = self.weights
-        args: list[Any] = [
-            w.token_embd, w.token_embd_norm, w.output_res_query, w.output_norm,
-            w.lm_head_i8, w.lm_head_sc,
-            w.swa, w.glob, w.moe,
-            self.gkv, self.slots,
-        ]
+        c_key = (b_pad, pb, stochastic_mode, use_shared_prefix, has_dspark)
+        meta_j = jax.device_put(meta, self._sharding_rep)
+        compiled = self._plain_decode_compiled.get(c_key)
         if has_dspark:
-            args.extend([self._dspark_arrs, self.dkv])
-        args.extend([
-            jnp.asarray(toks, dtype=jnp.int32),
-            jnp.asarray(qpos, dtype=jnp.int32),
-            jnp.asarray(sids, dtype=jnp.int32),
-            jnp.asarray(valid, dtype=jnp.bool_),
-            jnp.asarray(bt, dtype=jnp.int32),
-            jnp.asarray(sl, dtype=jnp.int32),
-            jnp.asarray(wp, dtype=jnp.int32),
-            jnp.asarray(wo, dtype=jnp.int32),
-        ])
-        if stochastic_mode != "greedy":
-            temps_arr = np.zeros((b_pad,), dtype=np.float32)
-            tps_arr = np.ones((b_pad,), dtype=np.float32)
-            for i in range(n_act):
-                temps_arr[i] = float(temps[i])
-                tps_arr[i] = float(tps[i])
-            rng_seed = int(self._rng.integers(0, 2**31 - 1))
-            args.extend([
-                jnp.asarray(temps_arr, dtype=jnp.float32),
-                jnp.asarray(tps_arr, dtype=jnp.float32),
-                jnp.uint32(rng_seed),
-            ])
-        if use_shared_prefix:
-            args.append(jnp.int32(shared_p))
-
-        if has_dspark:
-            self.gkv, self.slots, self.dkv, next_tokens = fn(*args)
+            if compiled is None:
+                compiled = fn.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j).compile()
+                self._plain_decode_compiled[c_key] = compiled
+            self.gkv, self.slots, self.dkv, next_tokens = compiled(
+                *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
+            )
         else:
-            self.gkv, self.slots, next_tokens = fn(*args)
+            if compiled is None:
+                compiled = fn.lower(*self._w_common, self.gkv, self.slots, meta_j).compile()
+                self._plain_decode_compiled[c_key] = compiled
+            self.gkv, self.slots, next_tokens = compiled(
+                *self._w_common, self.gkv, self.slots, meta_j,
+            )
 
         # Single tiny host sync: (b_pad,) int32 (4 bytes at B=1!)
         next_np = np.asarray(next_tokens)
@@ -3489,7 +4210,12 @@ class LiveTPUv3Engine:
         temps = list(temperatures) if temperatures is not None else [0.0] * n_total
         tps = list(top_ps) if top_ps is not None else [top_p] * n_total
 
-        if self.dspark_weights is None or self.dkv is None or self._dspark_arrs is None:
+        if (
+            self.dspark_weights is None
+            or self.dkv is None
+            or self._dspark_arrs is None
+            or self.draft_depth <= 0
+        ):
             return [
                 [t]
                 for t in self.decode_step_plain(
@@ -3497,12 +4223,16 @@ class LiveTPUv3Engine:
                 )
             ]
 
-        # Guard against context-limit overrun: any session with `< 8` tokens of headroom falls back to plain Q=1!
+        verify_q = self._verify_q
+        c_base = self._dspark_meta_c_base
+        meta_hdr = self._dspark_meta_hdr
+
+        # Guard against context-limit overrun: any session with `< verify_q` tokens of headroom falls back to plain Q=1!
         spec_indices: list[int] = []
         plain_indices: list[int] = []
         for idx, sid in enumerate(session_ids):
             s = self.sessions[sid]
-            if len(s.token_ids) + 8 <= self.max_context:
+            if len(s.token_ids) + verify_q <= self.max_context:
                 spec_indices.append(idx)
             else:
                 plain_indices.append(idx)
@@ -3523,36 +4253,40 @@ class LiveTPUv3Engine:
         b_pad = next((b for b in self.BATCH_BUCKETS if b >= n_act), ((n_act + 7) // 8) * 8)
         active_sess = [self.sessions[session_ids[i]] for i in spec_indices]
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
+        for i in range(n_act):
+            s = active_sess[i]
+            self._ensure_pages(s, len(s.token_ids) + verify_q)
 
-        anc_arr = np.zeros((b_pad,), dtype=np.int32)
-        anc_pos = np.zeros((b_pad,), dtype=np.int32)
-        sids = np.zeros((b_pad,), dtype=np.int32)
-        valid = np.zeros((b_pad,), dtype=np.bool_)
-        wp8 = np.zeros((b_pad, 8), dtype=np.int32)
-        wo8 = np.zeros((b_pad, 8), dtype=np.int32)
+        pb = self._choose_page_bucket(sess_list)
+        meta = np.zeros((b_pad, meta_hdr + pb), dtype=np.int32)
+        meta[:, c_base + 1] = int(np.float32(1.0).view(np.int32))  # default top_ps = 1.0
 
         for i, orig_idx in enumerate(spec_indices):
             s = active_sess[i]
             p0 = len(s.token_ids)
-            self._ensure_pages(s, p0 + 8)
-            anc_arr[i] = int(anchor_tokens[orig_idx])
-            anc_pos[i] = p0
-            sids[i] = s.slot_id
-            valid[i] = True
-            for j in range(8):
+            meta[i, 0] = int(anchor_tokens[orig_idx])
+            meta[i, 1] = p0
+            meta[i, 2] = s.slot_id
+            meta[i, 3] = 1
+            for j in range(verify_q):
                 pj = p0 + j
-                wp8[i, j] = s.page_table[pj // BLOCKSPEC_PAGE_SIZE]
-                wo8[i, j] = pj % BLOCKSPEC_PAGE_SIZE
+                meta[i, 4 + j] = s.page_table[pj // BLOCKSPEC_PAGE_SIZE]
+                meta[i, 4 + verify_q + j] = pj % BLOCKSPEC_PAGE_SIZE
+            meta[i, c_base + 0] = int(np.float32(temps[orig_idx]).view(np.int32))
+            meta[i, c_base + 1] = int(np.float32(tps[orig_idx]).view(np.int32))
+            n_pt = min(len(s.page_table), pb)
+            if n_pt:
+                meta[i, meta_hdr : meta_hdr + n_pt] = s.page_table[:n_pt]
 
-        pb = self._choose_page_bucket(sess_list)
-        bt = self._build_bt_array(sess_list, pb)
         shared_p = self._compute_shared_far_pages(active_sess)
         use_shared_prefix = shared_p > 0
         if use_shared_prefix and b_pad > n_act:
             pad_pos = (shared_p + 1) * BLOCKSPEC_PAGE_SIZE
             for i in range(n_act, b_pad):
-                bt[i, :shared_p] = bt[0, :shared_p]
-                anc_pos[i] = pad_pos
+                meta[i, meta_hdr : meta_hdr + shared_p] = meta[
+                    0, meta_hdr : meta_hdr + shared_p
+                ]
+                meta[i, 1] = pad_pos
 
         spec_temps = [temps[orig_idx] for orig_idx in spec_indices]
         spec_tps = [tps[orig_idx] for orig_idx in spec_indices]
@@ -3562,68 +4296,30 @@ class LiveTPUv3Engine:
             stochastic_mode = "full_vocab"
         else:
             stochastic_mode = "top_p"
-        w = self.weights
 
-        use_adaptive = (b_pad >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
-        opt_tail: list[Any] = []
-        if use_adaptive:
-            opt_tail.append(jnp.float32(self.adaptive_min_survival))
-        if use_shared_prefix:
-            opt_tail.append(jnp.int32(shared_p))
-
-        if stochastic_mode == "greedy":
-            fn = self._get_fused_dspark_fn(
-                b_pad,
-                pb,
-                stochastic_mode="greedy",
-                enable_adaptive_verify=use_adaptive,
-                enable_shared_prefix=use_shared_prefix,
-            )
-            self.gkv, self.slots, self.dkv, emitted8, n_accepts = fn(
-                w.token_embd, w.token_embd_norm, w.output_res_query, w.output_norm,
-                w.lm_head_i8, w.lm_head_sc,
-                w.swa, w.glob, w.moe,
-                self.gkv, self.slots, self._dspark_arrs, self.dkv,
-                jnp.asarray(anc_arr, dtype=jnp.int32),
-                jnp.asarray(anc_pos, dtype=jnp.int32),
-                jnp.asarray(sids, dtype=jnp.int32),
-                jnp.asarray(valid, dtype=jnp.bool_),
-                jnp.asarray(bt, dtype=jnp.int32),
-                jnp.asarray(wp8, dtype=jnp.int32),
-                jnp.asarray(wo8, dtype=jnp.int32),
-                *opt_tail,
-            )
-        else:
-            temps_arr = np.zeros((b_pad,), dtype=np.float32)
-            tps_arr = np.ones((b_pad,), dtype=np.float32)
-            for i, orig_idx in enumerate(spec_indices):
-                temps_arr[i] = float(temps[orig_idx])
-                tps_arr[i] = float(tps[orig_idx])
+        if stochastic_mode != "greedy":
             rng_seed = int(self._rng.integers(0, 2**31 - 1))
-            fn = self._get_fused_dspark_fn(
-                b_pad,
-                pb,
-                stochastic_mode=stochastic_mode,
-                enable_adaptive_verify=use_adaptive,
-                enable_shared_prefix=use_shared_prefix,
-            )
-            self.gkv, self.slots, self.dkv, emitted8, n_accepts = fn(
-                w.token_embd, w.token_embd_norm, w.output_res_query, w.output_norm,
-                w.lm_head_i8, w.lm_head_sc,
-                w.swa, w.glob, w.moe,
-                self.gkv, self.slots, self._dspark_arrs, self.dkv,
-                jnp.asarray(anc_arr, dtype=jnp.int32),
-                jnp.asarray(anc_pos, dtype=jnp.int32),
-                jnp.asarray(sids, dtype=jnp.int32),
-                jnp.asarray(valid, dtype=jnp.bool_),
-                jnp.asarray(bt, dtype=jnp.int32),
-                jnp.asarray(wp8, dtype=jnp.int32),
-                jnp.asarray(wo8, dtype=jnp.int32),
-                jnp.asarray(temps_arr, dtype=jnp.float32),
-                jnp.asarray(tps_arr, dtype=jnp.float32),
-                jnp.uint32(rng_seed),
-                *opt_tail,
-            )
+            meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
+        use_adaptive = (b_pad >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
+        meta[0, c_base + 3] = int(np.float32(self.adaptive_min_survival).view(np.int32))
+        meta[0, c_base + 4] = int(shared_p)
+
+        fn = self._get_fused_dspark_fn(
+            b_pad,
+            pb,
+            stochastic_mode=stochastic_mode,
+            enable_adaptive_verify=use_adaptive,
+            enable_shared_prefix=use_shared_prefix,
+        )
+        c_key = (b_pad, pb, stochastic_mode, use_adaptive, use_shared_prefix)
+        meta_j = jax.device_put(meta, self._sharding_rep)
+        compiled = self._fused_dspark_compiled.get(c_key)
+        if compiled is None:
+            compiled = fn.lower(*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j).compile()
+            self._fused_dspark_compiled[c_key] = compiled
+        self.gkv, self.slots, self.dkv, emitted8, n_accepts = compiled(
+            *self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j,
+        )
 
         # Single tiny host transfer: (b_pad, 8) + (b_pad,) int32 (36 bytes/request!)
         emitted8_np = np.asarray(emitted8)

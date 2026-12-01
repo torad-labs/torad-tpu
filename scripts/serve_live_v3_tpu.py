@@ -181,8 +181,14 @@ def main() -> None:
     p.add_argument("--max-context", type=int, default=294912)
     p.add_argument("--max-batch-size", type=int, default=32)
     p.add_argument("--global-kv-pages", type=int, default=1280)
-    p.add_argument("--kv-dtype", choices=("int8", "int4"), default="int8")
+    p.add_argument("--kv-dtype", choices=("int8", "int4", "hybrid_int4"), default="int8")
     p.add_argument("--no-dspark", action="store_true")
+    p.add_argument(
+        "--draft-depth",
+        type=int,
+        default=int(os.environ.get("TORAD_TPU_DRAFT_DEPTH", "7")),
+        help="DSpark speculative draft depth K in [0..15] (0 disables spec dec; default 7 = 8-token verify).",
+    )
     bench = p.add_mutually_exclusive_group()
     bench.add_argument("--no-bench", action="store_true")
     bench.add_argument("--bench-matrix", action="store_true",
@@ -256,7 +262,7 @@ def main() -> None:
     weights = stream_load_inkling2_v3(args.main_url)
     dspark_w = None if args.no_dspark else load_tuned_dspark_v3(args.dspark_url, cache_path=weights_dir / "dspark_tuned.gguf")
 
-    kv_dt = jnp.int4 if args.kv_dtype == "int4" else jnp.int8
+    kv_dt = jnp.int4 if args.kv_dtype in ("int4", "hybrid_int4") else jnp.int8
     explicit_kv_pages = any(
         a == "--global-kv-pages" or a.startswith("--global-kv-pages=")
         for a in sys.argv[1:]
@@ -266,8 +272,9 @@ def main() -> None:
             jax.devices(),
             max_slots=args.max_batch_size,
             has_dspark=(dspark_w is not None),
-            kv_dtype_bytes=(0.5 if args.kv_dtype == "int4" else 1.0),
+            kv_dtype_bytes=(0.5 if args.kv_dtype in ("int4", "hybrid_int4") else 1.0),
             fallback_pages=args.global_kv_pages,
+            include_hybrid_near_ring=(args.kv_dtype == "hybrid_int4"),
         )
     class MatrixEngine(LiveTPUv3Engine):
         def begin_prefill(self, session_id, prompt_tokens):
@@ -289,6 +296,8 @@ def main() -> None:
         max_slots=args.max_batch_size,
         global_kv_pages=args.global_kv_pages,
         global_kv_dtype=kv_dt,
+        global_kv_mode=args.kv_dtype,
+        draft_depth=args.draft_depth,
     )
 
     if args.bench_matrix:
@@ -351,9 +360,9 @@ def main() -> None:
 
     if not args.no_warmup:
         engine.warmup_shapes(
-            decode_batches=tuple(b for b in (1, 8, 16, 24) if b <= args.max_batch_size),
+            decode_batches=tuple(b for b in (1, 2, 4, 8, 16, 24, 32) if b <= args.max_batch_size),
             include_stochastic=True,
-            include_greedy=True,
+            include_greedy=False,
         )
 
     bench_res = None
@@ -363,7 +372,7 @@ def main() -> None:
     scheduler = LiveTPUv3Scheduler(
         engine,
         tokenizer,
-        use_dspark=(not args.no_dspark),
+        use_dspark=(not args.no_dspark and args.draft_depth > 0),
         max_batch_size=args.max_batch_size,
     )
     app = build_v3_app(

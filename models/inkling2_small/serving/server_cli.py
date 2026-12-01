@@ -71,6 +71,7 @@ from models.inkling2_small.spec import V5P_NUM_CHIPS
 KV_MODES: Tuple[str, ...] = (
     "adaptive_fwht_int4",
     "adaptive_k8v4",
+    "hybrid_int4",
     "int8",
     "int4",
     "bf16",
@@ -82,6 +83,7 @@ DEFAULT_MAX_CONTEXT = 294912  # 288 Ki tokens (291K+ capable)
 DEFAULT_CHUNK_SIZE = 2048
 DEFAULT_MAX_BATCH_SIZE = 32
 DEFAULT_GLOBAL_KV_PAGES = 1280
+DEFAULT_DRAFT_DEPTH = 7
 DEFAULT_MODEL_ID = "inkling-2-small"
 
 
@@ -94,6 +96,7 @@ class ServerConfig:
     model: Optional[str] = None
     tokenizer: Optional[str] = None
     dspark: Optional[str] = None
+    draft_depth: int = DEFAULT_DRAFT_DEPTH
     kv_mode: str = "adaptive_fwht_int4"
     max_context: int = DEFAULT_MAX_CONTEXT
     chunk_size: int = DEFAULT_CHUNK_SIZE
@@ -142,6 +145,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
     default_model = env.get("TORAD_TPU_MODEL") or None
     default_tokenizer = env.get("TORAD_TPU_TOKENIZER") or None
     default_dspark = env.get("TORAD_TPU_DSPARK") or None
+    default_draft_depth = _env_int(env, "TORAD_TPU_DRAFT_DEPTH", DEFAULT_DRAFT_DEPTH)
     default_kv_mode = env.get("TORAD_TPU_KV_MODE") or None
     default_max_context = _env_int(env, "TORAD_TPU_MAX_CONTEXT", DEFAULT_MAX_CONTEXT)
     default_chunk_size = _env_int(env, "TORAD_TPU_CHUNK_SIZE", DEFAULT_CHUNK_SIZE)
@@ -190,6 +194,13 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--dspark",
         default=default_dspark,
         help="Optional path or HTTPS URL to Tuned DSpark .gguf (or mtp.safetensors) drafter weights (env TORAD_TPU_DSPARK).",
+    )
+    parser.add_argument(
+        "--draft-depth",
+        dest="draft_depth",
+        type=int,
+        default=default_draft_depth,
+        help=f"DSpark speculative draft depth K in [0..15] (0 disables spec dec; env TORAD_TPU_DRAFT_DEPTH, default {DEFAULT_DRAFT_DEPTH}).",
     )
     parser.add_argument(
         "--kv-mode",
@@ -305,22 +316,24 @@ def parse_server_args(
         raise ValueError(f"--chunk-size must be positive, got {ns.chunk_size}")
     if ns.max_batch_size <= 0:
         raise ValueError(f"--max-batch-size must be positive, got {ns.max_batch_size}")
+    if ns.draft_depth < 0 or ns.draft_depth > 15:
+        raise ValueError(f"--draft-depth must be in [0, 15], got {ns.draft_depth}")
 
     is_direct_v3 = (
         not bool(ns.mock)
         and bool(ns.model)
         and (
             str(ns.model).strip().lower().endswith(".gguf")
-            or str(ns.model).strip().lower().startswith(("http://", "https://"))
+            or str(ns.model).strip().lower().startswith(("http://", "https://", "gs://"))
         )
     )
     resolved_kv_mode = ns.kv_mode
     if resolved_kv_mode is None:
         resolved_kv_mode = "int8" if is_direct_v3 else "adaptive_fwht_int4"
-    elif is_direct_v3 and resolved_kv_mode not in ("int8", "int4"):
+    elif is_direct_v3 and resolved_kv_mode not in ("int8", "int4", "hybrid_int4"):
         raise ValueError(
             f"Unsupported --kv-mode={resolved_kv_mode!r} for direct-GGUF v3 serving; "
-            f"supported modes are ('int8', 'int4')."
+            f"supported modes are ('int8', 'int4', 'hybrid_int4')."
         )
 
     return ServerConfig(
@@ -329,6 +342,7 @@ def parse_server_args(
         model=ns.model,
         tokenizer=ns.tokenizer,
         dspark=ns.dspark,
+        draft_depth=int(ns.draft_depth),
         kv_mode=str(resolved_kv_mode),
         max_context=int(ns.max_context),
         chunk_size=int(ns.chunk_size),
@@ -1447,6 +1461,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             kv_mode=config.kv_mode,
             api_key=config.api_key,
             log_level=config.log_level,
+            draft_depth=config.draft_depth,
         )
 
     system_prefix_text: Optional[str] = None

@@ -44,6 +44,9 @@ from models.inkling2_small.kernels.moe_w4a8_int4 import (
     W4A8_DEFAULT_GROUP_SIZE,
     W4A8_G128,
     W4A8ExpertWeights,
+    W4A8TP4ExpertWeights,
+    pack_tp4_gu_weights_jax,
+    pad_w4a8_scales_to_8,
     quantize_w4a8_jax,
     quantize_w8a8_dense_jax,
     w4a8_padded_num_groups,
@@ -694,22 +697,23 @@ class StackedSWADenseV3(NamedTuple):
     attn_norm: jax.Array       # (C, 40, D) f32
     attn_res_query: jax.Array  # (C, 40, 1, D) f32
     has_attn_res: jax.Array    # (C, 40) bool
-    w_qkvgr_i8: jax.Array      # (C, 40, D, 3776) i8 ([w_q(1536), w_gate(1536), w_k(256), w_v(256), w_rel(192)])
-    w_qkvgr_sc: jax.Array      # (C, 40, 3776) f32
+    w_qkvgr_i8: jax.Array      # (C, 40, D, 3840) i8 ([w_q(1536), w_gate(1536), w_k(256), w_v(256), w_rel(192), w_sink])
+    w_qkvgr_sc: jax.Array      # (C, 40, 8, 3840) f32 (pre-tiled 8 sublanes -> 0 runtime broadcast!)
     w_sink: jax.Array          # (C, 40, D, 12) bf16
     w_o_i8: jax.Array          # (C, 40, 1536, D) i8
-    w_o_sc: jax.Array          # (C, 40, D) f32
+    w_o_sc: jax.Array          # (C, 40, 8, D) f32 (pre-tiled 8 sublanes -> 0 runtime broadcast!)
     q_clip: jax.Array          # (C, 40, 12, 128) f32
     rel_clip: jax.Array        # (C, 40, 12, 16) f32
     rel_bias: jax.Array        # (C, 40, 1024, 16) bf16
-    k_conv: jax.Array          # (C, 40, 256, 4) f32
-    v_conv: jax.Array          # (C, 40, 256, 4) f32
-    attn_post_conv: jax.Array  # (C, 40, D, 4) f32
-    ffn_post_conv: jax.Array   # (C, 40, D, 4) f32
+    k_conv: jax.Array          # (C, 40, 256, 4) or (C, 40, 8, 256) f32
+    v_conv: jax.Array          # (C, 40, 256, 4) or (C, 40, 8, 256) f32
+    attn_post_conv: jax.Array  # (C, 40, D, 4) or (C, 40, 8, D) f32
+    ffn_post_conv: jax.Array   # (C, 40, D, 4) or (C, 40, 8, D) f32
     ffn_norm: jax.Array        # (C, 40, D) f32
     ffn_res_query: jax.Array   # (C, 40, D) f32
     router_w: jax.Array        # (C, 40, D, E_total=384) bf16 (replicated -> 0 router ICI!)
     router_bias: jax.Array     # (C, 40, E_total=384) f32
+    rel_bias_rev_t: jax.Array | None = None  # (C, 40, 16, 1024) bf16 (reversed-transposed for pltpu.roll -> 8x smaller!)
 
 
 class StackedGlobalDenseV3(NamedTuple):
@@ -720,22 +724,22 @@ class StackedGlobalDenseV3(NamedTuple):
     attn_res_query: jax.Array  # (C, 8, 3, D) f32
     k_conv_proj: jax.Array     # (C, 8, D, 8) bf16  (2 KV heads x 4 lags, reversed to [t-3..t])
     v_conv_proj: jax.Array     # (C, 8, D, 8) bf16
-    w_qgr_i8: jax.Array        # (C, 8, D, 3264) i8 ([w_q(1536), w_gate(1536), w_rel(192)])
-    w_qgr_sc: jax.Array        # (C, 8, 3264) f32
+    w_qgr_i8: jax.Array        # (C, 8, D, 3328) i8 ([w_q(1536), w_gate(1536), w_rel(192), w_sink])
+    w_qgr_sc: jax.Array        # (C, 8, 8, 3328) f32 (pre-tiled 8 sublanes -> 0 runtime broadcast!)
     w_k_i8: jax.Array          # (C, 8, D, 256) i8
     w_k_sc: jax.Array          # (C, 8, 256) f32
     w_v_i8: jax.Array          # (C, 8, D, 256) i8
     w_v_sc: jax.Array          # (C, 8, 256) f32
     w_sink: jax.Array          # (C, 8, D, 12) bf16
     w_o_i8: jax.Array          # (C, 8, 1536, D) i8
-    w_o_sc: jax.Array          # (C, 8, D) f32
+    w_o_sc: jax.Array          # (C, 8, 8, D) f32 (pre-tiled 8 sublanes -> 0 runtime broadcast!)
     q_clip: jax.Array          # (C, 8, 12, 128) f32
     rel_clip: jax.Array        # (C, 8, 12, 16) f32
     rel_bias: jax.Array        # (C, 8, 1024, 16) bf16
-    k_conv: jax.Array          # (C, 8, 256, 4) f32
-    v_conv: jax.Array          # (C, 8, 256, 4) f32
-    attn_post_conv: jax.Array  # (C, 8, D, 4) f32
-    ffn_post_conv: jax.Array   # (C, 8, D, 4) f32
+    k_conv: jax.Array          # (C, 8, 256, 4) or (C, 8, 8, 256) f32
+    v_conv: jax.Array          # (C, 8, 256, 4) or (C, 8, 8, 256) f32
+    attn_post_conv: jax.Array  # (C, 8, D, 4) or (C, 8, 8, D) f32
+    ffn_post_conv: jax.Array   # (C, 8, D, 4) or (C, 8, 8, D) f32
     ffn_norm: jax.Array        # (C, 8, D) f32
     ffn_res_query: jax.Array   # (C, 8, D) f32
     router_w: jax.Array        # (C, 8, D, E_total=384) bf16 (replicated -> 0 router ICI!)
@@ -752,7 +756,7 @@ class Inkling2WeightsV3(NamedTuple):
     lm_head_sc: jax.Array          # (C, V_loc=50256) bf16
     swa: StackedSWADenseV3
     glob: StackedGlobalDenseV3
-    moe: W4A8ExpertWeights         # each field (C, 48, 96, ...)
+    moe: W4A8ExpertWeights | W4A8TP4ExpertWeights  # EP=4 (C, 48, 96, ...) or TP=4 (C, 48, 384, ...)
     group_size: int
     log_scale_floor: int
     log_scale_alpha: float
@@ -866,11 +870,15 @@ def stream_load_inkling2_v3(
     num_layers_limit: int | None = None,
     max_http_workers: int = 64,
     progress_cb: Callable[[int, int, float, float], None] | None = None,
+    moe_sharding: str = "tp4",
 ) -> Inkling2WeightsV3:
     """Stream abliterated Inkling 2 Small from R2/local GGUF directly into 4-chip TPU HBM3.
 
     Zero bytes of the 283.5 GiB GGUF are ever written to disk. Uses 1-layer background lookahead
     prefetch + TPU-accelerated GGML dequantization + in-place `donate_argnums` HBM3 placement.
+    Defaults to `moe_sharding="tp4"` (whole-expert `384E x I_loc=576`, `-2.36ms` on `B=1` plain,
+    `+0.32 GiB/chip` HBM) when compatible with `(num_chips, inter, group_size)`, falling back cleanly
+    to `"ep4"` otherwise.
     """
     t_total = time.perf_counter()
     devices = list(jax.devices())
@@ -895,18 +903,32 @@ def stream_load_inkling2_v3(
         ((i + 1) % 6 != 0) for i in range(num_layers)
     ]
 
+    use_tp4_moe = (
+        moe_sharding == "tp4"
+        and num_chips == 4
+        and (inter % num_chips == 0)
+        and ((inter // num_chips) % 64 == 0)
+        and ((inter // num_chips) % group_size == 0)
+        and (n_experts % num_chips == 0)
+    )
+    i_loc = inter // num_chips
+
     print(
         f"[r2_loader] Parsed {source.split('/')[-1]}: {num_layers}L, D={hidden}, I={inter}, "
-        f"E={n_experts} ({e_loc}/chip), V={vocab} ({v_loc}/chip), "
+        f"E={n_experts} ({'TP=4 I_loc=' + str(i_loc) if use_tp4_moe else 'EP=4 ' + str(e_loc) + '/chip'}), "
+        f"V={vocab} ({v_loc}/chip), "
         f"log_scale_floor={md.get('inkling2.attention.log_scale_floor', 128000)}",
         flush=True,
     )
 
-    # 1. Pre-allocate the 6 stacked MoE HBM3 buffers ONCE on the 4 TPU chips (0-copy in-place scatter!)
+    # 1. Pre-allocate stacked MoE HBM3 buffers ONCE on the 4 TPU chips (0-copy in-place scatter!)
     k_groups = w4a8_padded_num_groups(hidden, group_size)
     i_groups = w4a8_padded_num_groups(inter, group_size)
+    i_loc_groups = w4a8_padded_num_groups(i_loc, group_size) if use_tp4_moe else i_groups
     print(
-        f"[r2_loader] Pre-allocating {num_layers}L x {e_loc} experts/chip W4A8 (G={group_size}) in HBM3...",
+        f"[r2_loader] Pre-allocating {num_layers}L x "
+        f"{(f'{n_experts}E TP=4 (I_loc={i_loc})' if use_tp4_moe else f'{e_loc}E/chip EP=4')} "
+        f"W4A8 (G={group_size}) in HBM3...",
         flush=True,
     )
 
@@ -914,29 +936,92 @@ def stream_load_inkling2_v3(
         arrs = [jax.device_put(jnp.zeros((1,) + per_chip_shape, dtype=dtype), d) for d in devices]
         return jax.make_array_from_single_device_arrays((num_chips,) + per_chip_shape, sharding_tp, arrs)
 
-    moe_wg_i4 = _alloc_zero((num_layers, e_loc, hidden, inter), jnp.int4)
-    moe_wg_sc = _alloc_zero((num_layers, e_loc, k_groups, inter), jnp.bfloat16)
-    moe_wu_i4 = _alloc_zero((num_layers, e_loc, hidden, inter), jnp.int4)
-    moe_wu_sc = _alloc_zero((num_layers, e_loc, k_groups, inter), jnp.bfloat16)
-    moe_wd_i4 = _alloc_zero((num_layers, e_loc, inter, hidden), jnp.int4)
-    moe_wd_sc = _alloc_zero((num_layers, e_loc, i_groups, hidden), jnp.bfloat16)
+    if use_tp4_moe:
+        moe_wgu_i4 = _alloc_zero((num_layers, n_experts, hidden, 2 * i_loc), jnp.int4)
+        moe_wgu_sc = _alloc_zero((num_layers, n_experts, k_groups, 2 * i_loc), jnp.bfloat16)
+        moe_wdn_i4 = _alloc_zero((num_layers, n_experts, i_loc, hidden), jnp.int4)
+        moe_wdn_sc = _alloc_zero((num_layers, n_experts, i_loc_groups, hidden), jnp.bfloat16)
+        dev_wg_i4 = dev_wg_sc = dev_wu_i4 = dev_wu_sc = dev_wd_i4 = dev_wd_sc = []
+        n_g_full = inter // group_size
+        n_g_loc = i_loc // group_size
 
-    # In-place donor update on a SINGLE device (no extra HBM copy!)
-    @jax.jit(donate_argnums=(0, 1))
-    def _inplace_put_slice_2(buf_a, buf_b, l_idx, e_off, val_a, val_b):
-        # buf_*: (1, L, E_loc, ...) ; val_*: (B_e, ...)
-        buf_a = jax.lax.dynamic_update_slice(buf_a, val_a[None, None, ...], (0, l_idx, e_off, 0, 0))
-        buf_b = jax.lax.dynamic_update_slice(buf_b, val_b[None, None, ...], (0, l_idx, e_off, 0, 0))
-        return buf_a, buf_b
+        def _tp4_scatter_body(
+            b_gu_i4, b_gu_sc, b_dn_i4, b_dn_sc,
+            wg_i4_b, wg_sc_b, wu_i4_b, wu_sc_b, wd_i4_b, wd_sc_b,
+            l_idx_s, e_off_s,
+        ):
+            g_i4 = b_gu_i4[0]
+            g_sc = b_gu_sc[0]
+            d_i4 = b_dn_i4[0]
+            d_sc = b_dn_sc[0]
+            be = int(wg_i4_b.shape[1])
 
-    # Keep per-device handles for zero-overhead single-device donated updates, re-wrapped at the end
-    dev_wg_i4 = [s.data for s in moe_wg_i4.addressable_shards]
-    dev_wg_sc = [s.data for s in moe_wg_sc.addressable_shards]
-    dev_wu_i4 = [s.data for s in moe_wu_i4.addressable_shards]
-    dev_wu_sc = [s.data for s in moe_wu_sc.addressable_shards]
-    dev_wd_i4 = [s.data for s in moe_wd_i4.addressable_shards]
-    dev_wd_sc = [s.data for s in moe_wd_sc.addressable_shards]
-    del moe_wg_i4, moe_wg_sc, moe_wu_i4, moe_wu_sc, moe_wd_i4, moe_wd_sc
+            wg_4 = wg_i4_b[0].reshape(be, hidden, num_chips, i_loc).transpose(2, 0, 1, 3)
+            wu_4 = wu_i4_b[0].reshape(be, hidden, num_chips, i_loc).transpose(2, 0, 1, 3)
+            gu_i4_4 = pack_tp4_gu_weights_jax(wg_4, wu_4).astype(jnp.int8)
+
+            wgs_4 = wg_sc_b[0].reshape(be, k_groups, num_chips, i_loc).transpose(2, 0, 1, 3)
+            wus_4 = wu_sc_b[0].reshape(be, k_groups, num_chips, i_loc).transpose(2, 0, 1, 3)
+            gu_sc_4 = pack_tp4_gu_weights_jax(wgs_4, wus_4)
+
+            dn_i4_4 = wd_i4_b[0].reshape(be, num_chips, i_loc, hidden).transpose(1, 0, 2, 3).astype(jnp.int8)
+            dn_sc_raw = wd_sc_b[0][:, :n_g_full, :].reshape(be, num_chips, n_g_loc, hidden).transpose(1, 0, 2, 3)
+            dn_sc_4 = pad_w4a8_scales_to_8(dn_sc_raw)
+
+            gu_i4_r = jax.lax.all_to_all(gu_i4_4, axis_name="tp", split_axis=0, concat_axis=0).astype(jnp.int4)
+            gu_sc_r = jax.lax.all_to_all(gu_sc_4, axis_name="tp", split_axis=0, concat_axis=0)
+            dn_i4_r = jax.lax.all_to_all(dn_i4_4, axis_name="tp", split_axis=0, concat_axis=0).astype(jnp.int4)
+            dn_sc_r = jax.lax.all_to_all(dn_sc_4, axis_name="tp", split_axis=0, concat_axis=0)
+
+            for src in range(num_chips):
+                e_dst = jnp.int32(src * e_loc) + e_off_s
+                g_i4 = jax.lax.dynamic_update_slice(g_i4, gu_i4_r[src][None, ...], (l_idx_s, e_dst, 0, 0))
+                g_sc = jax.lax.dynamic_update_slice(g_sc, gu_sc_r[src][None, ...], (l_idx_s, e_dst, 0, 0))
+                d_i4 = jax.lax.dynamic_update_slice(d_i4, dn_i4_r[src][None, ...], (l_idx_s, e_dst, 0, 0))
+                d_sc = jax.lax.dynamic_update_slice(d_sc, dn_sc_r[src][None, ...], (l_idx_s, e_dst, 0, 0))
+            return g_i4[None, ...], g_sc[None, ...], d_i4[None, ...], d_sc[None, ...]
+
+        _tp4_scatter_batch = jax.jit(
+            jax.shard_map(
+                _tp4_scatter_body,
+                mesh=mesh,
+                in_specs=(
+                    P("tp"), P("tp"), P("tp"), P("tp"),
+                    P("tp"), P("tp"), P("tp"), P("tp"), P("tp"), P("tp"),
+                    P(), P(),
+                ),
+                out_specs=(P("tp"), P("tp"), P("tp"), P("tp")),
+                check_vma=False,
+            ),
+            donate_argnums=(0, 1, 2, 3),
+        )
+        _inplace_put_slice_2 = None
+    else:
+        moe_wgu_i4 = moe_wgu_sc = moe_wdn_i4 = moe_wdn_sc = None
+        _tp4_scatter_batch = None
+        moe_wg_i4 = _alloc_zero((num_layers, e_loc, hidden, inter), jnp.int4)
+        moe_wg_sc = _alloc_zero((num_layers, e_loc, k_groups, inter), jnp.bfloat16)
+        moe_wu_i4 = _alloc_zero((num_layers, e_loc, hidden, inter), jnp.int4)
+        moe_wu_sc = _alloc_zero((num_layers, e_loc, k_groups, inter), jnp.bfloat16)
+        moe_wd_i4 = _alloc_zero((num_layers, e_loc, inter, hidden), jnp.int4)
+        moe_wd_sc = _alloc_zero((num_layers, e_loc, i_groups, hidden), jnp.bfloat16)
+
+        # In-place donor update on a SINGLE device (no extra HBM copy!)
+        @jax.jit(donate_argnums=(0, 1))
+        def _inplace_put_slice_2(buf_a, buf_b, l_idx, e_off, val_a, val_b):
+            # buf_*: (1, L, E_loc, ...) ; val_*: (B_e, ...)
+            buf_a = jax.lax.dynamic_update_slice(buf_a, val_a[None, None, ...], (0, l_idx, e_off, 0, 0))
+            buf_b = jax.lax.dynamic_update_slice(buf_b, val_b[None, None, ...], (0, l_idx, e_off, 0, 0))
+            return buf_a, buf_b
+
+        # Keep per-device handles for zero-overhead single-device donated updates, re-wrapped at the end
+        dev_wg_i4 = [s.data for s in moe_wg_i4.addressable_shards]
+        dev_wg_sc = [s.data for s in moe_wg_sc.addressable_shards]
+        dev_wu_i4 = [s.data for s in moe_wu_i4.addressable_shards]
+        dev_wu_sc = [s.data for s in moe_wu_sc.addressable_shards]
+        dev_wd_i4 = [s.data for s in moe_wd_i4.addressable_shards]
+        dev_wd_sc = [s.data for s in moe_wd_sc.addressable_shards]
+        del moe_wg_i4, moe_wg_sc, moe_wu_i4, moe_wu_sc, moe_wd_i4, moe_wd_sc
 
     # 2. Load global non-layer tensors (output.weight, token_embd.weight, norms)
     def _load_np_tensor(name: str) -> np.ndarray:
@@ -1150,6 +1235,7 @@ def stream_load_inkling2_v3(
                     target["v_conv_proj"][c].append(np.asarray(jnp.asarray(vc_c, dtype=jnp.bfloat16)))
 
             rel_bias_bf16 = np.asarray(jnp.asarray(rel_bias, dtype=jnp.bfloat16))
+            rel_bias_rev_t_bf16 = np.ascontiguousarray(rel_bias_bf16[::-1, :].T)  # (16, 1024) bf16
             router_w_bf16 = np.asarray(jnp.asarray(router_w, dtype=jnp.bfloat16))
             for c in range(num_chips):
                 w_sink_c = w_sink[:, c * hq_loc : (c + 1) * hq_loc]
@@ -1166,7 +1252,9 @@ def stream_load_inkling2_v3(
                         axis=1,
                     )
                     wi8, sc = pack_swa_qkvgrs_np(w_qkvgr_c, w_sink_c)
-                    target["w_qkvgr_i8"][c].append(wi8); target["w_qkvgr_sc"][c].append(sc)
+                    target["w_qkvgr_i8"][c].append(wi8)
+                    target["w_qkvgr_sc"][c].append(np.broadcast_to(sc[None, :], (8, sc.shape[0])).copy())
+                    target["rel_bias_rev_t"][c].append(rel_bias_rev_t_bf16)
                 else:
                     # Fused Global Q-branch Mega-GEMM: [w_q(1536), w_gate(1536), w_rel(192), 2-slice w_sink] -> 3328
                     w_qgr_c = np.concatenate(
@@ -1178,7 +1266,8 @@ def stream_load_inkling2_v3(
                         axis=1,
                     )
                     wi8, sc = pack_glob_qgrs_np(w_qgr_c, w_sink_c)
-                    target["w_qgr_i8"][c].append(wi8); target["w_qgr_sc"][c].append(sc)
+                    target["w_qgr_i8"][c].append(wi8)
+                    target["w_qgr_sc"][c].append(np.broadcast_to(sc[None, :], (8, sc.shape[0])).copy())
                     kc_c_f32 = kc_p[c * hkv_loc : (c + 1) * hkv_loc].reshape(hkv_loc * 4, hidden).T
                     vc_c_f32 = vc_p[c * hkv_loc : (c + 1) * hkv_loc].reshape(hkv_loc * 4, hidden).T
                     wi8, sc = pack_glob_kv_dyn_np(w_k[:, c * kv_cols : (c + 1) * kv_cols], kc_c_f32)
@@ -1189,14 +1278,21 @@ def stream_load_inkling2_v3(
                     np.asarray(jnp.asarray(w_sink_c, dtype=jnp.bfloat16))
                 )
                 wi8, sc = _q_i8_np(w_o[c * q_cols : (c + 1) * q_cols, :])
-                target["w_o_i8"][c].append(wi8); target["w_o_sc"][c].append(sc)
+                target["w_o_i8"][c].append(wi8)
+                target["w_o_sc"][c].append(np.broadcast_to(sc[None, :], (8, sc.shape[0])).copy())
                 target["q_clip"][c].append(q_clip[c * hq_loc : (c + 1) * hq_loc])
                 target["rel_clip"][c].append(rel_clip[c * hq_loc : (c + 1) * hq_loc])
                 target["rel_bias"][c].append(rel_bias_bf16)
-                target["k_conv"][c].append(k_conv[c * kv_cols : (c + 1) * kv_cols])
-                target["v_conv"][c].append(v_conv[c * kv_cols : (c + 1) * kv_cols])
-                target["attn_post_conv"][c].append(attn_post_conv)
-                target["ffn_post_conv"][c].append(ffn_post_conv)
+                def _pack_sconv_8c(w_c4: np.ndarray) -> np.ndarray:
+                    """Pack `(C, 4)` ShortConv weight into `(8, C)` f32 (rows 0..3 active -> 16x less TPU HBM!)."""
+                    out_8c = np.zeros((8, w_c4.shape[0]), dtype=np.float32)
+                    out_8c[:4, :] = w_c4.T
+                    return out_8c
+
+                target["k_conv"][c].append(_pack_sconv_8c(k_conv[c * kv_cols : (c + 1) * kv_cols]))
+                target["v_conv"][c].append(_pack_sconv_8c(v_conv[c * kv_cols : (c + 1) * kv_cols]))
+                target["attn_post_conv"][c].append(_pack_sconv_8c(attn_post_conv))
+                target["ffn_post_conv"][c].append(_pack_sconv_8c(ffn_post_conv))
                 target["ffn_norm"][c].append(ffn_norm)
                 target["ffn_res_query"][c].append(ffn_res_q)
                 # Replicated BF16 router_w & FP32 router_bias (162 MiB/chip -> eliminates 96 router ICI collectives!)
@@ -1244,24 +1340,57 @@ def stream_load_inkling2_v3(
                     )
                     for c in range(num_chips)
                 ]
-                for c in range(num_chips):
-                    dev = devices[c]
-                    gu_dev = tuple(jax.device_put(f, dev) for f in gu_slices[c])
-                    wg_i4_b, wg_sc_b, wu_i4_b, wu_sc_b = gu_fn(*gu_dev)
-                    dev_wg_i4[c], dev_wg_sc[c] = _inplace_put_slice_2(
-                        dev_wg_i4[c], dev_wg_sc[c], l_idx_arr, e_off_arr, wg_i4_b, wg_sc_b
-                    )
-                    dev_wu_i4[c], dev_wu_sc[c] = _inplace_put_slice_2(
-                        dev_wu_i4[c], dev_wu_sc[c], l_idx_arr, e_off_arr, wu_i4_b, wu_sc_b
-                    )
+                if use_tp4_moe:
+                    assert _tp4_scatter_batch is not None
+                    b_wgi, b_wgs, b_wui, b_wus, b_wdi, b_wds = [], [], [], [], [], []
+                    for c in range(num_chips):
+                        dev = devices[c]
+                        gu_dev = tuple(jax.device_put(f, dev) for f in gu_slices[c])
+                        wg_i4_b, wg_sc_b, wu_i4_b, wu_sc_b = gu_fn(*gu_dev)
+                        dn_dev = tuple(jax.device_put(f, dev) for f in dn_slices[c])
+                        wd_i4_b, wd_sc_b = dn_fn(*dn_dev)
+                        b_wgi.append(jax.device_put(jnp.expand_dims(wg_i4_b, 0), dev))
+                        b_wgs.append(jax.device_put(jnp.expand_dims(wg_sc_b, 0), dev))
+                        b_wui.append(jax.device_put(jnp.expand_dims(wu_i4_b, 0), dev))
+                        b_wus.append(jax.device_put(jnp.expand_dims(wu_sc_b, 0), dev))
+                        b_wdi.append(jax.device_put(jnp.expand_dims(wd_i4_b, 0), dev))
+                        b_wds.append(jax.device_put(jnp.expand_dims(wd_sc_b, 0), dev))
 
-                    dn_dev = tuple(jax.device_put(f, dev) for f in dn_slices[c])
-                    wd_i4_b, wd_sc_b = dn_fn(*dn_dev)
-                    dev_wd_i4[c], dev_wd_sc[c] = _inplace_put_slice_2(
-                        dev_wd_i4[c], dev_wd_sc[c], l_idx_arr, e_off_arr, wd_i4_b, wd_sc_b
+                    def _wrap_b(lst: list[jax.Array]) -> jax.Array:
+                        return jax.make_array_from_single_device_arrays(
+                            (num_chips,) + tuple(lst[0].shape[1:]), sharding_tp, lst
+                        )
+
+                    moe_wgu_i4, moe_wgu_sc, moe_wdn_i4, moe_wdn_sc = _tp4_scatter_batch(
+                        moe_wgu_i4, moe_wgu_sc, moe_wdn_i4, moe_wdn_sc,
+                        _wrap_b(b_wgi), _wrap_b(b_wgs), _wrap_b(b_wui), _wrap_b(b_wus),
+                        _wrap_b(b_wdi), _wrap_b(b_wds),
+                        l_idx_arr, e_off_arr,
                     )
+                else:
+                    assert _inplace_put_slice_2 is not None
+                    for c in range(num_chips):
+                        dev = devices[c]
+                        gu_dev = tuple(jax.device_put(f, dev) for f in gu_slices[c])
+                        wg_i4_b, wg_sc_b, wu_i4_b, wu_sc_b = gu_fn(*gu_dev)
+                        dev_wg_i4[c], dev_wg_sc[c] = _inplace_put_slice_2(
+                            dev_wg_i4[c], dev_wg_sc[c], l_idx_arr, e_off_arr, wg_i4_b, wg_sc_b
+                        )
+                        dev_wu_i4[c], dev_wu_sc[c] = _inplace_put_slice_2(
+                            dev_wu_i4[c], dev_wu_sc[c], l_idx_arr, e_off_arr, wu_i4_b, wu_sc_b
+                        )
+
+                        dn_dev = tuple(jax.device_put(f, dev) for f in dn_slices[c])
+                        wd_i4_b, wd_sc_b = dn_fn(*dn_dev)
+                        dev_wd_i4[c], dev_wd_sc[c] = _inplace_put_slice_2(
+                            dev_wd_i4[c], dev_wd_sc[c], l_idx_arr, e_off_arr, wd_i4_b, wd_sc_b
+                        )
             # Sync layer completion before freeing raw_map
-            dev_wd_sc[0].block_until_ready()
+            if use_tp4_moe:
+                assert moe_wdn_sc is not None
+                moe_wdn_sc.block_until_ready()
+            else:
+                dev_wd_sc[0].block_until_ready()
             t_q = time.perf_counter() - t_q0
             raw_map.clear()
 
@@ -1283,14 +1412,28 @@ def stream_load_inkling2_v3(
         shape = (num_chips,) + tuple(dev_list[0].shape[1:])
         return jax.make_array_from_single_device_arrays(shape, sharding_tp, dev_list)
 
-    moe_weights = W4A8ExpertWeights(
-        w_gate_i4=_rewrap(dev_wg_i4),
-        w_gate_sc=_rewrap(dev_wg_sc),
-        w_up_i4=_rewrap(dev_wu_i4),
-        w_up_sc=_rewrap(dev_wu_sc),
-        w_down_i4=_rewrap(dev_wd_i4),
-        w_down_sc=_rewrap(dev_wd_sc),
-    )
+    if use_tp4_moe:
+        assert (
+            moe_wgu_i4 is not None
+            and moe_wgu_sc is not None
+            and moe_wdn_i4 is not None
+            and moe_wdn_sc is not None
+        )
+        moe_weights: W4A8ExpertWeights | W4A8TP4ExpertWeights = W4A8TP4ExpertWeights(
+            w_gu_i4=moe_wgu_i4,
+            w_gu_sc=moe_wgu_sc,
+            w_dn_i4=moe_wdn_i4,
+            w_dn_sc=moe_wdn_sc,
+        )
+    else:
+        moe_weights = W4A8ExpertWeights(
+            w_gate_i4=_rewrap(dev_wg_i4),
+            w_gate_sc=_rewrap(dev_wg_sc),
+            w_up_i4=_rewrap(dev_wu_i4),
+            w_up_sc=_rewrap(dev_wu_sc),
+            w_down_i4=_rewrap(dev_wd_i4),
+            w_down_sc=_rewrap(dev_wd_sc),
+        )
 
     def _stack_dense(field_map: dict[str, list[list[np.ndarray]]], cls):
         first_key = next(iter(field_map))
@@ -1436,7 +1579,8 @@ def load_tuned_dspark_v3(
                 axis=1,
             )
             wi8, sc = _q_i8_np(w_qkv_c)
-            per_chip["w_qkv_i8"][c].append(wi8); per_chip["w_qkv_sc"][c].append(sc)
+            per_chip["w_qkv_i8"][c].append(wi8)
+            per_chip["w_qkv_sc"][c].append(np.broadcast_to(sc[None, :], (8, sc.shape[0])).copy())
 
             w_kv_ctx_c = np.concatenate(
                 [
@@ -1449,7 +1593,8 @@ def load_tuned_dspark_v3(
             per_chip["w_kv_ctx_i8"][c].append(wi8); per_chip["w_kv_ctx_sc"][c].append(sc)
 
             wi8, sc = _q_i8_np(wo[c * q_loc : (c + 1) * q_loc, :])
-            per_chip["w_o_i8"][c].append(wi8); per_chip["w_o_sc"][c].append(sc)
+            per_chip["w_o_i8"][c].append(wi8)
+            per_chip["w_o_sc"][c].append(np.broadcast_to(sc[None, :], (8, sc.shape[0])).copy())
 
             w_gu_c = np.concatenate(
                 [
@@ -1459,10 +1604,12 @@ def load_tuned_dspark_v3(
                 axis=1,
             )
             wi8, sc = _q_i8_np(w_gu_c)
-            per_chip["w_gate_up_i8"][c].append(wi8); per_chip["w_gate_up_sc"][c].append(sc)
+            per_chip["w_gate_up_i8"][c].append(wi8)
+            per_chip["w_gate_up_sc"][c].append(np.broadcast_to(sc[None, :], (8, sc.shape[0])).copy())
 
             wi8, sc = _q_i8_np(wd[c * i_loc : (c + 1) * i_loc, :])
-            per_chip["w_down_i8"][c].append(wi8); per_chip["w_down_sc"][c].append(sc)
+            per_chip["w_down_i8"][c].append(wi8)
+            per_chip["w_down_sc"][c].append(np.broadcast_to(sc[None, :], (8, sc.shape[0])).copy())
 
     dspark_norm = _rd("dspark_norm.weight").astype(np.float32)
     output_norm = _rd("output_norm.weight").astype(np.float32)

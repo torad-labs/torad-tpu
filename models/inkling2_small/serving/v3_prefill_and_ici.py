@@ -52,11 +52,16 @@ V5P_LHS_ASYNC_COLLECTIVE_FLAGS: str = (
     "--xla_tpu_enable_async_collective_fusion_multiple_steps=true"
 )
 
-# Real 4-chip v5p-8 sweep winner: leaves full 64 MiB VMEM unstarved for XLA MSA
-# (dropping --xla_tpu_scoped_vmem_limit_kib=61440 saved -1.24ms/6L = ~10ms across 48L on B=24!).
+# Real 4-chip v5p-8 sweep winner (`megacore_ag_dp_full`):
+#   - Drops `--xla_tpu_scoped_vmem_limit_kib=61440` so XLA MSA keeps full 64 MiB VMEM unstarved
+#     (-1.24 ms/6L = ~10 ms across 48L on B=24).
+#   - Keeps `--xla_tpu_megacore_fusion_allow_ags=true --xla_tpu_enable_data_parallel_all_reduce_opt=true`
+#     (-0.60 ms on B=1 DSpark: 14.09 -> 13.49 ms; matches B=24 at 68.2 ms / 1,760 tok/s agg @ E[k]=5).
 V5P_PRODUCTION_LIBTPU_FLAGS: str = (
     f"{V5P_LHS_ASYNC_COLLECTIVE_FLAGS} "
-    "--xla_enable_async_all_reduce=true"
+    "--xla_enable_async_all_reduce=true "
+    "--xla_tpu_megacore_fusion_allow_ags=true "
+    "--xla_tpu_enable_data_parallel_all_reduce_opt=true"
 )
 
 V5P_LIBTPU_PRESETS: dict[str, str] = {
@@ -104,7 +109,10 @@ def ensure_v5p_libtpu_flags(
     """
     env = os.environ if environ is None else environ
     existing = env.get(LIBTPU_INIT_ARGS_ENV_VAR, "")
-    if not overwrite and existing.strip():
+    # JAX 0.12+ auto-injects `--xla_tpu_use_enhanced_launch_barrier=true` at import time;
+    # do not mistake that single auto-injected flag for an explicit operator override.
+    _jax_auto_only = existing.strip() == "--xla_tpu_use_enhanced_launch_barrier=true"
+    if not overwrite and existing.strip() and not _jax_auto_only:
         return existing
 
     resolved_preset = (
