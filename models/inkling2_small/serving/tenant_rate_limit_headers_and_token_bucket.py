@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from math import ceil, floor, inf, isfinite, ulp
 from operator import index
@@ -104,7 +104,7 @@ def _full_buckets(quota: TenantRateLimitQuotaV3) -> tuple[_Bucket, ...]:
 
 @dataclass
 class _Tenant:
-    tenant_id: str
+    key: str | tuple[str, str]
     quota: TenantRateLimitQuotaV3
     buckets: tuple[_Bucket, ...]
     updated_at: float
@@ -184,7 +184,7 @@ def _retry_seconds(decision: RateLimitDecisionV3) -> str:
 
 
 class MultiDimensionalRateLimiterV3:
-    """One rolling budget per authenticated tenant, with a selectable QoS policy.
+    """Independent default QoS budgets; explicit tenant overrides share one budget.
 
     Tenant identity and authorized tiers come from the caller. State can only be
     evicted once it is full and has no live reservations; otherwise identity
@@ -214,7 +214,7 @@ class MultiDimensionalRateLimiterV3:
                     raise ValueError("defaults must map a known QoS tier to a tenant quota")
                 self._quotas[tier] = quota
         self._overrides: dict[str, TenantRateLimitQuotaV3] = {}
-        self._tenants: OrderedDict[str, _Tenant] = OrderedDict()
+        self._tenants: OrderedDict[str | tuple[str, str], _Tenant] = OrderedDict()
         self._reservations: OrderedDict[str, _Reservation] = OrderedDict()
         self._clock = clock
         self._wall_clock = time.time if wall_clock is None else wall_clock
@@ -233,6 +233,39 @@ class MultiDimensionalRateLimiterV3:
             if state is not None:
                 state.refill(now)
                 state.apply_quota(quota)
+                return
+            tier_states = [
+                self._tenants.pop((tenant_id, tier)) for tier in self._quotas
+                if (tenant_id, tier) in self._tenants
+            ]
+            if not tier_states:
+                return
+            buckets = _full_buckets(quota)
+            spent_out = _Bucket(buckets[2].limit, buckets[2].capacity, buckets[2].capacity)
+            state = self._tenants[tenant_id] = _Tenant(
+                tenant_id, quota, buckets, now, spent_output=spent_out,
+            )
+            for tier_state in tier_states:
+                tier_state.refill(now)
+                for old, new in zip(tier_state.buckets, state.buckets):
+                    new.balance -= max(0.0, old.capacity - old.balance)
+                state.spent_output.balance -= max(0.0, tier_state.spent_output.capacity - tier_state.spent_output.balance)
+                state.output_reserved += tier_state.output_reserved
+            by_id = {id(tier_state): tier_state for tier_state in tier_states}
+            for reservation_id, receipt in self._reservations.items():
+                old_state = by_id.get(id(receipt.tenant))
+                if old_state is not None:
+                    aged_so_far = max(0.0, old_state.output_refill_integral - receipt.created_refill_integral)
+                    self._reservations[reservation_id] = replace(
+                        receipt,
+                        tenant=state,
+                        created_refill_integral=state.output_refill_integral - aged_so_far,
+                    )
+                    state.active[reservation_id] = receipt.expires_at
+
+    def has_override(self, tenant_id: str) -> bool:
+        with self._lock:
+            return _tenant_key(tenant_id) in self._overrides
 
     def _expire_locked(self, now: float) -> None:
         while self._reservations:
@@ -251,11 +284,11 @@ class MultiDimensionalRateLimiterV3:
             _deduct_clamped(entry.tenant.spent_output, unrefilled_charge)
             self._totals["expired_reservations"] += 1
 
-    def _eviction_slot_locked(self, now: float) -> tuple[str | None, float]:
+    def _eviction_slot_locked(self, now: float) -> tuple[str | tuple[str, str] | None, float]:
         if len(self._tenants) < self._max_tenants:
             return None, 0.0
         soonest = inf
-        for tenant_id, state in self._tenants.items():
+        for tenant_key, state in self._tenants.items():
             state.refill(now)
             wait = max(
                 state.spent_output.reset_s(),
@@ -264,7 +297,7 @@ class MultiDimensionalRateLimiterV3:
             if state.active:
                 wait = max(wait, max(state.active.values()) - now)
             if wait <= 0:
-                return tenant_id, 0.0
+                return tenant_key, 0.0
             soonest = min(soonest, wait)
         return None, soonest
 
@@ -287,24 +320,35 @@ class MultiDimensionalRateLimiterV3:
         with self._lock:
             now = self._clock()
             self._expire_locked(now)
-            quota = self._overrides.get(tenant_id, self._quotas[qos_tier])
+            override = self._overrides.get(tenant_id)
+            quota = self._quotas[qos_tier] if override is None else override
+            key = (tenant_id, qos_tier) if override is None else tenant_id
             charge = cold + quota.cached_input_weight * cached
-            state = self._tenants.get(tenant_id)
+            costs = (1, charge, output)
+            state = self._tenants.get(key)
             new = state is None
             if new:
                 buckets = _full_buckets(quota)
                 spent_out = _Bucket(buckets[2].limit, buckets[2].capacity, buckets[2].capacity)
-                state = _Tenant(tenant_id, quota, buckets, now, spent_output=spent_out)
-            else:
-                state.refill(now)
-                state.apply_quota(quota)
-                self._tenants.move_to_end(tenant_id)
-
-            costs = (1, charge, output)
+                state = _Tenant(key, quota, buckets, now, spent_output=spent_out)
             for name, cost, bucket in zip(_DIMENSIONS, costs, state.buckets):
                 if cost > bucket.capacity:
                     self._totals["denied"] += 1
-                    return _snapshot_decision(state, name, 60.0, None, charge, output)
+                    if new:
+                        return _snapshot_decision(state, name, 60.0, None, charge, output)
+                    snapshot = _Tenant(
+                        key,
+                        quota,
+                        tuple(replace(b) for b in state.buckets),
+                        state.updated_at,
+                        spent_output=replace(state.spent_output),
+                    )
+                    snapshot.refill(now)
+                    return _snapshot_decision(snapshot, name, 60.0, None, charge, output)
+
+            if not new:
+                state.refill(now)
+                state.apply_quota(quota)
 
             waits = [bucket.wait_for(cost) for bucket, cost in zip(state.buckets, costs)]
             victim = None
@@ -324,7 +368,9 @@ class MultiDimensionalRateLimiterV3:
                 del self._tenants[victim]
                 self._totals["tenant_evictions"] += 1
             if new:
-                self._tenants[tenant_id] = state
+                self._tenants[key] = state
+            else:
+                self._tenants.move_to_end(key)
             for bucket, cost in zip(state.buckets, costs):
                 # An accepted spend can only go below zero by rounding noise.
                 bucket.balance = max(0.0, bucket.balance - cost)
@@ -351,8 +397,8 @@ class MultiDimensionalRateLimiterV3:
             del state.active[reservation_id]
             state.output_reserved -= entry.output_tokens
             _deduct_clamped(state.spent_output, actual)
-            if state.tenant_id in self._tenants:
-                self._tenants.move_to_end(state.tenant_id)
+            if state.key in self._tenants:
+                self._tenants.move_to_end(state.key)
             bucket = state.buckets[2]
             if actual < entry.output_tokens:
                 # Refund can restore at most up to (spent_output - output_reserved),

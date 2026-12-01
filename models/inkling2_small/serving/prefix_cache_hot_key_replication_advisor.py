@@ -1,6 +1,8 @@
 # cython: annotation_typing=False
 """Bound hot-prefix replication with stable rendezvous placement."""
 
+from __future__ import annotations
+
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
@@ -44,6 +46,7 @@ class _Prefix:
     active: int = 0
     rate_per_s: float = 0.0
     factor: int = 1
+    next_rank: int = 0
 
 
 def _normalize_prefix(key: str) -> str:
@@ -93,6 +96,7 @@ class SelectivePrefixReplicationControllerV3:
         max_tracked_prefixes: int = 8192,
         max_active_leases: int = 32768,
         clock: Callable[[], float] = time.monotonic,
+        lease_ttl_s: float = 300.0,
     ) -> None:
         self._per_replica = index(per_replica_hot_concurrency)
         self._max_factor = index(max_replication_factor)
@@ -112,11 +116,16 @@ class SelectivePrefixReplicationControllerV3:
             raise ValueError("rate_half_life_s is too small")
         self._down_ratio = scale_down_ratio
         self._cooldown = scale_down_cooldown_s
+        if not isfinite(lease_ttl_s) or lease_ttl_s <= 0:
+            raise ValueError("lease_ttl_s must be finite and positive")
+        self._lease_ttl = lease_ttl_s
         self._clock = clock
         self._lock = Lock()
         self._prefixes: dict[str, _Prefix] = {}
         self._idle: OrderedDict[str, None] = OrderedDict()
-        self._leases: dict[str, str] = {}
+        self._leases: dict[str, tuple[str, str, float]] = {}
+        self._active_by_replica: dict[str, int] = {}
+        self._expired_leases = 0
         self._warm_hints: deque[PrefixWarmHintV3] = deque(maxlen=min(self._max_prefixes, _MAX_WARM_HINTS))
         self._acquires = 0
         self._releases = 0
@@ -147,9 +156,10 @@ class SelectivePrefixReplicationControllerV3:
         lease_id = uuid4().hex
 
         with self._lock:
+            now = self._clock()
+            self._reap_expired(now)
             if len(self._leases) >= self._max_leases:
                 raise RuntimeError("active route lease capacity exhausted")
-            now = self._clock()
             state = self._prefixes.get(key)
             if state is None:
                 if len(self._prefixes) >= self._max_prefixes:
@@ -190,8 +200,14 @@ class SelectivePrefixReplicationControllerV3:
                 self._warm_hints.append(PrefixWarmHintV3(key, added, grown))
 
             k = min(state.factor, len(ranked))
-            selected = min(range(k), key=lambda i: (not warm_eligible[i], loads[i]))
-            self._leases[lease_id] = key
+            selected = min(range(k), key=lambda i: (
+                not warm_eligible[i], loads[i], self._active_by_replica.get(ranked[i], 0),
+                (i - state.next_rank) % k,
+            ))
+            replica = ranked[selected]
+            state.next_rank = (selected + 1) % k
+            self._active_by_replica[replica] = self._active_by_replica.get(replica, 0) + 1
+            self._leases[lease_id] = (key, replica, now + self._lease_ttl)
             self._acquires += 1
             return HotPrefixReplicationPlanV3(
                 key, ranked[:k], ranked[selected], k, k > 1,
@@ -199,16 +215,36 @@ class SelectivePrefixReplicationControllerV3:
                 reason or ("replicated_prefix" if k > 1 else "single_replica"),
             ), lease_id
 
+    def _remove_lease(self, lease_id: str) -> bool:
+        lease = self._leases.pop(lease_id, None)
+        if lease is None:
+            return False
+        key, replica, _ = lease
+        state = self._prefixes[key]
+        state.active -= 1
+        if not state.active:
+            self._idle[key] = None
+        remaining = self._active_by_replica[replica] - 1
+        if remaining:
+            self._active_by_replica[replica] = remaining
+        else:
+            del self._active_by_replica[replica]
+        return True
+
+    def _reap_expired(self, now: float) -> None:
+        # A fixed TTL and monotonic insertion times put expiries in order.
+        while self._leases:
+            lease_id = next(iter(self._leases))
+            if self._leases[lease_id][2] > now:
+                break
+            self._remove_lease(lease_id)
+            self._expired_leases += 1
+
     def release_route(self, lease_id: str) -> bool:
         """Release exactly one acquired lease; duplicate releases do nothing."""
         with self._lock:
-            key = self._leases.pop(lease_id, None)
-            if key is None:
+            if not self._remove_lease(lease_id):
                 return False
-            state = self._prefixes[key]
-            state.active -= 1
-            if not state.active:
-                self._idle[key] = None
             self._releases += 1
             return True
 
@@ -221,12 +257,14 @@ class SelectivePrefixReplicationControllerV3:
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
+            self._reap_expired(self._clock())
             return {
                 "tracked_prefixes": len(self._prefixes),
                 "active_leases": len(self._leases),
                 "hot_prefixes": sum(state.factor > 1 for state in self._prefixes.values()),
                 "acquires": self._acquires,
                 "releases": self._releases,
+                "expired_leases": self._expired_leases,
                 "scale_ups": self._scale_ups,
                 "scale_downs": self._scale_downs,
                 "prefix_evictions": self._prefix_evictions,

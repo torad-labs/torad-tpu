@@ -1,10 +1,13 @@
+# cython: annotation_typing=False
 """Durable, prefix-grouped offline work admitted only by an idle snapshot."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
+import fcntl
 from hashlib import blake2b
 import json
 from math import isfinite
@@ -19,6 +22,7 @@ from uuid import uuid4
 
 
 _CHAT_ENDPOINT = "/v1/chat/completions"
+_MESSAGE_BATCH_MARKER = "_torad_message_batch_created_at"
 _BATCH_STATUSES = ("validating", "in_progress", "completed", "cancelled", "failed", "expired")
 _TERMINAL_STATUSES = ("completed", "cancelled", "failed", "expired")
 _MAX_BATCH_ITEMS_DEFAULT = 10_000
@@ -64,10 +68,20 @@ _SELECT_JOB_COLS = (
     "batch_id, status, total_requests, completed_requests, failed_requests, created_at, completed_at, expires_at"
 )
 _SELECT_QUEUED = """
-SELECT id, batch_id, custom_id, body, prefix_group_key, estimated_prompt_tokens
-FROM items
-WHERE state = 'queued'
-  AND EXISTS (SELECT 1 FROM jobs WHERE jobs.batch_id = items.batch_id AND jobs.status = 'in_progress')
+WITH prefix_heads AS (
+    SELECT items.prefix_group_key, MIN(items.id) AS group_min_id
+    FROM items
+    WHERE items.state = 'queued'
+      AND EXISTS (SELECT 1 FROM jobs WHERE jobs.batch_id = items.batch_id AND jobs.status = 'in_progress')
+    GROUP BY items.prefix_group_key
+)
+SELECT i.id, i.batch_id, i.custom_id, i.body, i.prefix_group_key, i.estimated_prompt_tokens
+FROM prefix_heads AS p
+JOIN items AS i ON p.prefix_group_key = i.prefix_group_key
+WHERE i.state = 'queued'
+  AND EXISTS (SELECT 1 FROM jobs WHERE jobs.batch_id = i.batch_id AND jobs.status = 'in_progress')
+ORDER BY p.group_min_id ASC, i.prefix_group_key ASC, i.id ASC
+LIMIT ?
 """
 
 
@@ -212,34 +226,69 @@ class OfflineBatchIdleSpoolerV3:
         self._closed_stats: dict[str, Any] | None = None
 
         database = ":memory:"
-        if spool_dir is not None:
-            directory = Path(spool_dir)
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            database = str(directory / "offline-batches.sqlite3")
-            fd = os.open(database, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
-
-        self._db = sqlite3.connect(
-            database,
-            check_same_thread=False,
-            timeout=30.0,
-            isolation_level=None,
-        )
-        self._db.row_factory = sqlite3.Row
+        self._lock_fd: int | None = None
         try:
-            self._db.execute("PRAGMA foreign_keys = ON")
             if spool_dir is not None:
+                directory = Path(spool_dir)
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                self._lock_fd = os.open(directory / ".spool.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError("Offline batch spool is already open") from exc
+                database = str(directory / "offline-batches.sqlite3")
+                fd = os.open(database, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                os.close(fd)
+
+            self._db = sqlite3.connect(
+                database,
+                check_same_thread=False,
+                timeout=30.0,
+                isolation_level=None,
+            )
+            self._db.row_factory = sqlite3.Row
+            try:
                 self._db.execute("PRAGMA busy_timeout = 30000")
-                self._db.execute("PRAGMA journal_mode = WAL")
-                self._db.execute("PRAGMA synchronous = FULL")
-            self._db.executescript(_SCHEMA)
-            with self._lock, self._write():
-                self._migrate_schema_locked()
-                self._db.execute("UPDATE items SET state = 'queued' WHERE state = 'dispatched'")
+                self._db.execute("PRAGMA foreign_keys = ON")
+                if spool_dir is not None:
+                    self._db.execute("PRAGMA journal_mode = WAL")
+                    self._db.execute("PRAGMA synchronous = FULL")
+                self._db.executescript(_SCHEMA)
+                with self._lock, self._write():
+                    self._migrate_schema_locked()
+                    self._db.execute("UPDATE items SET state = 'queued' WHERE state = 'dispatched'")
+            except BaseException:
+                self._closed = True
+                self._db.close()
+                raise
         except BaseException:
-            self._closed = True
-            self._db.close()
+            if self._lock_fd is not None:
+                os.close(self._lock_fd)
+                self._lock_fd = None
             raise
+
+    def _migrate_legacy_wall_times_locked(self) -> None:
+        # Old Anthropic jobs persisted their Unix creation time in the first
+        # item. Fold that stamp into the durable job without inventing a wall
+        # timestamp for native legacy jobs that never recorded one.
+        path = f"$.{_MESSAGE_BATCH_MARKER}"
+        rows = self._db.execute(
+            """SELECT j.batch_id, j.created_at, j.completed_at, i.id, json_extract(i.body, ?) AS stamp
+               FROM jobs AS j JOIN items AS i
+                 ON i.id = (SELECT MIN(id) FROM items WHERE batch_id = j.batch_id)
+               WHERE json_type(i.body, ?) IN ('integer', 'real')""",
+            (path, path),
+        ).fetchall()
+        for row in rows:
+            created, completed, stamp = row["created_at"], row["completed_at"], row["stamp"]
+            if not isfinite(stamp) or stamp < 0:
+                continue
+            ended = None if completed is None else stamp + max(0.0, completed - created)
+            self._db.execute(
+                "UPDATE jobs SET created_at = ?, completed_at = ? WHERE batch_id = ?",
+                (stamp, ended, row["batch_id"]),
+            )
+            self._db.execute("UPDATE items SET body = json_set(body, ?, json('true')) WHERE id = ?", (path, row["id"]))
 
     def _migrate_schema_locked(self) -> None:
         job_cols = {row["name"] for row in self._db.execute("PRAGMA table_info(jobs)").fetchall()}
@@ -251,7 +300,8 @@ class OfflineBatchIdleSpoolerV3:
         if "dispatch_generation" not in item_cols:
             self._db.execute("ALTER TABLE items ADD COLUMN dispatch_generation INTEGER NOT NULL DEFAULT 0")
         meta = dict(self._db.execute("SELECT key, value FROM spool_meta").fetchall())
-        if migrated_legacy_clock or ("clock_domain" not in meta and self._db.execute("SELECT 1 FROM jobs LIMIT 1").fetchone()):
+        has_jobs = self._db.execute("SELECT 1 FROM jobs LIMIT 1").fetchone() is not None
+        if migrated_legacy_clock or ("clock_domain" not in meta and has_jobs):
             # Legacy pre-migration databases persisted process-monotonic created_at
             # values; rebase active rows into the current wall-clock domain so
             # enabling TTL or expire_stale_batches cannot immediately expire them.
@@ -263,6 +313,8 @@ class OfflineBatchIdleSpoolerV3:
                    WHERE status = 'in_progress'""",
                 (now, rebased_expiry),
             )
+        elif has_jobs and self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            self._migrate_legacy_wall_times_locked()
         if "clock_domain" not in meta:
             domain = "epoch" if self._wall_clock is time.time else "custom"
             self._db.execute(
@@ -276,19 +328,23 @@ class OfflineBatchIdleSpoolerV3:
                 "INSERT OR REPLACE INTO spool_meta (key, value) VALUES ('next_dispatch_generation', ?)",
                 (str(max(1, next_gen)),),
             )
+        if self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            self._db.execute("PRAGMA user_version = 1")
 
     def _now(self) -> float:
         return float(self._wall_clock())
 
-    def _ensure_open_locked(self) -> None:
+    def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError("OfflineBatchIdleSpoolerV3 is closed")
+
+    _ensure_open_locked = _ensure_open
 
     @contextmanager
     def _write(self):
         # Callers hold the process lock until both the database and any
         # in-memory scheduling hint have been updated.
-        self._ensure_open_locked()
+        self._ensure_open()
         self._db.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -310,13 +366,17 @@ class OfflineBatchIdleSpoolerV3:
         )
 
     def _job(self, batch_id: str) -> BatchJobSummaryV3:
-        self._ensure_open_locked()
+        self._ensure_open()
         row = self._db.execute(
             f"SELECT {_SELECT_JOB_COLS} FROM jobs WHERE batch_id = ?", (batch_id,)
         ).fetchone()
         if row is None:
             raise KeyError(batch_id)
         return self._summary_from_row(row)
+
+    def get_batch_job(self, batch_id: str) -> BatchJobSummaryV3:
+        with self._lock:
+            return self._job(batch_id)
 
     def _expire_stale_locked(self, now: float, *, max_age_s: float | None = None) -> tuple[BatchJobSummaryV3, ...]:
         if max_age_s is not None:
@@ -387,36 +447,38 @@ class OfflineBatchIdleSpoolerV3:
 
     def submit_jsonl_batch(self, jsonl_text: str, *, batch_id: str | None = None) -> BatchJobSummaryV3:
         """Validate the entire JSONL batch before publishing any runnable item."""
-        items = _parse_batch(
-            jsonl_text,
-            max_items=self._max_batch_items,
-            max_bytes=self._max_jsonl_bytes,
-        )
-        if batch_id is None:
-            batch_id = f"batch_{uuid4().hex}"
-        elif not isinstance(batch_id, str) or not batch_id.strip():
-            raise ValueError("batch_id must be a non-empty string")
-        with self._lock, self._write():
-            created_at = self._now()
-            self._expire_stale_locked(created_at)
-            if self._db.execute(
-                "SELECT 1 FROM jobs WHERE batch_id = ? UNION ALL SELECT 1 FROM retired_batch_ids WHERE batch_id = ?",
-                (batch_id, batch_id),
-            ).fetchone():
-                raise ValueError(f"batch {batch_id!r} already exists")
-            self._prune_terminal_batches_locked(created_at)
-            expires_at = None if self._batch_ttl_s is None else created_at + self._batch_ttl_s
-            self._db.execute(
-                """INSERT INTO jobs (batch_id, status, total_requests, created_at, expires_at)
-                   VALUES (?, 'in_progress', ?, ?, ?)""",
-                (batch_id, len(items), created_at, expires_at),
+        with self._lock:
+            self._ensure_open()
+            items = _parse_batch(
+                jsonl_text,
+                max_items=self._max_batch_items,
+                max_bytes=self._max_jsonl_bytes,
             )
-            self._db.executemany(
-                """INSERT INTO items (batch_id, custom_id, body, prefix_group_key, estimated_prompt_tokens, state)
-                   VALUES (?, ?, ?, ?, ?, 'queued')""",
-                ((batch_id, *item) for item in items),
-            )
-            return BatchJobSummaryV3(batch_id, "in_progress", len(items), 0, 0, created_at, None, expires_at)
+            if batch_id is None:
+                batch_id = f"batch_{uuid4().hex}"
+            elif not isinstance(batch_id, str) or not batch_id.strip():
+                raise ValueError("batch_id must be a non-empty string")
+            with self._write():
+                created_at = self._now()
+                self._expire_stale_locked(created_at)
+                if self._db.execute(
+                    "SELECT 1 FROM jobs WHERE batch_id = ? UNION ALL SELECT 1 FROM retired_batch_ids WHERE batch_id = ?",
+                    (batch_id, batch_id),
+                ).fetchone():
+                    raise ValueError(f"batch {batch_id!r} already exists")
+                self._prune_terminal_batches_locked(created_at)
+                expires_at = None if self._batch_ttl_s is None else created_at + self._batch_ttl_s
+                self._db.execute(
+                    """INSERT INTO jobs (batch_id, status, total_requests, created_at, expires_at)
+                       VALUES (?, 'in_progress', ?, ?, ?)""",
+                    (batch_id, len(items), created_at, expires_at),
+                )
+                self._db.executemany(
+                    """INSERT INTO items (batch_id, custom_id, body, prefix_group_key, estimated_prompt_tokens, state)
+                       VALUES (?, ?, ?, ?, ?, 'queued')""",
+                    ((batch_id, *item) for item in items),
+                )
+                return BatchJobSummaryV3(batch_id, "in_progress", len(items), 0, 0, created_at, None, expires_at)
 
     def pop_dispatchable_items(
         self,
@@ -434,7 +496,7 @@ class OfflineBatchIdleSpoolerV3:
         this method does not reserve TPU resources or preempt running jobs.
         """
         with self._lock:
-            self._ensure_open_locked()
+            self._ensure_open()
             if (
                 active_interactive_count != 0
                 or pending_interactive_count != 0
@@ -447,20 +509,9 @@ class OfflineBatchIdleSpoolerV3:
             if limit <= 0:
                 return ()
 
-            warm = self._warm_group
             with self._write():
                 self._expire_stale_locked(self._now())
-                rows = []
-                if warm is not None:
-                    rows = self._db.execute(
-                        _SELECT_QUEUED + " AND prefix_group_key = ? ORDER BY id LIMIT ?", (warm, limit)
-                    ).fetchall()
-                if len(rows) < limit:
-                    clause = "" if warm is None else " AND prefix_group_key != ?"
-                    params = (limit - len(rows),) if warm is None else (warm, limit - len(rows))
-                    rows.extend(self._db.execute(
-                        _SELECT_QUEUED + clause + " ORDER BY prefix_group_key, id LIMIT ?", params
-                    ).fetchall())
+                rows = self._db.execute(_SELECT_QUEUED, (limit,)).fetchall()
 
                 dispatched_list: list[tuple[str, BatchItemSpec]] = []
                 if rows:
@@ -505,21 +556,23 @@ class OfflineBatchIdleSpoolerV3:
         Returns None when the batch or item was already pruned/retired while
         the worker was executing so late callbacks never crash with KeyError.
         """
-        if isinstance(dispatch_generation, bool):
-            raise ValueError("dispatch_generation must be a positive integer")
-        gen = index(dispatch_generation)
-        if gen <= 0:
-            raise ValueError("dispatch_generation must be a positive integer")
-        try:
-            return self.record_item_result(
-                batch_id,
-                custom_id,
-                response_body=response_body,
-                error=error,
-                dispatch_generation=gen,
-            )
-        except KeyError:
-            return None
+        with self._lock:
+            self._ensure_open()
+            if isinstance(dispatch_generation, bool):
+                raise ValueError("dispatch_generation must be a positive integer")
+            gen = index(dispatch_generation)
+            if gen <= 0:
+                raise ValueError("dispatch_generation must be a positive integer")
+            try:
+                return self.record_item_result(
+                    batch_id,
+                    custom_id,
+                    response_body=response_body,
+                    error=error,
+                    dispatch_generation=gen,
+                )
+            except KeyError:
+                return None
 
     def record_item_result(
         self,
@@ -531,55 +584,57 @@ class OfflineBatchIdleSpoolerV3:
         dispatch_generation: int | None = None,
     ) -> BatchJobSummaryV3:
         """Record one final outcome; duplicate or stale-generation results do not change state."""
-        if (response_body is None) == (error is None):
-            raise ValueError("provide exactly one of response_body or error")
-        if response_body is not None and not isinstance(response_body, Mapping):
-            raise TypeError("response_body must be a mapping")
-        if error is not None and (not isinstance(error, str) or not error.strip()):
-            raise ValueError("error must be a non-empty string")
-        if isinstance(dispatch_generation, bool):
-            raise ValueError("dispatch_generation must be a positive integer")
-        expected_gen = None if dispatch_generation is None else index(dispatch_generation)
-        if expected_gen is not None and expected_gen <= 0:
-            raise ValueError("dispatch_generation must be a positive integer")
-        response = None if response_body is None else _json(dict(response_body))
+        with self._lock:
+            self._ensure_open()
+            if (response_body is None) == (error is None):
+                raise ValueError("provide exactly one of response_body or error")
+            if response_body is not None and not isinstance(response_body, Mapping):
+                raise TypeError("response_body must be a mapping")
+            if error is not None and (not isinstance(error, str) or not error.strip()):
+                raise ValueError("error must be a non-empty string")
+            if isinstance(dispatch_generation, bool):
+                raise ValueError("dispatch_generation must be a positive integer")
+            expected_gen = None if dispatch_generation is None else index(dispatch_generation)
+            if expected_gen is not None and expected_gen <= 0:
+                raise ValueError("dispatch_generation must be a positive integer")
+            response = None if response_body is None else _json(dict(response_body))
 
-        with self._lock, self._write():
-            now = self._now()
-            self._expire_stale_locked(now)
-            job = self._job(batch_id)
-            row = self._db.execute(
-                "SELECT state, dispatch_generation FROM items WHERE batch_id = ? AND custom_id = ?",
-                (batch_id, custom_id),
-            ).fetchone()
-            if row is None:
-                raise KeyError((batch_id, custom_id))
-            if job.status != "in_progress" or row["state"] not in ("queued", "dispatched"):
-                return job
-            if expected_gen is not None and (
-                row["state"] != "dispatched" or int(row["dispatch_generation"]) != expected_gen
-            ):
-                return job
+            with self._write():
+                now = self._now()
+                self._expire_stale_locked(now)
+                job = self._job(batch_id)
+                row = self._db.execute(
+                    "SELECT state, dispatch_generation FROM items WHERE batch_id = ? AND custom_id = ?",
+                    (batch_id, custom_id),
+                ).fetchone()
+                if row is None:
+                    raise KeyError((batch_id, custom_id))
+                if job.status != "in_progress" or row["state"] not in ("queued", "dispatched"):
+                    return job
+                if expected_gen is not None and (
+                    row["state"] != "dispatched" or int(row["dispatch_generation"]) != expected_gen
+                ):
+                    return job
 
-            state = "failed" if error is not None else "completed"
-            self._db.execute(
-                "UPDATE items SET state = ?, response_body = ?, error = ? WHERE batch_id = ? AND custom_id = ?",
-                (state, response, error, batch_id, custom_id),
-            )
-            completed = job.completed_requests + int(error is None)
-            failed = job.failed_requests + int(error is not None)
-            status, finished_at = "in_progress", None
-            if completed + failed == job.total_requests:
-                status = "completed" if completed else "failed"
-                finished_at = max(job.created_at, now)
-            self._db.execute(
-                """UPDATE jobs SET status = ?, completed_requests = ?, failed_requests = ?, completed_at = ?
-                   WHERE batch_id = ?""",
-                (status, completed, failed, finished_at, batch_id),
-            )
-            return BatchJobSummaryV3(
-                batch_id, status, job.total_requests, completed, failed, job.created_at, finished_at, job.expires_at
-            )
+                state = "failed" if error is not None else "completed"
+                self._db.execute(
+                    "UPDATE items SET state = ?, response_body = ?, error = ? WHERE batch_id = ? AND custom_id = ?",
+                    (state, response, error, batch_id, custom_id),
+                )
+                completed = job.completed_requests + int(error is None)
+                failed = job.failed_requests + int(error is not None)
+                status, finished_at = "in_progress", None
+                if completed + failed == job.total_requests:
+                    status = "completed" if completed else "failed"
+                    finished_at = max(job.created_at, now)
+                self._db.execute(
+                    """UPDATE jobs SET status = ?, completed_requests = ?, failed_requests = ?, completed_at = ?
+                       WHERE batch_id = ?""",
+                    (status, completed, failed, finished_at, batch_id),
+                )
+                return BatchJobSummaryV3(
+                    batch_id, status, job.total_requests, completed, failed, job.created_at, finished_at, job.expires_at
+                )
 
     def cancel_batch(self, batch_id: str) -> BatchJobSummaryV3:
         """Stop further dispatch and preserve previously recorded outcomes."""
@@ -627,15 +682,17 @@ class OfflineBatchIdleSpoolerV3:
 
     def expire_stale_batches(self, max_age_s: float | None = None) -> tuple[BatchJobSummaryV3, ...]:
         """Expire active batches past their persisted expires_at (or explicit max_age_s override)."""
-        age = None if max_age_s is None else float(max_age_s)
-        if age is not None and (not isfinite(age) or age < 0):
-            raise ValueError("max_age_s must be finite and non-negative")
-        with self._lock, self._write():
-            return self._expire_stale_locked(self._now(), max_age_s=age)
+        with self._lock:
+            self._ensure_open()
+            age = None if max_age_s is None else float(max_age_s)
+            if age is not None and (not isfinite(age) or age < 0):
+                raise ValueError("max_age_s must be finite and non-negative")
+            with self._write():
+                return self._expire_stale_locked(self._now(), max_age_s=age)
 
     def _export_snapshot_locked(self, batch_id: str) -> tuple[BatchJobSummaryV3, list[sqlite3.Row]]:
         """Sweep expiry once and capture batch summary + all ordered item states atomically."""
-        self._ensure_open_locked()
+        self._ensure_open()
         with self._write():
             self._expire_stale_locked(self._now())
             job = self._job(batch_id)
@@ -683,7 +740,7 @@ class OfflineBatchIdleSpoolerV3:
         with self._lock:
             if self._closed:
                 if self._closed_stats is not None:
-                    return dict(self._closed_stats)
+                    return deepcopy(self._closed_stats)
                 return {
                     "total_batches": 0,
                     "batches_by_status": dict.fromkeys(_BATCH_STATUSES, 0),
@@ -709,4 +766,16 @@ class OfflineBatchIdleSpoolerV3:
             except sqlite3.Error:
                 self._closed_stats = None
             self._closed = True
-            self._db.close()
+            try:
+                if self._lock_fd is not None:
+                    try:
+                        self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    except sqlite3.Error:
+                        pass
+            finally:
+                try:
+                    self._db.close()
+                finally:
+                    if self._lock_fd is not None:
+                        os.close(self._lock_fd)
+                        self._lock_fd = None

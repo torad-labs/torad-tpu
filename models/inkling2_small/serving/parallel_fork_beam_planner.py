@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Admission and choice aggregation for single-prefill, multi-sample requests."""
 
 from __future__ import annotations
@@ -191,6 +192,12 @@ class ParallelSampleForkCoordinatorV3:
             confidence = outcome.mean_logprob
             if confidence is None or isnan(confidence):
                 confidence = -inf
-            return outcome.schema_valid, outcome.finish_reason != "length", confidence, -outcome.choice_index
+            if outcome.finish_reason in ("stop", "tool_calls"):
+                completion_tier = 2
+            elif outcome.finish_reason == "length":
+                completion_tier = 1
+            else:
+                completion_tier = 0
+            return outcome.schema_valid, completion_tier, confidence, -outcome.choice_index
 
         return max(outcomes, key=rank)

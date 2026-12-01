@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Production Direct-GGUF v3 HTTP Server & Continuous-Batching Scheduler for 4-Chip TPU v5p-8.
 
 Used by both `torad-tpu-serve` (source-free ELF binary) when given a `.gguf` file or HTTPS URL
@@ -15,7 +16,7 @@ Endpoints:
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict
 from functools import partial
 import hmac
 import inspect
@@ -23,7 +24,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import queue
 import sys
 import threading
 import time
@@ -34,46 +34,40 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.datastructures import Headers, MutableHeaders
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.adaptive_sse_frame_coalescer import AdaptiveSSECoalescerPolicyV3
-from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
 from models.inkling2_small.serving.anthropic_count_tokens_endpoint import AnthropicCountTokensPlannerV3
+from models.inkling2_small.serving.anthropic_document_citations_bridge import AnthropicDocumentAndCitationsBridgeV3
 from models.inkling2_small.serving.anthropic_message_batches_bridge import AnthropicMessageBatchesAdapterV3
 from models.inkling2_small.serving.anthropic_prompt_cache_breakpoints import AnthropicCacheBreakpointPlannerV3
+from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 from models.inkling2_small.serving.batch_sampling_entropy_governor import parse_request_sampling_params
+from models.inkling2_small.serving.canary_shadow_gate import CanaryShadowGateV3
 from models.inkling2_small.serving.chat_format import (
     END_SAMPLING,
     ENDOFTEXT,
     Inkling2StreamParser,
     render_inkling2_prompt,
 )
-from models.inkling2_small.serving.hang_watchdog import SchedulerHangWatchdogV3
-from models.inkling2_small.serving.scheduler import (
-    AsyncLiveTPUv3Scheduler,
-    IncrementalTokenizerDecoder,
-    _ActiveDecode,
-    _PendingRequest,
-    _PrefillJob,
-    aget_stream_item,
-    recommend_global_kv_pages,
-    resolve_stop_token_ids,
-)
 from models.inkling2_small.serving.compact_snapshot_and_autopin import AutoSystemPrefixDetectorV3
-from models.inkling2_small.serving.canary_shadow_gate import CanaryShadowGateV3
 from models.inkling2_small.serving.compaction_guard import (
     fit_compaction_messages_to_budget,
     is_compaction_request,
     resolve_advertised_context,
 )
 from models.inkling2_small.serving.context_chunk_dedup import IntraSessionBlockDeduplicatorV3
+from models.inkling2_small.serving.conversation_compaction_advisor import ConversationCompactionAdvisorV3
 from models.inkling2_small.serving.disagg_kv_handoff import DisaggKVHandoffEndpointV3
 from models.inkling2_small.serving.flight_recorder import ServingFlightRecorderV3
+from models.inkling2_small.serving.hang_watchdog import SchedulerHangWatchdogV3
 from models.inkling2_small.serving.kv_cache_topology_inspector import (
     KVCacheTopologyInspectorV3,
     format_topology_markdown,
 )
+from models.inkling2_small.serving.logit_bias_and_token_mask_compiler import LogitBiasCompilerV3
 from models.inkling2_small.serving.multi_replica_kv_directory import (
     FleetKVPageDirectoryV3,
     ReplicaKVDigestV3,
@@ -90,7 +84,10 @@ from models.inkling2_small.serving.numerical_canary import (
 from models.inkling2_small.serving.offline_batch_idle_filler import OfflineBatchIdleSpoolerV3
 from models.inkling2_small.serving.openai_legacy_completions_fim_bridge import LegacyCompletionsAndFIMBridgeV3
 from models.inkling2_small.serving.openai_responses_stateful_bridge import StatefulResponsesBridgeV3
-from models.inkling2_small.serving.parallel_fork_beam_planner import ParallelSampleForkCoordinatorV3
+from models.inkling2_small.serving.parallel_fork_beam_planner import (
+    CandidateBranchOutcome,
+    ParallelSampleForkCoordinatorV3,
+)
 from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
 from models.inkling2_small.serving.prometheus_fleet_exporter import (
     StatefulFleetAlertEvaluatorV3,
@@ -108,7 +105,7 @@ from models.inkling2_small.serving.qos_aging_admission_queue import StarvationFr
 from models.inkling2_small.serving.request_admission_token_estimator import (
     PreTokenizationContextGuardV3,
 )
-from models.inkling2_small.serving.request_hedging_circuit_breaker import TailLatencyHedgerAndBreakerV3
+from models.inkling2_small.serving.request_deadline_and_timeout_budget import DeadlineBudgetPropagatorV3
 from models.inkling2_small.serving.request_idempotency_deduplicator import (
     IdempotencyAcquireResultV3,
     IdempotencySingleflightRegistryV3,
@@ -117,12 +114,23 @@ from models.inkling2_small.serving.response_format_and_json_healer import (
     ResponseFormatAndJSONCoordinatorV3,
     ResponseFormatValidationError,
 )
+from models.inkling2_small.serving.scheduler import (
+    AsyncLiveTPUv3Scheduler,
+    IncrementalTokenizerDecoder,
+    _ActiveDecode,
+    _PendingRequest,
+    _PrefillJob,
+    aget_stream_item,
+    recommend_global_kv_pages,
+    resolve_stop_token_ids,
+)
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
-from models.inkling2_small.serving.speculative_tool_prefetch import SpeculativeTurnPrefetchCoordinatorV3
-from models.inkling2_small.serving.spot_fleet_autoscaler import SpotFleetAutoscalerV3
-from models.inkling2_small.serving.spot_preemption_live_evacuator import SpotPreemptionEvacuatorV3
+from models.inkling2_small.serving.spot_preemption_live_evacuator import (
+    EvacuableSessionCandidate,
+    SpotPreemptionEvacuatorV3,
+)
 from models.inkling2_small.serving.sse_anthropic_thinking_signature_codec import ThinkingBlockSignatureCodecV3
 from models.inkling2_small.serving.sse_responses_event_streamer import ResponsesStreamAssemblerV3
 from models.inkling2_small.serving.streaming_backpressure_mux import merge_stream_delta_dicts
@@ -137,6 +145,7 @@ from models.inkling2_small.serving.tool_choice_and_parallel_calls_governor impor
 )
 from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
 from models.inkling2_small.serving.utf8_byte_piece_and_surrogate_healer import sanitize_utf8_text_strict
+from models.inkling2_small.serving.w3c_traceparent_and_genai_spans import GenAITracePropagatorAndRecorderV3
 
 V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
 # Thinking Machines' official recommended sampling for Inkling 2 Small (agentic non-greedy default)
@@ -151,7 +160,9 @@ LiveTPUv3Scheduler = AsyncLiveTPUv3Scheduler
 # ---------------------------------------------------------------------------
 # Anthropic <-> Inkling 2 Message Conversion Helpers
 # ---------------------------------------------------------------------------
-def _anthropic_to_openai_messages(body: dict[str, Any]) -> Tuple[list[dict[str, Any]], Optional[list[dict[str, Any]]], Optional[str]]:
+def _anthropic_to_openai_messages(
+    body: dict[str, Any],
+) -> Tuple[list[dict[str, Any]], Optional[list[dict[str, Any]]], Optional[str]]:
     """Convert an Anthropic `/v1/messages` request body into OpenAI-style messages, tools & effort."""
     out_msgs: list[dict[str, Any]] = []
     sys_raw = body.get("system")
@@ -161,6 +172,8 @@ def _anthropic_to_openai_messages(body: dict[str, Any]) -> Tuple[list[dict[str, 
         parts = [str(b.get("text", "")) for b in sys_raw if isinstance(b, dict) and b.get("type") == "text"]
         if parts:
             out_msgs.append({"role": "system", "content": "\n".join(parts)})
+    elif sys_raw is not None and not isinstance(sys_raw, str):
+        raise ValueError("system must be a string or list of content blocks")
 
     for m in body.get("messages") or []:
         role = str(m.get("role", "user"))
@@ -247,7 +260,10 @@ def _anthropic_to_openai_messages(body: dict[str, Any]) -> Tuple[list[dict[str, 
         elif thinking.get("effort"):
             effort = str(thinking["effort"])
         elif ttype in ("enabled", "adaptive"):
-            budget = int(thinking.get("budget_tokens") or 0)
+            raw_budget = thinking.get("budget_tokens")
+            if isinstance(raw_budget, bool):
+                raise ValueError("budget_tokens must be an integer")
+            budget = int(raw_budget or 0)
             if budget <= 0:
                 effort = "high"
             elif budget <= 2048:
@@ -277,12 +293,103 @@ def _check_api_key(request: Request, expected_api_key: Optional[str]) -> Optiona
         x_key = request.headers.get("x-api-key")
         if x_key:
             presented = x_key.strip()
-    if presented is None or not hmac.compare_digest(presented, expected_api_key):
+    if presented is None or not hmac.compare_digest(
+        presented.encode("utf-8", errors="surrogatepass"),
+        expected_api_key.encode("utf-8", errors="surrogatepass"),
+    ):
         return JSONResponse(
             status_code=401,
             content={"error": {"type": "authentication_error", "message": "Invalid or missing API key."}},
         )
     return None
+
+
+def _check_admin_key(request: Request, admin_api_key: Optional[str]) -> Optional[JSONResponse]:
+    if not admin_api_key:
+        return JSONResponse(
+            status_code=403,
+            content={"error": {"type": "permission_error", "message": "Internal admin access is disabled."}},
+        )
+    return _check_api_key(request, admin_api_key)
+
+
+def _invalid_request(message: str, *, anthropic: bool = False) -> JSONResponse:
+    error = {"type": "invalid_request_error", "message": message}
+    return JSONResponse(
+        status_code=400,
+        content={"type": "error", "error": error} if anthropic else {"error": error},
+    )
+
+
+class _GenerationStream(StreamingResponse):
+    """Own request resources even if ASGI fails while sending response start/frames."""
+
+    def __init__(self, iterator: AsyncIterator[bytes], call: Any) -> None:
+        StreamingResponse.__init__(self, iterator, media_type="text/event-stream", headers=call.response_headers)
+        self.call = call
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await StreamingResponse.__call__(self, scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                self.call.close()
+
+
+class _InferenceMiddleware:
+    _OPERATIONS = {
+        "/v1/chat/completions": "chat",
+        "/v1/completions": "text_completion",
+        "/v1/responses": "responses",
+        "/v1/messages": "chat",
+    }
+
+    def __init__(self, app: Any, *, recorder: GenAITracePropagatorAndRecorderV3, model: str) -> None:
+        self.app = app
+        self.recorder = recorder
+        self.model = model
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        path = scope.get("path", "").rstrip("/")
+        root_path = scope.get("root_path", "").rstrip("/")
+        if root_path and path.startswith(root_path + "/"):
+            path = path[len(root_path):]
+        operation = self._OPERATIONS.get(path)
+        if scope["type"] != "http" or scope["method"] != "POST" or operation is None:
+            await self.app(scope, receive, send)
+            return
+        trace, handle = self.recorder.start_span(
+            Headers(scope=scope), operation_name=operation, model=self.model, endpoint=path,
+        )
+        state = scope.setdefault("state", {})
+        status = 500
+        error: Optional[str] = None
+
+        async def traced_send(message: Any) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                prop = self.recorder.format_propagation_headers(trace)
+                hdrs = MutableHeaders(scope=message)
+                hdrs["traceparent"] = prop["traceparent"]
+                hdrs["x-trace-id"] = prop["x-trace-id"]
+                await send(message)
+                status = message["status"]
+            else:
+                await send(message)
+
+        try:
+            await self.app(scope, receive, traced_send)
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            slo = state.get("inference_span")
+            usage = slo.trace_usage if slo is not None else {}
+            self.recorder.finish_span(
+                handle, http_status=status, error_type=error or state.get("inference_error"), **usage,
+            )
 
 
 def _sse_event(event_name: str, data: dict[str, Any]) -> bytes:
@@ -352,6 +459,8 @@ class _SLOSpan:
         self.t_first: Optional[float] = None
         self.t_prev: Optional[float] = None
         self.max_itl_ms: float = 0.0
+        self.trace_usage: dict[str, Any] = {}
+        self.completion_tokens = 0
         self.recorded: bool = False
         self.released: bool = False
 
@@ -408,6 +517,14 @@ class _SLOSpan:
         tpot_ms = (decode_ms / max(1, comp - 1)) if comp > 1 else 0.0
         p_toks = int(prompt_tokens)
         c_toks = int(cached_tokens)
+        self.completion_tokens = comp
+        self.trace_usage = dict(
+            input_tokens=p_toks,
+            cached_input_tokens=c_toks,
+            output_tokens=comp,
+            ttft_ms=ttft_ms,
+            finish_reason=finish_reason,
+        )
         self.recorder.record_request(
             tenant_id=self.tenant_id,
             ttft_ms=ttft_ms,
@@ -600,15 +717,18 @@ class _GCPPreemptionWatcher:
             self._stop_ev.wait(self._poll_interval_s)
 
 
-def _supports_keyword(fn: Callable[..., Any], name: str) -> bool:
+def _supports_keyword(fn: Any, name: str) -> bool:
+    if not callable(fn):
+        return False
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
     param = params.get(name)
-    return bool(param is not None and param.kind in (
-        inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
-    )) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return bool(
+        param is not None
+        and param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def build_v3_app(
@@ -619,6 +739,8 @@ def build_v3_app(
     max_context: int,
     advertised_context: Optional[int] = None,
     api_key: Optional[str] = None,
+    admin_api_key: Optional[str] = None,
+    batch_poll_interval_s: float = 0.15,
     boot_bench: Optional[dict[str, Any]] = None,
     default_temperature: float = V3_DEFAULT_TEMPERATURE,
     default_top_p: float = V3_DEFAULT_TOP_P,
@@ -628,7 +750,15 @@ def build_v3_app(
     background_warmer: Optional[BackgroundShapeWarmer] = None,
     hang_watchdog: Optional[SchedulerHangWatchdogV3] = None,
     numerical_canary: Optional[NumericalCanaryV3] = None,
+    canary_gate: Optional[CanaryShadowGateV3] = None,
 ) -> FastAPI:
+    if not 0 < batch_poll_interval_s < float("inf"):
+        raise ValueError("batch_poll_interval_s must be finite and positive")
+    if admin_api_key is None:
+        admin_api_key = os.environ.get("TORAD_TPU_INTERNAL_ADMIN_KEY")
+    if admin_api_key == api_key:
+        # Identical credentials cannot authorize separate trust levels.
+        admin_api_key = None
     if hang_watchdog is None:
         hang_watchdog = SchedulerHangWatchdogV3(scheduler, clock_fn=clock_fn)
     else:
@@ -647,31 +777,69 @@ def build_v3_app(
         clock=clock_fn,
     )
 
+    def _available_inference_capacity(*, fallback_slots: int = 32) -> Tuple[int, int, float]:
+        eng = getattr(scheduler, "engine", None)
+        max_slots = getattr(eng, "max_slots", None)
+        total_pages = getattr(eng, "global_kv_pages", None)
+        free_pages = getattr(eng, "_free_pages", None)
+        sess_map = getattr(eng, "_sessions", None)
+        if sess_map is None:
+            sess_map = getattr(eng, "sessions", None)
+        used_slots = (
+            len(sess_map)
+            if isinstance(sess_map, dict)
+            else len(getattr(scheduler, "_active", ())) + len(getattr(scheduler, "_prefilling", ()))
+        )
+        free_slots = max(0, max_slots - used_slots) if isinstance(max_slots, int) else fallback_slots
+        known_pages = isinstance(free_pages, (Sequence, set, frozenset))
+        max_pages = total_pages if isinstance(total_pages, int) else 1280
+        page_count = len(free_pages) if known_pages else max_pages
+        hbm_ratio = (
+            page_count / max(1, total_pages)
+            if known_pages and isinstance(total_pages, int)
+            else 0.9
+        )
+        return free_slots, page_count, hbm_ratio
+
+    async def _batch_transaction(_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        # Cancelling a to_thread await does not cancel SQLite work. Finish the
+        # transaction before lifespan closes the spool; unfinished leases recover on open.
+        transaction = asyncio.create_task(asyncio.to_thread(_fn, *args, **kwargs))
+        try:
+            return await asyncio.shield(transaction)
+        except asyncio.CancelledError:
+            await transaction
+            raise
+
     batch_work_ready = asyncio.Event()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        batch_executor = None
+        batch_executor: Optional[asyncio.Task[Any]] = None
         try:
             hang_watchdog.start()
             if callable(getattr(scheduler, "submit", None)):
                 batch_work_ready.set()  # Also process persisted jobs on startup.
-                batch_executor = asyncio.create_task(_execute_offline_batches(), name="offline-batch-executor")
+                batch_executor = asyncio.create_task(
+                    _execute_offline_batches(), name="offline-batch-executor"
+                )
             _app.state.batch_executor = batch_executor
             yield
         finally:
             if batch_executor is not None:
                 batch_executor.cancel()
                 await asyncio.gather(batch_executor, return_exceptions=True)
+            eng_stop = getattr(scheduler, "engine", _eng_init)
+            snap_stop = getattr(eng_stop, "_async_snapshotter", None)
             for component, method in (
                 (preempt_watcher, "stop"),
                 (numerical_canary, "stop"),
                 (background_warmer, "stop"),
                 (hang_watchdog, "stop"),
                 (scheduler, "stop"),
-                (getattr(_eng_init, "_async_turn_parker", None), "close"),
-                (getattr(_eng_init, "_async_snapshotter", None), "close"),
-                (getattr(_eng_init, "tiered_kv", None), "close"),
+                (getattr(eng_stop, "_async_turn_parker", None), "close"),
+                (snap_stop, "close"),
+                (getattr(eng_stop, "tiered_kv", None), "close"),
                 (offline_batch_spooler, "close"),
             ):
                 stop = getattr(component, method, None)
@@ -679,16 +847,29 @@ def build_v3_app(
                     try:
                         if component is scheduler and _supports_keyword(stop, "timeout"):
                             await asyncio.to_thread(stop, timeout=30.0)
-                        elif component is getattr(_eng_init, "_async_snapshotter", None):
+                        elif component is snap_stop and snap_stop is not None:
                             await asyncio.to_thread(stop, wait=False, timeout=5.0)
                         else:
                             await asyncio.to_thread(stop)
                     except Exception:
-                        logging.getLogger(__name__).exception("Could not stop %s", type(component).__name__)
+                        logging.getLogger(__name__).exception(
+                            "Could not stop %s", type(component).__name__
+                        )
 
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)", lifespan=lifespan)
+    trace_recorder = GenAITracePropagatorAndRecorderV3()
+    app.state.trace_recorder = trace_recorder
+    app.add_middleware(_InferenceMiddleware, recorder=trace_recorder, model=model_id)
+    deadline_propagator = DeadlineBudgetPropagatorV3(clock=clock_fn)
+    app.state.deadline_propagator = deadline_propagator
+    anthropic_doc_bridge = AnthropicDocumentAndCitationsBridgeV3()
+    app.state.anthropic_doc_bridge = anthropic_doc_bridge
     app.state.hang_watchdog = hang_watchdog
     eff_advertised_context = resolve_advertised_context(max_context, advertised_context)
+    compaction_advisor = ConversationCompactionAdvisorV3(
+        advertised_context=eff_advertised_context, hard_max_context=max_context,
+    )
+    app.state.compaction_advisor = compaction_advisor
     compaction_self_heals_box = [0]
     activity = _ActivityTracker(clock=clock_fn)
     preempt_watcher = _GCPPreemptionWatcher(
@@ -756,18 +937,15 @@ def build_v3_app(
         clock=clock_fn,
     )
     app.state.qos_shaper = qos_shaper
-    turn_prefetch = SpeculativeTurnPrefetchCoordinatorV3(clock=clock_fn)
-    app.state.turn_prefetch = turn_prefetch
     block_deduplicator = IntraSessionBlockDeduplicatorV3(
         enabled=(os.environ.get("TORAD_TPU_DEDUP_BLOCKS", "0") == "1")
     )
     app.state.block_deduplicator = block_deduplicator
-    canary_gate = CanaryShadowGateV3(clock=clock_fn)
     app.state.canary_gate = canary_gate
-    spot_autoscaler = SpotFleetAutoscalerV3(clock=clock_fn)
-    app.state.spot_autoscaler = spot_autoscaler
-    hedger_breaker = TailLatencyHedgerAndBreakerV3(clock=clock_fn)
-    app.state.hedger_breaker = hedger_breaker
+
+    def _canary_gate_status() -> dict[str, Any]:
+        return canary_gate.stats() if canary_gate is not None else {"enabled": False}
+
     quota_ledger = TenantCostLedgerV3(clock=clock_fn)
     app.state.quota_ledger = quota_ledger
     alert_evaluator = StatefulFleetAlertEvaluatorV3()
@@ -789,22 +967,32 @@ def build_v3_app(
     app.state.fork_coordinator = fork_coordinator
     responses_bridge = StatefulResponsesBridgeV3(clock=clock_fn)
     app.state.responses_bridge = responses_bridge
-    _responses_resolve_scoped = _supports_keyword(responses_bridge.resolve_request, "tenant_id")
-    _responses_write_scoped = _supports_keyword(responses_bridge.build_and_store_response, "tenant_id")
-    _responses_get_scoped = _supports_keyword(responses_bridge.get_stored, "tenant_id")
-    _responses_delete_scoped = _supports_keyword(responses_bridge.delete_stored, "tenant_id")
+
+    def _responses_scope_kw(fn: Any, tenant_id: str) -> Optional[dict[str, str]]:
+        if _supports_keyword(fn, "tenant_id"):
+            return {"tenant_id": tenant_id}
+        if _supports_keyword(fn, "owner_id"):
+            return {"owner_id": tenant_id}
+        return None
 
     class _ResponsesWriter:
         def __init__(self, tenant_id: str) -> None:
             self.tenant_id = tenant_id
 
         def build_and_store_response(self, **kwargs: Any) -> dict[str, Any]:
-            if _responses_write_scoped:
-                kwargs["tenant_id"] = self.tenant_id
+            scope_kw = _responses_scope_kw(responses_bridge.build_and_store_response, self.tenant_id)
+            if scope_kw is not None:
+                kwargs.update(scope_kw)
+            if not _supports_keyword(responses_bridge.build_and_store_response, "_created_at"):
+                kwargs.pop("_created_at", None)
+            if not _supports_keyword(responses_bridge.build_and_store_response, "_output_items"):
+                kwargs.pop("_output_items", None)
             result = responses_bridge.build_and_store_response(**kwargs)
             result.pop("full_messages", None)
+            result.pop("messages", None)
             return result
-    kv_page_directory = FleetKVPageDirectoryV3(clock=clock_fn, wall_clock=time.time)
+
+    kv_page_directory = FleetKVPageDirectoryV3(clock=clock_fn)
     app.state.kv_page_directory = kv_page_directory
     kv_digest_epoch_box = [0]
     anthropic_cache_planner = AnthropicCacheBreakpointPlannerV3()
@@ -846,6 +1034,8 @@ def build_v3_app(
                 _tok_vocab_n = len(_gv_fn())
     except Exception:
         _tok_vocab_n = 0
+    logit_bias_compiler = LogitBiasCompilerV3(vocab_size=max(_tok_vocab_n, 201_088))
+    app.state.logit_bias_compiler = logit_bias_compiler
     _allow_early_pretoken_400 = _tok_vocab_n >= 200_000
     sse_coalesce_Counter = [0]
 
@@ -872,7 +1062,9 @@ def build_v3_app(
         )
         draining = preempt_watcher.draining
         preempted = preempt_watcher.preempted
-        canary_healthy = numerical_canary is None or bool(numerical_canary.healthy)
+        numerical_healthy = numerical_canary is None or bool(numerical_canary.healthy)
+        rollout_verdict = canary_gate.verdict() if canary_gate is not None else None
+        canary_healthy = numerical_healthy and (rollout_verdict is None or rollout_verdict.healthy)
         if watchdog_stalled:
             health_status = "stalled"
         elif draining:
@@ -908,7 +1100,9 @@ def build_v3_app(
         }
         if background_warmer is not None:
             payload["warmup_stage"] = background_warmer.status()["stage"]
-        if not canary_healthy and numerical_canary is not None:
+        if rollout_verdict is not None:
+            payload["canary_gate"] = asdict(rollout_verdict)
+        if not numerical_healthy and numerical_canary is not None:
             payload["numerical_canary"] = numerical_canary.status()
         if draining or watchdog_stalled or not scheduler_alive or not canary_healthy:
             return JSONResponse(status_code=503, content=payload)
@@ -932,7 +1126,7 @@ def build_v3_app(
         except Exception:
             _end_sampling_tid = None
 
-    async def _prefix_cache_stats(engine, default=None):
+    async def _prefix_cache_stats(engine: Any, default: Any = None) -> Any:
         stats = getattr(engine, "prefix_cache_stats", None)
         if not callable(stats):
             return default
@@ -992,21 +1186,18 @@ def build_v3_app(
         out_metrics["proactive_compaction"] = proactive_compactor.stats()
         out_metrics["qos_shaper"] = qos_shaper.stats()
         out_metrics["flight_recorder"] = flight_recorder.stats()
-        out_metrics["turn_prefetch"] = turn_prefetch.stats()
         out_metrics["block_dedup"] = block_deduplicator.stats()
-        out_metrics["canary_gate"] = canary_gate.stats()
+        out_metrics["canary_gate"] = _canary_gate_status()
         out_metrics["numerical_canary"] = (
             numerical_canary.status() if numerical_canary is not None
             else {"enabled": False, "healthy": True}
         )
-        out_metrics["spot_autoscaler"] = spot_autoscaler.stats()
-        out_metrics["hedger_breaker"] = hedger_breaker.stats()
         out_metrics["quota_ledger"] = quota_ledger.stats()
         out_metrics["prompt_cache_savings"] = prompt_cache_savings.stats()
         out_metrics["pretokenization_guard"] = pretokenization_guard.stats()
         out_metrics["tool_loop_breaker"] = tool_loop_breaker.stats()
         out_metrics["think_time_predictor"] = think_time_predictor.stats()
-        out_metrics["offline_batches"] = offline_batch_spooler.stats()
+        out_metrics["offline_batches"] = await asyncio.to_thread(offline_batch_spooler.stats)
         out_metrics["responses_bridge"] = responses_bridge.stats()
         out_metrics["kv_page_directory"] = kv_page_directory.stats()
         out_metrics["count_tokens_planner"] = count_tokens_planner.stats()
@@ -1017,6 +1208,11 @@ def build_v3_app(
         out_metrics["qos_admission_queue"] = qos_admission_queue.stats()
         out_metrics["tool_choice_governor"] = tool_choice_governor.stats()
         out_metrics["rate_limiter"] = rate_limiter.stats()
+        out_metrics["logit_bias_compiler"] = logit_bias_compiler.stats()
+        out_metrics["trace_recorder"] = trace_recorder.stats()
+        out_metrics["deadline_propagator"] = deadline_propagator.stats()
+        out_metrics["compaction_advisor"] = compaction_advisor.stats()
+        out_metrics["anthropic_doc_bridge"] = anthropic_doc_bridge.stats()
         out_metrics["message_canonicalizer"] = message_canonicalizer.stats()
         out_metrics["response_format"] = response_format_coordinator.stats()
         out_metrics["sse_coalescer_policy"] = sse_coalescer_policy.stats()
@@ -1067,11 +1263,43 @@ def build_v3_app(
         auth_err = _check_api_key(request, api_key)
         if auth_err is not None:
             return auth_err
-        return canary_gate.stats()
+        return _canary_gate_status()
+
+    @app.post("/internal/spot/evacuation-plan")
+    async def spot_evacuation_plan(request: Request):
+        auth_err = _check_admin_key(request, admin_api_key)
+        if auth_err is not None:
+            return auth_err
+        body, error = await _parse_json_body(request)
+        if error is not None or body is None:
+            return error
+        try:
+            candidates = [
+                EvacuableSessionCandidate(**{
+                    **item,
+                    "page_hashes": tuple(item.get("page_hashes", ())),
+                })
+                for item in body.get("candidates", ())
+            ]
+            plan = spot_evacuator.build_evacuation_plan(
+                candidates,
+                healthy_peer_replicas=body.get("healthy_peer_replicas", ()),
+                peer_free_kv_pages=body.get("peer_free_kv_pages"),
+            )
+        except (TypeError, ValueError, AttributeError) as exc:
+            return _invalid_request(str(exc))
+        return asdict(plan)
+
+    @app.post("/internal/traces/drain")
+    async def drain_traces(request: Request):
+        auth_err = _check_admin_key(request, admin_api_key)
+        if auth_err is not None:
+            return auth_err
+        return trace_recorder.drain_otlp_json_batch()
 
     @app.get("/internal/warm-state/export")
     async def warm_state_export(request: Request):
-        auth_err = _check_api_key(request, api_key)
+        auth_err = _check_admin_key(request, admin_api_key)
         if auth_err is not None:
             return auth_err
         sec_raw = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or api_key or ""
@@ -1087,7 +1315,7 @@ def build_v3_app(
 
     @app.post("/internal/warm-state/import")
     async def warm_state_import(request: Request):
-        auth_err = _check_api_key(request, api_key)
+        auth_err = _check_admin_key(request, admin_api_key)
         if auth_err is not None:
             return auth_err
         raw = await request.body()
@@ -1146,7 +1374,6 @@ def build_v3_app(
             dspark_stats=(ds_guard.stats() if ds_guard is not None else None),
             moe_stats=(moe_an.stats() if moe_an is not None else None),
             governor_stats=(cl_gov_fn() if callable(cl_gov_fn) else None),
-            hedger_stats=hedger_breaker.stats(),
         )
         return PlainTextResponse(
             slo_recorder.render_prometheus() + quota_ledger.render_prometheus() + comp_prom,
@@ -1166,8 +1393,6 @@ def build_v3_app(
         free_p = len(getattr(eng, "_free_pages", ()) or ())
         hbm_util = ((total_p - free_p) / total_p) if total_p > 0 else 0.0
         canary_ok = 1.0 if (numerical_canary is None or bool(numerical_canary.healthy)) else 0.0
-        hb_reps = hedger_breaker.stats().get("replicas", {})
-        open_circ = sum(1 for r in hb_reps.values() if isinstance(r, dict) and r.get("state") == "open")
         rep_id = os.environ.get("TORAD_TPU_REPLICA_ID", model_id or "replica-0")
         transitions = alert_evaluator.evaluate_replica(
             rep_id,
@@ -1177,7 +1402,6 @@ def build_v3_app(
                 "hbm_utilization": hbm_util,
                 "dspark_drift_alert": (1.0 if ds_drift else 0.0),
                 "canary_healthy": canary_ok,
-                "open_circuits": float(open_circ),
             },
         )
         return {
@@ -1204,6 +1428,13 @@ def build_v3_app(
         if request.query_params.get("format") == "markdown":
             return PlainTextResponse(format_topology_markdown(report))
         return asdict(report)
+
+    def _batch_unavailable(*, anthropic: bool = False) -> JSONResponse:
+        error = {"type": "overloaded_error", "message": "Batch service is unavailable."}
+        return JSONResponse(
+            status_code=503,
+            content={"type": "error", "error": error} if anthropic else {"error": error},
+        )
 
     @app.post("/v1/batches")
     async def create_offline_batch(request: Request):
@@ -1233,6 +1464,8 @@ def build_v3_app(
             summary = await asyncio.to_thread(
                 offline_batch_spooler.submit_jsonl_batch, raw_jsonl, batch_id=batch_id
             )
+        except RuntimeError:
+            return _batch_unavailable()
         except ValueError as exc:
             return JSONResponse(
                 status_code=400,
@@ -1248,6 +1481,8 @@ def build_v3_app(
             return auth_err
         try:
             summary = await asyncio.to_thread(offline_batch_spooler.cancel_batch, batch_id)
+        except RuntimeError:
+            return _batch_unavailable()
         except KeyError:
             return JSONResponse(
                 status_code=404,
@@ -1262,6 +1497,8 @@ def build_v3_app(
             return auth_err
         try:
             jsonl_out = await asyncio.to_thread(offline_batch_spooler.export_results_jsonl, batch_id)
+        except RuntimeError:
+            return _batch_unavailable()
         except KeyError:
             return JSONResponse(
                 status_code=404,
@@ -1279,13 +1516,15 @@ def build_v3_app(
             return body_err
         try:
             summary = await asyncio.to_thread(anthropic_batches_adapter.submit_message_batch, body)
-            batch_work_ready.set()
-            return summary
+        except RuntimeError:
+            return _batch_unavailable(anthropic=True)
         except ValueError as exc:
             return JSONResponse(
                 status_code=400,
                 content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
             )
+        batch_work_ready.set()
+        return summary
 
     @app.get("/v1/messages/batches/{batch_id}")
     async def get_anthropic_message_batch(batch_id: str, request: Request):
@@ -1294,6 +1533,8 @@ def build_v3_app(
             return auth_err
         try:
             return await asyncio.to_thread(anthropic_batches_adapter.get_message_batch, batch_id)
+        except RuntimeError:
+            return _batch_unavailable(anthropic=True)
         except KeyError:
             return JSONResponse(
                 status_code=404,
@@ -1307,6 +1548,8 @@ def build_v3_app(
             return auth_err
         try:
             return await asyncio.to_thread(anthropic_batches_adapter.cancel_message_batch, batch_id)
+        except RuntimeError:
+            return _batch_unavailable(anthropic=True)
         except KeyError:
             return JSONResponse(
                 status_code=404,
@@ -1322,6 +1565,8 @@ def build_v3_app(
             jsonl_out = await asyncio.to_thread(
                 anthropic_batches_adapter.export_message_batch_results_jsonl, batch_id
             )
+        except RuntimeError:
+            return _batch_unavailable(anthropic=True)
         except KeyError:
             return JSONResponse(
                 status_code=404,
@@ -1335,7 +1580,7 @@ def build_v3_app(
         if auth_err is not None:
             return auth_err
         eng = getattr(scheduler, "engine", None)
-        hashes: set[bytes | str] = set()
+        hashes: set[Any] = set()
         pc = getattr(eng, "prefix_cache", None) if eng is not None else None
         if pc is not None and hasattr(pc, "_lock") and hasattr(pc, "_entries"):
             with pc._lock:
@@ -1350,13 +1595,14 @@ def build_v3_app(
             rep_id,
             hashes,
             epoch=kv_digest_epoch_box[0],
+            created_at=(time.time() if clock_fn is time.monotonic else clock_fn()),
             tier_mask=("hbm+ddr5" if tkv is not None else "hbm"),
         )
         return digest.to_dict()
 
     @app.post("/internal/kv-directory/ingest")
     async def ingest_kv_directory_digest(request: Request):
-        auth_err = _check_api_key(request, api_key)
+        auth_err = _check_admin_key(request, admin_api_key)
         if auth_err is not None:
             return auth_err
         body, body_err = await _parse_json_body(request, anthropic=False)
@@ -1372,9 +1618,39 @@ def build_v3_app(
         accepted = kv_page_directory.ingest_digest(digest)
         return {"accepted": accepted, "replica_id": digest.replica_id, "epoch": digest.epoch}
 
+    @app.post("/internal/kv-directory/rank")
+    async def rank_kv_donors(request: Request):
+        auth_err = _check_admin_key(request, admin_api_key)
+        if auth_err is not None:
+            return auth_err
+        body, body_err = await _parse_json_body(request)
+        if body_err is not None or body is None:
+            return body_err
+        hashes = body.get("page_hashes")
+        excludes = body.get("exclude_replicas", [])
+        healthy = body.get("healthy_replicas")
+        if not isinstance(hashes, list) or any(not isinstance(value, str) for value in hashes):
+            return _invalid_request("page_hashes must be a list of hex strings")
+        for field_name, values in (("exclude_replicas", excludes), ("healthy_replicas", healthy)):
+            if values is None and field_name == "healthy_replicas":
+                continue
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                return _invalid_request(f"{field_name} must be a list of replica IDs")
+        try:
+            candidates = await asyncio.to_thread(
+                kv_page_directory.rank_donor_replicas,
+                [bytes.fromhex(value) for value in hashes],
+                exclude_replicas=excludes,
+                healthy_replicas=healthy,
+                min_contiguous_pages=body.get("min_contiguous_pages", 1),
+            )
+        except (TypeError, ValueError) as exc:
+            return _invalid_request(str(exc))
+        return {"candidates": [asdict(candidate) for candidate in candidates]}
+
     @app.post("/internal/kv-handoff/negotiate")
     async def kv_handoff_negotiate(request: Request):
-        auth_err = _check_api_key(request, api_key)
+        auth_err = _check_admin_key(request, admin_api_key)
         if auth_err is not None:
             return auth_err
         if kv_handoff is None:
@@ -1403,7 +1679,7 @@ def build_v3_app(
 
     @app.post("/internal/kv-handoff/import")
     async def kv_handoff_import(request: Request):
-        auth_err = _check_api_key(request, api_key)
+        auth_err = _check_admin_key(request, admin_api_key)
         if auth_err is not None:
             return auth_err
         if kv_handoff is None:
@@ -1442,23 +1718,13 @@ def build_v3_app(
 
     async def _parse_json_body(
         request: Request, *, anthropic: bool = False
-    ) -> tuple[Optional[dict[str, Any]], Optional[JSONResponse]]:
+    ) -> Tuple[Optional[dict[str, Any]], Optional[JSONResponse]]:
         try:
             body = await request.json()
         except Exception as exc:
-            err = (
-                {"error": {"type": "invalid_request_error", "message": f"Invalid JSON body: {exc}"}}
-                if anthropic
-                else {"error": {"message": f"Invalid JSON body: {exc}"}}
-            )
-            return None, JSONResponse(status_code=400, content=err)
+            return None, _invalid_request(f"Invalid JSON body: {exc}", anthropic=anthropic)
         if not isinstance(body, dict):
-            err = (
-                {"error": {"type": "invalid_request_error", "message": "Request body must be a JSON object"}}
-                if anthropic
-                else {"error": {"message": "Request body must be a JSON object"}}
-            )
-            return None, JSONResponse(status_code=400, content=err)
+            return None, _invalid_request("Request body must be a JSON object", anthropic=anthropic)
         return body, None
 
     def _scheduler_is_alive() -> bool:
@@ -1641,93 +1907,250 @@ def build_v3_app(
             reasoning_effort=reasoning_effort,
         )
 
+    try:
+        submit_parameters = inspect.signature(getattr(scheduler, "submit", None)).parameters
+    except (ValueError, TypeError):
+        submit_parameters = {}
+    submit_keywords = {
+        name
+        for name, parameter in submit_parameters.items()
+        if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    submit_accepts_kwargs = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in submit_parameters.values()
+    )
+
+    def _sampling_submission_args(sampling: Any, logit_bias_plan: Any) -> dict[str, Any]:
+        options: dict[str, Any] = {}
+        modifiers = {
+            name: getattr(sampling, name)
+            for name, default in (
+                ("top_k", 0),
+                ("min_p", 0.0),
+                ("frequency_penalty", 0.0),
+                ("presence_penalty", 0.0),
+                ("repetition_penalty", 1.0),
+            )
+            if getattr(sampling, name) != default
+        }
+        if modifiers or logit_bias_plan is not None:
+            if "parsed_sampling" in submit_keywords:
+                options["parsed_sampling"] = sampling
+            elif "sampling_params" in submit_keywords:
+                options["sampling_params"] = sampling
+            elif submit_accepts_kwargs:
+                options["parsed_sampling"] = sampling
+            elif modifiers.keys() <= submit_keywords:
+                options.update(modifiers)
+            else:
+                raise ValueError("The active scheduler does not support the requested sampling modifiers.")
+
+        if logit_bias_plan is not None:
+            if "logit_bias_plan" in submit_keywords or submit_accepts_kwargs:
+                options["logit_bias_plan"] = logit_bias_plan
+            elif "logit_bias" in submit_keywords:
+                options["logit_bias"] = sampling.logit_bias
+            elif not ("parsed_sampling" in options or "sampling_params" in options):
+                raise ValueError("The active scheduler does not support logit_bias.")
+        return options
+
+    def _prefill_budget_error(deadline: Any, prompt_size: int, *, anthropic: bool = False) -> Optional[JSONResponse]:
+        if deadline.source == "default":
+            return None
+        pending = getattr(scheduler, "_pending", ())
+        # A copy of the scheduler's deque avoids iteration during a concurrent append.
+        pending = pending.copy() if isinstance(pending, (deque, list)) else pending
+        queued_tokens = sum(len(getattr(req, "prompt_tokens", ())) for req in pending)
+        viability = deadline_propagator.evaluate_prefill_viability(
+            deadline, uncached_tokens=prompt_size, queued_prefill_tokens_ahead=queued_tokens,
+        )
+        if viability.viable:
+            return None
+        error = {
+            "type": "overloaded_error" if anthropic else "timeout_error",
+            "code": viability.reason,
+            "message": "Not enough time remains for prefill.",
+        }
+        return JSONResponse(
+            status_code=504,
+            content={"type": "error", "error": error} if anthropic else {"error": error},
+        )
+
+    def _pop_chat_admission() -> None:
+        decision = qos_admission_queue.pop_next()
+        if decision is not None:
+            decision.ticket.payload.set_result(None)
+
+    async def _wait_chat_admission(loop: Any, tenant_id: str, qos_tier: str, prompt_size: int) -> None:
+        ticket_id = uuid.uuid4().hex
+        ready = loop.create_future()
+        qos_admission_queue.enqueue(
+            ticket_id, tenant_id, qos_tier=qos_tier, uncached_tokens=max(1, prompt_size), payload=ready,
+        )
+        loop.call_soon(_pop_chat_admission)
+        try:
+            await asyncio.shield(ready)
+        finally:
+            if not ready.done():
+                qos_admission_queue.cancel(ticket_id)
+
+    def _prepend_instruction(messages: list[dict[str, Any]], hint: Optional[str]) -> list[dict[str, Any]]:
+        if not hint:
+            return messages
+        if messages and messages[0].get("role") == "system":
+            return [
+                {
+                    **messages[0],
+                    "content": f"{messages[0].get('content') or ''}\n\n{hint}".strip(),
+                },
+                *messages[1:],
+            ]
+        return [{"role": "system", "content": hint}, *messages]
+
     class _GenerationCall:
-        """Own one request's cancellation, quota reservation, and replay lease."""
+        """Own one request's cancellation, quota reservation, coalescer, and replay lease."""
 
         def __init__(
-            self, tenant_id: str, qos_tier: str, *, large_body: bool = False,
-            track_activity: bool = True, enforce_rate_limits: bool = True,
-        ):
+            self,
+            tenant_id: str,
+            qos_tier: str,
+            *,
+            headers: Any = None,
+            request_state: Any = None,
+            large_body: bool = False,
+            track_activity: bool = True,
+            enforce_rate_limits: bool = True,
+        ) -> None:
             self.tenant_id = tenant_id
             self.qos_tier = qos_tier
+            self.headers = headers if headers is not None else {}
+            self.request_state = request_state
             self.large_body = large_body
             self.track_activity = track_activity
             self.enforce_rate_limits = enforce_rate_limits
             self.cancelled = threading.Event()
             self.reservation_id: Optional[str] = None
-            self.rate_headers: dict[str, str] = {}
+            self.response_headers: dict[str, str] = {}
             self.idem_lease: Optional[IdempotencyAcquireResultV3] = None
-            self.output_tokens = 0
+            self.sse_stream_buf: Optional[Any] = None
+            self.output_tokens: int = 0
             self.span: Optional[_SLOSpan] = None
-            self.closed = False
+            self.activity_entered: bool = False
+            self.closed: bool = False
 
-        def reserve(self, prompt_tokens: list[int], max_tokens: int, *, anthropic: bool = False):
-            if not self.enforce_rate_limits or not (
-                _enforce_rate_limits or self.tenant_id in rate_limiter._overrides
-            ):
+        def record_error(self, code: str) -> None:
+            if self.request_state is not None:
+                self.request_state.inference_error = code
+
+        def reserve(
+            self, prompt_tokens_count: int, max_output_tokens: int, *, anthropic: bool = False
+        ) -> Optional[JSONResponse]:
+            has_ovr_fn = getattr(rate_limiter, "has_override", None)
+            has_ovr = (
+                bool(has_ovr_fn(self.tenant_id))
+                if callable(has_ovr_fn)
+                else (self.tenant_id in getattr(rate_limiter, "_overrides", ()))
+            )
+            if not self.enforce_rate_limits or not (_enforce_rate_limits or has_ovr):
                 return None
             decision = rate_limiter.check_and_reserve(
                 self.tenant_id,
                 qos_tier=self.qos_tier,
-                uncached_input_tokens=len(prompt_tokens),
+                uncached_input_tokens=prompt_tokens_count,
                 cached_input_tokens=0,
-                reserved_output_tokens=min(max(1, max_tokens), 1024),
+                reserved_output_tokens=min(max(1, max_output_tokens), 1024),
             )
-            self.reservation_id = decision.reservation_id
-            self.rate_headers = (
-                rate_limiter.format_anthropic_headers(decision) if anthropic
+            rate_headers = (
+                rate_limiter.format_anthropic_headers(decision)
+                if anthropic
                 else rate_limiter.format_openai_headers(decision)
             )
+            self.response_headers.update(rate_headers)
             if decision.allowed:
+                self.reservation_id = decision.reservation_id
                 return None
-            retry = next((v for k, v in self.rate_headers.items() if k.lower() == "retry-after"), "1")
-            error = {
+            retry = next((v for k, v in rate_headers.items() if k.lower() == "retry-after"), "1")
+            error: dict[str, Any] = {
                 "type": "rate_limit_error",
                 "message": f"Rate limit exceeded on {decision.limiting_dimension}; retry after {retry}s.",
             }
             if anthropic:
-                payload = {"type": "error", "error": error}
+                payload: dict[str, Any] = {"type": "error", "error": error}
             else:
                 error["code"] = "rate_limit_exceeded"
                 payload = {"error": error}
-            return JSONResponse(status_code=429, headers=self.rate_headers, content=payload)
+            return JSONResponse(status_code=429, headers=dict(self.response_headers), content=payload)
 
-        def submit(self, prompt_tokens: list[int], **kwargs: Any):
-            self.span = _SLOSpan(
-                self.tenant_id, slo_recorder, clock_fn,
-                flight_recorder=flight_recorder, qos_shaper=qos_shaper,
-                quota_ledger=quota_ledger, prompt_cache_savings=prompt_cache_savings,
-                qos_tier=self.qos_tier,
-            )
-            if self.track_activity:
+        def begin_execution(self) -> _SLOSpan:
+            if self.span is None:
+                self.span = _SLOSpan(
+                    self.tenant_id,
+                    slo_recorder,
+                    clock_fn,
+                    flight_recorder=flight_recorder,
+                    qos_shaper=qos_shaper,
+                    quota_ledger=quota_ledger,
+                    prompt_cache_savings=prompt_cache_savings,
+                    qos_tier=self.qos_tier,
+                )
+                if self.request_state is not None:
+                    self.request_state.inference_span = self.span
+            if self.track_activity and not self.activity_entered:
                 activity.enter()
+                self.activity_entered = True
+            return self.span
+
+        def bind_request(self, request_id: str, prompt_len: int) -> None:
+            if self.span is not None:
+                self.span.bind_request(request_id, prompt_len)
+
+        def submit(self, prompt_tokens: list[int], **kwargs: Any) -> Tuple[str, Any]:
+            self.begin_execution()
             request_id, out_q = scheduler.submit(
                 prompt_tokens, tenant_id=self.tenant_id, cancelled=self.cancelled, **kwargs,
             )
-            self.span.bind_request(request_id, len(prompt_tokens))
+            self.bind_request(request_id, len(prompt_tokens))
             return request_id, out_q
+
+        def open_sse_coalescer(self) -> Any:
+            buf = sse_coalescer_policy.open_stream()
+            self.sse_stream_buf = buf
+            return buf
 
         def on_chunk(self) -> None:
             if self.span is not None:
                 self.span.on_chunk()
 
-        def finish(self, *, prompt_tokens: int, cached_tokens: int,
-                   completion_tokens: int, finish_reason: str) -> None:
+        def finish(
+            self,
+            *,
+            prompt_tokens: int,
+            cached_tokens: int,
+            completion_tokens: int,
+            finish_reason: str,
+        ) -> None:
             self.output_tokens = int(completion_tokens)
             if self.span is not None:
                 self.span.finish(
-                    prompt_tokens=prompt_tokens, cached_tokens=cached_tokens,
-                    completion_tokens=completion_tokens, finish_reason=finish_reason,
+                    prompt_tokens=prompt_tokens,
+                    cached_tokens=cached_tokens,
+                    completion_tokens=completion_tokens,
+                    finish_reason=finish_reason,
                 )
 
         def incomplete_response(self, *, anthropic: bool = False) -> Optional[JSONResponse]:
             if self.span is None or self.span.recorded:
                 return None
-            payload = {"error": {"type": "overloaded_error" if anthropic else "server_error",
-                                 "message": "Generation ended without a result"}}
+            self.record_error("generation_incomplete")
+            payload: dict[str, Any] = {
+                "error": {
+                    "type": "overloaded_error" if anthropic else "server_error",
+                    "message": "Generation ended without a terminal result.",
+                }
+            }
             if anthropic:
                 payload["type"] = "error"
-            return JSONResponse(status_code=503, content=payload, headers=self.rate_headers)
+            return JSONResponse(status_code=503, content=payload, headers=dict(self.response_headers))
 
         def close(self) -> None:
             if self.closed:
@@ -1736,50 +2159,65 @@ def build_v3_app(
             self.cancelled.set()
             log = logging.getLogger(__name__)
             if self.idem_lease is not None:
+                lease, self.idem_lease = self.idem_lease, None
                 try:
-                    idempotency_registry.abort_inflight(self.idem_lease.scoped_key_hash)
+                    idempotency_registry.abort_inflight(lease.scoped_key_hash)
                 except Exception:
                     log.exception("Could not release the idempotency lease")
             if self.reservation_id is not None:
+                res_id, self.reservation_id = self.reservation_id, None
                 try:
                     rate_limiter.reconcile_completion(
-                        self.reservation_id, actual_output_tokens=self.output_tokens,
+                        res_id, actual_output_tokens=self.output_tokens,
                     )
                 except Exception:
                     log.exception("Could not reconcile the rate-limit reservation")
+            if self.sse_stream_buf is not None:
+                buf, self.sse_stream_buf = self.sse_stream_buf, None
+                try:
+                    buf.close()
+                except Exception:
+                    log.exception("Could not close SSE coalescer stream")
             if self.span is not None:
                 try:
                     self.span.release()
                 except Exception:
                     log.exception("Could not release generation telemetry")
-                if self.track_activity:
-                    try:
-                        activity.exit()
-                    except Exception:
-                        log.exception("Could not release the activity counter")
-
-    class _GenerationStream(StreamingResponse):
-        def __init__(self, iterator: AsyncIterator[bytes], call: _GenerationCall):
-            super().__init__(iterator, media_type="text/event-stream", headers=call.rate_headers)
-            self.call = call
-
-        async def __call__(self, scope, receive, send):
-            try:
-                await super().__call__(scope, receive, send)
-            finally:
+            if self.activity_entered:
+                self.activity_entered = False
                 try:
-                    # Also close an iterator interrupted while ASGI was sending a frame.
-                    await self.body_iterator.aclose()
-                finally:
-                    self.call.close()
+                    activity.exit()
+                except Exception:
+                    log.exception("Could not release the activity counter")
 
-    async def _dispatch_generation(request: Request, body: dict[str, Any], generate, *, anthropic=False):
+    async def _await_leader_lease(scoped_key_hash: str) -> Optional[IdempotencyAcquireResultV3]:
+        wait_async = getattr(idempotency_registry, "wait_for_leader_async", None)
+        cls_wait = getattr(type(idempotency_registry), "wait_for_leader", None)
+        inst_wait = getattr(idempotency_registry, "wait_for_leader", None)
+        sync_overridden = getattr(inst_wait, "__func__", inst_wait) is not cls_wait
+        if callable(wait_async) and not sync_overridden:
+            return await wait_async(scoped_key_hash)
+        return await asyncio.to_thread(idempotency_registry.wait_for_leader, scoped_key_hash)
+
+    async def _dispatch_generation(
+        request: Request,
+        body: dict[str, Any],
+        generate: Callable[[dict[str, Any], _GenerationCall], Any],
+        *,
+        anthropic: bool = False,
+    ) -> Any:
         tenant, qos = classify_qos_tier(request.headers, body)
-        call = _GenerationCall(tenant, qos, large_body=len(await request.body()) > 32 * 1024)
+        call = _GenerationCall(
+            tenant,
+            qos,
+            headers=request.headers,
+            request_state=getattr(request, "state", None),
+            large_body=len(await request.body()) > 32 * 1024,
+        )
         streaming = False
 
-        def idem_error(status: int, message: str):
-            error = {"error": {"type": "idempotency_error", "message": message}}
+        def idem_error(status: int, message: str) -> JSONResponse:
+            error: dict[str, Any] = {"error": {"type": "idempotency_error", "message": message}}
             if anthropic:
                 error["type"] = "error"
             return JSONResponse(status_code=status, content=error)
@@ -1788,10 +2226,14 @@ def build_v3_app(
             try:
                 key = idempotency_registry.extract_idempotency_key(request.headers)
             except ValueError as exc:
-                return idem_error(400, str(exc))
+                return _invalid_request(str(exc), anthropic=anthropic)
             if key is not None:
                 acquisition = idempotency_registry.begin(
-                    tenant, key, endpoint=request.url.path, body=body, is_stream=bool(body.get("stream")),
+                    tenant,
+                    key,
+                    endpoint=request.url.path,
+                    body=body,
+                    is_stream=bool(body.get("stream")),
                 )
                 if acquisition.action == "conflict_payload_mismatch":
                     return idem_error(422, "Idempotency-Key reused with different request payload")
@@ -1801,11 +2243,9 @@ def build_v3_app(
                     call.idem_lease = acquisition
                 else:
                     if acquisition.action == "follower_await":
-                        # Despite its name, this field carries the opaque lease, not a digest
-                        # to hex-encode or copy. Wait on the exact observed generation.
-                        acquisition = await asyncio.to_thread(
-                            idempotency_registry.wait_for_leader, acquisition.scoped_key_hash,
-                        )
+                        # Preserve the exact _AcquiredKey handle so followers wait on the
+                        # observed leader generation rather than a later replacement.
+                        acquisition = await _await_leader_lease(acquisition.scoped_key_hash)
                     if acquisition is not None and acquisition.cached_response_bytes is not None:
                         return Response(
                             content=acquisition.cached_response_bytes,
@@ -1818,12 +2258,18 @@ def build_v3_app(
             if isinstance(result, _GenerationStream):
                 streaming = True
                 return result
-            if call.idem_lease is not None or call.rate_headers:
+            if call.idem_lease is not None or call.response_headers:
                 if not isinstance(result, Response):
-                    result = JSONResponse(content=result, headers=call.rate_headers)
-                if call.idem_lease is not None and result.status_code < 400 and not call.cancelled.is_set():
+                    result = JSONResponse(content=result, headers=call.response_headers)
+                if (
+                    call.idem_lease is not None
+                    and result.status_code < 400
+                    and not call.cancelled.is_set()
+                ):
                     idempotency_registry.complete_success(
-                        call.idem_lease.scoped_key_hash, status_code=result.status_code, response_bytes=result.body,
+                        call.idem_lease.scoped_key_hash,
+                        status_code=result.status_code,
+                        response_bytes=result.body,
                     )
                     call.idem_lease = None
             return result
@@ -1831,7 +2277,7 @@ def build_v3_app(
             if not streaming:
                 call.close()
 
-    async def _estimate_prompt(messages, tools, call: _GenerationCall):
+    async def _estimate_prompt(messages: Any, tools: Any, call: _GenerationCall) -> Any:
         if call.large_body:
             return await asyncio.to_thread(pretokenization_guard.estimate, messages, tools=tools)
         return pretokenization_guard.estimate(messages, tools=tools)
@@ -1868,8 +2314,42 @@ def build_v3_app(
             return body_err
         return await _dispatch_generation(request, body, _generate_chat)
 
-    async def _generate_chat(body: dict[str, Any], call: _GenerationCall):
+    async def _generate_chat(body: dict[str, Any], call: _GenerationCall) -> Any:
         stream = bool(body.get("stream", False))
+        n_choices = body.get("n", 1)
+        if type(n_choices) is not int or not 1 <= n_choices <= 8:
+            return _invalid_request("n must be an integer between 1 and 8")
+        if stream and n_choices != 1:
+            return _invalid_request("n > 1 is not supported for streaming requests")
+        try:
+            thinking = body.get("thinking")
+            if thinking is not None and not isinstance(thinking, dict):
+                raise ValueError("thinking must be an object")
+            reasoning_effort = body.get("reasoning_effort") or (thinking or {}).get("effort")
+            raw_max = (
+                body.get("max_completion_tokens")
+                if body.get("max_completion_tokens") is not None
+                else body.get("max_tokens")
+            )
+            if isinstance(raw_max, bool):
+                raise ValueError("max_tokens must be an integer")
+            max_tokens = int(raw_max if raw_max is not None else 4096)
+            if max_tokens < 1:
+                raise ValueError("max_tokens must be positive")
+            base_seed = body.get("seed", 0)
+            if base_seed is None:
+                base_seed = 0
+            if n_choices > 1 and type(base_seed) is not int:
+                raise ValueError("seed must be an integer")
+            logit_bias_plan = (
+                logit_bias_compiler.compile(body["logit_bias"])
+                if body.get("logit_bias") is not None
+                else None
+            )
+            deadline = deadline_propagator.extract_budget(call.headers)
+        except (TypeError, ValueError, OverflowError) as exc:
+            return _invalid_request(str(exc))
+
         raw_messages_c = body.get("messages")
         if raw_messages_c is None:
             raw_messages_c = []
@@ -1878,27 +2358,21 @@ def build_v3_app(
             try:
                 rf_plan_c = response_format_coordinator.resolve_openai_chat(body.get("response_format"))
             except (ResponseFormatValidationError, ValueError) as exc:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": {"type": "invalid_request_error", "message": str(exc)}},
-                )
+                return _invalid_request(str(exc))
         try:
             canon_c = message_canonicalizer.canonicalize_openai_messages(raw_messages_c)
         except (UnsupportedModalityError, ValueError) as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
-            )
+            return _invalid_request(str(exc))
         messages = list(canon_c.messages)
-        if rf_plan_c is not None and rf_plan_c.system_instruction_hint:
-            if messages and messages[0].get("role") == "system":
-                messages[0] = {
-                    **messages[0],
-                    "content": f"{messages[0].get('content') or ''}\n\n{rf_plan_c.system_instruction_hint}".strip(),
-                }
-            else:
-                messages.insert(0, {"role": "system", "content": rf_plan_c.system_instruction_hint})
+        loop_verdict = tool_loop_breaker.evaluate_messages(messages)
+        if loop_verdict.action == "reject_runaway_loop":
+            return _invalid_request("Repeated tool calls are not making progress.")
+        messages = tool_loop_breaker.apply_warning_if_needed(messages, loop_verdict)
+        if rf_plan_c is not None:
+            messages = _prepend_instruction(messages, rf_plan_c.system_instruction_hint)
         tools = body.get("tools")
+        if tools is not None and (not isinstance(tools, list) or any(not isinstance(tool, dict) for tool in tools)):
+            return _invalid_request("tools must be a list of objects")
         tc_plan_c = None
         if body.get("tool_choice") is not None or body.get("parallel_tool_calls") is not None:
             try:
@@ -1910,13 +2384,8 @@ def build_v3_app(
                     ),
                 )
             except (ToolChoiceConstraintError, ValueError) as exc:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": {"type": "invalid_request_error", "message": str(exc)}},
-                )
+                return _invalid_request(str(exc))
             tools = list(tc_plan_c.effective_tools) if tc_plan_c.effective_tools else None
-        reasoning_effort = body.get("reasoning_effort") or (body.get("thinking") or {}).get("effort")
-        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         try:
             parsed_sampling = parse_request_sampling_params(
                 body,
@@ -1924,11 +2393,9 @@ def build_v3_app(
                 default_top_p=default_top_p,
                 vocab_size=max(_tok_vocab_n, 201_088),
             )
+            sampling_args = _sampling_submission_args(parsed_sampling, logit_bias_plan)
         except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
-            )
+            return _invalid_request(str(exc))
         temperature = parsed_sampling.temperature
         top_p = parsed_sampling.top_p
         raw_stop = body.get("stop")
@@ -1960,8 +2427,6 @@ def build_v3_app(
                 },
             )
 
-        # Offload large prompt rendering + BPE encoding off the asyncio event loop so 294K-320K prompts
-        # never stall concurrent SSE token streams under 20-30 active sessions.
         messages, prompt_tokens = await asyncio.to_thread(
             _render_and_encode_guarded, messages, tools, reasoning_effort
         )
@@ -1986,28 +2451,109 @@ def build_v3_app(
                 },
             )
 
-        loop = asyncio.get_running_loop()
-        limited = call.reserve(prompt_tokens, max_tokens)
+        max_tokens = min(max_tokens, max_context - len(prompt_tokens))
+        advisory = compaction_advisor.evaluate(
+            messages, prompt_tokens=len(prompt_tokens), reserved_output_tokens=max_tokens,
+        )
+        call.response_headers.update(compaction_advisor.format_advisory_headers(advisory))
+        deadline_error = _prefill_budget_error(deadline, len(prompt_tokens))
+        if deadline_error is not None:
+            return deadline_error
+
+        fork_plan = None
+        branches = 1
+        if n_choices > 1:
+            free_slots, free_kv_pages, _ = _available_inference_capacity()
+            try:
+                fork_plan = fork_coordinator.plan_fork(
+                    uuid.uuid4().hex,
+                    len(prompt_tokens),
+                    n=n_choices,
+                    temperature=temperature,
+                    free_slots=max(1, free_slots),
+                    free_kv_pages=free_kv_pages,
+                    max_completion_tokens=max_tokens,
+                    base_seed=base_seed,
+                )
+            except BufferError as exc:
+                return JSONResponse(status_code=503, content={"error": {"message": str(exc)}})
+            branches = fork_plan.tpu_branches_to_run
+
+        limited = call.reserve(len(prompt_tokens), max_tokens * branches)
         if limited is not None:
             return limited
-        req_id, out_q = call.submit(
-            prompt_tokens,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop_strings=stop_strings,
-            loop=loop,
-        )
+
+        loop = asyncio.get_running_loop()
+        sess_id = call.headers.get("x-torad-session-id") if call.headers is not None else None
+        session_key = json.dumps((call.tenant_id, sess_id)) if sess_id else None
+
+        def record_turn_completion(calls_done: list[dict[str, Any]], fin_r: str) -> None:
+            if session_key is not None:
+                think_time_predictor.record_turn_completed(
+                    session_key,
+                    tenant_id=call.tenant_id,
+                    finish_reason=fin_r,
+                    assistant_tool_names=[(c.get("function") or {}).get("name", "") for c in calls_done],
+                )
+
+        if session_key is not None:
+            think_time_predictor.record_next_turn_arrived(session_key)
+
+        call.begin_execution()
+
+        async def submit_chat_branch(branch: int) -> Tuple[str, Any]:
+            await _wait_chat_admission(loop, call.tenant_id, call.qos_tier, len(prompt_tokens))
+            opts = sampling_args
+            if fork_plan is not None and ("seed" in submit_keywords or submit_accepts_kwargs):
+                opts = {**sampling_args, "seed": fork_plan.branch_seeds[branch]}
+            return scheduler.submit(
+                prompt_tokens,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop_strings=stop_strings,
+                loop=loop,
+                cancelled=call.cancelled,
+                tenant_id=call.tenant_id,
+                **opts,
+            )
+
+        try:
+            req_id, out_q = await submit_chat_branch(0)
+        except BufferError:
+            return JSONResponse(status_code=503, content={"error": {"message": "Admission queue is full."}})
+        call.bind_request(req_id, len(prompt_tokens))
         await asyncio.to_thread(_maybe_observe_autopin, messages, tools, reasoning_effort, prompt_tokens)
         created = int(time.time())
 
         if stream:
+            sse_buf = call.open_sse_coalescer()
+
             async def _sse_gen() -> AsyncIterator[bytes]:
                 pending_get: Optional[asyncio.Task[Any]] = None
-                seen_first_oai = [False]
                 s_reason: list[str] = []
                 s_content: list[str] = []
                 s_tcs: list[dict[str, Any]] = []
+
+                def encode_delta(delta: dict[str, Any]) -> bytes:
+                    chunk = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                    }
+                    return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+
+                def encode_flush(frame: Any) -> bytes:
+                    delta: dict[str, Any] = {}
+                    if frame.reasoning_delta:
+                        delta["reasoning_content"] = frame.reasoning_delta
+                    if frame.text_delta:
+                        delta["content"] = frame.text_delta
+                    return encode_delta(delta)
+
+                flush_deadline: Optional[float] = None
                 try:
                     first_chunk = {
                         "id": req_id,
@@ -2021,22 +2567,38 @@ def build_v3_app(
                     while True:
                         if pending_get is None:
                             pending_get = asyncio.ensure_future(aget_stream_item(out_q, loop))
-                        done_set, _ = await asyncio.wait({pending_get}, timeout=sse_heartbeat_s)
+                        wait_s = sse_heartbeat_s
+                        if flush_deadline is not None:
+                            wait_s = min(wait_s, max(0.0, flush_deadline - loop.time()))
+                        done_set, _ = await asyncio.wait({pending_get}, timeout=wait_s)
                         if not done_set:
+                            if flush_deadline is not None:
+                                frame = sse_buf.flush_immediate("timer")
+                                flush_deadline = None
+                                if frame is not None:
+                                    yield encode_flush(frame)
+                                continue
                             if not _scheduler_is_alive():
-                                yield f"data: {json.dumps({'error': {'message': 'Scheduler thread stopped unexpectedly'}})}\n\n".encode("utf-8")
-                                break
+                                call.record_error("scheduler_stopped")
+                                yield b'data: {"error":{"message":"Scheduler stopped"}}\n\n'
+                                return
                             yield b": keepalive\n\n"
                             continue
                         item = pending_get.result()
                         pending_get = None
-                        if item is None:
-                            break
-                        item = _maybe_coalesce_ready_backlog(item, out_q, seen_first_oai)
-                        if "error" in item:
-                            yield f"data: {json.dumps({'error': {'message': item['error']}})}\n\n".encode("utf-8")
-                            break
+                        if item is None or "error" in item:
+                            frame = sse_buf.flush_immediate("error")
+                            if frame is not None:
+                                yield encode_flush(frame)
+                            call.record_error("generation_incomplete" if item is None else "scheduler_error")
+                            err_msg = "Generation ended without a terminal result." if item is None else item["error"]
+                            yield f"data: {json.dumps({'error': {'message': err_msg}})}\n\n".encode("utf-8")
+                            return
                         if item.get("done"):
+                            frame = sse_buf.flush_immediate()
+                            if frame is not None:
+                                yield encode_flush(frame)
+                            record_turn_completion(s_tcs, item["finish_reason"])
                             _maybe_record_turn_tokens(
                                 messages,
                                 tools,
@@ -2070,31 +2632,31 @@ def build_v3_app(
                                 },
                             }
                             yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n".encode("utf-8")
-                            continue
+                            break
                         call.on_chunk()
                         if item.get("tool_calls"):
                             s_tcs.extend(item["tool_calls"])
-                        delta_obj: dict[str, Any] = {}
-                        if item.get("reasoning"):
-                            s_reason.append(item["reasoning"])
-                            delta_obj["reasoning_content"] = item["reasoning"]
-                        if item.get("content"):
-                            s_content.append(item["content"])
-                            delta_obj["content"] = item["content"]
-                        stream_tcs = item.get("tool_call_deltas")
+                        reasoning = item.get("reasoning") or ""
+                        content = item.get("content") or ""
+                        if reasoning:
+                            s_reason.append(reasoning)
+                        if content:
+                            s_content.append(content)
+                        frame = sse_buf.push_delta(text=content, reasoning=reasoning)
+                        if frame is not None:
+                            yield encode_flush(frame)
+                            flush_deadline = None
+                        if (reasoning or content) and (frame is None or frame.flush_reason == "channel_switch"):
+                            # A channel switch flushes the old frame but retains this delta.
+                            if flush_deadline is None:
+                                flush_deadline = loop.time() + sse_coalescer_policy._current_window_ms() / 1000.0
+                        stream_tcs = item.get("tool_call_deltas") if "tool_call_deltas" in item else item.get("tool_calls")
                         if stream_tcs:
-                            delta_obj["tool_calls"] = stream_tcs
-                        elif "tool_call_deltas" not in item and item.get("tool_calls"):
-                            delta_obj["tool_calls"] = item["tool_calls"]
-                        if delta_obj:
-                            chunk = {
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_id,
-                                "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
-                            }
-                            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                            frame = sse_buf.flush_immediate()
+                            flush_deadline = None
+                            if frame is not None:
+                                yield encode_flush(frame)
+                            yield encode_delta({"tool_calls": stream_tcs})
                     yield b"data: [DONE]\n\n"
                 finally:
                     if pending_get is not None and not pending_get.done():
@@ -2103,96 +2665,113 @@ def build_v3_app(
 
             return _GenerationStream(_sse_gen(), call)
 
-        reason_parts: list[str] = []
-        content_parts: list[str] = []
-        tool_calls: list[dict[str, Any]] = []
-        finish_reason = "stop"
+        outcomes: list[CandidateBranchOutcome] = []
+        choices: list[dict[str, Any]] = []
         prompt_n = len(prompt_tokens)
         cached_n = 0
         comp_n = 0
-        gen_before_eos: Any = None
-        stopped_tid_c: Optional[int] = None
-        while True:
-            item = await aget_stream_item(out_q, loop)
-            if item is None:
-                break
-            if "error" in item:
-                return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
-            if item.get("done"):
-                finish_reason = item["finish_reason"]
-                prompt_n = item["prompt_tokens"]
-                cached_n = int(item.get("cached_tokens", 0))
-                comp_n = item["completion_tokens"]
-                gen_before_eos = item.get("generated_tokens_before_eos")
-                stopped_tid_c = item.get("stopped_token_id")
-                call.finish(
-                    prompt_tokens=prompt_n,
-                    cached_tokens=cached_n,
-                    completion_tokens=comp_n,
-                    finish_reason=finish_reason,
+        first_finish = "stop"
+        for branch in range(branches):
+            if branch > 0:
+                try:
+                    _, out_q = await submit_chat_branch(branch)
+                except BufferError:
+                    return JSONResponse(status_code=503, content={"error": {"message": "Admission queue is full."}})
+            reason_parts: list[str] = []
+            content_parts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
+            done_item: Optional[dict[str, Any]] = None
+            while True:
+                item = await aget_stream_item(out_q, loop)
+                if item is None:
+                    break
+                if "error" in item:
+                    call.record_error("scheduler_error")
+                    return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
+                if item.get("done"):
+                    done_item = item
+                    continue
+                call.on_chunk()
+                if item.get("reasoning"):
+                    reason_parts.append(item["reasoning"])
+                if item.get("content"):
+                    content_parts.append(item["content"])
+                if item.get("tool_calls"):
+                    tool_calls.extend(item["tool_calls"])
+            if done_item is None:
+                incomplete = call.incomplete_response()
+                if incomplete is not None:
+                    return incomplete
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": {"type": "server_error", "message": "Generation ended without a terminal result."}},
                 )
-                continue
-            call.on_chunk()
-            if item.get("reasoning"):
-                reason_parts.append(item["reasoning"])
-            if item.get("content"):
-                content_parts.append(item["content"])
-            if item.get("tool_calls"):
-                tool_calls.extend(item["tool_calls"])
+            finish_reason = done_item["finish_reason"]
+            branch_tokens = int(done_item["completion_tokens"])
+            comp_n += branch_tokens
+            call.output_tokens = comp_n
+            if branch == 0:
+                first_finish = finish_reason
+                prompt_n = done_item["prompt_tokens"]
+                cached_n = int(done_item.get("cached_tokens", 0))
+                _maybe_record_turn_tokens(
+                    messages,
+                    tools,
+                    reasoning_effort,
+                    prompt_tokens,
+                    reason_parts,
+                    content_parts,
+                    tool_calls,
+                    finish_reason,
+                    done_item.get("generated_tokens_before_eos"),
+                    done_item.get("stopped_token_id"),
+                )
+            content = sanitize_utf8_text_strict("".join(content_parts))
+            reasoning = sanitize_utf8_text_strict("".join(reason_parts))
+            if tc_plan_c is not None:
+                post = tool_choice_governor.postprocess_assistant_output(
+                    tc_plan_c, text=content, tool_calls=tool_calls, strict=False,
+                )
+                content, tool_calls = post.text, list(post.tool_calls)
+                if not tool_calls and finish_reason == "tool_calls":
+                    finish_reason = "stop"
+            if rf_plan_c is not None and rf_plan_c.mode != "text":
+                val = response_format_coordinator.validate_and_extract_output(rf_plan_c, content)
+                if val.stripped_markdown_fence and val.clean_json_text is not None:
+                    content = val.clean_json_text
+            if tool_calls and tools:
+                tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)
+            if branch == 0:
+                record_turn_completion(tool_calls, finish_reason)
+            if fork_plan is not None:
+                outcomes.append(
+                    CandidateBranchOutcome(
+                        branch, content, reasoning, tuple(tool_calls), finish_reason, branch_tokens
+                    )
+                )
+            else:
+                msg: dict[str, Any] = {"role": "assistant", "content": content or (None if tool_calls else "")}
+                if reasoning:
+                    msg["reasoning_content"] = reasoning
+                if tool_calls:
+                    msg["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
+                choices.append({"index": 0, "message": msg, "finish_reason": finish_reason})
 
-        incomplete = call.incomplete_response()
-        if incomplete is not None:
-            return incomplete
-
-        _maybe_record_turn_tokens(
-            messages,
-            tools,
-            reasoning_effort,
-            prompt_tokens,
-            reason_parts,
-            content_parts,
-            tool_calls,
-            finish_reason,
-            gen_before_eos,
-            stopped_tid_c,
+        if fork_plan is not None:
+            choices, comp_n = fork_coordinator.expand_and_format_openai_choices(fork_plan, outcomes)
+        call.finish(
+            prompt_tokens=prompt_n,
+            cached_tokens=cached_n,
+            completion_tokens=comp_n,
+            finish_reason=first_finish,
         )
 
-        if tc_plan_c is not None:
-            post_tc_c = tool_choice_governor.postprocess_assistant_output(
-                tc_plan_c,
-                text="".join(content_parts),
-                tool_calls=tool_calls,
-                strict=False,
-            )
-            tool_calls = list(post_tc_c.tool_calls)
-            if not tool_calls and finish_reason == "tool_calls":
-                finish_reason = "stop"
-
-        msg: dict[str, Any] = {
-            "role": "assistant",
-            "content": (
-                sanitize_utf8_text_strict("".join(content_parts))
-                if content_parts
-                else (None if tool_calls else "")
-            ),
-        }
-        if reason_parts:
-            msg["reasoning_content"] = sanitize_utf8_text_strict("".join(reason_parts))
-        if rf_plan_c is not None and rf_plan_c.mode != "text" and isinstance(msg.get("content"), str):
-            rf_val_c = response_format_coordinator.validate_and_extract_output(rf_plan_c, msg["content"])
-            if rf_val_c.stripped_markdown_fence and rf_val_c.clean_json_text is not None:
-                msg["content"] = rf_val_c.clean_json_text
-        if tool_calls:
-            if tools:
-                tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)
-            msg["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
-
-        resp_payload_c = {
+        return {
             "id": req_id,
             "object": "chat.completion",
             "created": created,
             "model": model_id,
-            "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+            "choices": choices,
             "usage": {
                 "prompt_tokens": prompt_n,
                 "completion_tokens": comp_n,
@@ -2200,7 +2779,6 @@ def build_v3_app(
                 "prompt_tokens_details": {"cached_tokens": cached_n},
             },
         }
-        return resp_payload_c
 
     @app.post("/v1/completions")
     async def legacy_completions(request: Request):
@@ -2239,17 +2817,29 @@ def build_v3_app(
             return body_err_l
         return await _dispatch_generation(request, body_l, _generate_legacy)
 
-    async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall):
+    async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall) -> Any:
         try:
+            deadline_l = deadline_propagator.extract_budget(call.headers)
             resolved_l = legacy_completions_bridge.resolve_request(
                 body_l,
                 max_vocab_id=(_tok_vocab_n - 1 if _tok_vocab_n > 0 else 201_087),
             )
-        except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
+            logit_bias_l = (
+                logit_bias_compiler.compile(body_l["logit_bias"])
+                if body_l.get("logit_bias") is not None
+                else None
             )
+            parsed_sampling_l = parse_request_sampling_params(
+                body_l,
+                default_temperature=(
+                    default_temperature if resolved_l.temperature is None else resolved_l.temperature
+                ),
+                default_top_p=(default_top_p if resolved_l.top_p is None else resolved_l.top_p),
+                vocab_size=max(_tok_vocab_n, 201_088),
+            )
+            sampling_args_l = _sampling_submission_args(parsed_sampling_l, logit_bias_l)
+        except (TypeError, ValueError, OverflowError) as exc:
+            return _invalid_request(str(exc))
 
         if resolved_l.pretokenized_ids is not None:
             prompt_tokens_l = list(resolved_l.pretokenized_ids)
@@ -2258,10 +2848,7 @@ def build_v3_app(
                 lambda: list(tokenizer.encode(resolved_l.rendered_prompt_text or "", add_special_tokens=False).ids)
             )
         if not prompt_tokens_l:
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"type": "invalid_request_error", "message": "prompt encoded to zero tokens"}},
-            )
+            return _invalid_request("prompt encoded to zero tokens")
         if len(prompt_tokens_l) >= max_context:
             max_prompt_l = max(1, max_context - 1)
             return JSONResponse(
@@ -2281,11 +2868,15 @@ def build_v3_app(
                 },
             )
         eff_max_tokens_l = min(resolved_l.max_tokens, max(1, max_context - len(prompt_tokens_l)))
+        deadline_err_l = _prefill_budget_error(deadline_l, len(prompt_tokens_l))
+        if deadline_err_l is not None:
+            return deadline_err_l
+
         temp_l = default_temperature if resolved_l.temperature is None else resolved_l.temperature
         top_p_l = default_top_p if resolved_l.top_p is None else resolved_l.top_p
 
         loop_l = asyncio.get_running_loop()
-        limited = call.reserve(prompt_tokens_l, eff_max_tokens_l)
+        limited = call.reserve(len(prompt_tokens_l), eff_max_tokens_l)
         if limited is not None:
             return limited
         raw_req_id_l, out_q_l = call.submit(
@@ -2295,6 +2886,7 @@ def build_v3_app(
             top_p=top_p_l,
             stop_strings=resolved_l.stop_sequences,
             loop=loop_l,
+            **sampling_args_l,
         )
         cmpl_id_l = f"cmpl-{raw_req_id_l}" if not str(raw_req_id_l).startswith("cmpl-") else str(raw_req_id_l)
         created_l = int(time.time())
@@ -2304,37 +2896,67 @@ def build_v3_app(
             else None
         )
 
+        echo_text_l = resolved_l.echo_prefix_text
+        decode_l = getattr(tokenizer, "decode", None)
+        if resolved_l.echo and resolved_l.pretokenized_ids is not None and callable(decode_l):
+            echo_text_l = await asyncio.to_thread(decode_l, list(resolved_l.pretokenized_ids))
+        echo_text_l = sanitize_utf8_text_strict(echo_text_l)
+
+        def legacy_logprobs(text: str, initial_offset: int, entries: Sequence[Any] = ()) -> Optional[dict[str, Any]]:
+            if empty_lp_l is None:
+                return None
+            if entries:
+                return legacy_completions_bridge.format_legacy_logprobs(
+                    entries, initial_text_offset=initial_offset,
+                )
+            if not text:
+                return empty_lp_l
+            # This scheduler does not carry sampled logprobs. Its tokenizer can
+            # identify character spans, but probabilities must remain unknown.
+            encoding = tokenizer.encode(text, add_special_tokens=False)
+            offsets = getattr(encoding, "offsets", ())
+            spans = [(start, end) for start, end in offsets if end > start]
+            return {
+                "tokens": [text[start:end] for start, end in spans],
+                "text_offset": [initial_offset + start for start, _ in spans],
+                "token_logprobs": [None] * len(spans),
+                "top_logprobs": [None] * len(spans),
+            }
+
         if resolved_l.stream:
             async def _legacy_sse_gen() -> AsyncIterator[bytes]:
                 pending_get_l: Optional[asyncio.Task[Any]] = None
-                seen_first_l = [False]
+                text_offset = len(echo_text_l)
                 try:
-                    if resolved_l.echo_prefix_text:
+                    if echo_text_l:
                         yield legacy_completions_bridge.format_sse_chunk(
                             request_id=cmpl_id_l,
                             model=model_id,
                             created=created_l,
-                            text_delta=sanitize_utf8_text_strict(resolved_l.echo_prefix_text),
-                            logprobs_payload=empty_lp_l,
+                            text_delta=echo_text_l,
+                            logprobs_payload=await asyncio.to_thread(legacy_logprobs, echo_text_l, 0),
                         )
+                    seen_first_l = [False]
                     while True:
                         if pending_get_l is None:
                             pending_get_l = asyncio.ensure_future(aget_stream_item(out_q_l, loop_l))
                         done_set_l, _ = await asyncio.wait({pending_get_l}, timeout=sse_heartbeat_s)
                         if not done_set_l:
                             if not _scheduler_is_alive():
+                                call.record_error("scheduler_stopped")
                                 yield f"data: {json.dumps({'error': {'message': 'Scheduler thread stopped unexpectedly'}})}\n\n".encode("utf-8")
-                                break
+                                return
                             yield b": keepalive\n\n"
                             continue
                         item_l = pending_get_l.result()
                         pending_get_l = None
-                        if item_l is None:
-                            break
-                        item_l = _maybe_coalesce_ready_backlog(item_l, out_q_l, seen_first_l)
-                        if "error" in item_l:
-                            yield f"data: {json.dumps({'error': {'message': item_l['error']}})}\n\n".encode("utf-8")
-                            break
+                        if item_l is None or "error" in item_l:
+                            call.record_error("generation_incomplete" if item_l is None else "scheduler_error")
+                            err_l = "Generation ended without a terminal result." if item_l is None else item_l["error"]
+                            yield f"data: {json.dumps({'error': {'message': err_l}})}\n\n".encode("utf-8")
+                            return
+                        if empty_lp_l is None:
+                            item_l = _maybe_coalesce_ready_backlog(item_l, out_q_l, seen_first_l)
                         if item_l.get("done"):
                             fin_l = str(item_l.get("finish_reason") or "stop")
                             p_tok_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
@@ -2360,7 +2982,7 @@ def build_v3_app(
                                     "prompt_tokens_details": {"cached_tokens": c_tok_l},
                                 },
                             )
-                            continue
+                            break
                         call.on_chunk()
                         piece_l = sanitize_utf8_text_strict(
                             (item_l.get("reasoning") or "") + (item_l.get("content") or "")
@@ -2371,8 +2993,11 @@ def build_v3_app(
                                 model=model_id,
                                 created=created_l,
                                 text_delta=piece_l,
-                                logprobs_payload=empty_lp_l,
+                                logprobs_payload=legacy_logprobs(
+                                    piece_l, text_offset, item_l.get("token_logprobs", ())
+                                ),
                             )
+                            text_offset += len(piece_l)
                     yield b"data: [DONE]\n\n"
                 finally:
                     if pending_get_l is not None and not pending_get_l.done():
@@ -2381,6 +3006,7 @@ def build_v3_app(
 
             return _GenerationStream(_legacy_sse_gen(), call)
 
+        token_logprobs_l: list[Any] = []
         text_parts_l: list[str] = []
         finish_reason_l = "stop"
         prompt_n_l = len(prompt_tokens_l)
@@ -2391,6 +3017,7 @@ def build_v3_app(
             if item_l is None:
                 break
             if "error" in item_l:
+                call.record_error("scheduler_error")
                 return JSONResponse(status_code=500, content={"error": {"message": item_l["error"]}})
             if item_l.get("done"):
                 finish_reason_l = str(item_l.get("finish_reason") or "stop")
@@ -2405,6 +3032,7 @@ def build_v3_app(
                 )
                 continue
             call.on_chunk()
+            token_logprobs_l.extend(item_l.get("token_logprobs") or ())
             if item_l.get("reasoning"):
                 text_parts_l.append(item_l["reasoning"])
             if item_l.get("content"):
@@ -2414,19 +3042,28 @@ def build_v3_app(
         if incomplete is not None:
             return incomplete
 
-        resp_payload_l = legacy_completions_bridge.format_completion_response(
+        generated_text_l = sanitize_utf8_text_strict("".join(text_parts_l))
+        logprobs_l = None
+        if empty_lp_l is not None:
+            logprobs_l = await asyncio.to_thread(
+                legacy_logprobs, generated_text_l, len(echo_text_l), token_logprobs_l,
+            )
+            if echo_text_l and logprobs_l is not None:
+                echo_probs_l = await asyncio.to_thread(legacy_logprobs, echo_text_l, 0)
+                if echo_probs_l is not None:
+                    logprobs_l = {key: echo_probs_l[key] + vals for key, vals in logprobs_l.items()}
+        return legacy_completions_bridge.format_completion_response(
             request_id=cmpl_id_l,
             model=model_id,
             created=created_l,
-            text=sanitize_utf8_text_strict("".join(text_parts_l)),
+            text=generated_text_l,
             finish_reason=finish_reason_l,
             prompt_tokens=prompt_n_l,
             completion_tokens=comp_n_l,
             cached_tokens=cached_n_l,
-            echo_prefix_text=sanitize_utf8_text_strict(resolved_l.echo_prefix_text),
-            logprobs_payload=empty_lp_l,
+            echo_prefix_text=echo_text_l,
+            logprobs_payload=logprobs_l,
         )
-        return resp_payload_l
 
     @app.post("/v1/responses")
     async def openai_responses(request: Request):
@@ -2460,33 +3097,59 @@ def build_v3_app(
             return body_err
         return await _dispatch_generation(request, body, _generate_responses)
 
-    async def _generate_responses(body: dict[str, Any], call: _GenerationCall):
+    async def _generate_responses(body: dict[str, Any], call: _GenerationCall) -> Any:
         stream_r = bool(body.get("stream", False))
         rf_plan_r = None
         try:
+            deadline_r = deadline_propagator.extract_budget(call.headers)
             if body.get("text") is not None:
                 rf_plan_r = response_format_coordinator.resolve_openai_responses(body.get("text"))
-            if _responses_resolve_scoped and _responses_write_scoped:
-                resolved = responses_bridge.resolve_request(body, tenant_id=call.tenant_id)
+            r_scope = _responses_scope_kw(responses_bridge.resolve_request, call.tenant_id)
+            w_scope = _responses_scope_kw(responses_bridge.build_and_store_response, call.tenant_id)
+            if r_scope is not None and w_scope is not None:
+                resolved = responses_bridge.resolve_request(body, **r_scope)
             elif call.tenant_id == "default":
                 resolved = responses_bridge.resolve_request(body)
             else:
                 if body.get("previous_response_id"):
                     raise KeyError(body["previous_response_id"])
                 resolved = responses_bridge.resolve_request({**body, "store": False})
+            tc_plan_r = tool_choice_governor.resolve_openai_responses(
+                resolved.tools,
+                body.get("tool_choice"),
+                parallel_tool_calls=(
+                    True if body.get("parallel_tool_calls") is None else body.get("parallel_tool_calls")
+                ),
+            )
+            logit_bias_r = (
+                logit_bias_compiler.compile(body["logit_bias"])
+                if body.get("logit_bias") is not None
+                else None
+            )
+            temp_r = resolved.temperature if resolved.temperature is not None else default_temperature
+            top_p_r = resolved.top_p if resolved.top_p is not None else default_top_p
+            parsed_sampling_r = parse_request_sampling_params(
+                body,
+                default_temperature=temp_r,
+                default_top_p=top_p_r,
+                vocab_size=max(_tok_vocab_n, 201_088),
+            )
+            sampling_args_r = _sampling_submission_args(parsed_sampling_r, logit_bias_r)
         except KeyError as exc:
             return JSONResponse(
                 status_code=404,
                 content={"error": {"type": "not_found_error", "message": f"Previous response {exc.args[0]!r} not found"}},
             )
-        except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"type": "invalid_request_error", "message": str(exc)}},
-            )
+        except (ResponseFormatValidationError, ToolChoiceConstraintError, TypeError, ValueError, OverflowError) as exc:
+            return _invalid_request(str(exc))
 
+        tools_r = list(tc_plan_r.effective_tools) if tc_plan_r.effective_tools else None
+        render_messages_r = _prepend_instruction(
+            list(resolved.messages),
+            rf_plan_r.system_instruction_hint if rf_plan_r is not None else None,
+        )
         messages_r, prompt_tokens_r = await asyncio.to_thread(
-            _render_and_encode_guarded, resolved.messages, resolved.tools, resolved.reasoning_effort
+            _render_and_encode_guarded, render_messages_r, tools_r, resolved.reasoning_effort
         )
         if len(prompt_tokens_r) >= max_context:
             max_prompt = max(1, max_context - 1)
@@ -2501,11 +3164,13 @@ def build_v3_app(
                 },
             )
 
-        temp_r = resolved.temperature if resolved.temperature is not None else default_temperature
-        top_p_r = resolved.top_p if resolved.top_p is not None else default_top_p
+        deadline_err_r = _prefill_budget_error(deadline_r, len(prompt_tokens_r))
+        if deadline_err_r is not None:
+            return deadline_err_r
+
         eff_model_r = str(body.get("model") or model_id)
         loop_r = asyncio.get_running_loop()
-        limited = call.reserve(prompt_tokens_r, resolved.max_tokens)
+        limited = call.reserve(len(prompt_tokens_r), resolved.max_tokens)
         if limited is not None:
             return limited
         req_id_r, out_q_r = call.submit(
@@ -2514,16 +3179,18 @@ def build_v3_app(
             temperature=temp_r,
             top_p=top_p_r,
             loop=loop_r,
+            **sampling_args_r,
         )
         await asyncio.to_thread(
-            _maybe_observe_autopin, messages_r, resolved.tools, resolved.reasoning_effort, prompt_tokens_r,
+            _maybe_observe_autopin, messages_r, resolved.tools, resolved.reasoning_effort, prompt_tokens_r
         )
 
         if stream_r:
+            enforce_stream_tools_r = tc_plan_r.mode != "auto" or not tc_plan_r.allow_parallel_calls
             assembler_r = ResponsesStreamAssemblerV3(
                 model=eff_model_r,
                 resolved=resolved,
-                bridge=_ResponsesWriter(call.tenant_id),
+                bridge=_ResponsesWriter(call.tenant_id),  # type: ignore[arg-type]
             )
 
             async def _responses_sse_gen() -> AsyncIterator[bytes]:
@@ -2541,21 +3208,38 @@ def build_v3_app(
                         done_set, _ = await asyncio.wait({pending_get_r}, timeout=sse_heartbeat_s)
                         if not done_set:
                             if not _scheduler_is_alive():
+                                call.record_error("scheduler_stopped")
                                 for frame in assembler_r.fail("server_error", "Scheduler thread stopped unexpectedly"):
                                     yield frame.encode_sse()
-                                break
+                                return
                             yield b": keepalive\n\n"
                             continue
                         item = pending_get_r.result()
                         pending_get_r = None
-                        if item is None:
-                            break
-                        if "error" in item:
-                            for frame in assembler_r.fail("server_error", str(item["error"])):
+                        if item is None or "error" in item:
+                            call.record_error("generation_incomplete" if item is None else "scheduler_error")
+                            err_r = "Generation ended without a terminal result." if item is None else item["error"]
+                            for frame in assembler_r.fail("server_error", str(err_r)):
                                 yield frame.encode_sse()
-                            break
+                            return
                         if item.get("done"):
                             r_fin = item["finish_reason"]
+                            if enforce_stream_tools_r:
+                                post = tool_choice_governor.postprocess_assistant_output(
+                                    tc_plan_r, text="".join(sr_content), tool_calls=sr_tools, strict=False,
+                                )
+                                sr_tools = list(post.tool_calls)
+                                if not sr_tools and r_fin == "tool_calls":
+                                    r_fin = "stop"
+                                for call_index, tc in enumerate(sr_tools):
+                                    fn = tc.get("function") or {}
+                                    for frame in assembler_r.push_function_call_delta(
+                                        call_index=call_index,
+                                        call_id=tc.get("id"),
+                                        name=fn.get("name"),
+                                        arguments_delta=str(fn.get("arguments") or ""),
+                                    ):
+                                        yield frame.encode_sse()
                             r_pn = item["prompt_tokens"]
                             r_cn = int(item.get("cached_tokens", 0))
                             r_comp = item["completion_tokens"]
@@ -2581,7 +3265,11 @@ def build_v3_app(
                             )
                             comm_ids: Optional[Tuple[int, ...]] = None
                             if r_gen is not None and _end_sampling_tid is not None and r_stop_tid == _end_sampling_tid:
-                                comm_ids = tuple(int(t) for t in prompt_tokens_r) + tuple(int(t) for t in r_gen) + (int(_end_sampling_tid),)
+                                comm_ids = (
+                                    tuple(int(t) for t in prompt_tokens_r)
+                                    + tuple(int(t) for t in r_gen)
+                                    + (int(_end_sampling_tid),)
+                                )
                             for frame in assembler_r.finalize(
                                 finish_reason=r_fin,
                                 prompt_tokens=r_pn,
@@ -2590,7 +3278,7 @@ def build_v3_app(
                                 committed_token_ids=comm_ids,
                             ):
                                 yield frame.encode_sse()
-                            continue
+                            return
                         call.on_chunk()
                         if item.get("tool_calls"):
                             sr_tools.extend(item["tool_calls"])
@@ -2603,7 +3291,7 @@ def build_v3_app(
                             for frame in assembler_r.push_text_delta(item["content"]):
                                 yield frame.encode_sse()
                         tc_deltas = item.get("tool_call_deltas") if "tool_call_deltas" in item else item.get("tool_calls")
-                        if tc_deltas:
+                        if tc_deltas and not enforce_stream_tools_r:
                             for tc in tc_deltas:
                                 fn = tc.get("function") or {}
                                 c_idx = int(tc.get("index", next_call_idx))
@@ -2622,6 +3310,7 @@ def build_v3_app(
                     call.close()
 
             return _GenerationStream(_responses_sse_gen(), call)
+
         r_reason: list[str] = []
         r_content: list[str] = []
         r_tools: list[dict[str, Any]] = []
@@ -2636,6 +3325,7 @@ def build_v3_app(
             if item is None:
                 break
             if "error" in item:
+                call.record_error("scheduler_error")
                 return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
             if item.get("done"):
                 r_finish = item["finish_reason"]
@@ -2677,9 +3367,18 @@ def build_v3_app(
         )
         committed_ids: Optional[Tuple[int, ...]] = None
         if r_gen_before_eos is not None and _end_sampling_tid is not None and r_stopped_tid == _end_sampling_tid:
-            committed_ids = tuple(int(t) for t in prompt_tokens_r) + tuple(int(t) for t in r_gen_before_eos) + (int(_end_sampling_tid),)
+            committed_ids = (
+                tuple(int(t) for t in prompt_tokens_r)
+                + tuple(int(t) for t in r_gen_before_eos)
+                + (int(_end_sampling_tid),)
+            )
 
-        content_out_r = "".join(r_content)
+        post_r = tool_choice_governor.postprocess_assistant_output(
+            tc_plan_r, text="".join(r_content), tool_calls=r_tools, strict=False,
+        )
+        content_out_r, r_tools = post_r.text, list(post_r.tool_calls)
+        if not r_tools and r_finish == "tool_calls":
+            r_finish = "stop"
         if rf_plan_r is not None and rf_plan_r.mode != "text":
             rf_val_r = response_format_coordinator.validate_and_extract_output(rf_plan_r, content_out_r)
             if rf_val_r.stripped_markdown_fence and rf_val_r.clean_json_text is not None:
@@ -2703,16 +3402,23 @@ def build_v3_app(
         auth_err = _check_api_key(request, api_key)
         if auth_err is not None:
             return auth_err
-        tenant, _ = classify_qos_tier(request.headers)
-        if _responses_get_scoped:
-            rec = responses_bridge.get_stored(response_id, tenant_id=tenant)
+        tenant_r, _ = classify_qos_tier(request.headers, {})
+        g_scope = _responses_scope_kw(responses_bridge.get_stored, tenant_r)
+        if g_scope is not None:
+            rec = responses_bridge.get_stored(response_id, **g_scope)
         else:
-            rec = responses_bridge.get_stored(response_id) if tenant == "default" else None
+            rec = responses_bridge.get_stored(response_id) if tenant_r == "default" else None
         if rec is None:
             return JSONResponse(
                 status_code=404,
                 content={"error": {"type": "not_found_error", "message": f"Response {response_id!r} not found"}},
             )
+        response_object = getattr(rec, "response_object", None)
+        if response_object:
+            out_obj = dict(response_object)
+            out_obj.pop("full_messages", None)
+            out_obj.pop("messages", None)
+            return out_obj
         return {
             "id": rec.response_id,
             "object": "response",
@@ -2726,17 +3432,31 @@ def build_v3_app(
         auth_err = _check_api_key(request, api_key)
         if auth_err is not None:
             return auth_err
-        tenant, _ = classify_qos_tier(request.headers)
-        if _responses_delete_scoped:
-            deleted = responses_bridge.delete_stored(response_id, tenant_id=tenant)
+        tenant_r, _ = classify_qos_tier(request.headers, {})
+        d_scope = _responses_scope_kw(responses_bridge.delete_stored, tenant_r)
+        if d_scope is not None:
+            deleted = responses_bridge.delete_stored(response_id, **d_scope)
         else:
-            deleted = tenant == "default" and responses_bridge.delete_stored(response_id)
+            deleted = tenant_r == "default" and responses_bridge.delete_stored(response_id)
         if not deleted:
             return JSONResponse(
                 status_code=404,
                 content={"error": {"type": "not_found_error", "message": f"Response {response_id!r} not found"}},
             )
         return {"id": response_id, "object": "response.deleted", "deleted": True}
+
+    def _preprocess_anthropic_body(body: dict[str, Any]) -> Tuple[dict[str, Any], Any, Optional[str]]:
+        messages = body.get("messages")
+        if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
+            raise ValueError("messages must be a list of objects")
+        thinking = body.get("thinking")
+        if thinking is not None and not isinstance(thinking, dict):
+            raise ValueError("thinking must be an object")
+        raw_tools = body.get("tools")
+        if raw_tools is not None and (not isinstance(raw_tools, list) or any(not isinstance(t, dict) for t in raw_tools)):
+            raise ValueError("tools must be a list of objects")
+        rewritten, documents, hint = anthropic_doc_bridge.preprocess_messages(messages)
+        return {**body, "messages": rewritten}, documents, hint
 
     @app.post("/v1/messages/count_tokens")
     async def anthropic_count_tokens(request: Request):
@@ -2756,6 +3476,7 @@ def build_v3_app(
             return len(tokenizer.encode(rendered_c, add_special_tokens=False).ids)
 
         try:
+            body, _, _ = _preprocess_anthropic_body(body)
             res_c = await asyncio.to_thread(
                 count_tokens_planner.count_tokens,
                 body,
@@ -2763,11 +3484,8 @@ def build_v3_app(
                 max_context=max_context,
                 advertised_context=eff_advertised_context,
             )
-        except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
-            )
+        except (ValueError, TypeError, OverflowError) as exc:
+            return _invalid_request(str(exc), anthropic=True)
         return JSONResponse(
             status_code=200,
             content=res_c.to_anthropic_response(),
@@ -2783,10 +3501,11 @@ def build_v3_app(
             return JSONResponse(
                 status_code=503,
                 content={
+                    "type": "error",
                     "error": {
                         "type": "overloaded_error",
                         "message": "TPU node received Spot preemption notice and is draining; retry on replacement.",
-                    }
+                    },
                 },
             )
         if numerical_canary is not None and not numerical_canary.healthy:
@@ -2805,46 +3524,57 @@ def build_v3_app(
             return body_err
         return await _dispatch_generation(request, body, _generate_anthropic, anthropic=True)
 
-    async def _generate_anthropic(body: dict[str, Any], call: _GenerationCall):
+    async def _generate_anthropic(body: dict[str, Any], call: _GenerationCall) -> Any:
         try:
+            deadline = deadline_propagator.extract_budget(call.headers)
+            body, documents, citation_hint = _preprocess_anthropic_body(body)
             anth_breakpoints = anthropic_cache_planner.extract_breakpoints(body)
-        except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
+            messages, tools, reasoning_effort = _anthropic_to_openai_messages(body)
+            raw_max_a = body.get("max_tokens")
+            if isinstance(raw_max_a, bool):
+                raise ValueError("max_tokens must be an integer")
+            max_tokens = int(raw_max_a if raw_max_a is not None else 4096)
+            if max_tokens < 1:
+                raise ValueError("max_tokens must be positive")
+            sampling = parse_request_sampling_params(
+                body,
+                default_temperature=default_temperature,
+                default_top_p=default_top_p,
+                vocab_size=max(_tok_vocab_n, 201_088),
             )
-        messages, tools, reasoning_effort = _anthropic_to_openai_messages(body)
+            logit_bias_plan = (
+                logit_bias_compiler.compile(body["logit_bias"])
+                if body.get("logit_bias") is not None
+                else None
+            )
+            sampling_args = _sampling_submission_args(sampling, logit_bias_plan)
+            raw_stop = body.get("stop_sequences")
+            if raw_stop is not None and (
+                not isinstance(raw_stop, list) or any(not isinstance(s, str) for s in raw_stop)
+            ):
+                raise ValueError("stop_sequences must be a list of strings")
+            stop_strings = tuple(s for s in (raw_stop or ()) if s)
+        except (ValueError, TypeError, OverflowError) as exc:
+            return _invalid_request(str(exc), anthropic=True)
+
+        messages = _prepend_instruction(messages, citation_hint)
         raw_tools_a = tools
         tc_plan_a = None
         if body.get("tool_choice") is not None:
             try:
                 tc_plan_a = tool_choice_governor.resolve_anthropic_messages(tools, body.get("tool_choice"))
             except (ToolChoiceConstraintError, ValueError) as exc:
-                return JSONResponse(
-                    status_code=400,
-                    content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
-                )
+                return _invalid_request(str(exc), anthropic=True)
             tools = list(tc_plan_a.effective_tools) if tc_plan_a.effective_tools else None
         stream = bool(body.get("stream", False))
-        max_tokens = int(body.get("max_tokens") or 4096)
-        temperature = float(
-            body["temperature"] if body.get("temperature") is not None else default_temperature
-        )
-        top_p = float(body["top_p"] if body.get("top_p") is not None else default_top_p)
-        raw_stop = body.get("stop_sequences")
-        stop_strings = tuple(str(s) for s in raw_stop) if isinstance(raw_stop, list) else ()
+        temperature, top_p = sampling.temperature, sampling.top_p
 
         pre_est_a = await _estimate_prompt(messages, tools, call)
         if _allow_early_pretoken_400 and pre_est_a.guaranteed_over_context:
             max_prompt = max(1, max_context - 1)
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": {
-                        "type": "invalid_request_error",
-                        "message": f"prompt is too long: >= {pre_est_a.strict_lower_bound_tokens} tokens > {max_prompt} maximum",
-                    }
-                },
+            return _invalid_request(
+                f"prompt is too long: >= {pre_est_a.strict_lower_bound_tokens} tokens > {max_prompt} maximum",
+                anthropic=True,
             )
 
         messages, prompt_tokens = await asyncio.to_thread(
@@ -2854,18 +3584,25 @@ def build_v3_app(
             pretokenization_guard.observe_actual_encoding(pre_est_a, len(prompt_tokens))
         if len(prompt_tokens) >= max_context:
             max_prompt = max(1, max_context - 1)
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": {
-                        "type": "invalid_request_error",
-                        "message": f"prompt is too long: {len(prompt_tokens)} tokens > {max_prompt} maximum",
-                    }
-                },
+            return _invalid_request(
+                f"prompt is too long: {len(prompt_tokens)} tokens > {max_prompt} maximum",
+                anthropic=True,
             )
 
+        max_tokens = min(max_tokens, max_context - len(prompt_tokens))
+        deadline_error = _prefill_budget_error(deadline, len(prompt_tokens), anthropic=True)
+        if deadline_error is not None:
+            return deadline_error
+        advisory = compaction_advisor.evaluate(
+            messages,
+            prompt_tokens=len(prompt_tokens),
+            reserved_output_tokens=max_tokens,
+            require_user_boundary=True,
+        )
+        call.response_headers.update(compaction_advisor.format_advisory_headers(advisory))
+
         loop = asyncio.get_running_loop()
-        limited = call.reserve(prompt_tokens, max_tokens, anthropic=True)
+        limited = call.reserve(len(prompt_tokens), max_tokens, anthropic=True)
         if limited is not None:
             return limited
         req_id, out_q = call.submit(
@@ -2875,6 +3612,7 @@ def build_v3_app(
             top_p=top_p,
             stop_strings=stop_strings,
             loop=loop,
+            **sampling_args,
         )
         await asyncio.to_thread(_maybe_observe_autopin, messages, tools, reasoning_effort, prompt_tokens)
         msg_id = f"msg_{req_id}"
@@ -2882,7 +3620,6 @@ def build_v3_app(
         if stream:
             async def _anth_sse() -> AsyncIterator[bytes]:
                 pending_get: Optional[asyncio.Task[Any]] = None
-                seen_first_anth = [False]
                 try:
                     yield _sse_event(
                         "message_start",
@@ -2904,21 +3641,68 @@ def build_v3_app(
                     cur_type: Optional[str] = None
                     open_tool_indices: dict[int, int] = {}
                     s_reason_a: list[str] = []
+                    cur_thinking_buf_a: list[str] = []
                     s_content_a: list[str] = []
                     s_tcs_a: list[dict[str, Any]] = []
-                    terminal = None
+                    terminal: Optional[dict[str, Any]] = None
+
+                    citation_enabled = any(doc.citations_enabled for doc in documents)
+                    citation_text: list[str] = []
 
                     def _close_open() -> Optional[bytes]:
-                        nonlocal cur_type
+                        nonlocal cur_type, blk_idx
                         if cur_type is None:
                             return None
-                        was_thinking = cur_type == "thinking"
-                        cur_type = None
-                        stop_ev = _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
-                        if was_thinking:
-                            sig = thinking_signature_codec.sign_thinking(
-                                "".join(s_reason_a), model_id=model_id, block_index=blk_idx
+                        previous_type, cur_type = cur_type, None
+                        if previous_type == "citation_text":
+                            frames: list[bytes] = []
+                            blocks_c = anthropic_doc_bridge.parse_assistant_citations(
+                                "".join(citation_text), documents
                             )
+                            citation_text.clear()
+                            for block_c in blocks_c:
+                                blk_idx += 1
+                                frames.append(
+                                    _sse_event(
+                                        "content_block_start",
+                                        {
+                                            "type": "content_block_start",
+                                            "index": blk_idx,
+                                            "content_block": {"type": "text", "text": "", "citations": []},
+                                        },
+                                    )
+                                )
+                                frames.append(
+                                    _sse_event(
+                                        "content_block_delta",
+                                        {
+                                            "type": "content_block_delta",
+                                            "index": blk_idx,
+                                            "delta": {"type": "text_delta", "text": block_c["text"]},
+                                        },
+                                    )
+                                )
+                                for citation in block_c.get("citations", ()):
+                                    frames.append(
+                                        _sse_event(
+                                            "content_block_delta",
+                                            {
+                                                "type": "content_block_delta",
+                                                "index": blk_idx,
+                                                "delta": {"type": "citations_delta", "citation": citation},
+                                            },
+                                        )
+                                    )
+                                frames.append(
+                                    _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                                )
+                            return b"".join(frames)
+                        stop_ev = _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                        if previous_type == "thinking":
+                            sig = thinking_signature_codec.sign_thinking(
+                                "".join(cur_thinking_buf_a), model_id=model_id, block_index=blk_idx
+                            )
+                            cur_thinking_buf_a.clear()
                             sig_ev = _sse_event(
                                 "content_block_delta",
                                 thinking_signature_codec.format_sse_signature_delta(blk_idx, sig),
@@ -2926,12 +3710,44 @@ def build_v3_app(
                             return sig_ev + stop_ev
                         return stop_ev
 
+                    def _append_text(text: str):
+                        nonlocal cur_type, blk_idx
+                        s_content_a.append(text)
+                        target = "citation_text" if citation_enabled else "text"
+                        if cur_type != target:
+                            closing = _close_open()
+                            if closing:
+                                yield closing
+                            cur_type = target
+                            if not citation_enabled:
+                                blk_idx += 1
+                                yield _sse_event(
+                                    "content_block_start",
+                                    {
+                                        "type": "content_block_start",
+                                        "index": blk_idx,
+                                        "content_block": {"type": "text", "text": ""},
+                                    },
+                                )
+                        if citation_enabled:
+                            citation_text.append(text)
+                        else:
+                            yield _sse_event(
+                                "content_block_delta",
+                                {
+                                    "type": "content_block_delta",
+                                    "index": blk_idx,
+                                    "delta": {"type": "text_delta", "text": text},
+                                },
+                            )
+
                     while True:
                         if pending_get is None:
                             pending_get = asyncio.ensure_future(aget_stream_item(out_q, loop))
                         done_set, _ = await asyncio.wait({pending_get}, timeout=sse_heartbeat_s)
                         if not done_set:
                             if not _scheduler_is_alive():
+                                call.record_error("scheduler_stopped")
                                 yield _sse_event(
                                     "error",
                                     {"type": "error", "error": {"type": "api_error", "message": "Scheduler thread stopped unexpectedly"}},
@@ -2941,11 +3757,12 @@ def build_v3_app(
                             continue
                         item = pending_get.result()
                         pending_get = None
-                        if item is None:
-                            break
-                        item = _maybe_coalesce_ready_backlog(item, out_q, seen_first_anth)
-                        if "error" in item:
-                            yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": item["error"]}})
+                        if item is None or "error" in item:
+                            call.record_error("generation_incomplete" if item is None else "scheduler_error")
+                            err_a = "Generation ended without a terminal result." if item is None else item["error"]
+                            yield _sse_event(
+                                "error", {"type": "error", "error": {"type": "api_error", "message": err_a}}
+                            )
                             return
                         if item.get("done"):
                             terminal = item
@@ -2963,27 +3780,14 @@ def build_v3_app(
                                     "content_block_start",
                                     {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "thinking", "thinking": ""}},
                                 )
+                            cur_thinking_buf_a.append(item["reasoning"])
                             yield _sse_event(
                                 "content_block_delta",
                                 {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": item["reasoning"]}},
                             )
                         if item.get("content"):
-                            content = item["content"]
-                            s_content_a.append(content)
-                            if cur_type != "text":
-                                c = _close_open()
-                                if c:
-                                    yield c
-                                blk_idx += 1
-                                cur_type = "text"
-                                yield _sse_event(
-                                    "content_block_start",
-                                    {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "text", "text": ""}},
-                                )
-                            yield _sse_event(
-                                "content_block_delta",
-                                {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": content}},
-                            )
+                            for frame in _append_text(item["content"]):
+                                yield frame
                         # Stream tool_use blocks incrementally token-by-token (fixes 15-25s silent pause on large tool calls!)
                         for tcd in item.get("tool_call_deltas") or []:
                             t_idx = int(tcd.get("index", 0))
@@ -3056,15 +3860,19 @@ def build_v3_app(
                                 yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
 
                     if terminal is None:
-                        yield _sse_event("error", {
-                            "type": "error", "error": {"type": "api_error", "message": "Generation ended without a result"},
-                        })
+                        call.record_error("generation_incomplete")
+                        yield _sse_event(
+                            "error",
+                            {"type": "error", "error": {"type": "api_error", "message": "Generation ended without a result"}},
+                        )
                         return
                     # The scheduler flushes its stop holdback before sending this terminal item.
                     fr = terminal["finish_reason"]
                     comp_n = int(terminal["completion_tokens"])
                     matched_stop_a = terminal.get("stop_sequence")
-                    stop_reason = "tool_use" if fr == "tool_calls" else ("max_tokens" if fr == "length" else "end_turn")
+                    stop_reason = (
+                        "tool_use" if fr == "tool_calls" else ("max_tokens" if fr == "length" else "end_turn")
+                    )
                     call.finish(
                         prompt_tokens=terminal["prompt_tokens"],
                         cached_tokens=int(terminal.get("cached_tokens", 0)),
@@ -3072,9 +3880,16 @@ def build_v3_app(
                         finish_reason=fr,
                     )
                     _maybe_record_turn_tokens(
-                        messages, tools, reasoning_effort, prompt_tokens,
-                        s_reason_a, s_content_a, s_tcs_a, fr,
-                        terminal.get("generated_tokens_before_eos"), terminal.get("stopped_token_id"),
+                        messages,
+                        tools,
+                        reasoning_effort,
+                        prompt_tokens,
+                        s_reason_a,
+                        s_content_a,
+                        s_tcs_a,
+                        fr,
+                        terminal.get("generated_tokens_before_eos"),
+                        terminal.get("stopped_token_id"),
                     )
                     c = _close_open()
                     if c:
@@ -3113,7 +3928,11 @@ def build_v3_app(
             if item is None:
                 break
             if "error" in item:
-                return JSONResponse(status_code=500, content={"error": {"type": "api_error", "message": item["error"]}})
+                call.record_error("scheduler_error")
+                return JSONResponse(
+                    status_code=500,
+                    content={"type": "error", "error": {"type": "api_error", "message": item["error"]}},
+                )
             if item.get("done"):
                 finish_reason = item["finish_reason"]
                 prompt_n = item["prompt_tokens"]
@@ -3175,7 +3994,11 @@ def build_v3_app(
                 )
             )
         if content_parts:
-            blocks.append({"type": "text", "text": sanitize_utf8_text_strict("".join(content_parts))})
+            blocks.extend(
+                anthropic_doc_bridge.parse_assistant_citations(
+                    sanitize_utf8_text_strict("".join(content_parts)), documents
+                )
+            )
         if tool_calls and tools:
             tool_calls, _ = tool_call_healer.validate_and_heal_batch(tool_calls, tools)
         for tc in tool_calls:
@@ -3198,7 +4021,8 @@ def build_v3_app(
                 }
             )
         stop_reason = (
-            "tool_use" if finish_reason == "tool_calls"
+            "tool_use"
+            if finish_reason == "tool_calls"
             else ("max_tokens" if finish_reason == "length" else "end_turn")
         )
         if anth_breakpoints:
@@ -3225,7 +4049,7 @@ def build_v3_app(
             ).to_anthropic_usage_dict(comp_n)
         else:
             anth_usage = {"input_tokens": prompt_n, "output_tokens": comp_n}
-        resp_payload_a = {
+        return {
             "id": msg_id,
             "type": "message",
             "role": "assistant",
@@ -3235,76 +4059,103 @@ def build_v3_app(
             "stop_sequence": matched_stop_a,
             "usage": anth_usage,
         }
-        return resp_payload_a
 
     async def _execute_offline_batches() -> None:
         while True:
             await batch_work_ready.wait()
             batch_work_ready.clear()
-            pending_result = None
+            pending_result: Optional[Tuple[str, Any, dict[str, Any]]] = None
             while True:
                 try:
                     if pending_result is not None:
                         batch_id, item, outcome = pending_result
                         record_dispatched = getattr(offline_batch_spooler, "record_dispatched_item_result", None)
                         if callable(record_dispatched):
-                            await asyncio.to_thread(
-                                record_dispatched, batch_id, item.custom_id,
-                                dispatch_generation=item.dispatch_generation, **outcome,
+                            await _batch_transaction(
+                                record_dispatched,
+                                batch_id,
+                                item.custom_id,
+                                dispatch_generation=item.dispatch_generation,
+                                **outcome,
                             )
                         else:
                             # Only older test doubles lack the generation-fenced API.
-                            await asyncio.to_thread(offline_batch_spooler.record_item_result, batch_id, item.custom_id, **outcome)
+                            await _batch_transaction(
+                                offline_batch_spooler.record_item_result,
+                                batch_id,
+                                item.custom_id,
+                                **outcome,
+                            )
                         pending_result = None
-                    if not (await asyncio.to_thread(offline_batch_spooler.stats))["queued_items"]:
+                    if not (await _batch_transaction(offline_batch_spooler.stats))["queued_items"]:
                         break
-                    n_active = len(scheduler._active) + len(scheduler._prefilling)
-                    n_pending = len(scheduler._pending)
+                    n_active = len(getattr(scheduler, "_active", ())) + len(getattr(scheduler, "_prefilling", ()))
+                    n_pending = len(getattr(scheduler, "_pending", ()))
                     inbox = getattr(scheduler, "_inbox", None)
                     if inbox is not None and not inbox.empty():
                         n_pending += 1
                     inflight, idle_s = activity.snapshot(scheduler_busy=bool(n_active or n_pending))
-                    if _scheduler_is_alive() and not preempt_watcher.draining and (
-                        numerical_canary is None or numerical_canary.healthy
+                    if (
+                        _scheduler_is_alive()
+                        and not preempt_watcher.draining
+                        and (numerical_canary is None or numerical_canary.healthy)
                     ):
-                        pages = int(getattr(_eng_init, "global_kv_pages", 0) or 0)
+                        eng_cur = getattr(scheduler, "engine", _eng_init)
+                        pages = int(getattr(eng_cur, "global_kv_pages", 0) or 0)
                         # free_page_count drains device reclaims and is scheduler-thread-only.
-                        free = getattr(_eng_init, "_free_pages", None)
-                        cache = getattr(_eng_init, "prefix_cache", None)
-                        free_pages = pages if free is None else len(free) + getattr(cache, "evictable_page_count", 0)
-                        leased = await asyncio.to_thread(
+                        free = getattr(eng_cur, "_free_pages", None)
+                        cache = getattr(eng_cur, "prefix_cache", None)
+                        free_pages = (
+                            pages
+                            if free is None
+                            else len(free) + int(getattr(cache, "evictable_page_count", 0) or 0)
+                        )
+                        free_slots_cap, _, _ = _available_inference_capacity(fallback_slots=1)
+                        leased = await _batch_transaction(
                             offline_batch_spooler.pop_dispatchable_items,
                             active_interactive_count=max(n_active, inflight),
                             pending_interactive_count=n_pending,
                             last_interactive_completed_age_s=idle_s,
-                            free_slots=1,
+                            free_slots=min(1, free_slots_cap),
                             free_hbm_ratio=(free_pages / pages if pages else 1.0),
                         )
                         if leased:
                             batch_id, item = leased[0]
                             call = _GenerationCall(
-                                "default", "background", large_body=item.estimated_prompt_tokens > 8 * 1024,
-                                track_activity=False, enforce_rate_limits=False,
+                                "default",
+                                "background",
+                                large_body=item.estimated_prompt_tokens > 8 * 1024,
+                                track_activity=False,
+                                enforce_rate_limits=False,
                             )
                             try:
                                 result = await _generate_chat({**item.body, "stream": False}, call)
                                 if isinstance(result, Response):
-                                    error = json.loads(result.body).get("error", {})
-                                    outcome = {"error": str(error.get("message") or f"HTTP {result.status_code}")}
+                                    parsed_body = json.loads(result.body)
+                                    if result.status_code >= 400:
+                                        err_obj = parsed_body.get("error", {})
+                                        err_msg = (
+                                            err_obj.get("message")
+                                            if isinstance(err_obj, dict)
+                                            else str(err_obj)
+                                        )
+                                        outcome = {"error": str(err_msg or f"HTTP {result.status_code}")}
+                                    else:
+                                        outcome = {"response_body": parsed_body}
                                 else:
                                     outcome = {"response_body": result}
                             except Exception as exc:
-                                outcome = {"error": str(exc) or type(exc).__name__}
+                                outcome = {"error": str(exc).strip() or type(exc).__name__}
                             finally:
                                 call.close()
                             # Preserve the completed result across transient database failures.
-                            pending_result = batch_id, item, outcome
+                            pending_result = (batch_id, item, outcome)
                             continue
                     # Queued work waits for interactive traffic to settle and then checks idle headroom.
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(batch_poll_interval_s)
                 except Exception:
                     logging.getLogger(__name__).exception("Offline batch executor failed; retrying")
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(batch_poll_interval_s)
 
     return app
 
@@ -3486,7 +4337,8 @@ def run_v3_gguf_server(
     except (TypeError, ValueError):
         warmup_params = {}
     keyword_params = {
-        name for name, param in warmup_params.items()
+        name
+        for name, param in warmup_params.items()
         if param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     }
     # Only stage an engine that can compile secondary shapes without dummy execution
@@ -3502,8 +4354,10 @@ def run_v3_gguf_server(
 
     checkpoint_prefixes = dict.fromkeys(
         prefix.rstrip("/") or prefix
-        for prefix in (model_source if sharded_source and model_source.startswith("gs://") else None,
-                       export_checkpoint)
+        for prefix in (
+            model_source if sharded_source and model_source.startswith("gs://") else None,
+            export_checkpoint,
+        )
         if prefix
     )
 

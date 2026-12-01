@@ -21,11 +21,13 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from dataclasses import dataclass
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -103,12 +105,14 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/admission.py",
         "models/inkling2_small/serving/agent_loop_circuit_breaker.py",
         "models/inkling2_small/serving/anthropic_count_tokens_endpoint.py",
+        "models/inkling2_small/serving/anthropic_document_citations_bridge.py",
         "models/inkling2_small/serving/anthropic_message_batches_bridge.py",
         "models/inkling2_small/serving/anthropic_prompt_cache_breakpoints.py",
         "models/inkling2_small/serving/async_decode_pipeline.py",
         "models/inkling2_small/serving/background_warmer.py",
         "models/inkling2_small/serving/batch_sampling_entropy_governor.py",
         "models/inkling2_small/serving/batched_prefill_driver.py",
+        "models/inkling2_small/serving/canary_rollout_step_controller.py",
         "models/inkling2_small/serving/canary_shadow_gate.py",
         "models/inkling2_small/serving/chat_format.py",
         "models/inkling2_small/serving/cli.py",
@@ -117,6 +121,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/compaction_guard.py",
         "models/inkling2_small/serving/compile_cache_manifest.py",
         "models/inkling2_small/serving/context_chunk_dedup.py",
+        "models/inkling2_small/serving/conversation_compaction_advisor.py",
         "models/inkling2_small/serving/deterministic_replay_verifier.py",
         "models/inkling2_small/serving/disagg_kv_handoff.py",
         "models/inkling2_small/serving/dspark_calibration_monitor.py",
@@ -142,6 +147,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/kv_page_checksum_scrubber.py",
         "models/inkling2_small/serving/live_preemption.py",
         "models/inkling2_small/serving/live_slo_autotune_loop.py",
+        "models/inkling2_small/serving/logit_bias_and_token_mask_compiler.py",
         "models/inkling2_small/serving/logprobs_calibration_streamer.py",
         "models/inkling2_small/serving/memory_pressure_governor.py",
         "models/inkling2_small/serving/moe_expert_load_tracker.py",
@@ -173,6 +179,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/radix_subpage_cache.py",
         "models/inkling2_small/serving/repo_span_drafter.py",
         "models/inkling2_small/serving/request_admission_token_estimator.py",
+        "models/inkling2_small/serving/request_deadline_and_timeout_budget.py",
         "models/inkling2_small/serving/request_hedging_circuit_breaker.py",
         "models/inkling2_small/serving/request_idempotency_deduplicator.py",
         "models/inkling2_small/serving/response_format_and_json_healer.py",
@@ -201,6 +208,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/tree_spec_bridge.py",
         "models/inkling2_small/serving/turn_continuity.py",
         "models/inkling2_small/serving/utf8_byte_piece_and_surrogate_healer.py",
+        "models/inkling2_small/serving/w3c_traceparent_and_genai_spans.py",
         "models/inkling2_small/serving/warmup_planner.py",
         "models/inkling2_small/serving/waves_11_17_e2e_integration.py",
         "models/inkling2_small/serving/waves_16_18_e2e_harness.py",
@@ -209,6 +217,8 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/waves_22_23_e2e_harness.py",
         "models/inkling2_small/serving/waves_24_e2e_harness.py",
         "models/inkling2_small/serving/waves_25_e2e_harness.py",
+        "models/inkling2_small/serving/waves_26_e2e_harness.py",
+        "models/inkling2_small/serving/waves_27_e2e_harness.py",
     )
 
     targets = list(pkg_inits)
@@ -447,6 +457,18 @@ static int append_sys_path(PyObject *sys_path, const char *path_utf8, int prepen
     return rc;
 }
 
+static int add_site_dir(PyObject *site_mod, PyObject *sys_path, const char *path_utf8) {
+    if (!path_utf8 || path_utf8[0] == '\0') return 0;
+    if (access(path_utf8, R_OK | X_OK) != 0) return 0;
+    if (site_mod) {
+        PyObject *res = PyObject_CallMethod(site_mod, "addsitedir", "s", path_utf8);
+        if (!res) return -1;
+        Py_DECREF(res);
+        return 0;
+    }
+    return append_sys_path(sys_path, path_utf8, 0);
+}
+
 int main(int argc, char **argv) {
     char exe_buf[PATH_MAX];
     ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
@@ -464,7 +486,9 @@ int main(int argc, char **argv) {
     snprintf(lib_so_dir, sizeof(lib_so_dir), "%s/lib_so", exe_dir);
 
     setenv("TORAD_TPU_BUNDLE_DIR", exe_dir, 1);
-    if (!is_truthy_env("TORAD_TPU_DISABLE_DEFAULT_XLA_FLAGS")) {
+    const char *preset_env = getenv("TORAD_TPU_XLA_PRESET");
+    if (!is_truthy_env("TORAD_TPU_DISABLE_DEFAULT_XLA_FLAGS") &&
+        (!preset_env || preset_env[0] == '\0')) {
         setenv("LIBTPU_INIT_ARGS", DEFAULT_V5P_LIBTPU_INIT_ARGS, 0);
     }
 
@@ -511,16 +535,28 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    PyObject *site_mod = PyImport_ImportModule("site");
+    if (!site_mod) PyErr_Clear();
+
     const char *env_site = getenv("TORAD_TPU_SITE_PACKAGES");
-    if (env_site && env_site[0] != '\0') append_sys_path(sys_path, env_site, 0);
+    if (env_site && env_site[0] != '\0') {
+        if (add_site_dir(site_mod, sys_path, env_site) != 0) {
+            Py_XDECREF(site_mod); PyErr_Print(); Py_FinalizeEx(); return 1;
+        }
+    }
     const char *venv = getenv("VIRTUAL_ENV");
     if (venv && venv[0] != '\0') {
         char venv_site[PATH_MAX];
         snprintf(venv_site, sizeof(venv_site), "%s/lib/python%d.%d/site-packages",
                  venv, PY_MAJOR_VERSION, PY_MINOR_VERSION);
-        append_sys_path(sys_path, venv_site, 0);
+        if (add_site_dir(site_mod, sys_path, venv_site) != 0) {
+            Py_XDECREF(site_mod); PyErr_Print(); Py_FinalizeEx(); return 1;
+        }
     }
-    append_sys_path(sys_path, DEFAULT_SITE_PACKAGES, 0);
+    if (add_site_dir(site_mod, sys_path, DEFAULT_SITE_PACKAGES) != 0) {
+        Py_XDECREF(site_mod); PyErr_Print(); Py_FinalizeEx(); return 1;
+    }
+    Py_XDECREF(site_mod);
 
     PyObject *mod = PyImport_ImportModule("models.inkling2_small.serving.cli");
     if (!mod) { PyErr_Print(); Py_FinalizeEx(); return 1; }
@@ -554,10 +590,25 @@ int main(int argc, char **argv) {
             if (ev) {
                 PyObject *code_obj = PyObject_GetAttrString(ev, "code");
                 if (code_obj) {
-                    if (PyLong_Check(code_obj)) exit_code = (int)PyLong_AsLong(code_obj);
-                    else if (code_obj == Py_None) exit_code = 0;
-                    else exit_code = 1;
+                    if (PyLong_Check(code_obj)) {
+                        exit_code = (int)PyLong_AsLong(code_obj);
+                    } else if (code_obj == Py_None) {
+                        exit_code = 0;
+                    } else {
+                        PyObject *msg_str = PyObject_Str(code_obj);
+                        if (msg_str) {
+                            const char *msg_utf8 = PyUnicode_AsUTF8(msg_str);
+                            if (msg_utf8) fprintf(stderr, "%s\n", msg_utf8);
+                            Py_DECREF(msg_str);
+                        } else {
+                            PyErr_Clear();
+                        }
+                        exit_code = 1;
+                    }
                     Py_DECREF(code_obj);
+                } else {
+                    PyErr_Clear();
+                    exit_code = 1;
                 }
             }
             Py_XDECREF(et); Py_XDECREF(ev); Py_XDECREF(etb);
@@ -601,6 +652,7 @@ def build_native_launcher(bundle_dir: Path) -> Path:
             f"-I{include_dir}",
             f'-DDEFAULT_PYTHON_HOME="{python_home}"',
             f'-DDEFAULT_SITE_PACKAGES="{site_packages}"',
+            f'-DDEFAULT_V5P_LIBTPU_INIT_ARGS="{DEFAULT_V5P_LIBTPU_INIT_ARGS}"',
             str(c_path),
             f"-L{lib_dir}",
             f"-lpython{py_ver}",
@@ -615,16 +667,32 @@ def build_native_launcher(bundle_dir: Path) -> Path:
         subprocess.run(["strip", str(bin_path)], check=True)
 
     ldlibrary = sysconfig.get_config_var("LDLIBRARY") or f"libpython{py_ver}.so.1.0"
-    instsoname = sysconfig.get_config_var("INSTSONAME") or ldlibrary
-    for cand_name in dict.fromkeys((f"libpython{py_ver}.so.1.0", instsoname, ldlibrary)):
-        src_lib = Path(lib_dir) / cand_name
-        if src_lib.is_file():
-            dst_lib_dir = bundle_dir / "lib"
-            dst_lib_dir.mkdir(parents=True, exist_ok=True)
-            dst_lib = dst_lib_dir / src_lib.name
-            dst_lib.write_bytes(src_lib.read_bytes())
-            os.chmod(dst_lib, 0o755)
+    instsoname = sysconfig.get_config_var("INSTSONAME") or f"libpython{py_ver}.so.1.0"
+    libpl = sysconfig.get_config_var("LIBPL")
+    multiarch = sysconfig.get_config_var("MULTIARCH")
+    search_dirs = [Path(lib_dir)]
+    if multiarch:
+        search_dirs.append(Path(lib_dir) / multiarch)
+        search_dirs.append(Path("/usr/lib") / multiarch)
+    if libpl:
+        search_dirs.append(Path(libpl))
+    copied_libpython = False
+    for sdir in dict.fromkeys(search_dirs):
+        for cand_name in dict.fromkeys((f"libpython{py_ver}.so.1.0", instsoname, ldlibrary)):
+            src_lib = sdir / cand_name
+            if src_lib.is_file():
+                dst_lib_dir = bundle_dir / "lib"
+                dst_lib_dir.mkdir(parents=True, exist_ok=True)
+                target_name = instsoname if instsoname.endswith((".so", ".so.1.0")) else src_lib.name
+                dst_lib = dst_lib_dir / target_name
+                dst_lib.write_bytes(src_lib.read_bytes())
+                os.chmod(dst_lib, 0o755)
+                copied_libpython = True
+                break
+        if copied_libpython:
             break
+    if not copied_libpython:
+        raise RuntimeError(f"Failed to locate shared libpython{py_ver} in {search_dirs}")
 
     os.chmod(bin_path, 0o755)
     return bin_path
@@ -645,6 +713,11 @@ def _verify_source_free_bundle(bundle_dir: Path) -> None:
         if bad:
             raise RuntimeError(f"Source-free check FAILED: found {ext} in bundle: {bad}")
     _verify_elf64_x86_64(bundle_dir / "torad-tpu-serve")
+    libpython_files = sorted((bundle_dir / "lib").glob("libpython*.so*")) if (bundle_dir / "lib").is_dir() else []
+    if not libpython_files:
+        raise RuntimeError(f"Missing bundled libpython shared library under {bundle_dir / 'lib'}")
+    for lp in libpython_files:
+        _verify_elf64_x86_64(lp)
     so_files = sorted(bundle_dir.rglob("*.so"))
     if not so_files:
         raise RuntimeError(f"No compiled .so modules found under {bundle_dir}")
@@ -654,21 +727,29 @@ def _verify_source_free_bundle(bundle_dir: Path) -> None:
 
 def pack_tarball_and_checksums(bundle_dir: Path, out_dir: Path) -> tuple[Path, str, Path]:
     tar_path = out_dir / "torad-tpu-serve-linux-x86_64.tar.gz"
-    with tarfile.open(tar_path, "w:gz") as tf:
-        for item in sorted(bundle_dir.rglob("*")):
-            arcname = Path(bundle_dir.name) / item.relative_to(bundle_dir)
-            info = tf.gettarinfo(str(item), arcname=str(arcname))
-            info.uid = 0
-            info.gid = 0
-            info.uname = "root"
-            info.gname = "root"
-            if item.is_file():
-                if item == bundle_dir / "torad-tpu-serve":
-                    info.mode = stat.S_IFREG | 0o755
-                with item.open("rb") as f:
-                    tf.addfile(info, f)
-            else:
-                tf.addfile(info)
+    with tar_path.open("wb") as raw_out:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz_out:
+            with tarfile.open(mode="w", fileobj=gz_out) as tf:
+                for item in sorted(bundle_dir.rglob("*")):
+                    arcname = Path(bundle_dir.name) / item.relative_to(bundle_dir)
+                    info = tf.gettarinfo(str(item), arcname=str(arcname))
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = "root"
+                    info.gname = "root"
+                    info.mtime = 0
+                    if item.is_dir():
+                        info.mode = stat.S_IFDIR | 0o755
+                        tf.addfile(info)
+                    elif item.is_file():
+                        if item == bundle_dir / "torad-tpu-serve" or item.suffix == ".so" or ".so." in item.name:
+                            info.mode = stat.S_IFREG | 0o755
+                        else:
+                            info.mode = stat.S_IFREG | 0o644
+                        with item.open("rb") as f:
+                            tf.addfile(info, f)
+                    else:
+                        tf.addfile(info)
 
     tar_sha = _sha256_file(tar_path)
     bin_sha = _sha256_file(bundle_dir / "torad-tpu-serve")
@@ -692,6 +773,8 @@ def build_bundle(
     bundle_dir = out_path / "torad-tpu-serve"
     lib_so_dir = bundle_dir / "lib_so"
     out_path.mkdir(parents=True, exist_ok=True)
+    if bundle_dir.exists():
+        shutil.rmtree(bundle_dir)
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
@@ -760,7 +843,6 @@ def build_bundle(
     }
 
     manifest_json = json.dumps(manifest, indent=2) + "\n"
-    (bundle_dir / "r2_deploy_manifest.json").write_text(manifest_json, encoding="utf-8")
     (out_path / "r2_deploy_manifest.json").write_text(manifest_json, encoding="utf-8")
     return manifest
 

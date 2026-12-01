@@ -30,6 +30,16 @@ def _nonnegative_int(value: int, name: str) -> int:
     return number
 
 
+def _step_latency(value: float, name: str) -> float:
+    try:
+        latency = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be finite and greater than 1e-6 ms") from exc
+    if not math.isfinite(latency) or latency <= 1e-6:
+        raise ValueError(f"{name} must be finite and greater than 1e-6 ms")
+    return latency
+
+
 @dataclass(frozen=True)
 class SlotDraftCandidate:
     slot_id: int
@@ -163,10 +173,9 @@ class MultiSourceDraftArbitratorV3:
         if len(active) != len(slots):
             raise ValueError("active slot IDs must be distinct")
         neural_depth = min(_nonnegative_int(dspark_draft_depth, "dspark_draft_depth"), self._max_depth)
-        for name, cost in (("plain_step_ms", plain_step_ms), ("cpu_verify_step_ms", cpu_verify_step_ms),
-                           ("dspark_hybrid_step_ms", dspark_hybrid_step_ms)):
-            if not math.isfinite(cost) or cost <= 0:
-                raise ValueError(f"{name} must be finite and positive")
+        plain_step_ms = _step_latency(plain_step_ms, "plain_step_ms")
+        cpu_verify_step_ms = _step_latency(cpu_verify_step_ms, "cpu_verify_step_ms")
+        dspark_hybrid_step_ms = _step_latency(dspark_hybrid_step_ms, "dspark_hybrid_step_ms")
         if math.isnan(itl_headroom_ms):
             raise ValueError("itl_headroom_ms must not be NaN")
 

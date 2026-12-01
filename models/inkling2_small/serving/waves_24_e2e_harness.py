@@ -40,9 +40,15 @@ class Waves24VerificationReportV3:
     total_duration_ms: float
     phases: tuple[Wave24PhaseResult, ...]
 
+    @property
+    def passed(self) -> bool:
+        return self.all_passed
+
     def to_dict(self) -> dict[str, Any]:
         """A JSON-native copy, independent of the report's tuples and dicts."""
-        return _json_native(asdict(self))
+        payload = _json_native(asdict(self))
+        payload["passed"] = self.all_passed
+        return payload
 
 
 def _json_native(value):
@@ -367,6 +373,8 @@ class Waves24RuntimeHarnessV3:
         return Waves24VerificationReportV3(
             all(phase.passed for phase in phases), seed, (perf_counter() - started) * 1_000, tuple(phases),
         )
+
+    run_all_phases = run_all
 
 
 def format_wave_24_markdown(report: Waves24VerificationReportV3) -> str:

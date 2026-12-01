@@ -282,3 +282,17 @@ def test_http_v1_completions_endpoint_raw_fim_tokens_stream_and_idempotency():
         m = client.get("/metrics").json()
         assert "qos_admission_queue" in m
         assert m["qos_admission_queue"]["queued_total"] == 0
+
+
+def test_token_id_echo_uses_supplied_decoder_only_when_requested():
+    seen = []
+
+    def decode(ids):
+        seen.append(tuple(ids))
+        return " \n🐈"
+
+    enabled = Bridge.resolve_request({"prompt": [4, 17], "echo": True}, decode_tokens_fn=decode)
+    disabled = Bridge.resolve_request({"prompt": [4, 17]}, decode_tokens_fn=decode)
+    assert enabled.pretokenized_ids == (4, 17)
+    assert enabled.echo_prefix_text == " \n🐈" and disabled.echo_prefix_text == ""
+    assert seen == [(4, 17)]

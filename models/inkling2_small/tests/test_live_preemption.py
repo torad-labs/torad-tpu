@@ -585,6 +585,58 @@ def test_tiered_swap_out_and_in():
     assert len(sess.page_table) >= 2  # full page + tail page
 
 
+def test_a_new_request_reusing_a_session_id_inherits_no_preemption_count():
+    engine = FakeEngine()
+    coord = LivePreemptionCoordinatorV3(max_preempts_per_request=1, min_preempt_interval_s=0.0)
+    vtc = make_vtc()
+    charge(vtc, "bulk", decode=1000)
+    first = fresh_stream(engine, "reusable", "bulk")
+    run_decode(engine, first, 6)
+    coord.suspend_active_decode(engine, first)
+    resumed = coord.pop_and_resume_next(engine)
+    assert resumed.preempt_count == 1
+    engine.close_session(resumed.session_id)
+
+    second = fresh_stream(engine, "reusable", "bulk")
+    run_decode(engine, second, 6)
+    assert coord.select_preemption_victim(make_req("interactive"), [second], vtc).session_id == second.session_id
+
+
+def test_pruning_cancelled_paused_requests_releases_their_swap_and_capacity():
+    engine = FakeEngine()
+    coord = LivePreemptionCoordinatorV3(max_paused_sessions=2)
+    acts = [fresh_stream(engine, sid, "bulk") for sid in ("cancelled", "ready")]
+    for act in acts:
+        run_decode(engine, act, 10)
+        coord.suspend_active_decode(engine, act)
+    acts[0].req.cancelled.set()
+    assert coord.prune_cancelled(engine) == 1
+    assert [item.session_id for item in coord.paused_sessions] == ["ready"]
+    assert engine.tiered_kv.stats()["swaps_outstanding"] == 1
+    assert coord.prune_cancelled(engine) == 0
+    assert coord.pop_and_resume_next(engine).session_id == "ready"
+    assert engine.tiered_kv.stats()["swaps_outstanding"] == 0
+
+
+def test_resume_with_missing_swap_terminates_stream_without_leaking_a_slot():
+    engine = FakeEngine(max_slots=1)
+    coord = LivePreemptionCoordinatorV3()
+    act = fresh_stream(engine, "stale", "bulk")
+    run_decode(engine, act, 10)
+    paused = coord.suspend_active_decode(engine, act)
+    drain(act.req.out_queue)
+    engine.tiered_kv.swap_in_session(paused.session_id)
+    assert engine.tiered_kv.stats()["swaps_outstanding"] == 0
+
+    with pytest.raises(RuntimeError, match="swap"):
+        coord.pop_and_resume_next(engine)
+    assert not coord.paused_sessions and not engine.sessions
+    assert engine.tiered_kv.stats()["swaps_outstanding"] == 0
+    messages = drain(act.req.out_queue)
+    assert len(messages) == 2 and "error" in messages[0] and messages[1] is None
+    assert engine.open_session("replacement").session_id == "replacement"
+
+
 def test_resume_order_lowest_v_first():
     eng = FakeEngine()
     coord = LivePreemptionCoordinatorV3(min_preempt_interval_s=0.0)

@@ -132,9 +132,11 @@ def test_tier_configuration_and_tenant_override_do_not_forgive_spend():
         clock=clock,
     )
     assert reserve(throttle, cold=30).allowed
-    lowered = reserve(throttle, cold=11, qos_tier="background")
-    assert not lowered.allowed and lowered.limit_input_tokens == 40 and lowered.remaining_input_tokens == 10
+    assert not throttle.has_override("tenant")
+    lowered = reserve(throttle, cold=0, qos_tier="background")
+    assert lowered.allowed and lowered.limit_input_tokens == lowered.remaining_input_tokens == 40
     throttle.set_tenant_quota("tenant", Quota(7, 35, 35))
+    assert throttle.has_override("tenant")
     overridden = reserve(throttle, cold=6, qos_tier="interactive")
     assert not overridden.allowed and overridden.remaining_input_tokens == 5
     independent = reserve(throttle, "other", cold=11, qos_tier="background")
@@ -148,8 +150,10 @@ def test_lowering_the_output_quota_does_not_mint_credit_on_tier_change_or_reconc
         clock=clock,
     )
     booked = reserve(throttle, output=54)
+    throttle.set_tenant_quota("tenant", Quota(60, 60, 10))
     assert not reserve(throttle, output=0, qos_tier="background").allowed
     assert throttle.reconcile_completion(booked.reservation_id, actual_output_tokens=70)
+    throttle.set_tenant_quota("tenant", Quota(60, 60, 60))
     denied = reserve(throttle, output=7)
     assert not denied.allowed and denied.limiting_dimension == "output_tokens"
     assert denied.remaining_output_tokens == 6 and denied.retry_after_s == 1
@@ -256,3 +260,16 @@ def test_http_endpoints_emit_ratelimit_headers_and_429_when_tenant_quota_set():
         assert throttled.status_code == 429
         assert int(throttled.headers["retry-after"]) >= 1
         assert throttled.json()["error"]["type"] == "rate_limit_error"
+
+
+def test_default_tiers_keep_independent_refill_rates_after_oversized_denial():
+    clock = Clock()
+    throttle = Limiter(default_quotas={
+        "background": Quota(6, 60, 60), "critical": Quota(48, 480, 480),
+    }, clock=clock)
+    assert reserve(throttle, cold=60, qos_tier="background").allowed
+    assert not reserve(throttle, cold=481, qos_tier="critical").allowed
+    assert throttle.stats()["tenant_count"] == 1
+    clock.value = 1
+    assert not reserve(throttle, cold=2, qos_tier="background").allowed
+    assert reserve(throttle, cold=60, qos_tier="critical").allowed

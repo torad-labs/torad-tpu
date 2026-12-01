@@ -597,6 +597,49 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "Waves25VerificationReportV3",
         "format_wave_25_markdown",
     ),
+    "models.inkling2_small.serving.anthropic_document_citations_bridge": (
+        "AnthropicDocumentAndCitationsBridgeV3",
+        "NormalizedDocumentSourceV3",
+    ),
+    "models.inkling2_small.serving.canary_rollout_step_controller": (
+        "CanaryControllerDecisionV3",
+        "CanaryRampStageSpecV3",
+        "CanaryRolloutControllerV3",
+        "ClosedLoopCanaryRolloutControllerV3",
+        "DEFAULT_RAMP_STAGES",
+    ),
+    "models.inkling2_small.serving.conversation_compaction_advisor": (
+        "CompactionAdvisoryV3",
+        "ConversationCompactionAdvisorV3",
+    ),
+    "models.inkling2_small.serving.logit_bias_and_token_mask_compiler": (
+        "CompiledLogitBiasPlanV3",
+        "LogitBiasCompilerV3",
+        "LogitBiasValidationError",
+    ),
+    "models.inkling2_small.serving.request_deadline_and_timeout_budget": (
+        "DeadlineBudgetPropagatorV3",
+        "PrefillDeadlineVerdictV3",
+        "RequestDeadlineBudgetV3",
+    ),
+    "models.inkling2_small.serving.w3c_traceparent_and_genai_spans": (
+        "CompletedGenAISpanV3",
+        "GenAITracePropagatorAndRecorderV3",
+        "W3CTraceContextV3",
+        "W3CTraceparentAndGenAISpanRecorderV3",
+    ),
+    "models.inkling2_small.serving.waves_26_e2e_harness": (
+        "Wave26PhaseResult",
+        "Waves26RuntimeHarnessV3",
+        "Waves26VerificationReportV3",
+        "format_wave_26_markdown",
+    ),
+    "models.inkling2_small.serving.waves_27_e2e_harness": (
+        "Wave27PhaseResult",
+        "Waves27RuntimeHarnessV3",
+        "Waves27VerificationReportV3",
+        "format_wave_27_markdown",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {
@@ -614,3 +657,7 @@ def __getattr__(name: str) -> Any:
     val = getattr(mod, name)
     globals()[name] = val
     return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

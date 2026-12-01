@@ -74,3 +74,19 @@ def test_binary_builder_targets_exist_and_xla_flags_stay_in_sync():
     # Native launcher baked XLA flags MUST match V5P_PRODUCTION_LIBTPU_FLAGS exactly!
     assert DEFAULT_V5P_LIBTPU_INIT_ARGS == V5P_PRODUCTION_LIBTPU_FLAGS
     assert "--xla_tpu_scoped_vmem_limit_kib" not in DEFAULT_V5P_LIBTPU_INIT_ARGS
+
+
+def test_pack_tarball_is_deterministic_and_launcher_honors_xla_preset(tmp_path):
+    from scripts.build_binary import _LAUNCHER_C_TEMPLATE, pack_tarball_and_checksums
+
+    assert 'getenv("TORAD_TPU_XLA_PRESET")' in _LAUNCHER_C_TEMPLATE
+    assert "addsitedir" in _LAUNCHER_C_TEMPLATE
+    b1 = tmp_path / "run1" / "torad-tpu-serve"
+    b1.mkdir(parents=True)
+    (b1 / "torad-tpu-serve").write_bytes(b"\x7fELF-stub")
+    tar1, sha1, _ = pack_tarball_and_checksums(b1, tmp_path / "run1")
+    b2 = tmp_path / "run2" / "torad-tpu-serve"
+    b2.mkdir(parents=True)
+    (b2 / "torad-tpu-serve").write_bytes(b"\x7fELF-stub")
+    tar2, sha2, _ = pack_tarball_and_checksums(b2, tmp_path / "run2")
+    assert sha1 == sha2 and tar1.read_bytes() == tar2.read_bytes()

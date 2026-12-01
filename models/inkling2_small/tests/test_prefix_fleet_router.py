@@ -139,17 +139,15 @@ def test_session_header_priority_over_body_fields():
     assert (k2, key2) != (k, key)
 
 
-def test_session_from_metadata_user_id_and_top_level_user():
-    _, k1 = extract_routing_prefix_key({"metadata": {"user_id": "u1"}, "messages": []})
-    _, k2 = extract_routing_prefix_key({"metadata": {"session_id": "u1"}, "messages": []})
-    _, k3 = extract_routing_prefix_key({"metadata": {"session_id": "other"}, "messages": []})
-    # session_id wins over user_id when both present
-    _, k4 = extract_routing_prefix_key({"metadata": {"session_id": "sid", "user_id": "uid"}, "messages": []})
-    _, k5 = extract_routing_prefix_key({"user": "top"})
-    assert k1 == k2  # sha256 of the same raw value
-    assert k3 != k1
-    assert k4 != k1
-    assert k5 != k1
+def test_explicit_session_ids_are_sticky_but_generic_user_ids_are_not():
+    for body in ({"metadata": {"session_id": "u1"}}, {"conversation": {"id": "u1"}},
+                 {"previous_response_id": "u1"}):
+        assert extract_routing_prefix_key(body) == extract_routing_prefix_key({}, {"x-session-id": "u1"})
+    bodies = [{"user": "same", "metadata": {"user_id": "same"},
+               "messages": [{"role": "user", "content": text}]} for text in ("alpha", "beta")]
+    first, second = map(extract_routing_prefix_key, bodies)
+    assert first[0] == second[0] == "prefix" and first[1] != second[1]
+    assert extract_routing_prefix_key({"user": "same"}) == ("stateless", "")
 
 
 def test_session_key_is_sha256_hex():
@@ -197,7 +195,7 @@ def test_consistent_hash_deterministic():
     for rid in ("a", "b", "c"):
         r1.upsert_replica(snap(rid))
         r2.upsert_replica(snap(rid))
-    body = {"user": "u1"}
+    body = {"session_id": "u1"}
     d1 = r1.route_request(body)
     d2 = r2.route_request(body)
     assert d1.replica_id == d2.replica_id
@@ -209,7 +207,7 @@ def test_minimal_disruption_on_add_remove():
         r, _ = fresh_router()
         for rid in replicas:
             r.upsert_replica(snap(rid))
-        return {k: r.route_request({"user": k}).replica_id for k in keys}
+        return {k: r.route_request({"session_id": k}).replica_id for k in keys}
 
     before = build(["a", "b", "c"])
     after_add = build(["a", "b", "c", "d"])
@@ -226,7 +224,7 @@ def test_sticky_affinity_moderate_load_skew():
     r, _ = fresh_router(clock=clock)
     for rid in ("a", "b"):
         r.upsert_replica(snap(rid, active=0))
-    body = {"user": "sticky-user"}
+    body = {"session_id": "sticky-user"}
     first = r.route_request(body)
     # skew load toward the chosen replica, within slack
     victim = next(s for rid, s in r._replicas.items() if rid == first.replica_id)
@@ -243,7 +241,7 @@ def test_sticky_breaks_when_overloaded_beyond_slack():
     r, _ = fresh_router(clock=clock)
     for rid in ("a", "b"):
         r.upsert_replica(snap(rid))
-    body = {"user": "sticky-user"}
+    body = {"session_id": "sticky-user"}
     first = r.route_request(body)
     r._replicas[first.replica_id].active_decode_sessions = 10**9
     others = [rid for rid in r._replicas if rid != first.replica_id]
@@ -257,7 +255,7 @@ def test_affinity_ttl_expiry():
     r, _ = fresh_router(clock=clock)
     for rid in ("a", "b"):
         r.upsert_replica(snap(rid))
-    body = {"user": "ttl-user"}
+    body = {"session_id": "ttl-user"}
     first = r.route_request(body)
     clock.advance(1801)  # beyond 30-min TTL
     d = r.route_request(body)
@@ -271,7 +269,7 @@ def test_affinity_lru_eviction():
     for rid in ("a", "b"):
         r.upsert_replica(snap(rid))
     for name in ("s1", "s2", "s3"):
-        r.route_request({"user": name})
+        r.route_request({"session_id": name})
     assert r.stats()["active_affinities"] == 2
 
 
@@ -284,7 +282,7 @@ def test_bounded_load_spillover_under_hot_key():
     r.upsert_replica(cold)
     # Find a key whose ring position lands on the hot replica first.
     for i in range(2000):
-        body = {"user": f"spill-{i}"}
+        body = {"session_id": f"spill-{i}"}
         d = r.route_request(body)
         if d.replica_id == "cold" and d.reason == "bounded_load_spillover":
             return
@@ -313,7 +311,7 @@ def test_spot_preemption_failover():
     r, _ = fresh_router(clock=clock)
     for rid in ("a", "b"):
         r.upsert_replica(snap(rid))
-    body = {"user": "spot-user"}
+    body = {"session_id": "spot-user"}
     first = r.route_request(body)
     # Replica drains (spot preemption notice)
     r.upsert_replica(snap(first.replica_id, draining=True))
@@ -328,7 +326,7 @@ def test_no_healthy_replica_raises():
     r.upsert_replica(snap("a", draining=True))
     r.upsert_replica(snap("b", preempted=True))
     with pytest.raises(NoHealthyReplicaError):
-        r.route_request({"user": "x"})
+        r.route_request({"session_id": "x"})
 
 
 def test_pack_for_scale_to_zero_prefers_warm_replica():
@@ -336,7 +334,7 @@ def test_pack_for_scale_to_zero_prefers_warm_replica():
     r.upsert_replica(snap("warm", active=3, idle=0.0))
     r.upsert_replica(snap("cold", active=0, idle=300.0))
     for i in range(10):
-        d = r.route_request({"user": f"pack-{i}"})
+        d = r.route_request({"session_id": f"pack-{i}"})
         assert d.replica_id == "warm"
     assert r.stats()["scale_to_zero_packs"] >= 1
 
@@ -345,7 +343,7 @@ def test_pack_mode_wakes_cold_when_warm_full():
     r, _ = fresh_router(pack_for_scale_to_zero=True, pack_watermark_load=2)
     r.upsert_replica(snap("warm", active=2, idle=0.0))  # at watermark
     r.upsert_replica(snap("cold", active=0, idle=300.0))
-    d = r.route_request({"user": "pack-overflow"})
+    d = r.route_request({"session_id": "pack-overflow"})
     # warm is at watermark so cold may be chosen; either is acceptable as long as no crash
     assert d.replica_id in ("warm", "cold")
 
@@ -417,7 +415,7 @@ def test_effective_load_weighting():
 def test_stats_shape():
     r, _ = fresh_router()
     r.upsert_replica(snap("a"))
-    r.route_request({"user": "s"})
+    r.route_request({"session_id": "s"})
     stats = r.stats()
     for key in ("total_routed", "sticky_hits", "consistent_hash_hits",
                 "bounded_spillovers", "spot_failovers", "unhealthy_failovers",
@@ -497,5 +495,75 @@ def test_poller_start_stop():
         await asyncio.sleep(0.05)
         await poller.stop()
         assert ticks["n"] >= 1
+
+    asyncio.run(run())
+
+
+def test_poll_snapshot_ages_dispatches_and_exact_completion_does_not_consume_newer():
+    now = 1.0
+    ring = BoundedLoadConsistentHashRingV3(clock=lambda: now)
+    ring.upsert_replica(ReplicaHealthSnapshot("a", "http://a"))
+    _, old = ring.acquire_dispatch("stateless", "")
+    now = 2.0
+    ring.upsert_replica(ReplicaHealthSnapshot(
+        "a", "http://a", active_decode_sessions=1, updated_at_monotonic=now,
+    ))
+    assert ring.stats()["replicas"]["a"]["effective_load"] == 1
+    now = 3.0
+    _, new = ring.acquire_dispatch("stateless", "")
+    ring.release_dispatch(old)
+    assert ring.stats()["replicas"]["a"]["local_inflight_delta"] == 1
+    assert ring.release_dispatch(new) and not ring.release_dispatch(new)
+    assert ring.stats()["replicas"]["a"]["effective_load"] == 1
+
+
+def test_saturated_session_spills_without_breaking_sticky_affinity():
+    ring = BoundedLoadConsistentHashRingV3()
+    for name in ("a", "b"):
+        ring.upsert_replica(ReplicaHealthSnapshot(name, f"http://{name}", max_batch_size=1))
+    key_kind, key = "session", "repeat"
+    initial, lease = ring.acquire_dispatch(key_kind, key)
+    before = ring.stats()
+    alternate = ring.peek_route(key_kind, key)
+    assert alternate.replica_id != initial.replica_id and ring.stats() == before
+    assert ring.acquire_dispatch(key_kind, key)[0].replica_id == alternate.replica_id
+    assert ring.stats()["unhealthy_failovers"] == 0
+    assert ring.release_dispatch(lease)
+    assert ring.peek_route(key_kind, key).replica_id == initial.replica_id
+
+
+def test_health_polls_overlap_preserve_limits_and_reuse_one_client(monkeypatch):
+    import asyncio
+    import httpx
+
+    async def run():
+        instances, closed, calls = [], [], []
+        both = asyncio.Event()
+
+        class Client:
+            def __init__(self, **kwargs):
+                instances.append(self)
+
+            async def get(self, url):
+                calls.append(url)
+                if len(calls) == 2:
+                    both.set()
+                await both.wait()
+                return httpx.Response(200, json={} if "//a/" in url else {"max_batch_size": 7})
+
+            async def aclose(self):
+                closed.append(self)
+
+        monkeypatch.setattr(httpx, "AsyncClient", Client)
+        ring = BoundedLoadConsistentHashRingV3()
+        ring.upsert_replica(ReplicaHealthSnapshot("a", "http://a", max_batch_size=3))
+        ring.upsert_replica(ReplicaHealthSnapshot("b", "http://b"))
+        points = ring._ring_points
+        poller = AsyncFleetHealthPollerV3(ring, {"a": "http://a", "b": "http://b"})
+        snapshot = await asyncio.wait_for(poller.poll_once(), 1)
+        assert (snapshot["a"].max_batch_size, snapshot["b"].max_batch_size) == (3, 7)
+        assert len(instances) == 1 and ring._ring_points is points
+        await poller.aclose()
+        assert closed == instances
 
     asyncio.run(run())

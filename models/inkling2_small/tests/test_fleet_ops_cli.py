@@ -226,11 +226,34 @@ def test_warm_state_checks_hmac_without_printing_secrets_or_tokens(tmp_path, mon
 
 
 def test_warm_state_accepts_unsigned_bundle_without_a_key(tmp_path):
+    from models.inkling2_small.serving.repo_span_drafter import SharedRepoSpanCorpusV3
+    from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
+
     path = tmp_path / "warm-state"
     CrossUpgradeWarmStateBundleV3.save_file(path)
     code, out, err = _run("warm-state-info", str(path))
     assert (code, err) == (0, "")
     assert "total_tokens_restored: 0" in out
+
+    # Also verify non-zero turns and spans are counted accurately by warm-state-info!
+    turns = TurnTranscriptTokenCache()
+    turns.record_completed_turn(
+        [{"role": "user", "content": "hi"}], {"role": "assistant", "content": "yo"},
+        (21, 49), (121, 9), 199,
+    )
+    corpus = SharedRepoSpanCorpusV3(chunk_size=16, overlap=0)
+    corpus.ingest_tokens("tenant-a", [10, 11, 12, 13, 14])
+    populated = tmp_path / "warm-state-full"
+    CrossUpgradeWarmStateBundleV3.save_file(
+        populated, turn_token_cache=turns, repo_span_corpus=corpus,
+    )
+    code2, out2, err2 = _run("warm-state-info", str(populated))
+    assert (code2, err2) == (0, ""), out2
+    counts = dict(line.split(": ") for line in out2.splitlines())
+    assert counts["turn_entries_restored"] == "2"
+    assert counts["tenant_spans_restored"] == "1"
+    assert counts["total_tokens_restored"] == "12"
+    assert _run("gateway", "--replica", "a=http://a", "--poll-interval-s", "-1")[0] == 2
 
 
 def test_e2e_check_governance_suite_runs_and_emits_json_and_markdown():
@@ -329,6 +352,21 @@ def test_e2e_check_wave_25_suite_runs_and_emits_json_and_markdown():
     assert (code_md, err_md) == (0, ""), out_md
     assert "# Wave 25 CPU verification" in out_md
     assert "**PASS**" in out_md
+
+
+def test_e2e_check_wave_26_and_wave_27_suites_run_and_emit_json_and_markdown():
+    for suite, heading in (("wave26", "# Wave 26 CPU verification"), ("wave27", "# Wave 27 CPU verification")):
+        code, out, err = _run("e2e-check", "--suite", suite, "--json")
+        assert (code, err) == (0, ""), out
+        payload = json.loads(out)
+        assert payload["passed"] is True
+        assert set(payload["suites"]) == {suite}
+        assert len(payload["suites"][suite]["phases"]) == 4
+
+        code_md, out_md, err_md = _run("e2e-check", "--suite", suite)
+        assert (code_md, err_md) == (0, ""), out_md
+        assert heading in out_md
+        assert "**PASS**" in out_md
 
 
 def test_simulate_capacity_subcommand_emits_json_markdown_and_rejects_bad_trace(tmp_path):

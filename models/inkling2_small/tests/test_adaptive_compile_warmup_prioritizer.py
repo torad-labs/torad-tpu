@@ -221,3 +221,44 @@ def test_translates_with_project_cython_directives(tmp_path):
         quiet=True,
     )
     assert source.with_suffix(".c").stat().st_size > 0
+
+
+def test_compiled_residency_and_padding_are_specific_to_page_bucket_and_flags():
+    priority = warmup.TrafficDrivenWarmupPrioritizerV3()
+    shape = DecodeShape(4, "top_p")
+    spec = warmup.ShapeCompileSpec(shape, page_bucket=128, flags="quest")
+    priority.record_shape_hit(spec, weight=3)
+    priority.mark_compiled(shape, page_bucket=128, flags="quest")
+    assert priority.is_compiled(spec)
+    assert not priority.is_compiled(shape)
+    assert not priority.is_compiled(shape, page_bucket=256, flags="quest")
+    for page, flags, action in [(128, "quest", "pad_to_compiled"), (256, "quest", "compile_cold"),
+                                (128, "dense", "compile_cold")]:
+        decision = priority.resolve_runtime_shape(
+            DecodeShape(3, "top_p"), active_interactive_decodes=1, page_bucket=page, flags=flags,
+        )
+        assert decision.action == action
+
+
+def test_telemetry_and_residency_are_bounded_and_profile_hits_saturate(tmp_path):
+    path = tmp_path / "profile.json"
+    priority = warmup.TrafficDrivenWarmupPrioritizerV3(max_tracked_shapes=2)
+    shape = DecodeShape(4, "top_p")
+    for page in (64, 128, 64, 256):
+        priority.record_shape_hit(shape, page_bucket=page, weight=1e308)
+        priority.mark_compiled(shape, page_bucket=page)
+    assert priority.stats()["tracked_count"] == 2
+    assert not priority.is_compiled(shape, page_bucket=128)
+    assert priority.is_compiled(shape, page_bucket=64)
+    profile = priority.export_profile(decay_factor=1)
+    assert {row["shape"]["page_bucket"] for row in profile["shapes"]} == {64, 256}
+    assert {row["hit_count"] for row in profile["shapes"]} == {1e15}
+    json.dumps(profile, allow_nan=False)
+
+    priority.save_profile(path, decay_factor=1)
+    restored = warmup.TrafficDrivenWarmupPrioritizerV3(max_tracked_shapes=1)
+    assert restored.load_profile(path) == 1
+    assert restored.stats()["tracked_count"] == 1
+    assert not restored.is_compiled(shape, page_bucket=256)
+    restored.record_shape_hit(shape, page_bucket=256, weight=1e308)
+    assert restored.stats()["top_hot_shapes"][0]["hit_count"] == 1e15

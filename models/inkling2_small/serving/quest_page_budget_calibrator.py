@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from math import ceil, isfinite
 from operator import index
+from sys import float_info
 from threading import Lock
 from typing import Any
 
@@ -119,7 +120,7 @@ class AdaptiveQuestBudgetCalibratorV3:
                 ratio *= min(4.0, (self._min_coverage / max(0.1, coverage)) ** 1.5)
             if entropy is not None and entropy > self._max_entropy:
                 ratio *= 1.5
-        if ratio >= 1.0:
+        if ratio >= 1.0 or total > float_info.max:
             return None
         requested = max(self._min_topk, ceil(total * ratio))
         position = bisect_left(self._buckets, requested)

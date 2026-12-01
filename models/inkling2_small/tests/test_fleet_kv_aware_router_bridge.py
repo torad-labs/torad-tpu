@@ -66,7 +66,7 @@ def test_primary_warm_keeps_ring_target_and_charges_only_uncached_tokens_and_que
     peer = _replica("peer")
     ring = _ring(primary, peer)
     key = _key_for("primary", primary, peer)
-    planner = _bridge(ring, _directory([("primary", 2, 100), ("peer", 5, 100)]))
+    planner = _bridge(ring, _directory([("primary", 2, 100), ("peer", 2, 100)]))
     plan = planner.plan_route(key, ordered_page_hashes=PAGES, estimated_prompt_tokens=550)
     assert (plan.target_replica, plan.base_route_reason, plan.strategy) == (
         "primary", "consistent_hash", "primary_warm",
@@ -175,6 +175,7 @@ def test_without_hashes_preserves_real_spot_failover_and_never_checks_directory(
     ring = _ring(old, next_peer)
     key = _key_for("old", old, next_peer)
     planner = _bridge(ring, NoLookup())
+    ring.acquire_dispatch("prefix", key, 550)
     assert planner.plan_route(key, estimated_prompt_tokens=550).target_replica == "old"
     ring.upsert_replica(replace(old, draining=True))
 
@@ -231,3 +232,16 @@ def test_cython_translates_with_binary_build_directives(tmp_path):
     ], capture_output=True, text=True)
     assert completed.returncode == 0, f"Cython {cython.__version__}:\n{completed.stderr}"
     assert output.stat().st_size > 0
+
+
+def test_shallow_primary_warmth_can_lose_to_deep_peer_without_mutating_session():
+    primary, peer = _replica("primary"), _replica("peer")
+    ring = _ring(primary, peer)
+    key = _key_for("primary", primary, peer)
+    ring.acquire_dispatch("session", key, 550)
+    before = ring.stats()
+    directory = _directory([("primary", 1, 100), ("peer", 5, 100)])
+    plan = _bridge(ring, directory).plan_route(key, key_kind="session", ordered_page_hashes=PAGES)
+    assert (plan.target_replica, plan.strategy) == ("peer", "redirected_to_warm_peer")
+    assert plan.base_route_reason == "sticky_session"
+    assert ring.stats() == before

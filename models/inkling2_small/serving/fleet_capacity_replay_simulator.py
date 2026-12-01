@@ -93,6 +93,8 @@ _Arrival = tuple[float, SimulatedRequestSpec, int]
 
 
 def _integer(value: int, name: str, minimum: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer")
     try:
         value = index(value)
     except TypeError as exc:
@@ -103,6 +105,8 @@ def _integer(value: int, name: str, minimum: int) -> int:
 
 
 def _number(value: float, name: str, *, strictly_positive: bool = False) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
     if not math.isfinite(value) or value < 0 or (strictly_positive and value == 0):
         domain = "positive" if strictly_positive else "nonnegative"
         raise ValueError(f"{name} must be finite and {domain}")
@@ -267,7 +271,11 @@ class _Replica:
         # prefill decision cannot change. Idle periods also jump to arrivals.
         count = min(job.steps_left for job in self.decode)
         if next_arrival is not None:
-            count = min(count, max(1, math.ceil((next_arrival - self.now) / latency)))
+            gap = next_arrival - self.now
+            if gap <= 0:
+                count = 1
+            elif gap < count * latency:
+                count = min(count, max(1, math.ceil(gap / latency)))
         if self.prefill:
             count = min(count, self.decode_interval - self.decode_since_prefill)
         first_step = self.now + latency

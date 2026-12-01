@@ -181,3 +181,11 @@ def test_translates_with_project_cython_directives(tmp_path):
         quiet=True,
     )
     assert source.with_suffix(".c").stat().st_size > 0
+
+
+def test_page_totals_beyond_float_range_recommend_full_attention():
+    calibrator = quest.AdaptiveQuestBudgetCalibratorV3()
+    for total in (10**400, 10**1200):
+        result = calibrator.recommend_budget("large", total_committed_pages=total)
+        assert result.mode == "full_attention"
+        assert result.effective_top_k_pages == total and result.hbm_bandwidth_savings_ratio == 0

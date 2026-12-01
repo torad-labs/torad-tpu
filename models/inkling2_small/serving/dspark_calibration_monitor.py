@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Host-side throughput calibration for tuned DSpark (draft K=7, verify Q=8).
 
 Callers route the whole decode batch, then report the path that actually ran.

@@ -238,6 +238,30 @@ def test_live_handoff_takes_execution_lock_before_cache_locks(replica):
     target.prefix_cache.release_pages(match.page_hashes)
 
 
+def test_materializer_runs_without_cache_or_tier_locks_held(replica):
+    source = replica("source")
+    tokens = list(range(2 * PAGE_SIZE))
+    _park(source, tokens)
+
+    def available_from_worker(lock):
+        available = lock.acquire(blocking=False)
+        if available:
+            lock.release()
+        return available
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def materialize(hashes):
+            for lock in (target.prefix_cache._lock, target.tiered_kv._lock):
+                assert worker.submit(available_from_worker, lock).result(timeout=2)
+            assert all(target.tiered_kv.get_page(h) is not None for h in hashes)
+            return [50, 51]
+
+        target = replica("target", materialize_pages=materialize)
+        target.import_handoff_bundle(source.export_handoff_bundle("s", tokens))
+
+    assert target.prefix_cache.match_prompt(tokens + [999]).phys_pages == [50, 51]
+
+
 @pytest.mark.parametrize("n", [6, PAGE_SIZE, PAGE_SIZE + 1])
 def test_disagg_prefill_ticket_has_first_token_and_warm_state(replica, n):
     source, target = replica("prefill"), replica("decode")

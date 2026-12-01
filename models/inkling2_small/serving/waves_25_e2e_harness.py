@@ -273,10 +273,12 @@ def _hot_prefix_hrw_selective_replication(seed: int) -> dict[str, Any]:
     factors = tuple(plan.replication_factor for plan in grown)
     rank = grown[-1].target_replicas
     _require(factors == (1, 1, 2, 2, 3) and len(set(rank)) == 3
-             and all(plan.target_replicas == rank[:plan.replication_factor] and plan.selected_replica == rank[0]
+             and all(plan.target_replicas == rank[:plan.replication_factor]
+                     and plan.selected_replica in plan.target_replicas
                      for plan in grown)
+             and {plan.selected_replica for plan in grown} == set(rank)
              and grown[2].reason == grown[4].reason == "scaled_up",
-             "HRW rank moved existing targets while growing or depended on roster input order")
+             "HRW rank moved existing targets while growing or failed to balance across top-K")
     hints = controller.drain_warm_hints()
     _require(hints == [PrefixWarmHintV3(grown[-1].prefix_key, (rank[1],), 2),
                       PrefixWarmHintV3(grown[-1].prefix_key, (rank[2],), 3)]

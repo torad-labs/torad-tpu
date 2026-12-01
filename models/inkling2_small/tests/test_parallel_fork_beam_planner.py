@@ -179,7 +179,9 @@ def test_best_of_n_prioritizes_schema_then_completion_then_confidence_then_index
     tie = replace(high, choice_index=2, content="earlier")
     missing = Outcome(4, "unknown")
     nan = Outcome(6, "nonfinite", mean_logprob=float("nan"))
+    errored = Outcome(7, "err", finish_reason="error", mean_logprob=-0.001)
     assert coordinator.select_best_candidate([invalid, clipped]) is clipped
+    assert coordinator.select_best_candidate([errored, clipped]) is clipped
     assert coordinator.select_best_candidate([invalid, clipped, missing, nan, low]) is low
     assert coordinator.select_best_candidate([tie, low, high, invalid, clipped, missing, nan]) is tie
     assert coordinator.select_best_candidate([high, tie]) is tie

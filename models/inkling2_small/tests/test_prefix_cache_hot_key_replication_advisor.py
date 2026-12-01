@@ -32,7 +32,8 @@ def test_scale_up_preserves_top_hrw_assignments_and_hints_only_added_members():
     rank = plans[-1].target_replicas
     assert len(set(rank)) == 4
     assert all(p.target_replicas == rank[:p.replication_factor] for p in plans)
-    assert all(p.selected_replica == rank[0] for p in plans)
+    assert all(p.selected_replica in p.target_replicas for p in plans)
+    assert plans[2].selected_replica == rank[1]
     assert controller.drain_warm_hints() == [
         advisor.PrefixWarmHintV3("ab12", (rank[index],), index + 1) for index in range(1, 4)
     ]
@@ -101,7 +102,7 @@ def test_rate_proxy_decays_but_cannot_create_replication_without_inflight_pressu
     assert plan.replication_factor == 1 and plan.effective_demand > second.effective_demand
 
 
-def test_warm_replica_selected_below_limit_otherwise_least_loaded_with_hrw_ties():
+def test_warm_replica_selected_below_limit_otherwise_least_loaded():
     controller = advisor.SelectivePrefixReplicationControllerV3(per_replica_hot_concurrency=2)
     controller.acquire_route("aa", _ROSTER)
     controller.acquire_route("aa", _ROSTER)
@@ -117,7 +118,42 @@ def test_warm_replica_selected_below_limit_otherwise_least_loaded_with_hrw_ties(
     )
     assert load_balanced.selected_replica == primary
     tied, _ = controller.acquire_route("aa", (peer, primary), replica_inflight={primary: 1, peer: 1})
-    assert tied.selected_replica == primary
+    assert tied.selected_replica == peer  # Equal reported load, fewer live leases.
+
+
+def test_round_robin_breaks_ties_when_replicas_have_equal_active_leases():
+    clock = Clock()
+    controller = advisor.SelectivePrefixReplicationControllerV3(per_replica_hot_concurrency=1, clock=clock)
+    roster = _ROSTER[:2]
+    first, left = controller.acquire_route("aa", roster)
+    second, right = controller.acquire_route("aa", roster)
+    assert first.selected_replica != second.selected_replica
+    assert controller.release_route(left) and controller.release_route(right)
+    placements = []
+    for _ in range(4):
+        plan, lease = controller.acquire_route("aa", roster)
+        placements.append(plan.selected_replica)
+        controller.release_route(lease)
+    assert placements == [first.selected_replica, second.selected_replica] * 2
+
+
+def test_leaked_leases_expire_as_capacity_is_reused_or_reported():
+    clock = Clock()
+    controller = advisor.SelectivePrefixReplicationControllerV3(
+        max_tracked_prefixes=1, max_active_leases=1, lease_ttl_s=5, clock=clock,
+    )
+    _, leaked = controller.acquire_route("a", _ROSTER)
+    clock.now = 4.999
+    with pytest.raises(RuntimeError, match="lease"):
+        controller.acquire_route("b", _ROSTER)
+    clock.now = 5
+    _, live = controller.acquire_route("b", _ROSTER)
+    assert not controller.release_route(leaked)
+    assert controller.stats()["active_leases"] == 1
+    clock.now = 10
+    stats = controller.stats()
+    assert stats["active_leases"] == 0 and stats["expired_leases"] == 2
+    assert not controller.release_route(live)
 
 
 def test_bounds_do_not_discard_active_leases_and_idle_prefixes_are_reclaimed():

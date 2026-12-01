@@ -513,6 +513,17 @@ class AsyncLiveTPUv3Scheduler:
                 self._prefill_accepts_max_chunk = "max_chunk_tokens" in sig.parameters
             except (TypeError, ValueError):
                 self._prefill_accepts_max_chunk = False
+        self._begin_prefill_accepts_tenant: bool = False
+        bp_fn = getattr(engine, "begin_prefill", None)
+        if bp_fn is not None:
+            try:
+                import inspect as _inspect_bp
+
+                self._begin_prefill_accepts_tenant = (
+                    "tenant_id" in _inspect_bp.signature(bp_fn).parameters
+                )
+            except (TypeError, ValueError):
+                self._begin_prefill_accepts_tenant = False
 
         # Precompute stop token IDs ONCE at scheduler init (0 `get_vocab()` calls per request!)
         self._stop_token_ids: frozenset[int] = resolve_stop_token_ids(tokenizer)
@@ -569,7 +580,9 @@ class AsyncLiveTPUv3Scheduler:
         from models.inkling2_small.serving.live_preemption import LivePreemptionCoordinatorV3
         from models.inkling2_small.serving.live_slo_autotune_loop import (
             ClosedLoopServingGovernorV3,
+            ControlTickInputsV3,
         )
+        self._control_tick_inputs_cls = ControlTickInputsV3
         from models.inkling2_small.serving.prefix_warmup_replayer import (
             BackgroundPrefixPinReplayerV3,
         )
@@ -744,6 +757,16 @@ class AsyncLiveTPUv3Scheduler:
             self._beat_watchdog("offload", active_work=max(1, self._watchdog_active_work()))
         try:
             pin_fn(toks, name=name)
+            replayer = getattr(self, "_prefix_replayer", None)
+            if replayer is not None:
+                pinned_tuple = tuple(toks)
+                replayer.step_once(
+                    open_replay_fn=lambda _sid, _t: len(_t),
+                    advance_chunk_fn=lambda _sid, _b: 0,
+                    finalize_pin_fn=lambda _sid, _n, _t: None,
+                    abort_replay_fn=lambda _sid: None,
+                    is_already_pinned_fn=lambda cand, _pt=pinned_tuple: cand == _pt,
+                )
         except Exception as exc:
             print(
                 f"[tpu-v3-scheduler] Auto-pin {name!r} skipped: {exc}",
@@ -1181,7 +1204,13 @@ class AsyncLiveTPUv3Scheduler:
                             self._beat_watchdog(
                                 "prefill", active_work=self._watchdog_active_work() + 1
                             )
-                        sess = self.engine.begin_prefill(sid, req.prompt_tokens)
+                        sess = (
+                            self.engine.begin_prefill(
+                                sid, req.prompt_tokens, tenant_id=req.tenant_id
+                            )
+                            if self._begin_prefill_accepts_tenant
+                            else self.engine.begin_prefill(sid, req.prompt_tokens)
+                        )
                         cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
                     self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
                 except Exception as exc:
@@ -1258,7 +1287,13 @@ class AsyncLiveTPUv3Scheduler:
                         self._beat_watchdog(
                             "prefill", active_work=self._watchdog_active_work() + 1
                         )
-                    sess = self.engine.begin_prefill(sid, req.prompt_tokens)
+                    sess = (
+                        self.engine.begin_prefill(
+                            sid, req.prompt_tokens, tenant_id=req.tenant_id
+                        )
+                        if self._begin_prefill_accepts_tenant
+                        else self.engine.begin_prefill(sid, req.prompt_tokens)
+                    )
                     cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
                     if (
                         waiting_peers
@@ -1440,6 +1475,7 @@ class AsyncLiveTPUv3Scheduler:
                 head.hol_skips += 1
             job = self._prefilling[best_idx]
             chunk_cap = max(1, min(token_budget - spent, sel.token_budget))
+            t_pf_slice0 = time.perf_counter()
             try:
                 self._beat_watchdog("prefill")
                 if hasattr(self.engine, "prefill_one_chunk"):
@@ -1470,7 +1506,11 @@ class AsyncLiveTPUv3Scheduler:
                 self._fail_unstarted_request(job.req, job.session_id, exc)
                 continue
 
-            spent += max(int(chunk_n), 1)
+            pf_elapsed_ms = max(0.01, (time.perf_counter() - t_pf_slice0) * 1000.0)
+            obs_n = max(int(chunk_n), 1)
+            obs_bucket = next((b for b in (16, 64, 256, 512, 1024, 2048) if b >= obs_n), 2048)
+            self._prefill_planner.observe_prefill_latency(obs_bucket, 1, pf_elapsed_ms)
+            spent += obs_n
             job.last_slice_at = time.perf_counter()
             if first_tok is None:
                 if not self._inbox.empty():
@@ -2228,6 +2268,14 @@ class AsyncLiveTPUv3Scheduler:
                         else:
                             self._decode_steps_since_prefill = 0
                             self._storm_guard.reset_idle()
+                            if not ran_decode_step:
+                                self._closed_loop_governor.step(
+                                    self._control_tick_inputs_cls(
+                                        active_decode_count=len(self._active),
+                                        pending_prefill_count=len(self._pending),
+                                        recent_max_itl_ms=dec_wall_s * 1000.0,
+                                    )
+                                )
                     else:
                         if ran_decode_step or self._active:
                             self._storm_guard.record_decode_step(
@@ -2240,6 +2288,14 @@ class AsyncLiveTPUv3Scheduler:
                         else:
                             self._decode_steps_since_prefill = 0
                             self._storm_guard.reset_idle()
+                            if not ran_decode_step:
+                                self._closed_loop_governor.step(
+                                    self._control_tick_inputs_cls(
+                                        active_decode_count=len(self._active),
+                                        pending_prefill_count=len(self._pending),
+                                        recent_max_itl_ms=dec_wall_s * 1000.0,
+                                    )
+                                )
                 except Exception as exc:
                     print(
                         f"[tpu-v3-scheduler] Unexpected scheduler loop error: {exc}",

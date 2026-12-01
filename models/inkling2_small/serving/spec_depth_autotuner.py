@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Host-side goodput policy for the prewarmed Q=1 / Q<=8 TPU v5p-8 paths.
 
 Depth is a count of active draft nodes, not an XLA shape. A positive depth can

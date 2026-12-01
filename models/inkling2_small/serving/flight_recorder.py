@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Bounded, text-free diagnostic telemetry for Inkling serving.
 
 Record only schema-owned counters and enums; unknown names and arbitrary string

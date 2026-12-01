@@ -1,7 +1,12 @@
+# cython: annotation_typing=False
 """Process-local singleflight and bounded response replay for inference retries."""
 
+from __future__ import annotations
+
+import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from hashlib import blake2b
 import json
@@ -33,9 +38,22 @@ class _Entry:
     owner: object
     fingerprint: bytes
     is_stream: bool
+    inflight_expires_at: float
     ready: Event = field(default_factory=Event)
     response: _CachePayload | None = None
-    inflight_expires_at: float = 0.0
+    waiters: dict[asyncio.Future, asyncio.AbstractEventLoop] = field(default_factory=dict)
+
+    def notify(self) -> None:
+        self.ready.set()
+
+        def wake(future):
+            if not future.done():
+                future.set_result(None)
+
+        for future, loop in self.waiters.items():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(wake, future)
+        self.waiters.clear()
 
 
 class _AcquiredKey(str):
@@ -94,9 +112,8 @@ class IdempotencySingleflightRegistryV3:
     acquired generation and leader/follower role even after a retry replaces it.
     Bare hash strings cannot mutate or await an active generation.
 
-    Limits and TTL apply to completed replays. Outstanding leaders remain
-    registered until their owner completes or aborts; scheduler admission
-    owns the bound on concurrent executions.
+    Replay limits apply to completed responses. Leaders expire independently
+    so a lost completion cannot retain ownership of a key.
     """
 
     def __init__(
@@ -105,17 +122,33 @@ class IdempotencySingleflightRegistryV3:
         max_entries: int = 512,
         max_total_bytes: int = 32 * 1024 * 1024,
         ttl_seconds: float = 300.0,
-        inflight_timeout_s: float = 600.0,
+        inflight_timeout_s: float | None = None,
+        inflight_ttl_s: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._max_entries = index(max_entries)
         self._max_bytes = index(max_total_bytes)
         self._ttl = float(ttl_seconds)
-        self._inflight_timeout = float(inflight_timeout_s)
         if min(self._max_entries, self._max_bytes) < 0 or not isfinite(self._ttl) or self._ttl < 0:
             raise ValueError("idempotency cache limits must be finite and non-negative")
-        if not isfinite(self._inflight_timeout) or self._inflight_timeout <= 0:
-            raise ValueError("inflight_timeout_s must be finite and positive")
+        if inflight_timeout_s is not None:
+            timeout_val = float(inflight_timeout_s)
+            if not isfinite(timeout_val) or timeout_val <= 0:
+                raise ValueError("inflight_timeout_s must be finite and positive")
+        if inflight_ttl_s is not None:
+            ttl_val = float(inflight_ttl_s)
+            if not isfinite(ttl_val) or ttl_val <= 0:
+                raise ValueError("inflight_ttl_s must be finite and positive")
+        if inflight_timeout_s is not None and inflight_ttl_s is not None:
+            if float(inflight_timeout_s) != float(inflight_ttl_s):
+                raise ValueError("inflight_timeout_s and inflight_ttl_s must match when both are provided")
+            self._inflight_timeout = float(inflight_timeout_s)
+        elif inflight_timeout_s is not None:
+            self._inflight_timeout = float(inflight_timeout_s)
+        elif inflight_ttl_s is not None:
+            self._inflight_timeout = float(inflight_ttl_s)
+        else:
+            self._inflight_timeout = 600.0
         self._clock = clock
         self._lock = Lock()
         self._owner = object()
@@ -163,10 +196,10 @@ class IdempotencySingleflightRegistryV3:
         expired_inflight = [
             scope for scope, entry in self._inflight.items()
             if entry.inflight_expires_at <= now
-        ]
+          ]
         for scope in expired_inflight:
             stale = self._inflight.pop(scope)
-            stale.ready.set()
+            stale.notify()
             self._counts["inflight_expired"] += 1
 
     def begin(
@@ -178,6 +211,8 @@ class IdempotencySingleflightRegistryV3:
         body: Mapping[str, Any],
         is_stream: bool = False,
     ) -> IdempotencyAcquireResultV3:
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("tenant_id must be a nonempty string")
         key = None if idempotency_key is None else _normalize_key(idempotency_key)
         if key is None:
             return IdempotencyAcquireResultV3("bypass_no_key", "")
@@ -190,8 +225,7 @@ class IdempotencySingleflightRegistryV3:
             entry = cached if cached is not None else self._inflight.get(scope)
             if entry is None:
                 entry = self._inflight[scope] = _Entry(
-                    self._owner, fingerprint, is_stream,
-                    inflight_expires_at=now + self._inflight_timeout,
+                    self._owner, fingerprint, is_stream, now + self._inflight_timeout,
                 )
                 self._counts["leaders_started"] += 1
                 return IdempotencyAcquireResultV3("leader_execute", _AcquiredKey(scope, entry, is_leader=True))
@@ -251,7 +285,7 @@ class IdempotencySingleflightRegistryV3:
                 self._cache[scope] = entry
                 self._expires[scope] = now + self._ttl
                 self._cached_bytes += size
-            entry.ready.set()
+            entry.notify()
 
     def abort_inflight(self, scoped_key_hash: str | None, *, error_message: str = "leader_aborted") -> None:
         """Release the lease and wake waiters without retaining caller error text."""
@@ -261,19 +295,28 @@ class IdempotencySingleflightRegistryV3:
             self._expire(self._clock())
             entry = self._take_leader(scoped_key_hash)
             if entry is not None:
-                entry.ready.set()
+                entry.notify()
 
-    def wait_for_leader(
-        self, scoped_key_hash: str, *, timeout_s: float = 60.0
-    ) -> IdempotencyAcquireResultV3 | None:
-        """Wait without the registry lock; requires the generation-bound handle."""
+    @staticmethod
+    def _wait_timeout(timeout_s: float) -> float:
         timeout = float(timeout_s)
         if not isfinite(timeout) or timeout < 0:
             raise ValueError("timeout_s must be finite and non-negative")
+        return timeout
+
+    def _bound_entry(self, scoped_key_hash: str) -> _Entry | None:
         if not isinstance(scoped_key_hash, _AcquiredKey):
             return None
         entry = scoped_key_hash._entry
-        if entry.owner is not self._owner:
+        return entry if entry.owner is self._owner else None
+
+    def wait_for_leader(
+        self, scoped_key_hash: str, *, timeout_s: float = 60.0,
+    ) -> IdempotencyAcquireResultV3 | None:
+        """Wait without the registry lock; requires the generation-bound handle."""
+        timeout = self._wait_timeout(timeout_s)
+        entry = self._bound_entry(scoped_key_hash)
+        if entry is None:
             return None
         with self._lock:
             now = self._clock()
@@ -293,6 +336,40 @@ class IdempotencySingleflightRegistryV3:
         if entry.response is None:
             return None
         return _replay(str(scoped_key_hash), entry.response)
+
+    async def wait_for_leader_async(
+        self, scoped_key_hash: str, *, timeout_s: float = 60.0,
+    ) -> IdempotencyAcquireResultV3 | None:
+        """Wake directly on completion or abort, without occupying a worker."""
+        timeout = self._wait_timeout(timeout_s)
+        entry = self._bound_entry(scoped_key_hash)
+        if entry is None:
+            return None
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            if entry.ready.is_set():
+                return _replay(str(scoped_key_hash), entry.response) if entry.response is not None else None
+            remaining = entry.inflight_expires_at - now
+            if remaining <= 0.0:
+                return None
+            wait_budget = min(timeout, remaining)
+            if wait_budget <= 0.0:
+                return None
+            future = loop.create_future()
+            entry.waiters[future] = loop
+        try:
+            await asyncio.wait_for(future, wait_budget)
+        except TimeoutError:
+            with self._lock:
+                self._expire(self._clock())
+            if not entry.ready.is_set() or entry.response is None:
+                return None
+        finally:
+            with self._lock:
+                entry.waiters.pop(future, None)
+        return _replay(str(scoped_key_hash), entry.response) if entry.response is not None else None
 
     def stats(self) -> dict[str, int]:
         with self._lock:

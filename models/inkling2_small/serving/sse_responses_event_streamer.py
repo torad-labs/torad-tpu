@@ -13,6 +13,7 @@ from uuid import uuid4
 from models.inkling2_small.serving.openai_responses_stateful_bridge import (
     ResolvedResponsesTurnV3,
     StatefulResponsesBridgeV3,
+    _response_status,
 )
 
 
@@ -75,8 +76,8 @@ class ResponsesStreamAssemblerV3:
 
     The first fragment of each function call must arrive in call-index order
     with its ID and name. Later argument fragments may interleave between
-    open calls. Reasoning and message items cannot reopen after closure:
-    the stream's output indices must agree with the bridge's final ordering.
+    open calls. Switching between reasoning, text, and calls closes the
+    prior channel's items; resumed reasoning and text get new output indices.
     """
 
     def __init__(
@@ -102,9 +103,10 @@ class ResponsesStreamAssemblerV3:
         self._opened = False
         self._terminal = False
         self._items: list[_Item] = []
-        self._reasoning: _Item | None = None
-        self._message: _Item | None = None
+        self._open_text: _Item | None = None
+        self._text_kinds: set[str] = set()
         self._calls: list[_Item] = []
+        self._open_calls: list[_Item] = []
 
     def _frame(self, event: str, **payload: Any) -> ResponsesSSEFrame:
         sequence = self._sequence
@@ -176,36 +178,40 @@ class ResponsesStreamAssemblerV3:
         ))
         item.closed = True
 
-    def push_reasoning_delta(self, delta: str) -> tuple[ResponsesSSEFrame, ...]:
+    def _close_channel(self, frames: list[ResponsesSSEFrame]) -> None:
+        self._close_item(frames, self._open_text)
+        self._open_text = None
+        for item in self._open_calls:
+            self._close_item(frames, item)
+        self._open_calls.clear()
+
+    def _push_text(self, kind: str, delta: str) -> tuple[ResponsesSSEFrame, ...]:
         if not isinstance(delta, str):
-            raise ValueError("reasoning delta must be text")
+            raise ValueError("reasoning delta must be text" if kind == "reasoning" else "output delta must be text")
         if not delta:
             return ()
         self._require_open()
-        if self._message is not None or self._calls:
-            raise RuntimeError("reasoning must precede text and function calls")
         frames: list[ResponsesSSEFrame] = []
-        if self._reasoning is None:
-            self._reasoning = self._start_item(frames, "reasoning", f"rs_{self._suffix}")
-        self._reasoning.fragments.append(delta)
-        frames.append(self._frame("response.reasoning_summary_text.delta", **self._reasoning.location(), delta=delta))
+        if self._open_text is None or self._open_text.kind != kind:
+            self._close_channel(frames)
+            prefix = "rs" if kind == "reasoning" else "msg"
+            ordinal = f"_{len(self._items)}" if kind in self._text_kinds else ""
+            self._open_text = self._start_item(frames, kind, f"{prefix}_{self._suffix}{ordinal}")
+            self._text_kinds.add(kind)
+        self._open_text.fragments.append(delta)
+        if kind == "reasoning":
+            frames.append(self._frame(
+                "response.reasoning_summary_text.delta", **self._open_text.location(), delta=delta,
+            ))
+        else:
+            frames.append(self._frame("response.output_text.delta", **self._open_text.location(), delta=delta, logprobs=[]))
         return tuple(frames)
 
+    def push_reasoning_delta(self, delta: str) -> tuple[ResponsesSSEFrame, ...]:
+        return self._push_text("reasoning", delta)
+
     def push_text_delta(self, delta: str) -> tuple[ResponsesSSEFrame, ...]:
-        if not isinstance(delta, str):
-            raise ValueError("output delta must be text")
-        if not delta:
-            return ()
-        self._require_open()
-        if self._calls:
-            raise RuntimeError("text must precede function calls")
-        frames: list[ResponsesSSEFrame] = []
-        if self._message is None:
-            self._close_item(frames, self._reasoning)
-            self._message = self._start_item(frames, "message", f"msg_{self._suffix}")
-        self._message.fragments.append(delta)
-        frames.append(self._frame("response.output_text.delta", **self._message.location(), delta=delta, logprobs=[]))
-        return tuple(frames)
+        return self._push_text("message", delta)
 
     def push_function_call_delta(
         self,
@@ -226,16 +232,19 @@ class ResponsesStreamAssemblerV3:
         if call_index == len(self._calls):
             if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
                 raise ValueError("opening a function call requires call_id and name")
-            self._close_item(frames, self._reasoning)
-            self._close_item(frames, self._message)
+            if self._open_text is not None:
+                self._close_channel(frames)
             item = self._start_item(
                 frames, "function_call", f"fc_{self._suffix}_{call_index}", call_id=call_id, name=name
             )
             self._calls.append(item)
+            self._open_calls.append(item)
         else:
             item = self._calls[call_index]
             if (call_id is not None and call_id != item.call_id) or (name is not None and name != item.name):
                 raise ValueError("function call ID and name cannot change after opening")
+            if item.closed and arguments_delta:
+                raise ValueError("function call arguments cannot change after closing")
 
         if arguments_delta:
             item.fragments.append(arguments_delta)
@@ -254,12 +263,14 @@ class ResponsesStreamAssemblerV3:
     ) -> tuple[ResponsesSSEFrame, ...]:
         """Build and optionally store the final response before closing its stream."""
         self._require_open()
+        status, _ = _response_status(finish_reason)
+        items = self._items or [_Item("message", f"msg_{self._suffix}", 0)]
         response = self._formatter.build_and_store_response(
             response_id=self.response_id,
             model=self._model,
             resolved=self._resolved,
-            content=self._message.text() if self._message is not None else "",
-            reasoning_content=self._reasoning.text() if self._reasoning is not None else "",
+            content="".join(item.text() for item in items if item.kind == "message"),
+            reasoning_content="".join(item.text() for item in items if item.kind == "reasoning"),
             tool_calls=[
                 {"id": item.call_id, "function": {"name": item.name, "arguments": item.text()}}
                 for item in self._calls
@@ -270,14 +281,12 @@ class ResponsesStreamAssemblerV3:
             completion_tokens=completion_tokens,
             reasoning_tokens=reasoning_tokens,
             committed_token_ids=committed_token_ids,
+            _created_at=self.created_at,
+            _output_items=[item.output("completed" if item.closed else status, item.text()) for item in items],
         )
-        # A streamed response keeps its opening timestamp even when generation
-        # spans many seconds. The store can still start its TTL at completion.
-        response["created_at"] = self.created_at
         frames: list[ResponsesSSEFrame] = []
         if not self._items:
-            self._message = self._start_item(frames, "message", f"msg_{self._suffix}")
-        status = response["status"]
+            self._start_item(frames, "message", items[0].item_id)
         for item in self._items:
             self._close_item(frames, item, status)
         self._terminal = True

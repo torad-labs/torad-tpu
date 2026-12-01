@@ -220,10 +220,30 @@ def test_single_child_unsnapshotted_node_collapses_on_leaf_eviction():
     tree.max_bytes = 0
     tree.max_nodes = 2
     tree._evict_to_budget()
-    tree.unlock_node(keep)
     assert tree.stats()["nodes"] < nodes_before
     assert _find_node_at(tree, 200) is not None
     assert _find_node_at(tree, 150) is None
+    tree.unlock_node(keep)
+    assert _find_node_at(tree, 200) is None
+
+
+def test_budget_pressure_keeps_internal_ancestors_of_pinned_descendants():
+    tree = _make_tree(max_nodes=3)
+    tokens = _seq(PAGE * 2)
+    tree.insert_branch_point(tokens[:PAGE], boundary_snapshot=_boundary_snapshot(PAGE))
+    pinned = tree.insert_branch_point(tokens, boundary_snapshot=_boundary_snapshot(PAGE * 2))
+    tree.lock_node(pinned)
+
+    tree.max_nodes = 1
+    tree.insert_branch_point(_seq(PAGE, seed=40), boundary_snapshot=_boundary_snapshot(PAGE))
+    assert tree.match_longest_resumable(tokens + [99]).matched_tokens == len(tokens)
+    assert tree.stats()["nodes"] == 3
+    assert tree.stats()["locked_nodes"] == 1
+    assert tree.stats()["total_bytes"] == sum(node.nbytes for node in tree._iter_nodes())
+
+    tree.unlock_node(pinned)
+    assert tree.stats()["nodes"] == 1
+    assert tree.stats()["total_bytes"] == tree._root.nbytes
 
 
 def test_concurrent_insert_match_stress():
@@ -295,9 +315,10 @@ def test_bytes_accounting_exact_across_insert_overwrite_and_evict():
     assert tree.stats()["total_bytes"] == expected_sum
 
     # Overwrite same branch point with updated snapshot; total_bytes stays exact.
-    tree.insert_branch_point(
-        toks_a, boundary_snapshot=_boundary_snapshot(100), tail_snapshot=_tail_snapshot(96, 100)
-    )
+    distinct = _boundary_snapshot(100)
+    tail = _tail_snapshot(96, 100)
+    updated = tree.insert_branch_point(toks_a, boundary_snapshot=distinct, tail_snapshot=tail)
+    assert updated.nbytes == 96 + 4 * len(toks_a) + 32 * (len(toks_a) // PAGE) + distinct.nbytes + tail.nbytes
     assert tree.stats()["total_bytes"] == sum(n.nbytes for n in tree._iter_nodes())
 
     # Insert second branch and evict everything down to root via max_bytes=0.

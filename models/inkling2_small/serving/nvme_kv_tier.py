@@ -24,12 +24,15 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import struct
 import sys
 import threading
 import time
 import zlib
+from collections import deque
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -229,11 +232,16 @@ def _parse_json_blob(raw: bytes) -> Any:
 
 def _atomic_write(path: Path, data: bytes) -> None:
     tmp = path.with_name(path.name + f".tmp{os.getpid()}.{threading.get_native_id()}")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def _crc32(data: bytes) -> int:
@@ -321,6 +329,7 @@ class NVMeKVTierV3:
         max_disk_bytes: int = 256 * 1024**3,
         ttl_cold_s: float | None = 86400.0,
         async_workers: int = 2,
+        max_pending_writes: int = 256,
         clock: Any = time.monotonic,
     ) -> None:
         self.root_dir = Path(root_dir)
@@ -341,9 +350,13 @@ class NVMeKVTierV3:
         self._ttl_evictions = 0
         self._corrupt = 0
         self._async_done = 0
+        self._write_errors = 0
         self._async_cv = threading.Condition()
         self._async_pending = 0
-        self._pending: list = []
+        self._max_pending_writes = int(max_pending_writes)
+        if self._max_pending_writes < 1:
+            raise ValueError("max_pending_writes must be positive")
+        self._pending: deque = deque()
         self._closed = False
         self._load_index()
         self._workers: list[threading.Thread] = []
@@ -364,32 +377,44 @@ class NVMeKVTierV3:
         if idx_path.exists():
             try:
                 payload = json.loads(idx_path.read_text())
-                persisted = payload.get("pages", {})
+                pages = payload.get("pages", {})
+                if isinstance(pages, dict):
+                    persisted = pages
             except Exception:
                 persisted = {}
+        now_mono, now_wall = float(self._clock()), time.time()
         for path in sorted(self.root_dir.rglob("*.kvp")):
             try:
                 page_hash = bytes.fromhex(path.stem)
             except ValueError:
                 continue
             try:
-                header, size = self._scan_header(path)
+                header, size, mtime = self._scan_header(path)
             except Exception:
                 # Corrupt file found while scanning: quarantine it now.
                 self._quarantine(path, page_hash)
                 continue
             persisted_for = persisted.get(page_hash.hex(), {})
-            last_access = float(persisted_for.get("last_access", path.stat().st_mtime))
+            # The index can carry a later touch, but can also predate a replacement.
+            saved_epochs = [header.get("wall_access_epoch_s")]
+            if isinstance(persisted_for, dict):
+                saved_epochs.append(persisted_for.get("wall_access_epoch_s"))
+            wall_access = max(
+                (stamp for stamp in saved_epochs if type(stamp) in (int, float) and math.isfinite(stamp)),
+                default=mtime,
+            )
             self._index[page_hash] = {
                 "bytes": size,
-                "last_access": last_access,
+                "last_access": now_mono - max(0.0, now_wall - wall_access),
+                "wall_access_epoch_s": wall_access,
                 "boundary_tokens": int(header.get("boundary_tokens", 0)),
                 "has_snapshot": bool(header.get("snapshot_len", 0)),
             }
             self._disk_bytes += size
 
-    def _scan_header(self, path: Path) -> tuple[dict, int]:
-        size = path.stat().st_size
+    def _scan_header(self, path: Path) -> tuple[dict, int, float]:
+        stat = path.stat()
+        size = stat.st_size
         with open(path, "rb") as f:
             raw = f.read(min(size, _MAX_HEADER + 16))
         if len(raw) < len(MAGIC) + 8 or raw[: len(MAGIC)] != MAGIC:
@@ -398,7 +423,7 @@ class NVMeKVTierV3:
         if hlen > _MAX_HEADER or len(raw) < len(MAGIC) + 4 + hlen:
             raise ValueError("bad header")
         header = json.loads(raw[len(MAGIC) + 4 : len(MAGIC) + 4 + hlen].decode("utf-8"))
-        return header, size
+        return header, size, stat.st_mtime
 
     def persist_index(self) -> None:
         with self._lock:
@@ -417,18 +442,20 @@ class NVMeKVTierV3:
             with self._lock:
                 if page_hash is not None and self._index.get(page_hash) is not observed:
                     return  # A writer replaced the file while it was being read.
-                if page_hash is not None:
-                    self._forget_locked(page_hash)
-                self._corrupt += 1
             try:
                 path.unlink(missing_ok=True)
             except OSError:
-                pass
+                return
+            with self._lock:
+                if page_hash is not None and self._index.get(page_hash) is observed:
+                    self._forget_locked(page_hash)
+                self._corrupt += 1
 
     def _touch(self, page_hash: bytes) -> None:
         entry = self._index.get(page_hash)
         if entry is not None:
             entry["last_access"] = float(self._clock())
+            entry["wall_access_epoch_s"] = time.time()
 
     def _forget_locked(self, page_hash: bytes) -> bool:
         entry = self._index.pop(page_hash, None)
@@ -492,8 +519,8 @@ class NVMeKVTierV3:
         header["tensors"] = tensor_meta
         snap = _json_blob(snapshot) if snapshot is not None else None
         header["has_snapshot"] = snap is not None
-        snap_bytes = snap
-        return header, bytes(body), snap_bytes
+        header["wall_access_epoch_s"] = time.time()
+        return header, bytes(body), snap
 
     def _store_prepared(
         self,
@@ -518,29 +545,44 @@ class NVMeKVTierV3:
                     if old is not None and (snapshot is None or old["has_snapshot"]):
                         self._touch(page_hash)
                         return int(old["bytes"])
+                    old_bytes = old["bytes"] if old is not None else 0
+                    victims: list[bytes] = []
+                    projected = self._disk_bytes - old_bytes + size
+                    if projected > self.max_disk_bytes:
+                        candidates = sorted(
+                            (h for h in self._index if h != page_hash),
+                            key=lambda h: self._index[h]["last_access"],
+                        )
+                        for victim in candidates:
+                            if projected <= self.max_disk_bytes:
+                                break
+                            projected -= self._index[victim]["bytes"]
+                            victims.append(victim)
+                        if projected > self.max_disk_bytes:
+                            raise ValueError("page exceeds max_disk_bytes")
                 os.replace(staged, path)
+                removed_victims: list[bytes] = []
+                for victim in victims:
+                    with suppress(OSError):
+                        self._path(victim).unlink(missing_ok=True)
+                        removed_victims.append(victim)
+                wall_access = header["wall_access_epoch_s"]
                 with self._lock:
                     self._forget_locked(page_hash)
+                    for victim in removed_victims:
+                        self._forget_locked(victim)
+                    self._evictions += len(removed_victims)
                     self._index[page_hash] = {
                         "bytes": size,
-                        "last_access": float(self._clock()),
+                        "last_access": float(self._clock()) - max(0.0, time.time() - wall_access),
+                        "wall_access_epoch_s": wall_access,
                         "boundary_tokens": int(boundary_tokens),
                         "has_snapshot": bool(header.get("has_snapshot")),
                     }
                     self._disk_bytes += size
-                    victims: list[bytes] = []
-                    while self._disk_bytes > self.max_disk_bytes:
-                        victim = min(
-                            (h for h in self._index if h != page_hash),
-                            key=lambda h: self._index[h]["last_access"],
-                        )
-                        self._forget_locked(victim)
-                        victims.append(victim)
-                    self._evictions += len(victims)
-                for victim in victims:
-                    self._path(victim).unlink(missing_ok=True)
         finally:
-            staged.unlink(missing_ok=True)
+            with suppress(OSError):
+                staged.unlink(missing_ok=True)
         return size
 
     # -------------------------------------------------------------------- public
@@ -580,46 +622,63 @@ class NVMeKVTierV3:
         """Enqueue an async write; returns the expected file size in bytes.
 
         Serialize eagerly (consistent snapshot of the tensor state), then hand the
-        bytes to the writer pool. Use :meth:`flush` to wait for completion.
+        bytes to the writer pool. Raises `BufferError` when no write slot is
+        available. Use :meth:`flush` to wait for completion.
         """
         h = _check_hash(page_hash)
-        snap = _as_boundary_snapshot(snapshot)
-        with self._lock:
-            existing = self._index.get(h)
-            if existing is not None and (snap is None or existing.get("has_snapshot")):
-                self._touch(h)
-                return int(existing["bytes"])
-        header, body, snap_bytes = self._build_file(page, snap, boundary_tokens)
-        size = _write_file_size(header, body, snap_bytes)
         with self._async_cv:
             if self._closed:
                 raise RuntimeError("NVMeKVTierV3 is closed")
+            if self._async_pending >= self._max_pending_writes:
+                raise BufferError("NVMe KV write queue is full")
             self._async_pending += 1
-            self._pending.append((h, header, body, snap_bytes, boundary_tokens))
-            self._async_cv.notify()
-        return size
+        enqueued = False
+        try:
+            snap = _as_boundary_snapshot(snapshot)
+            with self._lock:
+                existing = self._index.get(h)
+                if existing is not None and (snap is None or existing["has_snapshot"]):
+                    self._touch(h)
+                    return int(existing["bytes"])
+            header, body, snap_bytes = self._build_file(page, snap, boundary_tokens)
+            size = _write_file_size(header, body, snap_bytes)
+            with self._async_cv:
+                self._pending.append((h, header, body, snap_bytes, boundary_tokens))
+                enqueued = True
+                self._async_cv.notify_all()
+            return size
+        finally:
+            if not enqueued:
+                with self._async_cv:
+                    self._async_pending -= 1
+                    self._async_cv.notify_all()
 
     def _worker(self) -> None:
         while True:
             with self._async_cv:
-                while not self._pending and not self._closed:
+                while not self._pending:
+                    if self._closed and not self._async_pending:
+                        return
                     self._async_cv.wait()
-                if not self._pending and self._closed:
-                    return
-                job = self._pending.pop(0)
-            h, header, body, snap_bytes, boundary_tokens = job
+                h, header, body, snap_bytes, boundary_tokens = self._pending.popleft()
+            failed = False
             try:
                 self._store_prepared(h, header, body, snap_bytes, boundary_tokens)
             except Exception as exc:
-                print(
-                    f"[nvme_kv] async write failed for {h.hex()[:16]}: "
-                    f"{type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                )
+                failed = True
+                if sys.stderr is not None:
+                    print(
+                        f"[nvme_kv] async write failed for {h.hex()[:16]}: "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
             finally:
+                # The reservation includes the serialized buffers, even while writing.
+                del header, body, snap_bytes
                 with self._async_cv:
                     self._async_pending -= 1
                     self._async_done += 1
+                    self._write_errors += int(failed)
                     self._async_cv.notify_all()
 
     def flush(self, timeout: float | None = None) -> bool:
@@ -637,12 +696,11 @@ class NVMeKVTierV3:
             return True
 
     def close(self) -> None:
-        self.flush()
         with self._async_cv:
             self._closed = True
             self._async_cv.notify_all()
         for t in self._workers:
-            t.join(timeout=5.0)
+            t.join()
         self.persist_index()
 
     def __enter__(self) -> "NVMeKVTierV3":
@@ -668,7 +726,7 @@ class NVMeKVTierV3:
         try:
             header, tensor_region, snap_bytes = _read_file(path)
         except FileNotFoundError:
-            with self._lock:
+            with self._publish_lock, self._lock:
                 if self._index.get(h) is index_entry:
                     self._forget_locked(h)
                 self._misses += 1
@@ -728,10 +786,9 @@ class NVMeKVTierV3:
     def delete_page(self, page_hash: bytes) -> bool:
         h = _check_hash(page_hash)
         with self._publish_lock:
-            with self._lock:
-                deleted = self._forget_locked(h)
             self._path(h).unlink(missing_ok=True)
-            return deleted
+            with self._lock:
+                return self._forget_locked(h)
 
     def sweep_ttl(self, now: float | None = None) -> list[bytes]:
         if self.ttl_cold_s is None:
@@ -739,15 +796,24 @@ class NVMeKVTierV3:
         now = float(self._clock()) if now is None else float(now)
         with self._publish_lock:
             with self._lock:
-                removed = [h for h, e in self._index.items() if now - e["last_access"] > self.ttl_cold_s]
-                for h in removed:
-                    self._forget_locked(h)
-                self._ttl_evictions += len(removed)
-            for h in removed:
-                self._path(h).unlink(missing_ok=True)
+                candidates = [h for h, e in self._index.items() if now - e["last_access"] > self.ttl_cold_s]
+            removed: list[bytes] = []
+            for h in candidates:
+                try:
+                    self._path(h).unlink(missing_ok=True)
+                except OSError:
+                    continue
+                removed.append(h)
+            if removed:
+                with self._lock:
+                    for h in removed:
+                        self._forget_locked(h)
+                    self._ttl_evictions += len(removed)
         return removed
 
     def stats(self) -> dict[str, Any]:
+        with self._async_cv:
+            async_done, pending, errors = self._async_done, self._async_pending, self._write_errors
         with self._lock:
             return {
                 "pages_on_disk": len(self._index),
@@ -758,7 +824,9 @@ class NVMeKVTierV3:
                 "evictions": self._evictions,
                 "ttl_evictions": self._ttl_evictions,
                 "corrupt_files_quarantined": self._corrupt,
-                "async_writes_completed": self._async_done,
+                "async_writes_completed": async_done,
+                "async_writes_pending": pending,
+                "write_errors": errors,
             }
 
 
@@ -866,7 +934,16 @@ def save_warm_restart_manifest(
     small stats dict.
     """
     root = Path(root_dir)
-    nvme = nvme if nvme is not None else NVMeKVTierV3(root)
+    with (NVMeKVTierV3(root) if nvme is None else nullcontext(nvme)) as store:
+        return _save_warm_restart_manifest(root, prefix_cache, tiered_kv, store)
+
+
+def _save_warm_restart_manifest(
+    root: Path,
+    prefix_cache: Any,
+    tiered_kv: TieredKVManagerV3 | None,
+    nvme: NVMeKVTierV3,
+) -> dict[str, int]:
     manifest = WarmRestartCacheManifestV3()
     stats = {"pinned_prefixes": 0, "parked_turns": 0, "pages_written": 0, "missing_pages": 0}
 
@@ -912,7 +989,7 @@ def save_warm_restart_manifest(
             tail = _enc_snapshot(getattr(entry, "tail_snapshot", None))
             manifest.parked_turns.append(
                 {
-                    "tokens": [int(t) for t in getattr(entry, "tokens", ()) or ()],
+                    "turn_key": entry.key.hex(),
                     "page_hashes": [h.hex() for h in hashes],
                     "total_tokens": int(entry.total_tokens),
                     "full_pages": int(entry.full_pages),
@@ -1061,10 +1138,19 @@ def restore_into_tiered_and_prefix_cache(
 
 
 def _token_key(rec: dict) -> bytes:
-    tokens = rec.get("tokens") or []
+    if "turn_key" in rec:
+        key = bytes.fromhex(rec["turn_key"])
+        if len(key) != 32:
+            raise ValueError("invalid manifest turn key")
+        return key
+
+    # Legacy records may have explicit tokens; a subpage-only turn has all
+    # its tokens in the tail. Older full-page records lack the full turn key.
+    tokens = rec.get("tokens") or (rec.get("tail_tokens") if not rec["page_hashes"] else None)
     if tokens:
         import hashlib
 
         return hashlib.sha256(np.ascontiguousarray(tokens, dtype="<i4").view(np.uint8)).digest()
-    h = bytes.fromhex(rec["page_hashes"][0])
-    return h
+    if rec["page_hashes"]:
+        return bytes.fromhex(rec["page_hashes"][0])
+    raise ValueError("manifest turn has no identity")

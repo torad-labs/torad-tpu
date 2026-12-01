@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Replay hot prefixes in idle serving ticks, using the engine's own KV slots."""
 
 from __future__ import annotations

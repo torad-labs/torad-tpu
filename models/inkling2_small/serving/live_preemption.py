@@ -100,7 +100,6 @@ class LivePreemptionCoordinatorV3:
         self.page_size = page_size
         self.background_tenants = {str(t) for t in (background_tenants or ())}
         self._paused: list[PausedDecodeSession] = []
-        self._preempt_counts: dict[str, int] = {}
         self._last_preempt_at: Optional[float] = None
         self._stats = {
             "preemptions_total": 0,
@@ -182,7 +181,7 @@ class LivePreemptionCoordinatorV3:
             if emitted < self.min_decode_tokens_before_preempt:
                 continue
             session_id = str(getattr(act, "session_id", ""))
-            count = self._preempt_counts.get(session_id, int(getattr(act, "preempt_count", 0) or 0))
+            count = int(getattr(act, "preempt_count", 0) or 0)
             if count >= self.max_preempts_per_request:
                 continue
             victim = PreemptionCandidate(
@@ -249,6 +248,7 @@ class LivePreemptionCoordinatorV3:
     ) -> PausedDecodeSession:
         """Suspend an in-flight decode stream; frees its HBM slot + pages, keeps all state."""
         now = time.monotonic() if now is None else float(now)
+        self.prune_cancelled(engine)
         if len(self._paused) >= self.max_paused_sessions:
             raise RuntimeError(
                 f"live preemption limit reached ({self.max_paused_sessions} paused sessions)"
@@ -302,16 +302,15 @@ class LivePreemptionCoordinatorV3:
 
             # 5. Free the slot; decoder/parser/out_queue stay alive on the paused record.
             try:
-                engine.close_session(sess.session_id, commit_turn=False)
+                self._close_session(engine, sess.session_id)
             except Exception:
                 if swap_record is not None:
                     tiered.complete_swap(swap_record)
-                elif hashes and engine.prefix_cache is not None:
+                elif hashes and getattr(engine, "prefix_cache", None) is not None:
                     engine.prefix_cache.release_pages(hashes)
                 raise
 
-        preempt_count = self._preempt_counts.get(act.session_id, int(getattr(act, "preempt_count", 0) or 0)) + 1
-        self._preempt_counts[act.session_id] = preempt_count
+        preempt_count = int(getattr(act, "preempt_count", 0) or 0) + 1
 
         paused = PausedDecodeSession(
             req=act.req,
@@ -367,7 +366,48 @@ class LivePreemptionCoordinatorV3:
             raise
 
     # --------------------------------------------------------------- resume
+    @staticmethod
+    def _close_session(engine: Any, session_id: str) -> None:
+        try:
+            engine.close_session(session_id, commit_turn=False)
+        except TypeError:
+            engine.close_session(session_id)
+
+    @staticmethod
+    def _discard_swap(engine: Any, paused: PausedDecodeSession) -> None:
+        if paused.swap_record is not None:
+            tier = getattr(engine, "tiered_kv", None)
+            if tier is not None:
+                complete = getattr(tier, "complete_swap", None)
+                if callable(complete):
+                    complete(paused.swap_record)
+                else:
+                    with tier._lock:
+                        if tier._swaps.get(paused.session_id) is paused.swap_record:
+                            del tier._swaps[paused.session_id]
+        elif paused.page_hashes:
+            cache = getattr(engine, "prefix_cache", None)
+            release = getattr(cache, "release_pages", None) if cache is not None else None
+            if callable(release):
+                release(paused.page_hashes)
+
+    def discard_paused(self, engine: Any, session_id: str) -> bool:
+        """Release the swap record and end a paused stream without resuming it."""
+        for index, paused in enumerate(self._paused):
+            if paused.session_id == session_id:
+                self._paused.pop(index)
+                self._discard_swap(engine, paused)
+                paused.req.out_queue.put(None)
+                return True
+        return False
+
+    def prune_cancelled(self, engine: Any) -> int:
+        """Discard cancelled streams and return the number of freed paused slots."""
+        cancelled = [p.session_id for p in self._paused if self._is_finished_or_cancelled(p)]
+        return sum(self.discard_paused(engine, session_id) for session_id in cancelled)
+
     def can_resume_next(self, engine: Any, *, active_count: int = 0) -> bool:
+        self.prune_cancelled(engine)
         if not self._paused:
             return False
         max_slots = getattr(engine, "max_slots", None)
@@ -403,6 +443,48 @@ class LivePreemptionCoordinatorV3:
 
         return min(self._paused, key=key)
 
+    def _validate_swap(self, engine: Any, paused: PausedDecodeSession) -> None:
+        if paused.swap_record is None:
+            return
+        tier = getattr(engine, "tiered_kv", None)
+        if tier is None:
+            raise RuntimeError("KV swap tier is unavailable")
+        cache = getattr(engine, "prefix_cache", None)
+        nvme = getattr(tier, "_nvme_tier", None)
+        with tier._lock:
+            if tier._swaps.get(paused.session_id) is not paused.swap_record:
+                raise RuntimeError("paused decode KV swap record is missing")
+            for h in paused.page_hashes:
+                if cache is not None and cache.get_entry(h) is not None:
+                    continue
+                if tier.host_slot(h) is not None:
+                    continue
+                if nvme is not None and nvme.has_page(h):
+                    continue
+                raise RuntimeError("paused decode KV swap page is missing")
+
+    def _restore_full_pages(self, engine: Any, paused: PausedDecodeSession) -> list[int]:
+        self._validate_swap(engine, paused)
+        if paused.swap_record is not None:
+            record = engine.tiered_kv.swap_in_session(paused.session_id)
+            return [record.phys_pages[h] for h in record.page_hashes]
+        if not paused.page_hashes:
+            return []
+        cache = getattr(engine, "prefix_cache", None)
+        if cache is None:
+            raise RuntimeError(
+                f"paused session {paused.session_id} has {len(paused.page_hashes)} full pages "
+                "but the engine exposes no tiered_kv or prefix_cache to restore them from"
+            )
+        out: list[int] = []
+        for h in paused.page_hashes:
+            entry = cache.get_entry(h)
+            phys = getattr(entry, "phys_page", None) if entry is not None else None
+            if phys is None:
+                raise RuntimeError(f"prefix cache lost page for resumed session {paused.session_id}")
+            out.append(int(phys))
+        return out
+
     def pop_and_resume_next(
         self,
         engine: Any,
@@ -412,6 +494,7 @@ class LivePreemptionCoordinatorV3:
     ) -> Optional[_ActiveDecode]:
         """Resume the most-starved paused session (lowest tenant V, oldest first)."""
         del now  # paused_at ordering only; resume time is not needed for selection
+        self.prune_cancelled(engine)
         if not self._paused:
             return None
         pick = self._pick_resume(vtc)
@@ -420,12 +503,25 @@ class LivePreemptionCoordinatorV3:
         page_size = _page_size_of(engine, self.page_size)
         full_pages = total // page_size
 
-        with getattr(engine, "_exec_lock", None) or nullcontext():
-            sess = engine.open_session(pick.session_id)
-            try:
-                if pick.page_hashes:
-                    sess.page_table = engine.materialize_handoff_pages(pick.page_hashes, pin_for_session=True)
-                    sess.cached_page_hashes = list(pick.page_hashes)
+        sess = None
+        borrowed_pages = 0
+        used_materializer = False
+        try:
+            with getattr(engine, "_exec_lock", None) or nullcontext():
+                sess = engine.open_session(pick.session_id)
+                materialize = getattr(engine, "materialize_handoff_pages", None)
+                if callable(materialize) and getattr(engine, "prefix_cache", None) is not None:
+                    self._validate_swap(engine, pick)
+                    if pick.page_hashes:
+                        sess.page_table = list(
+                            materialize(pick.page_hashes, pin_for_session=True)
+                        )
+                        sess.cached_page_hashes = list(pick.page_hashes)
+                    used_materializer = True
+                else:
+                    restored = self._restore_full_pages(engine, pick)
+                    sess.page_table = restored
+                    borrowed_pages = len(restored)
 
                 if pick.tail_snapshot is not None:
                     ensure = getattr(engine, "_ensure_pages", None)
@@ -448,10 +544,25 @@ class LivePreemptionCoordinatorV3:
                 sess.token_ids = list(pick.committed_token_ids)
                 sess.dspark_pos = total
                 sess.tenant_id = pick.tenant_id
-
-            except Exception:
-                engine.close_session(pick.session_id, commit_turn=False)
-                raise
+                if not used_materializer:
+                    sess.cached_page_hashes = list(pick.page_hashes)
+        except Exception:
+            try:
+                if sess is not None:
+                    with getattr(engine, "_exec_lock", None) or nullcontext():
+                        if not used_materializer:
+                            # Full pages belong to the swap tier or prefix cache; only
+                            # the new slot and any private tail belong to this attempt.
+                            sess.page_table = sess.page_table[borrowed_pages:]
+                            sess.cached_page_hashes = []
+                        self._close_session(engine, pick.session_id)
+            finally:
+                if pick in self._paused:
+                    self._paused.remove(pick)
+                self._discard_swap(engine, pick)
+                pick.req.out_queue.put({"error": "could not resume paused decode"})
+                pick.req.out_queue.put(None)
+            raise
 
         act = _ActiveDecode(
             req=pick.req,
@@ -470,8 +581,8 @@ class LivePreemptionCoordinatorV3:
         act.preempt_count = pick.preempt_count
 
         if pick.swap_record is not None:
-            engine.tiered_kv.complete_swap(pick.swap_record)
-        elif pick.page_hashes:
+            self._discard_swap(engine, pick)
+        elif used_materializer and pick.page_hashes:
             engine.prefix_cache.release_pages(pick.page_hashes)
         self._paused.remove(pick)
         self._stats["resumes_total"] += 1

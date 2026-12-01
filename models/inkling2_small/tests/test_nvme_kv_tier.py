@@ -297,6 +297,209 @@ def test_pinned_prefix_and_parked_turn_warm_restart(tmp_path):
     tiered2.close()
 
 
+def test_snapshot_upgrade_uses_only_the_extra_disk_bytes(tmp_path):
+    page = _make_page(42)
+    snap = _boundary_snapshot()
+    h, neighbor = _hash(1), _hash(2)
+    with NVMeKVTierV3(tmp_path / "probe") as probe:
+        upgraded_size = probe.put_page(h, page, snapshot=snap)
+        neighbor_size = probe.put_page(neighbor, page)
+    with NVMeKVTierV3(tmp_path / "tight", max_disk_bytes=upgraded_size + neighbor_size + 64) as store:
+        store.put_page(h, page)
+        store.put_page(neighbor, page)
+        store.put_page(h, page, snapshot=snap)
+        assert store.has_page(neighbor)
+        assert store.get_page(h)[1] is not None
+        assert store.stats()["evictions"] == 0
+
+
+def test_failed_overwrite_and_unlink_keep_disk_index_and_bytes(tmp_path, monkeypatch):
+    from models.inkling2_small.serving import nvme_kv_tier as module
+
+    h = _hash(91)
+    with NVMeKVTierV3(tmp_path) as store:
+        page = _make_page(91)
+        size = store.put_page(h, page)
+        path = next(tmp_path.rglob("*.kvp"))
+        original = path.read_bytes()
+
+        def fail(*_args, **_kwargs):
+            raise OSError("injected disk failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module.os, "replace", fail)
+            with pytest.raises(OSError):
+                store.put_page(h, page, snapshot=_boundary_snapshot())
+        assert store.has_page(h) and store.stats()["disk_bytes_used"] == size
+        assert path.read_bytes() == original
+        assert not list(tmp_path.rglob("*.tmp*"))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", fail)
+            with pytest.raises(OSError):
+                store.delete_page(h)
+        assert store.has_page(h) and store.stats()["disk_bytes_used"] == size
+        assert store.delete_page(h)
+        assert not store.has_page(h) and store.stats()["disk_bytes_used"] == 0
+
+
+def test_async_writer_survives_one_write_failure(tmp_path, monkeypatch):
+    from models.inkling2_small.serving import nvme_kv_tier as module
+
+    fail_hash, good_hash = _hash(80), _hash(81)
+    write = module._atomic_write
+
+    def fail_once(path, payload):
+        if path.stem == fail_hash.hex():
+            raise OSError("injected disk failure")
+        return write(path, payload)
+
+    monkeypatch.setattr(module, "_atomic_write", fail_once)
+    store = NVMeKVTierV3(tmp_path, async_workers=1)
+    try:
+        store.put_page_async(fail_hash, _make_page())
+        assert store.flush(timeout=2)
+        store.put_page_async(good_hash, _make_page())
+        assert store.flush(timeout=2), "later writes lost their worker"
+        assert store.has_page(good_hash) and not store.has_page(fail_hash)
+        assert store.stats()["write_errors"] == 1
+        assert store.stats()["async_writes_completed"] == 2
+    finally:
+        if store.flush(timeout=0):
+            store.close()
+
+
+def test_async_write_limit_reserves_space_before_serializing(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    with NVMeKVTierV3(tmp_path, max_pending_writes=1) as store:
+        build = store._build_file
+
+        def blocked_build(*args):
+            started.set()
+            assert release.wait(5)
+            return build(*args)
+
+        monkeypatch.setattr(store, "_build_file", blocked_build)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            first = workers.submit(store.put_page_async, _hash(82), _make_page())
+            try:
+                assert started.wait(5)
+                with pytest.raises(BufferError):
+                    store.put_page_async(_hash(83), _make_page())
+            finally:
+                release.set()
+            assert first.result(timeout=5) > 0
+        assert store.flush(timeout=2)
+        assert store.has_page(_hash(82)) and not store.has_page(_hash(83))
+
+
+def test_async_snapshotless_write_losing_the_race_preserves_snapshot(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    h = _hash(84)
+    with NVMeKVTierV3(tmp_path) as store:
+        build = store._build_file
+
+        def slow_snapshotless(page, snapshot, boundary_tokens):
+            if snapshot is None:
+                started.set()
+                assert release.wait(5)
+            return build(page, snapshot, boundary_tokens)
+
+        monkeypatch.setattr(store, "_build_file", slow_snapshotless)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(store.put_page_async, h, _make_page())
+            try:
+                assert started.wait(5)
+                store.put_page(h, _make_page(), snapshot=_boundary_snapshot(), boundary_tokens=8)
+            finally:
+                release.set()
+            pending.result(timeout=5)
+        assert store.flush(timeout=2)
+        _, snapshot, tokens = store.get_page(h)
+        assert snapshot is not None and snapshot.boundary_tokens == tokens == 8
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_ttl_rebases_persisted_access_to_a_new_monotonic_epoch(tmp_path, monkeypatch, indexed):
+    from models.inkling2_small.serving import nvme_kv_tier as module
+
+    wall = [1_700_000_000.0]
+    monkeypatch.setattr(module.time, "time", lambda: wall[0])
+    h = _hash(60)
+    with NVMeKVTierV3(tmp_path, clock=lambda: 10_000.0) as store:
+        store.put_page(h, _make_page())
+        wall[0] += 50
+        if indexed:
+            assert store.get_page(h) is not None
+    if not indexed:
+        (tmp_path / "index.json").unlink()
+    tick = [3.0]
+    wall[0] += 40
+    with NVMeKVTierV3(tmp_path, ttl_cold_s=100, clock=lambda: tick[0]) as reopened:
+        assert not reopened.sweep_ttl()
+        tick[0] += 25
+        assert (reopened.sweep_ttl() == [h]) is not indexed
+        tick[0] += 70
+        assert not reopened.has_page(h) or reopened.sweep_ttl() == [h]
+
+
+@pytest.mark.parametrize("turns", [
+    [[1, 2, 3]],
+    [list(range(8)) + [90], list(range(8)) + [91]],
+])
+def test_warm_manifest_preserves_full_turn_identity(tmp_path, turns):
+    original = TurnAwarePrefixCacheV3(page_size=8, max_snapshots=8)
+    with NVMeKVTierV3(tmp_path) as store:
+        for index, tokens in enumerate(turns):
+            hashes = compute_page_hashes(tokens, page_size=8)
+            pages = [10, 11 + index] if hashes else [11 + index]
+            original.commit_completed_turn(tokens, pages, boundary_snapshot=_boundary_snapshot(boundary_tokens=len(tokens)))
+            for h in hashes:
+                store.put_page(h, _make_page())
+        save_warm_restart_manifest(tmp_path, prefix_cache=original, nvme=store)
+        assert not store._closed
+    new_cache = TurnAwarePrefixCacheV3(page_size=8, max_snapshots=8)
+    restored = restore_into_tiered_and_prefix_cache(tmp_path, prefix_cache=new_cache)
+    assert restored["parked_turns"] == len(turns)
+    assert new_cache.parked_turn_count() == len(turns)
+    assert set(new_cache._parked) == set(original._parked)
+
+
+@pytest.mark.parametrize("fail_save", [False, True])
+def test_warm_manifest_closes_only_owned_writer_on_success_and_failure(tmp_path, monkeypatch, fail_save):
+    from models.inkling2_small.serving import nvme_kv_tier as module
+
+    opened = []
+
+    def capture(root_dir):
+        opened.append(NVMeKVTierV3(root_dir))
+        return opened[-1]
+
+    def fail(*_args):
+        raise OSError("injected manifest write failure")
+
+    monkeypatch.setattr(module, "NVMeKVTierV3", capture)
+    if fail_save:
+        monkeypatch.setattr(WarmRestartCacheManifestV3, "save", fail)
+    try:
+        if fail_save:
+            with pytest.raises(OSError):
+                save_warm_restart_manifest(tmp_path)
+        else:
+            save_warm_restart_manifest(tmp_path)
+        assert all(not thread.is_alive() for store in opened for thread in store._workers)
+    finally:
+        for store in opened:
+            if not store._closed:
+                store.close()
+
+
 def test_manifest_bytes_roundtrip(tmp_path):
     m = WarmRestartCacheManifestV3()
     m.pinned_prefixes.append(

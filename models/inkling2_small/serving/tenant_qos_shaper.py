@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Priority dispatch and tenant admission for a shared TPU slice.
 
 The scheduler supplies allocator snapshots and reports actual token usage. Pop

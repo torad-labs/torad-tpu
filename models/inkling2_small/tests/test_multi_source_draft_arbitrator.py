@@ -201,3 +201,13 @@ def test_cython_translates_with_binary_build_directives(tmp_path):
     )
     assert completed.returncode == 0, f"Cython {cython.__version__}:\n{completed.stderr}"
     assert output.stat().st_size > 0
+
+
+@pytest.mark.parametrize("field", ["plain_step_ms", "cpu_verify_step_ms", "dspark_hybrid_step_ms"])
+def test_subnormal_step_latencies_are_rejected_before_goodput_is_computed(field):
+    import json
+
+    arbitrator = arb.MultiSourceDraftArbitratorV3()
+    with pytest.raises(ValueError, match=field):
+        arbitrator.arbitrate_step([0], [_pick(0, "schema_jump", 3)], **{field: 5e-324})
+    json.dumps(arbitrator.stats(), allow_nan=False)

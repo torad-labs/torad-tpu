@@ -1,4 +1,7 @@
+# cython: annotation_typing=False
 """CPU-only verification of the Waves 19–20 serving workflows."""
+
+from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace

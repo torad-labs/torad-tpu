@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Pre-tokenization admission and QoS estimates for Inkling 2 Small.
 
 The admission proof is for the published tokenizer.json SHA-256

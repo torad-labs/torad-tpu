@@ -223,28 +223,34 @@ class FleetKVPageDirectoryV3:
 
     def __init__(
         self, *, max_digest_age_s: float = 30.0, clock: Callable[[], float] = time.monotonic,
-        wall_clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None, max_replicas: int = 256,
     ):
         self._max_age = _finite_number("max_digest_age_s", max_digest_age_s)
         if self._max_age < 0:
             raise ValueError("max_digest_age_s must be nonnegative")
+        self._max_replicas = _bounded_int("max_replicas", max_replicas, 1, 2**63 - 1)
         self._clock = clock
         self._wall_clock = (time.time if clock is time.monotonic else clock) if wall_clock is None else wall_clock
         self._lock = Lock()
         self._records: dict[str, tuple[ReplicaKVDigestV3, float]] = {}
         self._ingested = 0
         self._stale = 0
+        self._evicted = 0
 
     def ingest_digest(self, digest: ReplicaKVDigestV3) -> bool:
         with self._lock:
             current = self._records.get(digest.replica_id)
-            if current is not None and digest.epoch < current[0].epoch:
+            if current is not None and (digest.epoch, digest.created_at) < (current[0].epoch, current[0].created_at):
                 self._stale += 1
                 return False
             age = max(0.0, self._wall_clock() - digest.created_at)
             self._records[digest.replica_id] = digest, self._clock() - age
             self._ingested += 1
-            return True
+            if len(self._records) > self._max_replicas:
+                victim = min(self._records, key=lambda rid: (self._records[rid][1], rid))
+                del self._records[victim]
+                self._evicted += 1
+            return digest.replica_id in self._records
 
     def remove_replica(self, replica_id: str) -> bool:
         with self._lock:
@@ -300,4 +306,5 @@ class FleetKVPageDirectoryV3:
                 "expired_replicas": expired,
                 "ingested_total": self._ingested,
                 "stale_epochs_ignored": self._stale,
+                "replicas_evicted": self._evicted,
             }

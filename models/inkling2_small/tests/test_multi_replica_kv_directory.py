@@ -178,3 +178,20 @@ def test_cython_translates_with_binary_build_directives(tmp_path):
     ], capture_output=True, text=True)
     assert completed.returncode == 0, f"Cython {cython.__version__}:\n{completed.stderr}"
     assert output.stat().st_size > 0
+
+
+def test_equal_epoch_keeps_newer_digest_and_churn_evicts_oldest():
+    from models.inkling2_small.serving.multi_replica_kv_directory import FleetKVPageDirectoryV3, ReplicaKVDigestV3
+
+    directory = FleetKVPageDirectoryV3(clock=lambda: 100, max_replicas=2)
+    def digest(replica, page, created):
+        return ReplicaKVDigestV3.from_page_hashes(replica, [page], epoch=1, created_at=created)
+
+    assert directory.ingest_digest(digest("a", b"a", 95))
+    assert not directory.ingest_digest(digest("a", b"old", 94))
+    assert directory.ingest_digest(digest("a", b"new", 96))
+    assert directory.ingest_digest(digest("old", b"old", 60))
+    assert directory.ingest_digest(digest("b", b"new", 99))
+    assert {c.replica_id for c in directory.rank_donor_replicas([b"new"])} == {"a", "b"}
+    assert directory.stats()["replicas"] == 2
+    assert directory.stats()["replicas_evicted"] == 1

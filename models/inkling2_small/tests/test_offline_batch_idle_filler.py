@@ -91,31 +91,24 @@ def test_idle_gate_leaves_the_queue_untouched_when_any_requirement_fails(reason)
     assert item.estimated_prompt_tokens > 0
 
 
-def test_dispatch_clusters_by_prefix_then_prefers_the_warm_prefix_across_batches():
+def test_dispatch_clusters_but_an_older_prefix_is_not_starved_by_a_hot_group():
     def key(label):
         return batch.compute_batch_prefix_group_key(request("sample", label)["body"])
 
-    colder, warmer = sorted(("alpha", "beta"), key=key)
+    low_hash, high_hash = sorted(("alpha", "beta"), key=key)
     spooler = batch.OfflineBatchIdleSpoolerV3(max_idle_fill_slots=2)
-    spooler.submit_jsonl_batch(
-        jsonl(request("w0", warmer), request("c0", colder), request("w1", warmer)),
-        batch_id="first",
-    )
-    assert [(job, item.custom_id) for job, item in dispatch(spooler, free_slots=1)] == [
-        ("first", "c0")
-    ]
-    assert [(job, item.custom_id) for job, item in dispatch(spooler, free_slots=1)] == [
-        ("first", "w0")
-    ]
-    spooler.submit_jsonl_batch(
-        jsonl(request("c1", colder), request("w2", warmer)), batch_id="second"
-    )
-
-    assert [(job, item.custom_id) for job, item in dispatch(spooler)] == [
-        ("first", "w1"), ("second", "w2")
-    ]
-    assert spooler.stats()["last_dispatched_prefix_group"] == key(warmer)
-    assert [(job, item.custom_id) for job, item in dispatch(spooler)] == [("second", "c1")]
+    spooler.submit_jsonl_batch(jsonl(
+        request("old-high", high_hash), request("low-0", low_hash), request("high-1", high_hash),
+    ), batch_id="first")
+    assert [item.custom_id for _, item in dispatch(spooler, free_slots=1)] == ["old-high"]
+    # Continuing arrivals for the just-used group must not jump the waiter's head.
+    spooler.submit_jsonl_batch(jsonl(
+        request("high-2", high_hash), request("low-1", low_hash),
+    ), batch_id="second")
+    assert [item.custom_id for _, item in dispatch(spooler)] == ["low-0", "low-1"]
+    assert [item.custom_id for _, item in dispatch(spooler)] == ["high-1", "high-2"]
+    assert spooler.stats()["last_dispatched_prefix_group"] == key(high_hash)
+    spooler.close()
 
 
 @pytest.mark.parametrize("bad", [
@@ -220,3 +213,30 @@ def test_translates_with_project_cython_directives(tmp_path):
         quiet=True,
     )
     assert source.with_suffix(".c").stat().st_size > 0
+
+
+def test_spool_has_one_owner_and_closes_operations_cleanly(tmp_path):
+    spooler = batch.OfflineBatchIdleSpoolerV3(spool_dir=tmp_path)
+    spooler.submit_jsonl_batch(jsonl(request("one")), batch_id="batch")
+    assert spooler.get_batch_job("batch").total_requests == 1
+    with pytest.raises(RuntimeError, match="already open"):
+        batch.OfflineBatchIdleSpoolerV3(spool_dir=tmp_path)
+    spooler.close()
+    spooler.close()
+    snapshot = spooler.stats()
+    snapshot["batches_by_status"]["in_progress"] = -1
+    assert spooler.stats()["batches_by_status"]["in_progress"] == 1
+    operations = (
+        lambda: spooler.submit_jsonl_batch("bad"),
+        lambda: dispatch(spooler, active_interactive_count=1),
+        lambda: spooler.record_item_result("batch", "one"),
+        lambda: spooler.cancel_batch("batch"),
+        lambda: spooler.export_results_jsonl("batch"),
+        lambda: spooler.get_batch_job("batch"),
+    )
+    for operation in operations:
+        with pytest.raises(RuntimeError, match="OfflineBatchIdleSpoolerV3 is closed"):
+            operation()
+    reopened = batch.OfflineBatchIdleSpoolerV3(spool_dir=tmp_path)
+    assert reopened.get_batch_job("batch").status == "in_progress"
+    reopened.close()

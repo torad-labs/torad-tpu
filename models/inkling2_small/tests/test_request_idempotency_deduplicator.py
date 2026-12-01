@@ -212,3 +212,44 @@ def test_translates_with_project_cython_directives(tmp_path):
         quiet=True,
     )
     assert source.with_suffix(".c").stat().st_size > 0
+
+
+def test_stale_leader_reaping_unblocks_scope_and_cannot_replace_new_result():
+    clock = Clock()
+    registry = idem.IdempotencySingleflightRegistryV3(clock=clock, inflight_ttl_s=2)
+    old = start(registry)
+    waiter = start(registry)
+    clock.now = 2
+    fresh = start(registry)
+    assert fresh.action == "leader_execute"
+    complete(registry, old, b"stale")
+    assert registry.wait_for_leader(waiter.scoped_key_hash, timeout_s=0) is None
+    assert registry.stats()["inflight_entries"] == 1
+    complete(registry, fresh, b"fresh")
+    assert start(registry).cached_response_bytes == b"fresh"
+    start(registry, key="never-completed")
+    clock.now = 4
+    assert registry.stats()["inflight_entries"] == 0
+    with pytest.raises(ValueError, match="tenant_id"):
+        start(registry, tenant=" ")
+
+
+def test_async_wait_wakes_on_worker_completion_without_using_worker_for_wait():
+    import asyncio
+
+    async def run():
+        registry = idem.IdempotencySingleflightRegistryV3()
+        leader = start(registry)
+        follower = start(registry)
+        waits = [asyncio.create_task(registry.wait_for_leader_async(follower.scoped_key_hash))
+                 for _ in range(40)]
+        await asyncio.sleep(0)
+        waits[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waits[0]
+        await asyncio.to_thread(complete, registry, leader)
+        assert all(reply.cached_response_bytes == b"response" for reply in await asyncio.gather(*waits[1:]))
+        assert await registry.wait_for_leader_async(str(follower.scoped_key_hash), timeout_s=0) is None
+        assert start(registry).action == "replayed_cached"
+
+    asyncio.run(run())

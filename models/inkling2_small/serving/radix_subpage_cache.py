@@ -370,6 +370,8 @@ class RadixSubPagePrefixTreeV3:
         with self._lock:
             if node.lock_refcount > 0:
                 node.lock_refcount -= 1
+                if node.lock_refcount == 0 and (self._node_count > self.max_nodes or self._bytes > self.max_bytes):
+                    self._evict_to_budget()
         return node
 
     @contextmanager
@@ -425,13 +427,13 @@ class RadixSubPagePrefixTreeV3:
         while self._node_count > 1 and (
             self._node_count > self.max_nodes or self._bytes > self.max_bytes
         ):
-            victims = [
-                n for n in self._iter_nodes()
-                if n is not self._root and n.is_leaf and n.lock_refcount == 0
-            ]
-            if not victims:
-                break  # everything is locked; better to exceed budget than drop a pinned node
-            victim = min(victims, key=lambda n: self._node_utility(n, now))
+            victim = min(
+                (n for n in self._iter_nodes() if n is not self._root and n.is_leaf and n.lock_refcount == 0),
+                key=lambda n: self._node_utility(n, now),
+                default=None,
+            )
+            if victim is None:
+                break  # pinned leaves keep their entire path alive until they unlock
             parent = victim.parent
             self._detach(victim)
             self._evictions += 1

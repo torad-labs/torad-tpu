@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import math
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -13,14 +12,17 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
-from .offline_batch_idle_filler import BatchJobSummaryV3, OfflineBatchIdleSpoolerV3
+from .offline_batch_idle_filler import (
+    BatchJobSummaryV3,
+    OfflineBatchIdleSpoolerV3,
+    _MESSAGE_BATCH_MARKER as _CREATED_MARKER,
+)
 
 
 _MAX_REQUESTS = 10_000
 _MAX_BATCH_BYTES = 64 * 1024 * 1024
 _TERMINAL = {"completed", "failed", "cancelled", "expired"}
-_CREATED_MARKER = "_torad_message_batch_created_at"
-_UNLIMITED_EXPIRY = "9999-12-31T23:59:59Z"  # Durable spool has no automatic expiry.
+_UNLIMITED_EXPIRY = "9999-12-31T23:59:59Z"  # Durable spool has no automatic expiry unless batch_ttl_s is set.
 
 
 def _json(value: Any) -> str:
@@ -275,20 +277,21 @@ def _result_row(row: Mapping[str, Any]) -> dict[str, Any]:
 class AnthropicMessageBatchesAdapterV3:
     """Reuse the spool's transactions and lock, with no second queue or registry.
 
-    The first queued body carries a protocol marker and wall-clock creation
-    stamp in the same transaction as the batch. This is format metadata, not
-    an authorization check. End timestamps use the spool's elapsed duration.
+    The first body marks the protocol; the spool stores creation and completion
+    timestamps durably. Numeric legacy markers retain their original clock offset.
     """
 
-    def __init__(self, spooler: OfflineBatchIdleSpoolerV3, *, wall_clock: Callable[[], float] = time.time):
+    def __init__(self, spooler: OfflineBatchIdleSpoolerV3, *, wall_clock: Callable[[], float] | None = None):
         self._spooler = spooler
         self._wall_clock = wall_clock
 
     def submit_message_batch(self, payload: Mapping[str, Any], *, batch_id: str | None = None) -> dict[str, Any]:
+        with self._spooler._lock:
+            self._spooler._ensure_open()
         requests = payload.get("requests") if isinstance(payload, Mapping) else None
         if not isinstance(requests, list) or not 0 < len(requests) <= _MAX_REQUESTS:
             raise ValueError(f"requests must be a list containing 1 to {_MAX_REQUESTS} items")
-        created_at = float(self._wall_clock())
+        created_at: float | bool = True if self._wall_clock is None else float(self._wall_clock())
         seen = set()
         lines = []
         total_bytes = 0
@@ -341,7 +344,9 @@ class AnthropicMessageBatchesAdapterV3:
             "results_url": f"/v1/messages/batches/{quote(summary.batch_id, safe='')}/results" if ended else None,
         }
 
-    def _format_stored(self, summary: BatchJobSummaryV3, created_at: float) -> dict[str, Any]:
+    def _format_stored(self, summary: BatchJobSummaryV3, created_at: float | bool) -> dict[str, Any]:
+        if created_at is True:
+            return self.format_batch_status(summary)
         ended_at = None
         if summary.completed_at is not None:
             if summary.completed_at >= 1_000_000_000.0:
@@ -358,18 +363,20 @@ class AnthropicMessageBatchesAdapterV3:
             replace(summary, created_at=created_at, completed_at=ended_at, expires_at=persisted_expires),
         )
 
-    def _check_marker_locked(self, batch_id: str) -> float:
+    def _check_marker_locked(self, batch_id: str) -> float | bool:
         spooler = self._spooler
         row = spooler._db.execute(
-            "SELECT json_extract(body, ?) FROM items WHERE batch_id = ? ORDER BY id LIMIT 1",
-            (f"$.{_CREATED_MARKER}", batch_id),
+            "SELECT body FROM items WHERE batch_id = ? ORDER BY id LIMIT 1",
+            (batch_id,),
         ).fetchone()
-        stamp = None if row is None else row[0]
+        stamp = None if row is None else json.loads(row[0]).get(_CREATED_MARKER)
+        if stamp is True:
+            return True
         if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0:
             raise KeyError(batch_id)
         return float(stamp)
 
-    def _lookup_locked(self, batch_id: str, *, sweep: bool = True) -> tuple[BatchJobSummaryV3, float]:
+    def _lookup_locked(self, batch_id: str, *, sweep: bool = True) -> tuple[BatchJobSummaryV3, float | bool]:
         spooler = self._spooler
         spooler._ensure_open_locked()
         if sweep:
@@ -378,7 +385,7 @@ class AnthropicMessageBatchesAdapterV3:
         summary = spooler._job(batch_id)
         return summary, self._check_marker_locked(batch_id)
 
-    def _lookup(self, batch_id: str) -> tuple[BatchJobSummaryV3, float]:
+    def _lookup(self, batch_id: str) -> tuple[BatchJobSummaryV3, float | bool]:
         with self._spooler._lock:
             return self._lookup_locked(batch_id)
 

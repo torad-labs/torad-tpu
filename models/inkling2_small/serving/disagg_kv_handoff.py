@@ -642,67 +642,91 @@ class DisaggKVHandoffEndpointV3:
                 self.tiered_kv.release_page(h)
                 self._tier_refs.remove(h)
 
+    def _publish_turn(self, turn: _Turn, phys: list[int]) -> None:
+        cache = self.prefix_cache
+        tokens, hashes = turn.descriptor.tokens, turn.descriptor.page_hashes
+        if len(phys) != len(hashes) or len(set(phys)) != len(phys):
+            raise RuntimeError("materializer did not return one physical ID per KV page")
+        for h, page_id in zip(hashes, phys, strict=True):
+            present = cache.get_entry(h)
+            if (page_id < 0 or cache._phys_to_hash.get(page_id, h) != h
+                or (present is not None and present.phys_page != page_id)):
+                raise RuntimeError("prefix cache and materializer disagree on the KV physical ID")
+        if turn.tail is not None:
+            # A partial page is restored from the tail snapshot, not this ID.
+            phys.append(-1)
+        cache.commit_completed_turn(
+            tokens, phys, boundary_snapshot=turn.boundary, aligned_boundary_snapshot=turn.aligned,
+            tail_snapshot=turn.tail, release_caller_pins=True,
+        )
+        if _token_hash(tokens) not in cache._parked:
+            raise RuntimeError("target parked-turn budget cannot retain the handoff")
+
     def _install(self, turn: _Turn, frames: dict[bytes, KVPage]) -> int:
         cache, tier = self.prefix_cache, self.tiered_kv
-        tokens, hashes = turn.descriptor.tokens, turn.descriptor.page_hashes
+        hashes = turn.descriptor.page_hashes
+        materialize = self._materialize_pages
         added = 0
         new_refs = set()
-        with cache._lock, tier._lock:
-            self._release_evicted_refs()
-            # A delta can go stale between negotiation and push. Validate the
-            # whole chain before mutating either cache.
-            resident = {
-                h for h in hashes
-                if (self._materialize_pages is not None and h in cache)
-                or tier.phys_page(h) is not None or tier.get_page(h) is not None
-            }
-            if any(h not in resident and h not in frames for h in hashes):
-                raise ValueError("missing target KV page in negotiated handoff")
-            if cache.max_parked_turns == 0:
-                raise RuntimeError("target does not retain parked turns")
-            if self._materialize_pages is None and len(hashes) > tier.max_hbm_pages:
-                raise RuntimeError("HBM tier cannot hold the handoff page chain")
-            try:
+        cache_pins = ()
+        tier_pins = []
+        try:
+            with cache._lock, tier._lock:
+                self._release_evicted_refs()
+                # Negotiated deltas may go stale. Validate the whole chain
+                # before preparing pages or handing IDs to the cache.
+                cached = {h for h in hashes if materialize is not None and h in cache}
+                resident = cached | {
+                    h for h in hashes if h not in cached
+                    and (tier.phys_page(h) is not None or tier.get_page(h) is not None)
+                }
+                if any(h not in resident and h not in frames for h in hashes):
+                    raise ValueError("missing target KV page in negotiated handoff")
+                if cache.max_parked_turns == 0:
+                    raise RuntimeError("target does not retain parked turns")
+                if materialize is None and len(hashes) > tier.max_hbm_pages:
+                    raise RuntimeError("HBM tier cannot hold the handoff page chain")
+
                 phys = []
                 for h in hashes:
                     if h not in resident:
                         tier.insert_page(h, frames[h])
                         added += 1
-                    if self._materialize_pages is None:
-                        page_id = tier.promote_pages_to_hbm((h,))[h]
+                    if materialize is None:
+                        phys.append(tier.promote_pages_to_hbm((h,))[h])
                         if h not in self._tier_refs:
                             tier.incref_page(h)
                             new_refs.add(h)
-                        phys.append(page_id)
+                if materialize is None:
+                    self._publish_turn(turn, phys)
+                    return added
+                # Staging can demote earlier inputs to host; pin only after
+                # that movement has finished, before releasing the tier lock.
+                for h in hashes:
+                    if h not in cached and h in tier._entries:
+                        tier.incref_page(h)
+                        tier_pins.append(h)
+                cache_pins = tuple(cached)
+                cache._pin_hashes_locked(cache_pins)
 
-                if self._materialize_pages is not None:
-                    # Callback installs the tier payloads into the engine's
-                    # physical cache (which may use a different allocator).
-                    phys = list(self._materialize_pages(hashes))
-                if len(phys) != len(hashes) or len(set(phys)) != len(phys):
-                    raise RuntimeError("materializer did not return one physical ID per KV page")
-                for h, page_id in zip(hashes, phys, strict=True):
-                    present = cache.get_entry(h)
-                    if (page_id < 0 or cache._phys_to_hash.get(page_id, h) != h
-                        or (present is not None and present.phys_page != page_id)):
-                        raise RuntimeError("prefix cache and materializer disagree on the KV physical ID")
-                if turn.tail is not None:
-                    # The cache accepts the caller-owned partial-page ID in
-                    # the table, but restores that page from the tail itself.
-                    phys.append(-1)
-                cache.commit_completed_turn(
-                    tokens, phys, boundary_snapshot=turn.boundary, aligned_boundary_snapshot=turn.aligned,
-                    tail_snapshot=turn.tail, release_caller_pins=True,
-                )
-                if _token_hash(tokens) not in cache._parked:
-                    raise RuntimeError("target parked-turn budget cannot retain the handoff")
-            finally:
-                for h in new_refs:
-                    if h in cache:
-                        self._tier_refs.add(h)
-                    else:
+            # The materializer may acquire the engine execution lock and call
+            # back into both caches. Leases protect resident inputs across this
+            # unlocked phase without reversing the engine's lock order.
+            phys = list(materialize(hashes))
+            with cache._lock:
+                self._publish_turn(turn, phys)
+            return added
+        finally:
+            if cache_pins or tier_pins or new_refs:
+                with cache._lock, tier._lock:
+                    cache._unpin_hashes_locked(cache_pins)
+                    for h in tier_pins:
                         tier.release_page(h)
-        return added
+                    for h in new_refs:
+                        if h in cache:
+                            self._tier_refs.add(h)
+                        else:
+                            tier.release_page(h)
 
     def import_handoff_bundle(self, raw_bundle: bytes) -> dict[str, Any]:
         """Authenticate, validate, and install a complete warm turn or prefill."""
@@ -714,7 +738,11 @@ class DisaggKVHandoffEndpointV3:
             raise
 
         d = turn.descriptor
-        with self._materialize_lock, self._lock:
+        engine = getattr(self._materialize_pages, "__self__", None)
+        exec_lock = getattr(engine, "_exec_lock", None) or self._materialize_lock
+        # A bound engine materializer allocates IDs before the prefix cache
+        # owns them. Keep their allocation and publication in one engine epoch.
+        with exec_lock, self._lock:
             pages_added = self._install(turn, frames)
             self.remember_session(d.session_id, d.tokens)
             if d.reason == "disagg_prefill" and d.first_token_id is not None:

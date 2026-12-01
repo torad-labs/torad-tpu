@@ -356,6 +356,44 @@ class CrossUpgradeWarmStateBundleV3:
             replay_pin_queue=tuple((p.name, p.token_ids) for p in restored_pins),
         )
 
+    @staticmethod
+    def inspect_bytes(
+        raw: bytes,
+        *,
+        hmac_secret: bytes | None = None,
+        max_uncompressed_bytes: int = _DEFAULT_MAX_BYTES,
+    ) -> WarmStateImportSummary:
+        """Validate HMAC, CRC32, and record schemas without mutating any cache."""
+        limit = _uint(max_uncompressed_bytes, "uncompressed size limit", maximum=sys.maxsize - 1)
+        pins, turns, spans = _decode_records(_checked_body(raw, hmac_secret, limit))
+        return WarmStateImportSummary(
+            pins_restored=len(pins),
+            turn_entries_restored=len(turns),
+            tenant_spans_restored=len(spans),
+            total_tokens_restored=sum(
+                len(r.token_ids) for group in (pins, turns, spans) for r in group
+            ),
+            replay_pin_queue=tuple((p.name, p.token_ids) for p in pins),
+        )
+
+    @classmethod
+    def inspect_file(
+        cls,
+        path: Path | str,
+        *,
+        hmac_secret: bytes | None = None,
+        max_uncompressed_bytes: int = _DEFAULT_MAX_BYTES,
+    ) -> WarmStateImportSummary:
+        limit = _uint(max_uncompressed_bytes, "uncompressed size limit", maximum=sys.maxsize - 1)
+        max_wire_size = limit + (limit >> 12) + (limit >> 14) + (limit >> 25) + 13 + _FRAME.size + _TAG_SIZE
+        with Path(path).open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size > max_wire_size:
+                raise ValueError("warm-state file exceeds the size limit")
+            raw = stream.read(min(max_wire_size + 1, sys.maxsize))
+        if len(raw) > max_wire_size:
+            raise ValueError("warm-state file exceeds the size limit")
+        return cls.inspect_bytes(raw, hmac_secret=hmac_secret, max_uncompressed_bytes=limit)
+
     @classmethod
     def save_file(cls, path: Path | str, **kwargs: Any) -> None:
         """Write a private temporary file beside the destination, then replace it."""

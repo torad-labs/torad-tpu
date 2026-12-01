@@ -257,3 +257,45 @@ def test_cython_translates_with_binary_build_directives(tmp_path):
     ], capture_output=True, text=True)
     assert completed.returncode == 0, f"Cython {cython.__version__}:\n{completed.stderr}"
     assert output.stat().st_size > 0
+
+
+def test_batch_completion_uses_wall_time_across_monotonic_restart_and_closed_reads_fail(tmp_path):
+    wall = [1_700_000_000.0]
+    original = OfflineBatchIdleSpoolerV3(spool_dir=tmp_path, clock=lambda: 50_000.0, wall_clock=lambda: wall[0])
+    adapter = batches.AnthropicMessageBatchesAdapterV3(original)
+    submitted = adapter.submit_message_batch({"requests": [_request("one")]}, batch_id="restart")
+    assert submitted["created_at"] == "2023-11-14T22:13:20Z"
+    original.close()
+    for operation in (adapter.get_message_batch, adapter.cancel_message_batch, adapter.export_message_batch_results_jsonl):
+        with pytest.raises(RuntimeError, match="OfflineBatchIdleSpoolerV3 is closed"):
+            operation("restart")
+    wall[0] += 15
+    reopened = OfflineBatchIdleSpoolerV3(spool_dir=tmp_path, clock=lambda: 1.0, wall_clock=lambda: wall[0])
+    try:
+        reopened.record_item_result("restart", "one", response_body=_completion("one"))
+        restored = batches.AnthropicMessageBatchesAdapterV3(reopened).get_message_batch("restart")
+        assert restored["created_at"] == submitted["created_at"]
+        assert restored["ended_at"] == "2023-11-14T22:13:35Z"
+    finally:
+        reopened.close()
+
+
+def test_pending_legacy_batch_uses_persisted_unix_stamp_on_upgrade(tmp_path):
+    import sqlite3
+
+    spool = OfflineBatchIdleSpoolerV3(spool_dir=tmp_path, clock=lambda: 50_000.0)
+    adapter = batches.AnthropicMessageBatchesAdapterV3(spool, wall_clock=lambda: 1_700_000_000)
+    pending = adapter.submit_message_batch({"requests": [_request("one")]}, batch_id="legacy")
+    spool.close()
+    # The legacy schema had no version and stored monotonic times in jobs.
+    with sqlite3.connect(tmp_path / "offline-batches.sqlite3") as conn:
+        conn.execute("PRAGMA user_version = 0")
+    restored = OfflineBatchIdleSpoolerV3(spool_dir=tmp_path, wall_clock=lambda: 1_700_000_040)
+    try:
+        assert restored.get_batch_job("legacy").created_at == 1_700_000_000
+        restored.record_item_result("legacy", "one", response_body=_completion("one"))
+        completed = batches.AnthropicMessageBatchesAdapterV3(restored).get_message_batch("legacy")
+        assert completed["created_at"] == pending["created_at"]
+        assert completed["ended_at"] == "2023-11-14T22:14:00Z"
+    finally:
+        restored.close()

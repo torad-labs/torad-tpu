@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Translate stateful Responses turns to chat messages and back."""
 
 from __future__ import annotations
@@ -31,6 +32,10 @@ class ResolvedResponsesTurnV3:
     _has_instructions: bool = field(default=False, repr=False, compare=False)
     _tenant_id: str | None = field(default=None, repr=False, compare=False)
 
+    @property
+    def _owner_id(self) -> str | None:
+        return self._tenant_id
+
 
 @dataclass(frozen=True)
 class StoredResponseRecord:
@@ -40,6 +45,12 @@ class StoredResponseRecord:
     full_messages: tuple[dict[str, Any], ...]
     tools: tuple[dict[str, Any], ...] | None
     committed_token_ids: tuple[int, ...] | None
+    response_object: dict[str, Any] = field(default_factory=dict)
+    owner_id: str | None = None
+
+    @property
+    def tenant_id(self) -> str | None:
+        return self.owner_id
 
 
 @dataclass(frozen=True)
@@ -200,28 +211,53 @@ def _response_format(text: Any) -> dict[str, Any] | None:
 def _optional_number(value: Any, field_name: str) -> float | None:
     if value is None:
         return None
-    if type(value) not in (int, float) or not isfinite(value) or value < 0:
-        raise ValueError(f"{field_name} must be a finite nonnegative number")
-    return float(value)
+    error = f"{field_name} must be a finite nonnegative number"
+    if type(value) not in (int, float):
+        raise ValueError(error)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(error) from exc
+    if not isfinite(number) or number < 0:
+        raise ValueError(error)
+    return number
+
+
+def _response_status(finish_reason: str) -> tuple[str, str | None]:
+    reason = {"length": "max_output_tokens", "content_filter": "content_filter"}.get(finish_reason)
+    return ("incomplete", reason) if reason is not None else ("completed", None)
 
 
 _UNSET: Any = object()
 
 
-def _validate_tenant_id(tenant_id: str | None) -> str | None:
-    if tenant_id is None:
+def _validate_scope(value: str | None, field_name: str = "tenant_id") -> str | None:
+    if value is None:
         return None
-    if not isinstance(tenant_id, str) or not tenant_id.strip():
-        raise ValueError("tenant_id must be a nonempty string")
-    return tenant_id
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a nonempty string")
+    return value
+
+
+def _coalesce_lookup_scope(tenant_id: Any, owner_id: Any) -> str | None:
+    t_val = None if tenant_id is _UNSET else _validate_scope(tenant_id, "tenant_id")
+    o_val = None if owner_id is _UNSET else _validate_scope(owner_id, "owner_id")
+    if tenant_id is not _UNSET and owner_id is not _UNSET:
+        if t_val is not None and o_val is not None and t_val != o_val:
+            raise ValueError("tenant_id and owner_id must match when both are provided")
+        return t_val if t_val is not None else o_val
+    if tenant_id is not _UNSET:
+        return t_val
+    if owner_id is not _UNSET:
+        return o_val
+    return None
 
 
 class StatefulResponsesBridgeV3:
-    """Bounded, in-memory Responses history for a single authorization scope.
+    """Bounded Responses history scoped by the authenticated tenant/owner ID.
 
-    A serving adapter must scope instances by principal or authorize IDs before
-    lookup; an opaque response ID is not authorization. This class does not
-    tokenize, apply tools, or reserve any TPU resources.
+    The caller supplies that ID; omitting it addresses only unowned responses
+    for single-tenant use. This class does not authenticate or tokenize.
     """
 
     def __init__(
@@ -237,14 +273,14 @@ class StatefulResponsesBridgeV3:
         self._stored: OrderedDict[str, _StoredTurn] = OrderedDict()
         self._counts = dict.fromkeys(("stored_total", "hits", "misses", "evictions", "expired", "deletions"), 0)
 
-    def _lookup(self, response_id: str, tenant_id: str | None = None) -> _StoredTurn | None:
+    def _lookup(self, response_id: str, scope: str | None = None) -> _StoredTurn | None:
         with self._lock:
             saved = self._stored.get(response_id)
             if saved is not None and self._clock() >= saved.expires_at:
                 del self._stored[response_id]
                 self._counts["expired"] += 1
                 saved = None
-            if saved is None or saved.tenant_id != tenant_id:
+            if saved is None or saved.tenant_id != scope:
                 self._counts["misses"] += 1
                 return None
             self._stored.move_to_end(response_id)
@@ -257,9 +293,15 @@ class StatefulResponsesBridgeV3:
             del self._stored[key]
         self._counts["expired"] += len(expired)
 
-    def resolve_request(self, body: Mapping[str, Any], tenant_id: str | None = None) -> ResolvedResponsesTurnV3:
+    def resolve_request(
+        self,
+        body: Mapping[str, Any],
+        tenant_id: str | None = _UNSET,
+        *,
+        owner_id: str | None = _UNSET,
+    ) -> ResolvedResponsesTurnV3:
         """Resolve a Responses input while preserving compatible committed tokens."""
-        tenant_id = _validate_tenant_id(tenant_id)
+        effective_owner = _coalesce_lookup_scope(tenant_id, owner_id)
         if not isinstance(body, Mapping):
             raise ValueError("Responses body must be an object")
         new_messages = _input_messages(body.get("input"))
@@ -268,7 +310,7 @@ class StatefulResponsesBridgeV3:
         if previous_id is not None:
             if not isinstance(previous_id, str):
                 raise ValueError("previous_response_id must be text")
-            previous = self._lookup(previous_id, tenant_id=tenant_id)
+            previous = self._lookup(previous_id, effective_owner)
             if previous is None:
                 raise KeyError(previous_id)
 
@@ -331,29 +373,51 @@ class StatefulResponsesBridgeV3:
             previous_response_id=previous_id,
             prior_token_ids=prior.committed_token_ids if can_reuse else None,
             _has_instructions=has_instructions,
-            _tenant_id=tenant_id,
+            _tenant_id=effective_owner,
         )
 
     def build_and_store_response(
-        self, *, response_id: str | None = None, model: str, resolved: ResolvedResponsesTurnV3,
-        content: str, reasoning_content: str = "", tool_calls: Sequence[Mapping[str, Any]] = (),
-        finish_reason: str = "stop", prompt_tokens: int = 0, cached_tokens: int = 0,
-        completion_tokens: int = 0, reasoning_tokens: int = 0,
+        self,
+        *,
+        response_id: str | None = None,
+        model: str,
+        resolved: ResolvedResponsesTurnV3,
+        content: str,
+        reasoning_content: str = "",
+        tool_calls: Sequence[Mapping[str, Any]] = (),
+        finish_reason: str = "stop",
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
+        reasoning_tokens: int = 0,
         committed_token_ids: Sequence[int] | None = None,
         tenant_id: str | None = _UNSET,
+        owner_id: str | None = _UNSET,
+        _output_items: list[dict[str, Any]] | None = None,
+        _created_at: int | None = None,
     ) -> dict[str, Any]:
         """Build one completed Responses envelope and optionally save its transcript.
 
         Committed token IDs supplied by the caller must describe this same
         model, prompt configuration and assistant turn, not a parallel branch.
         """
-        if tenant_id is _UNSET:
-            owner_tenant = resolved._tenant_id
+        if tenant_id is _UNSET and owner_id is _UNSET:
+            effective_owner = resolved._tenant_id
         else:
-            tenant_id = _validate_tenant_id(tenant_id)
-            if tenant_id != resolved._tenant_id:
+            if tenant_id is not _UNSET and owner_id is not _UNSET:
+                t_val = _validate_scope(tenant_id, "tenant_id")
+                o_val = _validate_scope(owner_id, "owner_id")
+                if t_val is not None and o_val is not None and t_val != o_val:
+                    raise ValueError("tenant_id and owner_id must match when both are provided")
+                supplied = t_val if t_val is not None else o_val
+            elif tenant_id is not _UNSET:
+                supplied = _validate_scope(tenant_id, "tenant_id")
+            else:
+                supplied = _validate_scope(owner_id, "owner_id")
+            if supplied != resolved._tenant_id:
                 raise ValueError("tenant_id does not match resolved turn")
-            owner_tenant = tenant_id
+            effective_owner = supplied
+
         if response_id is None:
             response_id = f"resp_{uuid4().hex}"
         if not isinstance(response_id, str) or not response_id.startswith("resp_") or len(response_id) == 5:
@@ -365,27 +429,41 @@ class StatefulResponsesBridgeV3:
             raise ValueError("token counts must be nonnegative")
         prompt, cached, completion, reasoning_count = used
         calls = [_call_to_chat(call) for call in tool_calls]
-        incomplete_reason = {"length": "max_output_tokens", "content_filter": "content_filter"}.get(finish_reason)
-        status = "incomplete" if incomplete_reason is not None else "completed"
+        status, incomplete_reason = _response_status(finish_reason)
         now = time.time()
         suffix = response_id[5:]
 
-        output = []
-        if reasoning_content:
-            output.append({
-                "id": f"rs_{suffix}", "type": "reasoning", "status": status,
-                "summary": [{"type": "summary_text", "text": reasoning_content}],
-            })
-        if content or not (calls or reasoning_content):
-            output.append({
-                "id": f"msg_{suffix}", "type": "message", "role": "assistant", "status": status,
-                "content": [{"type": "output_text", "text": content, "annotations": []}],
-            })
-        for i, call in enumerate(calls):
-            output.append({
-                "id": f"fc_{suffix}_{i}", "type": "function_call", "status": status,
-                "call_id": call["id"], **call["function"],
-            })
+        output = _output_items
+        if output is None:
+            output = []
+            if reasoning_content:
+                output.append({
+                    "id": f"rs_{suffix}", "type": "reasoning", "status": status,
+                    "summary": [{"type": "summary_text", "text": reasoning_content}],
+                })
+            if content or not (calls or reasoning_content):
+                output.append({
+                    "id": f"msg_{suffix}", "type": "message", "role": "assistant", "status": status,
+                    "content": [{"type": "output_text", "text": content, "annotations": []}],
+                })
+            for i, call in enumerate(calls):
+                output.append({
+                    "id": f"fc_{suffix}_{i}", "type": "function_call", "status": status,
+                    "call_id": call["id"], **call["function"],
+                })
+
+        response = {
+            "id": response_id, "object": "response", "created_at": int(now) if _created_at is None else _created_at, "model": model,
+            "status": status, "previous_response_id": resolved.previous_response_id,
+            "error": None,
+            "incomplete_details": {"reason": incomplete_reason} if incomplete_reason is not None else None,
+            "output": output,
+            "usage": {
+                "input_tokens": prompt, "input_tokens_details": {"cached_tokens": cached},
+                "output_tokens": completion, "output_tokens_details": {"reasoning_tokens": reasoning_count},
+                "total_tokens": prompt + completion,
+            },
+        }
 
         if resolved.store and self._capacity and self._ttl:
             assistant: dict[str, Any] = {"role": "assistant", "content": content or (None if calls else "")}
@@ -400,6 +478,8 @@ class StatefulResponsesBridgeV3:
                 full_messages=tuple(deepcopy(resolved.messages)) + (assistant,),
                 tools=tuple(deepcopy(resolved.tools)) if resolved.tools is not None else None,
                 committed_token_ids=tuple(index(t) for t in committed_token_ids) if committed_token_ids is not None else None,
+                response_object=deepcopy(response),
+                owner_id=effective_owner,
             )
             with self._lock:
                 clock_now = self._clock()
@@ -407,41 +487,45 @@ class StatefulResponsesBridgeV3:
                 if response_id in self._stored:
                     raise ValueError("response_id is already stored")
                 self._stored[response_id] = _StoredTurn(
-                    record, clock_now + self._ttl, resolved.reasoning_effort, resolved._has_instructions, owner_tenant
+                    record, clock_now + self._ttl, resolved.reasoning_effort, resolved._has_instructions, effective_owner,
                 )
                 self._counts["stored_total"] += 1
                 if len(self._stored) > self._capacity:
                     self._stored.popitem(last=False)
                     self._counts["evictions"] += 1
 
-        return {
-            "id": response_id, "object": "response", "created_at": int(now), "model": model,
-            "status": status, "previous_response_id": resolved.previous_response_id,
-            "error": None,
-            "incomplete_details": {"reason": incomplete_reason} if incomplete_reason is not None else None,
-            "output": output,
-            "usage": {
-                "input_tokens": prompt, "input_tokens_details": {"cached_tokens": cached},
-                "output_tokens": completion, "output_tokens_details": {"reasoning_tokens": reasoning_count},
-                "total_tokens": prompt + completion,
-            },
-        }
+        return response
 
-    def get_stored(self, response_id: str, tenant_id: str | None = None) -> StoredResponseRecord | None:
+    def get_stored(
+        self,
+        response_id: str,
+        tenant_id: str | None = _UNSET,
+        *,
+        owner_id: str | None = _UNSET,
+    ) -> StoredResponseRecord | None:
         """Refresh LRU order and return a detached view of an unexpired response."""
-        tenant_id = _validate_tenant_id(tenant_id)
-        saved = self._lookup(response_id, tenant_id=tenant_id)
+        effective_owner = _coalesce_lookup_scope(tenant_id, owner_id)
+        saved = self._lookup(response_id, effective_owner)
         if saved is None:
             return None
         record = saved.record
-        return replace(record, full_messages=deepcopy(record.full_messages), tools=deepcopy(record.tools))
+        return replace(
+            record, full_messages=deepcopy(record.full_messages), tools=deepcopy(record.tools),
+            response_object=deepcopy(record.response_object),
+        )
 
-    def delete_stored(self, response_id: str, tenant_id: str | None = None) -> bool:
-        tenant_id = _validate_tenant_id(tenant_id)
+    def delete_stored(
+        self,
+        response_id: str,
+        tenant_id: str | None = _UNSET,
+        *,
+        owner_id: str | None = _UNSET,
+    ) -> bool:
+        effective_owner = _coalesce_lookup_scope(tenant_id, owner_id)
         with self._lock:
             self._expire_locked(self._clock())
             saved = self._stored.get(response_id)
-            if saved is None or saved.tenant_id != tenant_id:
+            if saved is None or saved.tenant_id != effective_owner:
                 return False
             del self._stored[response_id]
             self._counts["deletions"] += 1

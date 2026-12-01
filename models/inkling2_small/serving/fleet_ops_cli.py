@@ -84,10 +84,11 @@ def _build_parser(stdout: TextIO | None = None, stderr: TextIO | None = None) ->
     e2e.add_argument(
         "--suite",
         choices=(
-            "all", "lifecycle", "fleet", "scorecard", "governance",
-            "waves16-18", "waves19-20", "wave21", "waves22-23", "wave24", "wave25",
+            "all", "full", "lifecycle", "fleet", "scorecard", "governance",
+            "waves16-18", "waves19-20", "wave21", "waves22-23", "wave24", "wave25", "wave26", "wave27",
         ),
         default="all",
+        help="Check suite ('all' runs lifecycle+fleet; 'full' runs every offline suite)",
     )
     e2e.add_argument("--json", action="store_true", help="Write a JSON report instead of Markdown")
     e2e.add_argument("--num-agents", type=int, default=4, help="Simulated agents in the lifecycle suite")
@@ -122,15 +123,31 @@ def build_fleet_ops_parser() -> argparse.ArgumentParser:
     return _build_parser()
 
 
+def _json_sanitize(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _json_sanitize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_sanitize(v) for v in value]
+    return value
+
+
+def _dumps_strict(value: Any) -> str:
+    return json.dumps(_json_sanitize(value), indent=2, allow_nan=False)
+
+
 def _serve_gateway(args: argparse.Namespace, uvicorn_run_fn: Callable[..., Any] | None) -> int:
+    from .canary_shadow_gate import CanaryShadowGateV3
     from .fleet_proxy_gateway import build_fleet_gateway_app
     from .prefix_fleet_router import AsyncFleetHealthPollerV3, BoundedLoadConsistentHashRingV3
 
     urls = dict(args.replica)
     ring = BoundedLoadConsistentHashRingV3()
+    canary_gate = CanaryShadowGateV3() if args.candidate_url else None
     app = build_fleet_gateway_app(
         urls, ring=ring, api_key=args.api_key, candidate_url=args.candidate_url,
-        max_failover_attempts=args.max_failover_attempts,
+        canary_gate=canary_gate, max_failover_attempts=args.max_failover_attempts,
     )
     if args.poll_interval_s > 0:
         poller = AsyncFleetHealthPollerV3(ring, urls, poll_interval_s=args.poll_interval_s)
@@ -157,7 +174,7 @@ def _serve_gateway(args: argparse.Namespace, uvicorn_run_fn: Callable[..., Any] 
 def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
     reports = {}
     markdown = []
-    if args.suite in {"all", "lifecycle"}:
+    if args.suite in {"all", "full", "lifecycle"}:
         from .multi_wave_e2e_harness import MultiWaveServingHarnessV3, format_e2e_report_markdown
 
         report = MultiWaveServingHarnessV3().run_full_lifecycle_scenario(num_agents=args.num_agents)
@@ -165,7 +182,7 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_e2e_report_markdown(report))
 
-    if args.suite in {"all", "fleet"}:
+    if args.suite in {"all", "full", "fleet"}:
         from .gateway_hedged_handoff_e2e import FullFleetControlPlaneHarnessV3, format_fleet_e2e_markdown
 
         report = FullFleetControlPlaneHarnessV3().run_all_phases()
@@ -173,7 +190,7 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_fleet_e2e_markdown(report))
 
-    if args.suite == "scorecard":
+    if args.suite in {"full", "scorecard"}:
         from .full_stack_benchmark_suite import FullStackBenchmarkSuiteV3, format_scorecard_markdown
 
         report = FullStackBenchmarkSuiteV3().run_scorecard()
@@ -181,7 +198,7 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_scorecard_markdown(report) + "\n")
 
-    if args.suite == "governance":
+    if args.suite in {"full", "governance"}:
         from .waves_11_17_e2e_integration import ExtendedFleetGovernanceHarnessV3, format_governance_e2e_markdown
 
         report = ExtendedFleetGovernanceHarnessV3().run_all_phases()
@@ -189,7 +206,7 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_governance_e2e_markdown(report))
 
-    if args.suite == "waves16-18":
+    if args.suite in {"full", "waves16-18"}:
         from .waves_16_18_e2e_harness import Waves16To18RuntimeHarnessV3, format_waves_16_18_markdown
 
         report = Waves16To18RuntimeHarnessV3().run_all_phases()
@@ -197,7 +214,7 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_waves_16_18_markdown(report))
 
-    if args.suite == "waves19-20":
+    if args.suite in {"full", "waves19-20"}:
         from .waves_19_20_e2e_harness import Waves19To20RuntimeHarnessV3, format_waves_19_20_markdown
 
         report = Waves19To20RuntimeHarnessV3().run_all_phases()
@@ -205,7 +222,7 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_waves_19_20_markdown(report))
 
-    if args.suite == "wave21":
+    if args.suite in {"full", "wave21"}:
         from .waves_21_spot_and_protocol_e2e import Wave21ProtocolAndEvacuationHarnessV3, format_wave_21_markdown
 
         report = Wave21ProtocolAndEvacuationHarnessV3().run_all_phases()
@@ -213,7 +230,7 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_wave_21_markdown(report))
 
-    if args.suite == "waves22-23":
+    if args.suite in {"full", "waves22-23"}:
         from .waves_22_23_e2e_harness import Waves22To23RuntimeHarnessV3, format_waves_22_23_markdown
 
         report = Waves22To23RuntimeHarnessV3().run_all_phases()
@@ -221,15 +238,15 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_waves_22_23_markdown(report))
 
-    if args.suite == "wave24":
+    if args.suite in {"full", "wave24"}:
         from .waves_24_e2e_harness import Waves24RuntimeHarnessV3, format_wave_24_markdown
 
-        report = Waves24RuntimeHarnessV3.run_all()
+        report = Waves24RuntimeHarnessV3.run_all_phases()
         reports["wave24"] = report
         if not args.json:
             markdown.append(format_wave_24_markdown(report))
 
-    if args.suite == "wave25":
+    if args.suite in {"full", "wave25"}:
         from .waves_25_e2e_harness import Waves25RuntimeHarnessV3, format_wave_25_markdown
 
         report = Waves25RuntimeHarnessV3.run_all_phases()
@@ -237,13 +254,32 @@ def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
         if not args.json:
             markdown.append(format_wave_25_markdown(report))
 
+    if args.suite in {"full", "wave26"}:
+        from .waves_26_e2e_harness import Waves26RuntimeHarnessV3, format_wave_26_markdown
+
+        report = Waves26RuntimeHarnessV3.run_all_phases()
+        reports["wave26"] = report
+        if not args.json:
+            markdown.append(format_wave_26_markdown(report))
+
+    if args.suite in {"full", "wave27"}:
+        from .waves_27_e2e_harness import Waves27RuntimeHarnessV3, format_wave_27_markdown
+
+        report = Waves27RuntimeHarnessV3.run_all_phases()
+        reports["wave27"] = report
+        if not args.json:
+            markdown.append(format_wave_27_markdown(report))
+
     passed = all(
         getattr(report, "passed", getattr(report, "all_passed", False))
         for report in reports.values()
     )
     if args.json:
-        print(json.dumps({"passed": passed, "suites": {key: asdict(report) for key, report in reports.items()}},
-                         indent=2), file=stdout)
+        suites_payload = {
+            key: (report.to_dict() if hasattr(report, "to_dict") else asdict(report))
+            for key, report in reports.items()
+        }
+        print(_dumps_strict({"passed": passed, "suites": suites_payload}), file=stdout)
     else:
         stdout.write("\n".join(markdown))
     return 0 if passed else 1
@@ -269,7 +305,7 @@ def _inspect_incident(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) 
         return 1
 
     if args.json:
-        print(json.dumps(bundle, indent=2), file=stdout)
+        print(_dumps_strict(bundle), file=stdout)
     else:
         print(f"version: {bundle['version']}\ncrc32_hex: {bundle['crc32_hex']}\n"
               f"events: {len(events)}\nredacted_field_attempts: {redacted}", file=stdout)
@@ -289,9 +325,8 @@ def _warm_state_info(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -
             if not value:
                 raise PermissionError("HMAC key environment variable is unset or empty")
             secret = os.fsencode(value)
-        summary = CrossUpgradeWarmStateBundleV3.load_file(
+        summary = CrossUpgradeWarmStateBundleV3.inspect_file(
             args.bundle_path, hmac_secret=secret,
-            auto_pin_detector=None, turn_token_cache=None, repo_span_corpus=None,
         )
     except PermissionError as exc:
         print(f"warm-state-info: {exc}", file=stderr)
@@ -326,7 +361,7 @@ def _simulate_capacity(args: argparse.Namespace, stdout: TextIO, stderr: TextIO)
         return 1
 
     if args.json:
-        print(json.dumps(study, indent=2), file=stdout)
+        print(_dumps_strict(study), file=stdout)
     else:
         stdout.write(study["markdown"])
         if not study["markdown"].endswith("\n"):
@@ -356,8 +391,8 @@ def run_fleet_ops_command(
         if args.command == "gateway":
             if len(dict(args.replica)) != len(args.replica):
                 parser.error("--replica names must be unique")
-            if not isfinite(args.poll_interval_s):
-                parser.error("--poll-interval-s must be finite")
+            if not isfinite(args.poll_interval_s) or args.poll_interval_s < 0:
+                parser.error("--poll-interval-s must be finite and nonnegative")
             if args.max_failover_attempts < 0:
                 parser.error("--max-failover-attempts must be nonnegative")
             if not 0 <= args.port <= 65535:
@@ -367,7 +402,12 @@ def run_fleet_ops_command(
         if args.command == "e2e-check" and args.num_agents < 1:
             parser.error("--num-agents must be positive")
     except SystemExit as exc:
-        return int(exc.code)
+        if exc.code is None:
+            return 0
+        if isinstance(exc.code, int):
+            return exc.code
+        print(exc.code, file=err)
+        return 1
 
     if args.command == "gateway":
         return _serve_gateway(args, uvicorn_run_fn)

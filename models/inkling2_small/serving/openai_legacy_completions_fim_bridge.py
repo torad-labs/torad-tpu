@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from math import isfinite
 from numbers import Integral, Real
@@ -99,6 +99,7 @@ class LegacyCompletionsAndFIMBridgeV3:
         *,
         max_vocab_id: int = 201_087,
         fim_Tokens: tuple[str, str, str] = _DEFAULT_FIM_TOKENS,
+        decode_tokens_fn: Callable[[Sequence[int]], str] | None = None,
     ) -> ResolvedCompletionRequestV3:
         if not isinstance(body, Mapping):
             raise ValueError("completion request must be an object")
@@ -142,6 +143,10 @@ class LegacyCompletionsAndFIMBridgeV3:
             pretokenized_ids = ids
             rendered = None
             mode = "token_ids"
+            if echo and decode_tokens_fn is not None:
+                echo_prefix = decode_tokens_fn(ids)
+                if not isinstance(echo_prefix, str):
+                    raise ValueError("decode_tokens_fn must return text")
         else:
             raise ValueError("prompt must be a string or an array of token IDs")
 

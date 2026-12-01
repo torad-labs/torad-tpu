@@ -5439,6 +5439,16 @@ class LiveTPUv3Engine:
         eff_tenant = (tenant_id or "default").strip() or "default"
         sess.tenant_id = eff_tenant
         sess.grammar_observed_count = len(prompt_tokens)
+        kv_router = getattr(self, "kv_precision_router", None)
+        if kv_router is not None:
+            try:
+                kv_router.select_precision(
+                    prompt_tokens=len(prompt_tokens),
+                    page_size=BLOCKSPEC_PAGE_SIZE,
+                    free_hbm_ratio=len(self._free_pages) / max(1, self.global_kv_pages),
+                )
+            except Exception:
+                pass
         try:
             if self.prefix_cache is not None:
                 if self.tiered_kv is not None:
@@ -6518,10 +6528,15 @@ class LiveTPUv3Engine:
                         s.token_ids[s.grammar_observed_count :]
                     )
                     s.grammar_observed_count = len(s.token_ids)
+                darb = getattr(self, "draft_arbitrator", None)
                 if s.last_grammar_valid_len > 0:
                     had_override = True
                     acc_g = min(max(0, n_acc - 1), s.last_grammar_valid_len)
                     self.grammar_tokens_accepted += acc_g
+                    if darb is not None:
+                        darb.record_outcome(
+                            "grammar", proposed_count=s.last_grammar_valid_len, accepted_count=acc_g
+                        )
                     s.last_grammar_valid_len = 0
                 if s.last_pld_valid_len > 0:
                     had_override = True
@@ -6530,7 +6545,16 @@ class LiveTPUv3Engine:
                     self._pld_arbiter.update_session_pld_outcome(
                         sid, acc_pld, s.last_pld_valid_len
                     )
+                    if darb is not None:
+                        darb.record_outcome(
+                            "pld", proposed_count=s.last_pld_valid_len, accepted_count=acc_pld
+                        )
                     s.last_pld_valid_len = 0
+                if not had_override and darb is not None and int(getattr(self, "draft_depth", 0) or 0) > 0:
+                    dd = int(self.draft_depth)
+                    darb.record_outcome(
+                        "dspark", proposed_count=dd, accepted_count=max(0, min(dd, n_acc - 1))
+                    )
                 s.dspark_pos = len(s.token_ids)
             obs_sids.append(sid)
             obs_counts.append(n_acc)

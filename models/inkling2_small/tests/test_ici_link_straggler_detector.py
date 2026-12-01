@@ -189,3 +189,52 @@ def test_cython_translates_with_binary_build_directives(tmp_path):
     ], capture_output=True, text=True)
     assert completed.returncode == 0, f"Cython {cython.__version__}:\n{completed.stderr}"
     assert output.stat().st_size > 0
+
+
+def test_cordon_evidence_depends_on_observations_not_read_frequency():
+    frequent = ICIStragglerAndJitterMonitorV3()
+    occasional = ICIStragglerAndJitterMonitorV3()
+    baseline = _step(12, (12, 12, 12, 12))
+    suspect = _step(18, (12, 12, 18, 12))
+    for sample in [baseline] * 48 + [suspect] * 24:
+        frequent.observe_step(sample)
+        occasional.observe_step(sample)
+        frequent.evaluate()
+        frequent.evaluate()
+    assert frequent.evaluate() == occasional.evaluate()
+    assert occasional.evaluate().recommended_action == "cordon_gray_failure"
+    occasional.observe_step(baseline)
+    assert occasional.evaluate().recommended_action == "none"
+
+
+def test_stale_cordons_disappear_and_returning_shapes_rebuild_baseline():
+    now = [0.0]
+    monitor = ICIStragglerAndJitterMonitorV3(
+        min_baseline_samples=4, sustain_windows_for_cordon=1,
+        stale_shape_ttl_s=10, clock=lambda: now[0],
+    )
+    for _ in range(4):
+        monitor.observe_step(_step(18, (12, 12, 18, 12)))
+    assert monitor.evaluate().recommended_action == "cordon_gray_failure"
+    now[0] = 10
+    assert monitor.evaluate().recommended_action == "none"
+    monitor.observe_step(_step(18, (12, 12, 18, 12)))
+    assert monitor.evaluate().recommended_action == "none"
+    assert monitor.stats()["buckets"]["4:128:plain"]["samples"] == 1
+
+
+def test_shape_capacity_evicts_least_recently_observed_bucket():
+    monitor = ICIStragglerAndJitterMonitorV3(max_shapes=2)
+    for page in (64, 128, 64, 256):
+        monitor.observe_step(_step(12, page=page))
+    assert set(monitor.stats()["buckets"]) == {"4:64:plain", "4:256:plain"}
+
+
+@pytest.mark.parametrize("tiny", [1e-6, 5e-324])
+@pytest.mark.parametrize("per_chip", [False, True])
+def test_near_zero_durations_are_not_valid_ratio_denominators(tiny, per_chip):
+    monitor = ICIStragglerAndJitterMonitorV3()
+    sample = _step(1, (tiny, 1, 1, 1)) if per_chip else _step(tiny)
+    with pytest.raises(ValueError):
+        monitor.observe_step(sample)
+    assert monitor.stats()["observed_total"] == 0

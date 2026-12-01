@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Lossless stream batching and backpressure for the detokenizer-to-SSE path."""
 
 from __future__ import annotations

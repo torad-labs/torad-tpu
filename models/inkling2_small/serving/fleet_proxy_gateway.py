@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -17,6 +19,7 @@ from anyio import CancelScope
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
+from .canary_rollout_step_controller import ClosedLoopCanaryRolloutControllerV3
 from .canary_shadow_gate import CanaryShadowGateV3, ShadowComparisonSample
 from .fleet_kv_aware_router_bridge import KVAwareSpilloverCoordinatorV3
 from .multi_replica_kv_directory import FleetKVPageDirectoryV3, ReplicaKVDigestV3
@@ -28,7 +31,9 @@ from .prefix_fleet_router import (
     RouteDecision,
     extract_routing_prefix_key,
 )
+from .request_deadline_and_timeout_budget import DeadlineBudgetPropagatorV3
 from .slo_telemetry import RollingSLORecorderV3
+from .w3c_traceparent_and_genai_spans import GenAITracePropagatorAndRecorderV3
 
 
 @dataclass
@@ -44,6 +49,14 @@ UpstreamTransportFn = Callable[
 ]
 
 _MODELS_PATH = "/v1/models"
+_TRACE_OPERATIONS = {
+    _MODELS_PATH: "list_models", "/v1/chat/completions": "chat", "/v1/messages": "chat",
+    "/v1/completions": "text_completion", "/v1/responses": "chat",
+    "/v1/messages/count_tokens": "count_tokens",
+}
+_KV_PAGE_HASHES = "x-torad-kv-page-hashes"
+_KV_DONOR_REPLICAS = "x-torad-kv-donor-replicas"
+_REMAINING_BUDGET = "x-torad-remaining-budget-ms"
 _RETRYABLE_STATUSES = {502, 503, 504}
 _COUNTERS = ("requests_total", "failover_retries", "spot_503_rescues", "canary_routed", "upstream_errors")
 _HOP_HEADERS = {
@@ -68,7 +81,11 @@ class FleetGatewayStateV3:
     spot_503_rescues: int = 0
     canary_routed: int = 0
     upstream_errors: int = 0
+    canary_rollout_controller: ClosedLoopCanaryRolloutControllerV3 | None = None
+    trace_recorder: GenAITracePropagatorAndRecorderV3 = field(default_factory=GenAITracePropagatorAndRecorderV3)
+    deadline_propagator: DeadlineBudgetPropagatorV3 = field(default_factory=DeadlineBudgetPropagatorV3)
     _counter_lock: Any = field(default_factory=Lock, init=False, repr=False)
+    _open_streams: set[_StreamCleanup] = field(default_factory=set, init=False, repr=False)
 
     def _count(self, *names: str) -> None:
         with self._counter_lock:
@@ -80,27 +97,63 @@ class FleetGatewayStateV3:
             return {name: getattr(self, name) for name in _COUNTERS}
 
     def _acquire_dispatch(
-        self, body: dict[str, Any], headers: dict[str, str], attempted_urls: set[str],
-    ) -> RouteDecision:
-        # This ring version has no public atomic reservation or exclusion API.
-        # Supply the request-local view under its lock without changing health,
-        # vnode order, or the shared in-flight/affinity accounting.
-        key_kind, routing_key = extract_routing_prefix_key(body, headers)
+        self, key_kind: str, routing_key: str, page_hashes: tuple[bytes, ...], attempted_urls: set[str],
+    ) -> tuple[RouteDecision, Callable[[], None], dict[str, str]]:
         ring = self.ring
+        prompt_tokens = len(page_hashes) * 1024
         with ring._lock:
-            replicas = ring._replicas
-            ring._replicas = {
-                rid: snapshot for rid, snapshot in replicas.items()
-                if rid in self.replica_urls
-                and (snapshot.draining or self.replica_urls[rid] not in attempted_urls)
+            excluded = {
+                rid for rid in ring._replicas
+                if rid not in self.replica_urls or self.replica_urls[rid] in attempted_urls
             }
+            healthy_loads = {
+                rid: ring._load_of(snap) for rid, snap in ring._replicas.items()
+                if rid not in excluded and ring._can_dispatch(snap, prompt_tokens)
+            }
+
+        plan = None
+        if self.kv_spillover is not None and (page_hashes or routing_key):
+            plan = self.kv_spillover.plan_route(
+                routing_key, key_kind=key_kind, ordered_page_hashes=page_hashes, exclude_replicas=excluded,
+            )
+        preferred = plan.target_replica if plan is not None and plan.matched_contiguous_pages else None
+        hot = self.hot_prefix_controller
+        hot_lease = None
+        if hot is not None and routing_key and healthy_loads:
+            # Explicit sessions keep affinity unless KV offers a better route;
+            # only shared content prefixes are horizontally replicated.
+            roster = tuple(healthy_loads)
+            if key_kind == "session" and plan is not None and plan.target_replica in healthy_loads:
+                roster = (plan.target_replica,)
             try:
-                decision = ring._route_locked(key_kind, routing_key, 0)
-                rid = decision.replica_id
-                ring._local_delta[rid] = ring._local_delta.get(rid, 0) + 1
-                return decision
+                hot_plan, hot_lease = hot.acquire_route(routing_key, roster, replica_inflight=healthy_loads)
+            except RuntimeError:
+                # The advisory inventory is bounded independently of fleet capacity.
+                pass
+            else:
+                if preferred is None and key_kind == "prefix" and hot_plan.hot_key_active:
+                    preferred = hot_plan.selected_replica
+        try:
+            decision, dispatch = ring.acquire_dispatch(
+                key_kind, routing_key, prompt_tokens, exclude_replicas=excluded, preferred_replica=preferred,
+            )
+        except BaseException:
+            if hot_lease is not None:
+                hot.release_route(hot_lease)
+            raise
+
+        def release() -> None:
+            try:
+                ring.release_dispatch(dispatch)
             finally:
-                ring._replicas = replicas
+                if hot_lease is not None:
+                    hot.release_route(hot_lease)
+
+        hints = {}
+        if plan is not None and plan.target_replica == decision.replica_id and plan.donor_replica is not None:
+            hints = {key.lower(): value for key, value in plan.handoff_headers.items()}
+            hints[_KV_DONOR_REPLICAS] = plan.donor_replica
+        return decision, release, hints
 
     def _mark_draining(self, replica_id: str) -> None:
         with self.ring._lock:
@@ -118,7 +171,19 @@ class FleetGatewayStateV3:
                 sum(snap.draining or snap.preempted for snap in snapshots),
             )
 
+    def _candidate_weight(self) -> float:
+        if self.canary_rollout_controller is not None:
+            if self.canary_gate is not None and not self.canary_gate.verdict().healthy:
+                return 0.0
+            return self.canary_rollout_controller.stats()["traffic_weight"]
+        return self.canary_gate.verdict().traffic_weight if self.canary_gate is not None else 0.0
+
     def _candidate_failure(self, status: int, now: float) -> None:
+        rollout = self.canary_rollout_controller
+        if rollout is not None:
+            # A failed live canary is immediate rollback evidence, but
+            # successes alone are not paired numerical or latency evidence.
+            rollout.evaluate_tick(samples_in_stage=0, error_rate=1.0, ttft_p99_ratio=1.0)
         # The gate can ingest an unpaired error (no primary TTFT or output).
         # Successful live requests are not shadow comparisons and must not
         # advance a rollout without evidence of equivalent results.
@@ -156,11 +221,38 @@ def _upstream_error(status: int, message: str) -> UpstreamResponse:
     return UpstreamResponse(status, {}, _error_body(message, "api_error"))
 
 
-def _in_canary_cohort(path: str, body: dict[str, Any], weight: float) -> bool:
+def _in_canary_cohort(
+    path: str, body: dict[str, Any], weight: float, routing_key: str = "", *, key_kind: str = "",
+) -> bool:
     if weight <= 0.0:
         return False
-    encoded = json.dumps((path, body), sort_keys=True, separators=(",", ":")).encode()
+    user = body.get("user")
+    if not isinstance(user, str) or not user.strip():
+        meta = body.get("metadata")
+        user = meta.get("user_id") if isinstance(meta, Mapping) else None
+    if key_kind == "session" and routing_key:
+        encoded = f"session:{routing_key}".encode()
+    elif isinstance(user, str) and user.strip():
+        encoded = f"user:{user.strip()}".encode()
+    elif routing_key:
+        encoded = routing_key.encode()
+    else:
+        encoded = json.dumps((path, body), sort_keys=True, separators=(",", ":")).encode()
     return int.from_bytes(blake2b(encoded, digest_size=8).digest(), "big") < int(weight * (1 << 64))
+
+
+def _ordered_page_hashes(headers: Mapping[str, str]) -> tuple[bytes, ...]:
+    raw = headers.get(_KV_PAGE_HASHES, "")
+    if not raw or len(raw) > 32768:
+        return ()
+    fields = raw.split(",")
+    if len(fields) > 512:
+        return ()
+    try:
+        hashes = tuple(bytes.fromhex(value) for value in fields)
+    except ValueError:
+        return ()
+    return hashes if all(0 < len(value) <= 64 for value in hashes) else ()
 
 
 def _default_transport(client: Any, httpx: Any) -> UpstreamTransportFn:
@@ -275,6 +367,7 @@ class _StreamTiming:
 
     buffer: bytes = b""
     skip_line: bool = False
+    last_received_at: float = 0.0
     counts: dict[str, int] = field(default_factory=dict)
     first_token: float | None = None
     last_token: float | None = None
@@ -282,6 +375,7 @@ class _StreamTiming:
     upstream_error: bool = False
 
     def observe(self, chunk: bytes, now: float) -> None:
+        self.last_received_at = now
         # Upstream emits one JSON document per data line. Bound the telemetry
         # buffer, but forward even oversized lines unchanged.
         lines = chunk.split(b"\n")
@@ -297,6 +391,11 @@ class _StreamTiming:
             else:
                 self.buffer = b""
                 self.skip_line = True
+
+    def finish(self) -> None:
+        if self.buffer:
+            self._observe_line(self.buffer, self.last_received_at)
+            self.buffer = b""
 
     def _observe_line(self, line: bytes, now: float) -> None:
         if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
@@ -326,21 +425,83 @@ class _StreamTiming:
             self.last_token = now
 
 
+_FinishTrace = Callable[[int, dict[str, int], float | None], None]
+
+
+class _StreamCleanup:
+    """Own the resources independently of the response's lifetime."""
+
+    def __init__(
+        self, state: FleetGatewayStateV3, source: AsyncIterator[bytes], timing: _StreamTiming,
+        release: Callable[[], None], finish_trace: _FinishTrace, started: float,
+    ) -> None:
+        self.state = state
+        self.source = source
+        self.timing = timing
+        self.release = release
+        self.finish_trace = finish_trace
+        self.started = started
+        self.status = 499
+        self._finished = False
+        self._closed = False
+        self._lock = Lock()
+
+    def finish(self) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+        try:
+            self.timing.finish()
+            first = self.timing.first_token
+            self.finish_trace(
+                self.status, self.timing.counts, (first - self.started) * 1000 if first is not None else None,
+            )
+        finally:
+            self.release()
+
+    async def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self.finish()
+        finally:
+            try:
+                await _close_stream(self.source)
+            finally:
+                with self.state._counter_lock:
+                    self.state._open_streams.discard(self)
+
+    def abandon(self, loop: asyncio.AbstractEventLoop) -> None:
+        # GC may run in another thread. Release synchronous ownership at once,
+        # then close the primed transport on its original event loop.
+        try:
+            self.finish()
+        finally:
+            if not loop.is_closed():
+                def schedule() -> None:
+                    loop.create_task(self.close())
+
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(schedule)
+
+
 class _FleetStream(StreamingResponse):
     def __init__(
         self, state: FleetGatewayStateV3, upstream: UpstreamResponse, first: bytes,
         replica_id: str, *, candidate: bool, start: float, clock: Callable[[], float],
+        release: Callable[[], None], finish_trace: _FinishTrace, trace_headers: dict[str, str],
     ) -> None:
         source = upstream.sse_stream
         assert source is not None
-        self.source = source
-        self.state = state
-        self.replica_id = replica_id
-        self.candidate = candidate
         timing = _StreamTiming()
         first_byte_at = clock()
+        cleanup = _StreamCleanup(state, source, timing, release, finish_trace, start)
 
         def stream_failed() -> None:
+            cleanup.status = 502
             state._count("upstream_errors")
             if candidate:
                 state._candidate_failure(502, clock())
@@ -359,6 +520,7 @@ class _FleetStream(StreamingResponse):
                 if chunk:
                     timing.observe(chunk, clock())
                     yield chunk
+            timing.finish()
             if timing.upstream_error:
                 stream_failed()
                 return
@@ -370,22 +532,22 @@ class _FleetStream(StreamingResponse):
                 tpot_ms=decode_ms / max(1, timing.counts.get("completion_tokens", 0) - 1),
                 max_itl_ms=timing.max_gap_ms, **timing.counts,
             )
+            cleanup.status = upstream.status_code
 
-        headers = _response_headers(upstream, replica_id)
-        headers["content-type"] = "text/event-stream"
+        headers = {**_response_headers(upstream, replica_id), **trace_headers, "content-type": "text/event-stream"}
         super().__init__(stream_body(), upstream.status_code, headers=headers)
+        self._cleanup = cleanup
+        self._finalize = weakref.finalize(self, cleanup.abandon, asyncio.get_running_loop())
+        self._finalize.atexit = False
+        with state._counter_lock:
+            state._open_streams.add(cleanup)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        # Cancellation or a failed send may prevent body_iterator from ever
-        # resuming after yield. Own the upstream lease at the ASGI boundary.
         try:
             await super().__call__(scope, receive, send)
         finally:
-            try:
-                await _close_stream(self.source)
-            finally:
-                if not self.candidate:
-                    self.state.ring.record_local_complete(self.replica_id)
+            self._finalize.detach()
+            await self._cleanup.close()
 
 
 def _response_headers(upstream: UpstreamResponse, replica_id: str) -> dict[str, str]:
@@ -440,6 +602,9 @@ def build_fleet_gateway_app(
     api_key: str | None = None,
     canary_gate: CanaryShadowGateV3 | None = None,
     candidate_url: str | None = None,
+    admin_api_key: str | None = None,
+    trusted_local_fleet: bool = False,
+    canary_rollout_controller: ClosedLoopCanaryRolloutControllerV3 | None = None,
     max_failover_attempts: int = 2,
     upstream_transport_fn: UpstreamTransportFn | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
@@ -447,8 +612,8 @@ def build_fleet_gateway_app(
     """Build a single-model fleet proxy; the supplied ring can be health-polled externally."""
     if max_failover_attempts < 0:
         raise ValueError("max_failover_attempts must be nonnegative")
-    if api_key == "":
-        raise ValueError("api_key must be nonempty if configured")
+    if api_key == "" or admin_api_key == "":
+        raise ValueError("configured API keys must be nonempty")
     urls = {rid: url.rstrip("/") for rid, url in replica_urls.items()}
     if ring is None:
         ring = BoundedLoadConsistentHashRingV3(clock=clock_fn)
@@ -456,25 +621,40 @@ def build_fleet_gateway_app(
     for rid, url in urls.items():
         if rid not in known_ids:
             ring.upsert_replica(ReplicaHealthSnapshot(rid, url))
-    kv_dir = FleetKVPageDirectoryV3(clock=clock_fn, wall_clock=time.time)
+    kv_dir = FleetKVPageDirectoryV3(clock=clock_fn)
     kv_spill = KVAwareSpilloverCoordinatorV3(ring, kv_dir)
     hot_prefix = SelectivePrefixReplicationControllerV3(clock=clock_fn)
     state = FleetGatewayStateV3(
         ring, urls, RollingSLORecorderV3(clock=clock_fn),
         canary_gate, candidate_url.rstrip("/") if candidate_url else None,
         kv_directory=kv_dir, kv_spillover=kv_spill, hot_prefix_controller=hot_prefix,
+        canary_rollout_controller=canary_rollout_controller or (
+            ClosedLoopCanaryRolloutControllerV3(clock=clock_fn) if candidate_url and canary_gate is None else None
+        ),
+        deadline_propagator=DeadlineBudgetPropagatorV3(clock=clock_fn),
     )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        if upstream_transport_fn is not None:
-            yield
-            return
-        import httpx
+        @asynccontextmanager
+        async def transport_context():
+            if upstream_transport_fn is not None:
+                yield upstream_transport_fn
+                return
+            import httpx
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0), trust_env=False) as client:
-            app.state.upstream_transport = _default_transport(client, httpx)
-            yield
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0), trust_env=False) as client:
+                yield _default_transport(client, httpx)
+
+        async with transport_context() as transport:
+            app.state.upstream_transport = transport
+            try:
+                yield
+            finally:
+                with state._counter_lock:
+                    streams = tuple(state._open_streams)
+                for stream in streams:
+                    await stream.close()
 
     app = FastAPI(lifespan=lifespan)
     app.state.fleet_gateway = state
@@ -486,7 +666,10 @@ def build_fleet_gateway_app(
             "healthy_replicas": healthy,
             "draining_replicas": draining,
             "total_replicas": len(state.replica_urls),
-            "canary_stage": state.canary_gate.verdict().stage if state.canary_gate is not None else None,
+            "canary_stage": (
+                state.canary_rollout_controller.stats()["current_stage"] if state.canary_rollout_controller is not None
+                else state.canary_gate.verdict().stage if state.canary_gate is not None else None
+            ),
         }, status_code=200 if healthy else 503)
 
     @app.get("/metrics")
@@ -496,6 +679,11 @@ def build_fleet_gateway_app(
             "ring": state.ring.stats(),
             "slo": state.slo_recorder.snapshot(),
             "canary": state.canary_gate.stats() if state.canary_gate is not None else None,
+            "canary_rollout_controller": (
+                state.canary_rollout_controller.stats() if state.canary_rollout_controller is not None else None
+            ),
+            "trace_recorder": state.trace_recorder.stats(),
+            "deadline_propagator": state.deadline_propagator.stats(),
             "kv_directory": state.kv_directory.stats(),
             "kv_spillover": state.kv_spillover.stats() if state.kv_spillover is not None else None,
             "hot_prefix_replication": (
@@ -504,8 +692,12 @@ def build_fleet_gateway_app(
         }
 
     @app.post("/internal/kv-directory/ingest")
+    @app.post("/internal/kv-directory/publish")
     async def ingest_kv_digest(request: Request) -> Response:
-        if not _matches_key(request, api_key):
+        key = admin_api_key if admin_api_key is not None else api_key
+        if key is None and not trusted_local_fleet:
+            return JSONResponse(_error_body("KV digest publication is disabled.", "authentication_error"), status_code=403)
+        if not _matches_key(request, key):
             return JSONResponse(_error_body("Invalid API key.", "authentication_error"),
                                 status_code=401, headers={"WWW-Authenticate": "Bearer"})
         try:
@@ -513,6 +705,8 @@ def build_fleet_gateway_app(
             digest = ReplicaKVDigestV3.from_dict(payload)
         except ValueError as exc:
             return JSONResponse(_error_body(str(exc), "invalid_request_error"), status_code=400)
+        if digest.replica_id not in state.replica_urls:
+            return JSONResponse(_error_body("Unknown fleet replica.", "invalid_request_error"), status_code=400)
         accepted = state.kv_directory.ingest_digest(digest)
         return JSONResponse({"accepted": accepted, "replica_id": digest.replica_id, "epoch": digest.epoch})
 
@@ -523,90 +717,162 @@ def build_fleet_gateway_app(
     @app.get(_MODELS_PATH)
     @app.post("/v1/chat/completions")
     @app.post("/v1/messages")
+    @app.post("/v1/completions")
+    @app.post("/v1/responses")
+    @app.post("/v1/messages/count_tokens")
     async def proxy(request: Request) -> Response:
         if not _matches_key(request, api_key):
             return JSONResponse(_error_body("Invalid API key.", "authentication_error"),
                                 status_code=401, headers={"WWW-Authenticate": "Bearer"})
         path = request.url.path
         inference = request.method == "POST"
-        body = {}
-        if inference:
-            try:
-                body = await request.json()
-            except ValueError:
-                body = None
-            if not isinstance(body, dict):
-                return JSONResponse(_error_body("Expected a JSON object.", "invalid_request_error"), status_code=400)
-
         start = clock_fn()
         state._count("requests_total")
-        stream = inference and body.get("stream") is True
         request_headers = dict(request.headers)
+        recorder = state.trace_recorder
+        ctx, span_handle = recorder.start_span(
+            request_headers, operation_name=_TRACE_OPERATIONS[path], endpoint=path,
+        )
+        propagate = recorder.format_propagation_headers(ctx)
+        trace_headers = {key: propagate[key] for key in ("traceparent", "x-trace-id")}
         upstream_headers = _forward_headers(request_headers)
-        transport = upstream_transport_fn if upstream_transport_fn is not None else app.state.upstream_transport
-        attempted_urls: set[str] = set()
-        last_response = JSONResponse(_error_body("No fleet replica is routable.", "api_error"), status_code=503)
-        saw_spot_drain = False
-
-        def finish(upstream: UpstreamResponse, replica_id: str) -> Response:
-            if inference and 200 <= upstream.status_code < 300:
-                elapsed = (clock_fn() - start) * 1000.0
-                counts: dict[str, int] = {}
-                _token_counts(upstream.json_body, counts)
-                state.slo_recorder.record_request(ttft_ms=elapsed, tpot_ms=0.0, e2e_ms=elapsed, **counts)
-            return _json_response(upstream, replica_id)
-
-        if (
-            inference and state.candidate_url and state.canary_gate is not None
-            and _in_canary_cohort(path, body, state.canary_gate.verdict().traffic_weight)
+        for name in (
+            "traceparent", "tracestate", "x-trace-id", _REMAINING_BUDGET,
+            _KV_DONOR_REPLICAS, "x-torad-kv-donor-replica", "x-torad-kv-donor-pages",
         ):
-            candidate = state.candidate_url
-            attempted_urls.add(candidate)
-            state._count("canary_routed")
-            upstream, first = await _prepare(transport, candidate, path, body, upstream_headers, stream)
-            if first is not None:
-                return _FleetStream(state, upstream, first, "canary", candidate=True, start=start, clock=clock_fn)
-            if upstream.status_code < 500:
-                return finish(upstream, "canary")
-            state._count("upstream_errors")
-            state._candidate_failure(upstream.status_code, clock_fn())
-            last_response = _json_response(upstream, "canary")
+            upstream_headers.pop(name, None)
+        upstream_headers.update(propagate)
 
-        for _ in range(max_failover_attempts + 1):
+        handed_off = False
+        trace_status = 500
+        trace_counts: dict[str, int] = {}
+
+        def finish_trace(status: int, counts: dict[str, int], ttft: float | None = None) -> None:
+            recorder.finish_span(
+                span_handle, http_status=status, input_tokens=counts.get("prompt_tokens", 0),
+                output_tokens=counts.get("completion_tokens", 0), cached_input_tokens=counts.get("cached_tokens", 0),
+                ttft_ms=ttft,
+            )
+
+        def finish(upstream: UpstreamResponse, replica_id: str | None = None) -> Response:
+            nonlocal trace_status
+            trace_status = upstream.status_code
+            _token_counts(upstream.json_body, trace_counts)
+            if replica_id is not None:
+                if inference and 200 <= upstream.status_code < 300:
+                    elapsed = (clock_fn() - start) * 1000.0
+                    state.slo_recorder.record_request(ttft_ms=elapsed, tpot_ms=0.0, e2e_ms=elapsed, **trace_counts)
+                response = _json_response(upstream, replica_id)
+                response.headers.update(trace_headers)
+                return response
+            return JSONResponse(upstream.json_body, status_code=upstream.status_code, headers=trace_headers)
+
+        try:
             try:
-                decision = state._acquire_dispatch(body, request_headers, attempted_urls)
-            except NoHealthyReplicaError:
-                break
-            rid = decision.replica_id
-            handed_off = False
-            try:
-                url = state.replica_urls[rid]
-                if attempted_urls:
-                    state._count("failover_retries")
-                attempted_urls.add(url)
-                upstream, first = await _prepare(transport, url, path, body, upstream_headers, stream)
-                status = upstream.status_code
-                if status >= 500:
-                    state._count("upstream_errors")
-                if status == 503:
-                    saw_spot_drain = True
-                    state._mark_draining(rid)
-                if saw_spot_drain and 200 <= status < 300:
-                    state._count("spot_503_rescues")
+                budget = state.deadline_propagator.extract_budget(request_headers)
+            except ValueError:
+                return finish(UpstreamResponse(400, {}, _error_body("Invalid timeout header.", "invalid_request_error")))
+
+            def attempt_headers() -> dict[str, str] | None:
+                downstream = state.deadline_propagator.format_downstream_headers(budget)
+                remaining = next(iter(downstream.values()))
+                if remaining == "0":
+                    return None
+                return {**upstream_headers, _REMAINING_BUDGET: remaining}
+
+            expired = _upstream_error(504, "Request deadline expired before upstream dispatch.")
+            headers = attempt_headers()
+            if headers is None:
+                return finish(expired)
+
+            body: dict[str, Any] = {}
+            if inference:
+                try:
+                    body = await request.json()
+                except ValueError:
+                    body = None
+                if not isinstance(body, dict):
+                    return finish(UpstreamResponse(400, {}, _error_body("Expected a JSON object.", "invalid_request_error")))
+
+            stream = inference and path != "/v1/messages/count_tokens" and body.get("stream") is True
+            transport = upstream_transport_fn if upstream_transport_fn is not None else app.state.upstream_transport
+            key_kind, routing_key = extract_routing_prefix_key(body, request_headers)
+            page_hashes = _ordered_page_hashes(upstream_headers)
+            attempted_urls: set[str] = set()
+            last_response, last_replica = _upstream_error(503, "No fleet replica is routable."), None
+            saw_spot_drain = False
+
+            async def stream_response(
+                upstream: UpstreamResponse, first: bytes, rid: str, release: Callable[[], None], *, candidate: bool,
+            ) -> Response:
+                nonlocal handed_off
+                try:
+                    response = _FleetStream(
+                        state, upstream, first, rid, candidate=candidate, start=start, clock=clock_fn,
+                        release=release, finish_trace=finish_trace, trace_headers=trace_headers,
+                    )
+                except BaseException:
+                    await _close_stream(upstream.sse_stream)
+                    raise
+                handed_off = True
+                return response
+
+            if inference and state.candidate_url and _in_canary_cohort(
+                path, body, state._candidate_weight(), routing_key, key_kind=key_kind,
+            ):
+                headers = attempt_headers()
+                if headers is None:
+                    return finish(expired)
+                candidate = state.candidate_url
+                attempted_urls.add(candidate)
+                state._count("canary_routed")
+                upstream, first = await _prepare(transport, candidate, path, body, headers, stream)
                 if first is not None:
-                    try:
-                        response = _FleetStream(state, upstream, first, rid, candidate=False, start=start, clock=clock_fn)
-                    except BaseException:
-                        await _close_stream(upstream.sse_stream)
-                        raise
-                    handed_off = True
-                    return response
-                if status not in _RETRYABLE_STATUSES:
-                    return finish(upstream, rid)
-                last_response = _json_response(upstream, rid)
-            finally:
-                if not handed_off:
-                    state.ring.record_local_complete(rid)
-        return last_response
+                    return await stream_response(upstream, first, "canary", lambda: None, candidate=True)
+                if upstream.status_code < 500:
+                    return finish(upstream, "canary")
+                state._count("upstream_errors")
+                state._candidate_failure(upstream.status_code, clock_fn())
+                last_response, last_replica = upstream, "canary"
+
+            for _ in range(max_failover_attempts + 1):
+                if state.deadline_propagator.remaining_seconds(budget) <= budget.network_margin_s:
+                    return finish(expired)
+                try:
+                    decision, release, hints = state._acquire_dispatch(
+                        key_kind, routing_key, page_hashes, attempted_urls,
+                    )
+                except NoHealthyReplicaError:
+                    break
+                rid = decision.replica_id
+                try:
+                    headers = attempt_headers()
+                    if headers is None:
+                        return finish(expired)
+                    url = state.replica_urls[rid]
+                    if attempted_urls:
+                        state._count("failover_retries")
+                    attempted_urls.add(url)
+                    upstream, first = await _prepare(transport, url, path, body, {**headers, **hints}, stream)
+                    status = upstream.status_code
+                    if status >= 500:
+                        state._count("upstream_errors")
+                    if status == 503:
+                        saw_spot_drain = True
+                        state._mark_draining(rid)
+                    if saw_spot_drain and 200 <= status < 300:
+                        state._count("spot_503_rescues")
+                    if first is not None:
+                        return await stream_response(upstream, first, rid, release, candidate=False)
+                    if status not in _RETRYABLE_STATUSES:
+                        return finish(upstream, rid)
+                    last_response, last_replica = upstream, rid
+                finally:
+                    if not handed_off:
+                        release()
+            return finish(last_response, last_replica)
+        finally:
+            if not handed_off:
+                finish_trace(trace_status, trace_counts)
 
     return app
