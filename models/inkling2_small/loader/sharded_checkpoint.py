@@ -1550,7 +1550,7 @@ def load_sharded_checkpoint(
         else:
             arrays_by_name[name] = jnp.concatenate(dev_shards, axis=0)
 
-    del bundle_raws
+    bundle_raws.clear()
     weights, dspark_w = _reconstruct_pytrees(arrays_by_name, manifest, load_dspark=load_dspark)
 
     elapsed = max(time.perf_counter() - t0, 1e-6)
