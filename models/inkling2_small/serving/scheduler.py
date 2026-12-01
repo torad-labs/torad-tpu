@@ -558,7 +558,13 @@ class AsyncLiveTPUv3Scheduler:
         from models.inkling2_small.serving.adaptive_chunked_prefill_planner import (
             RooflineChunkedPrefillPlannerV3,
         )
+        from models.inkling2_small.serving.client_disconnect_reclaimer import (
+            DisconnectSalvageCoordinatorV3,
+        )
         from models.inkling2_small.serving.live_preemption import LivePreemptionCoordinatorV3
+        from models.inkling2_small.serving.live_slo_autotune_loop import (
+            ClosedLoopServingGovernorV3,
+        )
         from models.inkling2_small.serving.prefix_warmup_replayer import (
             BackgroundPrefixPinReplayerV3,
         )
@@ -569,6 +575,13 @@ class AsyncLiveTPUv3Scheduler:
         )
         self._prefill_planner = RooflineChunkedPrefillPlannerV3(page_size=BLOCKSPEC_PAGE_SIZE)
         self._prefix_replayer = BackgroundPrefixPinReplayerV3(page_size=BLOCKSPEC_PAGE_SIZE)
+        self._disconnect_reclaimer = DisconnectSalvageCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
+        self._closed_loop_governor = ClosedLoopServingGovernorV3(
+            quest_controller=getattr(engine, "adaptive_quest_ctrl", None),
+            memory_governor=getattr(engine, "memory_governor", None),
+            dspark_guard=getattr(engine, "dspark_speedup_guard", None),
+            base_max_batch_size=self.max_batch_size,
+        )
         self._autopin_queue: "queue.SimpleQueue[Tuple[list[int], str]]" = queue.SimpleQueue()
         self.decode_steps_dispatched: int = 0
         self.last_host_post_step_us: float = 0.0
@@ -694,6 +707,14 @@ class AsyncLiveTPUv3Scheduler:
     def prefix_replayer_stats(self) -> dict[str, Any]:
         """Return zero-interference background prefix-pin replay counters."""
         return self._prefix_replayer.stats()
+
+    def disconnect_reclaimer_stats(self) -> dict[str, int]:
+        """Return client-disconnect queue pruning & partial-turn KV salvage counters."""
+        return self._disconnect_reclaimer.stats()
+
+    def closed_loop_governor_stats(self) -> dict[str, Any]:
+        """Return unified closed-loop SLO/memory/Quest/DSpark arbiter counters."""
+        return self._closed_loop_governor.stats()
 
     def _drain_autopin_queue(self) -> None:
         """Execute at most one queued system-prefix pin per idle scheduler tick on the TPU thread."""
@@ -937,16 +958,10 @@ class AsyncLiveTPUv3Scheduler:
     def _admit_pending(self) -> None:
         self._drain_inbox()
         self._drain_autopin_queue()
-        # Drop any cancelled requests in `_pending` up front
+        # Drop any cancelled requests in `_pending` up front via `DisconnectSalvageCoordinatorV3`
         if self._pending:
-            kept_pending: "deque[_PendingRequest]" = deque()
-            while self._pending:
-                cand = self._pending.popleft()
-                if cand.cancelled.is_set():
-                    cand.out_queue.put(None)
-                else:
-                    kept_pending.append(cand)
-            self._pending = kept_pending
+            for cand in self._disconnect_reclaimer.prune_cancelled_requests(self._pending):
+                cand.out_queue.put(None)
 
         slots_avail = self.max_batch_size - (len(self._active) + len(self._prefilling))
         # Live zero-drop preemption: if all slots are full and an underserved/interactive tenant

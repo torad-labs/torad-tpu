@@ -1,0 +1,259 @@
+# cython: annotation_typing=False
+"""Operator commands for the serving fleet and its offline verification tools."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from functools import partial
+from math import isfinite
+from pathlib import Path
+from typing import Any, TextIO
+from urllib.parse import urlsplit
+
+
+OPS_SUBCOMMANDS: tuple[str, ...] = ("gateway", "e2e-check", "inspect-incident", "warm-state-info")
+
+
+def is_ops_subcommand(argv: Sequence[str]) -> bool:
+    """Identify an operator command without consuming legacy serving flags."""
+    return next((arg for arg in argv if arg), None) in OPS_SUBCOMMANDS
+
+
+class _FleetOpsParser(argparse.ArgumentParser):
+    def __init__(self, *args: Any, stdout: TextIO | None = None, stderr: TextIO | None = None, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._stdout = stdout
+        self._stderr = stderr
+
+    def _print_message(self, message: str, file: TextIO | None = None) -> None:
+        if file is sys.stdout:
+            file = self._stdout
+            if file is None:
+                file = sys.stdout
+        elif (file is sys.stderr or file is None) and self._stderr is not None:
+            file = self._stderr
+        super()._print_message(message, file)
+
+
+def _upstream_url(value: str) -> str:
+    try:
+        url = urlsplit(value)
+        _ = url.port
+        valid = (
+            url.scheme in {"http", "https"} and bool(url.hostname)
+            and url.username is None and "?" not in value and "#" not in value
+            and not any(char.isspace() for char in value)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise argparse.ArgumentTypeError("expected an HTTP(S) base URL without credentials, query, or fragment")
+    return value.rstrip("/")
+
+
+def _replica_spec(value: str) -> tuple[str, str]:
+    name, separator, url = value.partition("=")
+    if not separator or not name or any(char.isspace() for char in name):
+        raise argparse.ArgumentTypeError("expected NAME=URL with a nonempty replica name")
+    return name, _upstream_url(url)
+
+
+def _build_parser(stdout: TextIO | None = None, stderr: TextIO | None = None) -> argparse.ArgumentParser:
+    parser_class = partial(_FleetOpsParser, stdout=stdout, stderr=stderr)
+    parser = parser_class(prog="torad-tpu-serve", description=__doc__)
+    subcommands = parser.add_subparsers(dest="command", required=True, parser_class=parser_class)
+
+    gateway = subcommands.add_parser("gateway", help="Run the multi-replica ASGI gateway")
+    gateway.add_argument("--replica", action="append", required=True, type=_replica_spec, metavar="NAME=URL")
+    gateway.add_argument("--host", default="0.0.0.0")
+    gateway.add_argument("--port", default=8104, type=int)
+    gateway.add_argument("--api-key")
+    gateway.add_argument("--candidate-url", type=_upstream_url)
+    gateway.add_argument("--poll-interval-s", type=float, default=2.0, help="Replica probe interval; 0 disables polling")
+    gateway.add_argument("--max-failover-attempts", type=int, default=2)
+
+    e2e = subcommands.add_parser("e2e-check", help="Run the offline CPU serving checks")
+    e2e.add_argument("--suite", choices=("all", "lifecycle", "fleet"), default="all")
+    e2e.add_argument("--json", action="store_true", help="Write a JSON report instead of Markdown")
+    e2e.add_argument("--num-agents", type=int, default=4, help="Simulated agents in the lifecycle suite")
+
+    incident = subcommands.add_parser("inspect-incident", help="Verify the CRC32 and inspect an incident bundle")
+    incident.add_argument("bundle_path", type=Path)
+    incident.add_argument("--json", action="store_true", help="Write the verified bundle as JSON")
+
+    warm = subcommands.add_parser("warm-state-info", help="Verify a warm-state bundle without updating caches")
+    warm.add_argument("bundle_path", type=Path)
+    warm.add_argument("--hmac-secret-env", metavar="ENV_VAR", help="Read the HMAC key from this environment variable")
+    return parser
+
+
+def build_fleet_ops_parser() -> argparse.ArgumentParser:
+    """Construct the parser for the fleet operations command surface."""
+    return _build_parser()
+
+
+def _serve_gateway(args: argparse.Namespace, uvicorn_run_fn: Callable[..., Any] | None) -> int:
+    from .fleet_proxy_gateway import build_fleet_gateway_app
+    from .prefix_fleet_router import AsyncFleetHealthPollerV3, BoundedLoadConsistentHashRingV3
+
+    urls = dict(args.replica)
+    ring = BoundedLoadConsistentHashRingV3()
+    app = build_fleet_gateway_app(
+        urls, ring=ring, api_key=args.api_key, candidate_url=args.candidate_url,
+        max_failover_attempts=args.max_failover_attempts,
+    )
+    if args.poll_interval_s > 0:
+        poller = AsyncFleetHealthPollerV3(ring, urls, poll_interval_s=args.poll_interval_s)
+        gateway_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(app):
+            async with gateway_lifespan(app) as state:
+                await poller.start()
+                try:
+                    yield state
+                finally:
+                    await poller.stop()
+
+        app.router.lifespan_context = lifespan
+
+    if uvicorn_run_fn is None:
+        from uvicorn import run as uvicorn_run_fn
+
+    uvicorn_run_fn(app, host=args.host, port=args.port)
+    return 0
+
+
+def _e2e_check(args: argparse.Namespace, stdout: TextIO) -> int:
+    reports = {}
+    markdown = []
+    if args.suite in {"all", "lifecycle"}:
+        from .multi_wave_e2e_harness import MultiWaveServingHarnessV3, format_e2e_report_markdown
+
+        report = MultiWaveServingHarnessV3().run_full_lifecycle_scenario(num_agents=args.num_agents)
+        reports["lifecycle"] = report
+        if not args.json:
+            markdown.append(format_e2e_report_markdown(report))
+
+    if args.suite in {"all", "fleet"}:
+        from .gateway_hedged_handoff_e2e import FullFleetControlPlaneHarnessV3, format_fleet_e2e_markdown
+
+        report = FullFleetControlPlaneHarnessV3().run_all_phases()
+        reports["fleet"] = report
+        if not args.json:
+            markdown.append(format_fleet_e2e_markdown(report))
+
+    passed = all(report.passed for report in reports.values())
+    if args.json:
+        print(json.dumps({"passed": passed, "suites": {key: asdict(report) for key, report in reports.items()}},
+                         indent=2), file=stdout)
+    else:
+        stdout.write("\n".join(markdown))
+    return 0 if passed else 1
+
+
+def _inspect_incident(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    from .flight_recorder import verify_and_load_incident_bundle
+
+    try:
+        bundle = verify_and_load_incident_bundle(args.bundle_path.read_bytes())
+        events, anomalies = bundle["events"], bundle["anomalies"]
+        redacted = bundle["stats"]["redacted_field_attempts"]
+        if not (isinstance(events, list) and isinstance(anomalies, list) and type(redacted) is int and redacted >= 0):
+            raise ValueError("invalid incident bundle summary")
+        findings = [(item["code"], item["severity"]) for item in anomalies]
+        if not all(isinstance(code, str) and isinstance(severity, str) for code, severity in findings):
+            raise ValueError("invalid incident bundle anomalies")
+    except (OSError, ValueError) as exc:
+        print(f"inspect-incident: {exc}", file=stderr)
+        return 1
+    except (KeyError, TypeError):
+        print("inspect-incident: invalid incident bundle summary", file=stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(bundle, indent=2), file=stdout)
+    else:
+        print(f"version: {bundle['version']}\ncrc32_hex: {bundle['crc32_hex']}\n"
+              f"events: {len(events)}\nredacted_field_attempts: {redacted}", file=stdout)
+        print("anomalies:" if findings else "anomalies: none", file=stdout)
+        for code, severity in findings:
+            print(f"  - {code!r} ({severity!r})", file=stdout)
+    return 0
+
+
+def _warm_state_info(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    from .session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
+
+    try:
+        secret = None
+        if args.hmac_secret_env is not None:
+            value = os.environ.get(args.hmac_secret_env)
+            if not value:
+                raise PermissionError("HMAC key environment variable is unset or empty")
+            secret = os.fsencode(value)
+        summary = CrossUpgradeWarmStateBundleV3.load_file(
+            args.bundle_path, hmac_secret=secret,
+            auto_pin_detector=None, turn_token_cache=None, repo_span_corpus=None,
+        )
+    except PermissionError as exc:
+        print(f"warm-state-info: {exc}", file=stderr)
+        return 3
+    except (OSError, ValueError) as exc:
+        print(f"warm-state-info: {exc}", file=stderr)
+        return 1
+
+    print(f"pins_restored: {summary.pins_restored}\n"
+          f"turn_entries_restored: {summary.turn_entries_restored}\n"
+          f"tenant_spans_restored: {summary.tenant_spans_restored}\n"
+          f"total_tokens_restored: {summary.total_tokens_restored}", file=stdout)
+    return 0
+
+
+def run_fleet_ops_command(
+    argv: Sequence[str],
+    *,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    uvicorn_run_fn: Callable[..., Any] | None = None,
+) -> int:
+    """Run a fleet command and return its process exit code."""
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+    parser = _build_parser(out, err)
+    try:
+        first = next((index for index, arg in enumerate(argv) if arg), len(argv))
+        args = parser.parse_args(argv[first:])
+        if args.command == "gateway":
+            if len(dict(args.replica)) != len(args.replica):
+                parser.error("--replica names must be unique")
+            if not isfinite(args.poll_interval_s):
+                parser.error("--poll-interval-s must be finite")
+            if args.max_failover_attempts < 0:
+                parser.error("--max-failover-attempts must be nonnegative")
+            if not 0 <= args.port <= 65535:
+                parser.error("--port must be in 0..65535")
+            if args.api_key == "":
+                parser.error("--api-key must not be empty")
+        if args.command == "e2e-check" and args.num_agents < 1:
+            parser.error("--num-agents must be positive")
+    except SystemExit as exc:
+        return int(exc.code)
+
+    if args.command == "gateway":
+        return _serve_gateway(args, uvicorn_run_fn)
+    if args.command == "e2e-check":
+        return _e2e_check(args, out)
+    if args.command == "inspect-incident":
+        return _inspect_incident(args, out, err)
+    return _warm_state_info(args, out, err)
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_fleet_ops_command(sys.argv[1:]))

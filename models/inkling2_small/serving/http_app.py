@@ -64,6 +64,7 @@ from models.inkling2_small.serving.compaction_guard import (
 from models.inkling2_small.serving.context_chunk_dedup import IntraSessionBlockDeduplicatorV3
 from models.inkling2_small.serving.disagg_kv_handoff import DisaggKVHandoffEndpointV3
 from models.inkling2_small.serving.flight_recorder import ServingFlightRecorderV3
+from models.inkling2_small.serving.multi_tenant_quota_ledger import TenantCostLedgerV3
 from models.inkling2_small.serving.numerical_canary import (
     NumericalCanaryConfig,
     NumericalCanaryV3,
@@ -277,6 +278,7 @@ class _SLOSpan:
         *,
         flight_recorder: Optional[ServingFlightRecorderV3] = None,
         qos_shaper: Optional[TenantQoSShaperV3] = None,
+        quota_ledger: Optional[TenantCostLedgerV3] = None,
         qos_tier: str = "standard",
     ) -> None:
         self.tenant_id = tid
@@ -284,6 +286,7 @@ class _SLOSpan:
         self.clock = clock
         self.flight_recorder = flight_recorder
         self.qos_shaper = qos_shaper
+        self.quota_ledger = quota_ledger
         self.qos_tier = qos_tier
         self.request_id: str = ""
         self.t0 = float(clock())
@@ -365,6 +368,18 @@ class _SLOSpan:
                     uncached_prefill_tokens=max(0, p_toks - c_toks),
                     cached_prefill_tokens=max(0, c_toks),
                     decode_tokens=comp,
+                )
+            except Exception:
+                pass
+        if self.quota_ledger is not None:
+            try:
+                self.quota_ledger.reconcile_completed(
+                    self.tenant_id,
+                    None,
+                    actual_uncached_tokens=max(0, p_toks - c_toks),
+                    actual_cached_tokens=max(0, c_toks),
+                    actual_decode_tokens=comp,
+                    chip_ms=e2e_ms,
                 )
             except Exception:
                 pass
@@ -638,6 +653,8 @@ def build_v3_app(
     app.state.spot_autoscaler = spot_autoscaler
     hedger_breaker = TailLatencyHedgerAndBreakerV3(clock=clock_fn)
     app.state.hedger_breaker = hedger_breaker
+    quota_ledger = TenantCostLedgerV3(clock=clock_fn)
+    app.state.quota_ledger = quota_ledger
     sse_coalesce_Counter = [0]
 
     @app.get("/health")
@@ -784,6 +801,7 @@ def build_v3_app(
         )
         out_metrics["spot_autoscaler"] = spot_autoscaler.stats()
         out_metrics["hedger_breaker"] = hedger_breaker.stats()
+        out_metrics["quota_ledger"] = quota_ledger.stats()
         out_metrics["sse_coalesced_deltas"] = sse_coalesce_Counter[0]
         pf_plan_fn = getattr(scheduler, "prefill_planner_stats", None)
         if callable(pf_plan_fn):
@@ -791,6 +809,12 @@ def build_v3_app(
         rep_fn = getattr(scheduler, "prefix_replayer_stats", None)
         if callable(rep_fn):
             out_metrics["prefix_replayer"] = rep_fn()
+        disc_fn = getattr(scheduler, "disconnect_reclaimer_stats", None)
+        if callable(disc_fn):
+            out_metrics["disconnect_reclaimer"] = disc_fn()
+        cl_gov_fn = getattr(scheduler, "closed_loop_governor_stats", None)
+        if callable(cl_gov_fn):
+            out_metrics["closed_loop_governor"] = cl_gov_fn()
         mem_gov = getattr(eng, "memory_governor", None)
         if mem_gov is not None and hasattr(mem_gov, "stats"):
             out_metrics["memory_governor"] = mem_gov.stats()
@@ -879,7 +903,7 @@ def build_v3_app(
     @app.get("/metrics/prometheus")
     async def metrics_prometheus():
         return PlainTextResponse(
-            slo_recorder.render_prometheus(),
+            slo_recorder.render_prometheus() + quota_ledger.render_prometheus(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
@@ -1251,6 +1275,7 @@ def build_v3_app(
             clock_fn,
             flight_recorder=flight_recorder,
             qos_shaper=qos_shaper,
+            quota_ledger=quota_ledger,
             qos_tier=qos_tier,
         )
         req_id, out_q = scheduler.submit(
@@ -1512,6 +1537,7 @@ def build_v3_app(
             clock_fn,
             flight_recorder=flight_recorder,
             qos_shaper=qos_shaper,
+            quota_ledger=quota_ledger,
             qos_tier=qos_tier,
         )
         req_id, out_q = scheduler.submit(

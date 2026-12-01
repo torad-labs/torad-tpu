@@ -259,6 +259,62 @@ _LAZY_EXPORTS: dict[str, tuple[str, ...]] = {
         "PortableTurnContinuityRecord",
         "WarmStateImportSummary",
     ),
+    "models.inkling2_small.serving.client_disconnect_reclaimer": (
+        "CancellationSalvageResult",
+        "DisconnectSalvageCoordinatorV3",
+    ),
+    "models.inkling2_small.serving.dspark_calibration_monitor": (
+        "DSparkNetSpeedupGuardV3",
+        "DSparkRoutingDecision",
+    ),
+    "models.inkling2_small.serving.fleet_ops_cli": (
+        "OPS_SUBCOMMANDS",
+        "build_fleet_ops_parser",
+        "is_ops_subcommand",
+        "run_fleet_ops_command",
+    ),
+    "models.inkling2_small.serving.gateway_hedged_handoff_e2e": (
+        "FleetE2EPhaseResult",
+        "FullFleetControlPlaneHarnessV3",
+        "FullFleetVerificationReportV3",
+        "format_fleet_e2e_markdown",
+    ),
+    "models.inkling2_small.serving.gcs_r2_model_pack_cache": (
+        "ArtifactDescriptor",
+        "ChunkCacheStats",
+        "VerifiedRangeChunkCacheV3",
+    ),
+    "models.inkling2_small.serving.kv_fragmentation_defrag": (
+        "ContiguousRunKVAllocatorV3",
+        "DefragTickPlanV3",
+        "IdleKVDefragPlannerV3",
+        "PageRelocationMove",
+        "measure_page_table_contiguity",
+    ),
+    "models.inkling2_small.serving.live_slo_autotune_loop": (
+        "ClosedLoopServingGovernorV3",
+        "ControlTickInputsV3",
+        "UnifiedControlPlanV3",
+    ),
+    "models.inkling2_small.serving.moe_expert_load_tracker": (
+        "BalancedPlacementPlanV3",
+        "EP4ExpertLoadAnalyzerV3",
+        "LayerSkewMetrics",
+        "compute_balanced_ep_permutation",
+    ),
+    "models.inkling2_small.serving.multi_tenant_quota_ledger": (
+        "QuotaCheckVerdict",
+        "TenantCostLedgerV3",
+        "TenantQuotaPolicyV3",
+        "compute_weighted_tpu_units",
+    ),
+    "models.inkling2_small.serving.token_budget_reasoning_governor": (
+        "LoopDetectionVerdict",
+        "ReasoningBudgetPolicyV3",
+        "ReasoningStepDirective",
+        "TokenBudgetReasoningGovernorV3",
+        "detect_trailing_token_loop",
+    ),
 }
 
 _SYMBOL_TO_MODULE: dict[str, str] = {

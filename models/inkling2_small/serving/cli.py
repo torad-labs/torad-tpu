@@ -319,6 +319,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if venv_py.is_file() and Path(sys.executable).name != venv_py.name:
             multiprocessing.set_executable(str(venv_py))
 
+    eff_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    from models.inkling2_small.serving.fleet_ops_cli import (
+        is_ops_subcommand,
+        run_fleet_ops_command,
+    )
+
+    if is_ops_subcommand(eff_argv):
+        return run_fleet_ops_command(eff_argv)
+
     from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
 
     ensure_v5p_libtpu_flags()

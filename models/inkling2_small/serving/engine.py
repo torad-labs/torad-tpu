@@ -112,12 +112,18 @@ from models.inkling2_small.serving.compile_cache_manifest import (
     WarmupCoverageAuditorV3,
     XLAShapeDescriptor,
 )
+from models.inkling2_small.serving.dspark_calibration_monitor import DSparkNetSpeedupGuardV3
+from models.inkling2_small.serving.kv_fragmentation_defrag import (
+    IdleKVDefragPlannerV3,
+    measure_page_table_contiguity,
+)
 from models.inkling2_small.serving.memory_pressure_governor import (
     GovernorDirectiveV3,
     MemoryTelemetrySample,
     UnifiedMemoryPressureGovernorV3,
     probe_linux_host_memory_and_vmas,
 )
+from models.inkling2_small.serving.moe_expert_load_tracker import EP4ExpertLoadAnalyzerV3
 from models.inkling2_small.serving.repo_span_drafter import SharedRepoSpanCorpusV3
 from models.inkling2_small.serving.spec_depth_autotuner import OnlineSpecDepthAutotunerV3
 from models.inkling2_small.serving.structured_tool_grammar import ToolJumpForwardDrafterV3
@@ -3724,6 +3730,12 @@ class LiveTPUv3Engine:
             libtpu_flags_sha256=_flags_sha,
         )
         self.warmup_auditor = WarmupCoverageAuditorV3(self.abi_spec)
+        self.dspark_speedup_guard = DSparkNetSpeedupGuardV3()
+        self.kv_defrag_planner = IdleKVDefragPlannerV3()
+        self.moe_load_analyzer = EP4ExpertLoadAnalyzerV3(
+            num_layers=self.num_layers,
+            num_chips=self.num_chips,
+        )
         self.pld_proposals_total = 0
         self.pld_tokens_proposed = 0
         self.pld_tokens_accepted = 0
@@ -4740,6 +4752,9 @@ class LiveTPUv3Engine:
             self._free_pages.extend(sess.page_table)
             self._free_slots.append(sess.slot_id)
             return
+        ds_guard = getattr(self, "dspark_speedup_guard", None)
+        if ds_guard is not None:
+            ds_guard.drop_session(session_id)
         n_cached = len(sess.cached_page_hashes)
         if (
             commit_turn
@@ -6150,6 +6165,14 @@ class LiveTPUv3Engine:
             b_pad=b_pad,
         )
 
+    def measure_session_kv_contiguity(self) -> dict[str, float]:
+        """Return logical-to-physical KV page-table contiguity ratios for active sessions."""
+        sessions = getattr(self, "sessions", None) or {}
+        return {
+            sid: measure_page_table_contiguity(s.page_table)
+            for sid, s in sessions.items()
+        }
+
     def pld_stats(self) -> dict[str, Any]:
         """Return Prompt-Lookup + Cross-Session Repo-Span + Tool-Grammar Drafter telemetry."""
         acc_rate = (
@@ -6162,7 +6185,9 @@ class LiveTPUv3Engine:
             if self.grammar_tokens_proposed > 0
             else 0.0
         )
-        return {
+        ds_guard = getattr(self, "dspark_speedup_guard", None)
+        moe_analyzer = getattr(self, "moe_load_analyzer", None)
+        out: dict[str, Any] = {
             "proposals_total": self.pld_proposals_total,
             "tokens_proposed": self.pld_tokens_proposed,
             "tokens_accepted": self.pld_tokens_accepted,
@@ -6178,6 +6203,11 @@ class LiveTPUv3Engine:
             "adaptive_quest": self.adaptive_quest_ctrl.stats(),
             "spec_autotuner": self.spec_autotuner.stats(),
         }
+        if ds_guard is not None:
+            out["dspark_speedup_guard"] = ds_guard.stats()
+        if moe_analyzer is not None:
+            out["moe_expert_load"] = moe_analyzer.stats()
+        return out
 
     def commit_plain_materialized(
         self,
@@ -6375,6 +6405,9 @@ class LiveTPUv3Engine:
         emitted_tokens: tuple[tuple[int, ...], ...] | list[tuple[int, ...]],
     ) -> None:
         """Commit host `token_ids` & counters for a materialized DSpark decode step."""
+        obs_sids: list[str] = []
+        obs_counts: list[int] = []
+        obs_overrides: list[bool] = []
         for i, sid in enumerate(session_ids):
             emitted = emitted_tokens[i]
             if not emitted:
@@ -6382,6 +6415,7 @@ class LiveTPUv3Engine:
             self._check_live_emitted_tokens(emitted, source="decode_dspark", session_id=sid)
             s = self.sessions.get(sid)
             n_acc = len(emitted)
+            had_override = False
             if s is not None:
                 anc_i = int(anchor_tokens[i])
                 new_committed = [anc_i]
@@ -6396,10 +6430,12 @@ class LiveTPUv3Engine:
                     )
                     s.grammar_observed_count = len(s.token_ids)
                 if s.last_grammar_valid_len > 0:
+                    had_override = True
                     acc_g = min(max(0, n_acc - 1), s.last_grammar_valid_len)
                     self.grammar_tokens_accepted += acc_g
                     s.last_grammar_valid_len = 0
                 if s.last_pld_valid_len > 0:
+                    had_override = True
                     acc_pld = min(max(0, n_acc - 1), s.last_pld_valid_len)
                     self.pld_tokens_accepted += acc_pld
                     self._pld_arbiter.update_session_pld_outcome(
@@ -6407,9 +6443,19 @@ class LiveTPUv3Engine:
                     )
                     s.last_pld_valid_len = 0
                 s.dspark_pos = len(s.token_ids)
+            obs_sids.append(sid)
+            obs_counts.append(n_acc)
+            obs_overrides.append(had_override)
             self.dspark_steps += 1
             self.dspark_accepted_total += n_acc
             self.total_decode_tokens += n_acc
+        ds_guard = getattr(self, "dspark_speedup_guard", None)
+        if ds_guard is not None and obs_sids:
+            ds_guard.observe_dspark_step(
+                obs_sids,
+                obs_counts,
+                had_grammar_or_pld_override=obs_overrides,
+            )
 
     def decode_step_dspark(
         self,
