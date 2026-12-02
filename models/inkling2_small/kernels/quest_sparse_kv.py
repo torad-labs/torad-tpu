@@ -103,20 +103,34 @@ def alloc_quest_page_bounds_v3(
     return QuestPageBoundsV3(k_min=k_min, k_max=k_max)
 
 
-def _normalize_page_scales(scales: jax.Array) -> jax.Array:
-    """Accept `(..., page_size)` or v3 `(..., 8, page_size)` scales; return `(..., page_size)` f32."""
-    if scales.ndim >= 2 and scales.shape[-2] == 8:
-        scales = scales[..., 0, :]
-    return scales.astype(jnp.float32)
+def _page_token_scales(scales: jax.Array, values_shape: tuple[int, ...]) -> jax.Array:
+    """Per-token f32 scales `(..., P)` for page values `(..., P, D)`.
+
+    The layout is read from how `scales` lines up with the values, never from a dimension's size:
+    per-token scales are exactly `values_shape[:-1]`; the v3 aligned layout `(..., R, P)` has one
+    extra row axis before `P` and keeps the active scale in row 0.
+    """
+    lead, p_len = tuple(values_shape[:-2]), values_shape[-2]
+    if tuple(scales.shape) == tuple(values_shape[:-1]):
+        return scales.astype(jnp.float32)
+    if scales.ndim == len(values_shape) and tuple(scales.shape[:-2]) == lead and scales.shape[-1] == p_len:
+        return scales[..., 0, :].astype(jnp.float32)
+    raise ValueError(
+        f"Scales {tuple(scales.shape)} fit neither per-token {tuple(values_shape[:-1])} "
+        f"nor row-aligned (..., R, {p_len}) for values {tuple(values_shape)}"
+    )
 
 
 def dequantize_kv_pages_v3(k_q: jax.Array, k_scales: jax.Array | None = None) -> jax.Array:
-    """Dequantize v3 pages to f32: `int8`/`int4` -> `k_q * k_scale`, float dtypes passthrough."""
+    """Dequantize v3 pages `(..., P, D)` to f32: `int8`/`int4` -> `k_q * k_scale`, float dtypes passthrough.
+
+    `k_scales` is per-token `(..., P)` or v3 row-aligned `(..., R, P)` (row 0 active).
+    """
     if jnp.issubdtype(k_q.dtype, jnp.floating):
         return k_q.astype(jnp.float32)
     if k_scales is None:
         raise ValueError("Integer-quantized pages require k_scales")
-    sc = _normalize_page_scales(k_scales)
+    sc = _page_token_scales(k_scales, tuple(k_q.shape))
     return k_q.astype(jnp.float32) * sc[..., None]
 
 
@@ -161,14 +175,19 @@ def update_quest_page_bounds_scatter_v3(
         k_new: `(..., num_kv_heads, head_dim)` keys (float, or integer when `k_scale` given).
         write_phys: `(...)` int32 physical page id per token; `<= 0` is the dummy page and is ignored.
         valid_mask: optional `(...)` bool; False tokens are ignored.
-        k_scale: optional per-token scale matching `k_new[..., :]` leading dims.
+        k_scale: optional per-token scale, shape exactly `k_new.shape[:-1]` (one per token and head).
 
     Notes:
         Running min/max accumulates from `+inf`/`-inf`. Callers that recycle a physical page
         must reset its row to `+inf`/`-inf` themselves (pages are pool slots; the pool manager
         owns lifetime). Dummy page `0` and masked tokens never touch the bounds.
     """
-    k = dequantize_kv_pages_v3(k_new, k_scale) if k_scale is not None else k_new.astype(jnp.float32)
+    if k_scale is None:
+        k = k_new.astype(jnp.float32)
+    elif tuple(k_scale.shape) == tuple(k_new.shape[:-1]):
+        k = k_new.astype(jnp.float32) * k_scale.astype(jnp.float32)[..., None]
+    else:
+        raise ValueError(f"k_scale {tuple(k_scale.shape)} must be per-token {tuple(k_new.shape[:-1])}")
     flat = k.reshape(-1, k.shape[-2], k.shape[-1])
     phys = jnp.reshape(jnp.asarray(write_phys, dtype=jnp.int32), -1)
     valid = jnp.ones(phys.shape, dtype=bool) if valid_mask is None else jnp.reshape(valid_mask, -1).astype(bool)
@@ -237,10 +256,10 @@ def score_quest_far_pages_v3(
 
     page_idx = jnp.arange(max_pages, dtype=jnp.int32)[None, :]
     n_far = jnp.clip(num_far_pages.astype(jnp.int32), 0, max_pages)[:, None]
-    valid = (page_idx < n_far) & (block_tables > 0)
+    valid = (page_idx < n_far) & (block_tables > 0)  # (B, P): one row per sequence, shared by its heads
     sink = page_idx < always_keep_sink_pages
-    scores = jnp.where(sink, jnp.float32(QUEST_SINK_SCORE), ub)
-    scores = jnp.where(valid | sink, scores, jnp.float32(QUEST_NEG_INF))
+    scores = jnp.where(sink[:, None, :], jnp.float32(QUEST_SINK_SCORE), ub)
+    scores = jnp.where((valid | sink)[:, None, :], scores, jnp.float32(QUEST_NEG_INF))
     return scores
 
 

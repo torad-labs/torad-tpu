@@ -7,12 +7,12 @@ Provides two high-leverage serving primitives ready for `LiveTPUv3Engine`:
      dispatch H2D + donated scatter (`~12x` lower H2D pickup latency, zero decode-loop stalls).
 
   2. Quest sparse Far-KV lifecycle helpers (`reset_quest_page_bounds_v3`,
-     `select_layer_quest_block_tables_v3`):
+     `restored_page_quest_bounds_v3`, `select_layer_quest_block_tables_v3`):
      - Resets `k_min = +inf, k_max = -inf` whenever physical pages are evicted/recycled so stale
-       bounding boxes never leak across sessions.
-     - Adapts `(B, Q, 12, 128)` `q_for_far` + `seq_lens` (`hybrid_int4` 2048-ring or standard 1024
-       window) into `(B, top_k_pages)` compact `block_tables` for `global_paged_attention_v3` with
-       zero kernel changes (`up to 18x` lower Far-KV HBM reads at 294K).
+       bounding boxes never leak across sessions, and sets restored pages' bounds from their keys.
+     - Adapts `(B, Q, 12, 128)` `q_for_far` + `q_positions` into a `(B, top_k_pages)` compact Far
+       table (`far_block_tables` of `global_paged_attention_v3`) over exactly the attention's Far
+       pages (`up to 18x` lower Far-KV HBM reads at 294K).
 """
 
 from __future__ import annotations
@@ -24,9 +24,11 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 import numpy as np
 
+from models.inkling2_small.kernels.attention import global_num_far_pages_v3
 from models.inkling2_small.kernels.quest_sparse_kv import (
     QuestPageBoundsV3,
     alloc_quest_page_bounds_v3,
+    compute_page_k_bounds_v3,
     score_quest_far_pages_v3,
     select_quest_topk_block_tables_v3,
     update_quest_page_bounds_scatter_v3,
@@ -71,6 +73,8 @@ def build_batch_restore_gkv_pages_fn(mesh: Mesh) -> Callable:
             k_scales=g.k_scales.at[l_idx, safe_phys].set(ks_8x.astype(g.k_scales.dtype), mode="drop"),
             v_scales=g.v_scales.at[l_idx, safe_phys].set(vs_8x.astype(g.v_scales.dtype), mode="drop"),
         )
+        if getattr(g, "quest_k_min", None) is not None:
+            out = out._replace(**restored_page_quest_bounds_v3(g, l_idx, safe_phys, kp, ks_1x))
         return jax.tree.map(lambda a: a[None, ...], out)
 
     return jax.jit(
@@ -151,31 +155,44 @@ def reset_quest_page_bounds_v3(
     return QuestPageBoundsV3(k_min=k_min, k_max=k_max)
 
 
-def compute_num_far_pages_v3(
-    seq_lens: jax.Array,
-    *,
-    page_size: int = 1024,
-    near_window_tokens: int = 1024,
-) -> jax.Array:
-    """Compute valid Far-KV page count per batch item (`max(seq_len - near_window_tokens, 0) // page_size`)."""
-    far_toks = jnp.maximum(seq_lens.astype(jnp.int32) - jnp.int32(near_window_tokens), jnp.int32(0))
-    # Include the boundary page containing partially far tokens when `seq_lens > page_size`
-    return (far_toks + jnp.int32(page_size - 1)) // jnp.int32(page_size)
+def restored_page_quest_bounds_v3(
+    g: Any,
+    layer_idx: jax.Array,
+    phys_idx: jax.Array,
+    k_pages: jax.Array,
+    k_tok_scales: jax.Array,
+) -> dict[str, jax.Array]:
+    """Quest bounds for pages a restore just wrote, computed from the restored keys themselves.
+
+    A restored page replaces whatever the slot held, so its bounds are set, not merged; a slot taken
+    from the free list therefore needs no reset first. `k_pages` is `(..., H_kv, P, D)` in the stored
+    basis with per-token `k_tok_scales` `(..., H_kv, P)`; `layer_idx`/`phys_idx` index the leading
+    axes of `g.quest_k_min` exactly as the page scatter indexes `g.k_pages` (`mode="drop"` honoured).
+    """
+    k_min, k_max = compute_page_k_bounds_v3(k_pages, k_tok_scales, dtype=g.quest_k_min.dtype)
+    return {
+        "quest_k_min": g.quest_k_min.at[layer_idx, phys_idx].set(k_min, mode="drop"),
+        "quest_k_max": g.quest_k_max.at[layer_idx, phys_idx].set(k_max, mode="drop"),
+    }
 
 
 def select_layer_quest_block_tables_v3(
     q_for_far: jax.Array,         # (B, Q, H_q, D) e.g. (B, Q, 12, 128)
     bounds: QuestPageBoundsV3,
     layer_idx: int | jax.Array,
-    block_tables: jax.Array,      # (B, max_pages) int32
-    seq_lens: jax.Array,          # (B,) int32
+    block_tables: jax.Array,      # (B, max_pages) int32 logical -> physical
+    q_positions: jax.Array,       # (B, Q) int32
     *,
     top_k_pages: int,
     page_size: int = 1024,
-    near_window_tokens: int = 1024,
     always_keep_sink_pages: int = 1,
 ) -> jax.Array:
-    """Select compact `(B, K_eff)` physical block table for one global layer when `max_pages > top_k_pages`."""
+    """Select a compact `(B, K)` Far block table for one global layer when `max_pages > top_k_pages`.
+
+    Candidates are exactly the pages `global_paged_attention_v3` reads as Far for these queries
+    (`global_num_far_pages_v3`), so a page is never dropped from both stages nor attended by both.
+    Pass the result as `far_block_tables`; the logical `block_tables` still drives the Near tail.
+    """
     max_pages = int(block_tables.shape[1])
     if top_k_pages <= 0 or max_pages <= top_k_pages:
         return block_tables
@@ -184,9 +201,7 @@ def select_layer_quest_block_tables_v3(
     h_kv = int(bounds.k_min.shape[2])
     groups = h_q // h_kv
     q_gqa = q_for_far.reshape(bsz, q_len, h_kv, groups, head_dim)
-    num_far = compute_num_far_pages_v3(
-        seq_lens, page_size=page_size, near_window_tokens=near_window_tokens
-    )
+    num_far = global_num_far_pages_v3(jnp.min(q_positions, axis=1), page_size=page_size)
     ub = score_quest_far_pages_v3(
         q_gqa,
         bounds.k_min[layer_idx],
@@ -208,9 +223,9 @@ __all__ = [
     "QuestPageBoundsV3",
     "alloc_quest_page_bounds_v3",
     "build_batch_restore_gkv_pages_fn",
-    "compute_num_far_pages_v3",
     "pack_host_pages_for_batch_restore",
     "reset_quest_page_bounds_v3",
+    "restored_page_quest_bounds_v3",
     "select_layer_quest_block_tables_v3",
     "update_quest_page_bounds_scatter_v3",
 ]
