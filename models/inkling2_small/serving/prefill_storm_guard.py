@@ -23,15 +23,18 @@ from dataclasses import dataclass
 from typing import Sequence
 
 DEFAULT_MAX_PREFILL_TIME_SHARE: float = 0.25
-DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.65
+DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.45
 DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 2048
-DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 1
+DEFAULT_FAST_COLD_TOKENS_THRESHOLD: int = 16384
+DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
 DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 16
-DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 2
-DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 6
+DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 4
+DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 8
 DEFAULT_MAX_TIME_CREDIT_S: float = 0.50
 DEFAULT_MAX_TIME_DEBT_S: float = 1.50
+DEFAULT_HEAVY_AGING_TAU_S: float = 20.0
+DEFAULT_HEAVY_MAX_WAIT_S: float = 45.0
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -215,40 +218,77 @@ def filter_two_lane_admission_indices(
     active_heavy_prefills: int,
     max_concurrent_heavy_prefills: int = DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS,
     warm_cold_tokens_threshold: int = DEFAULT_WARM_COLD_TOKENS_THRESHOLD,
+    wait_seconds_by_candidate: Sequence[float] | None = None,
+    aging_tau_s: float = DEFAULT_HEAVY_AGING_TAU_S,
+    max_wait_s: float = DEFAULT_HEAVY_MAX_WAIT_S,
+    fast_cold_tokens_threshold: int = DEFAULT_FAST_COLD_TOKENS_THRESHOLD,
+    active_fast_cold_prefills: int | None = None,
 ) -> tuple[list[int], int]:
-    """Filter admitted indices into fast warm lane (unlimited) + bounded shortest-cold-first heavy lane.
+    """Filter admitted indices into fast warm lane (unlimited) + aged heavy lane (+ fast-cold bypass).
 
     Warm/cached turns (`cold_tokens <= warm_cold_tokens_threshold`) enter immediately in queue
-    order. Heavy cold prefills (`cold_tokens > warm_cold_tokens_threshold`) are capped at
-    `max_concurrent_heavy_prefills` (default `1` so sessions release 1-by-1 and warm the shared
-    prefix cache for subsequent sessions) and selected Shortest-Cold-Tokens-First so shorter
-    resumed sessions pop out in seconds instead of waiting behind 250K-token prompts.
+    order. Heavy cold prefills (`cold_tokens > warm_cold_tokens_threshold`) are bounded to
+    `max_concurrent_heavy_prefills` (default `2`) and selected by aged Shortest-Cold-First:
+      - Waiters exceeding `max_wait_s` (default `45s`) get starvation-protection priority
+        (longest-waiting first) so deep 200K–266K prompts never starve behind smaller arrivals.
+      - Otherwise ranked by `cold_tokens / (1 + wait_s / aging_tau_s)` so fresh short prompts
+        and subagents pop out quickly while older heavy prompts steadily gain priority.
+      - When the heavy lane is full (`heavy_slots == 0`) with deep prompts and `active_fast_cold_prefills == 0`,
+        grants +1 fast-cold overflow slot for short cold prompts (`<= fast_cold_tokens_threshold`, e.g.
+        9K–16K) so SRTF completes them in seconds instead of blocking behind 200K resumes.
 
     Returns `(kept_indices, deferred_heavy_count)`.
     """
     cap = max(1, int(max_concurrent_heavy_prefills))
     thresh = max(1, int(warm_cold_tokens_threshold))
+    fast_thresh = max(thresh, int(fast_cold_tokens_threshold))
     cur_heavy = max(0, int(active_heavy_prefills))
     heavy_slots = max(0, cap - cur_heavy)
+    tau = max(1e-3, float(aging_tau_s))
+    starve_s = max(0.0, float(max_wait_s))
 
     warm_positions: list[int] = []
-    heavy_candidates: list[tuple[int, int, int]] = []  # (cold_tokens, orig_pos, idx)
+    # (starved_tier, sort_score, cold_tokens, pos, idx)
+    heavy_candidates: list[tuple[int, float, int, int, int]] = []
     for pos, (idx, cold_n) in enumerate(zip(candidate_indices, cold_tokens_by_candidate)):
         c_int = int(cold_n)
         if c_int <= thresh:
             warm_positions.append(pos)
         else:
-            heavy_candidates.append((c_int, pos, int(idx)))
+            wait_s = (
+                max(0.0, float(wait_seconds_by_candidate[pos]))
+                if (wait_seconds_by_candidate is not None and pos < len(wait_seconds_by_candidate))
+                else 0.0
+            )
+            if starve_s > 0.0 and wait_s >= starve_s:
+                tier = 0
+                score = -wait_s
+            else:
+                tier = 1
+                score = float(c_int) / (1.0 + wait_s / tau)
+            heavy_candidates.append((tier, score, c_int, pos, int(idx)))
 
-    heavy_candidates.sort(key=lambda item: (item[0], item[1]))
+    heavy_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
     chosen_heavy = heavy_candidates[:heavy_slots]
+
+    # Fast-cold bypass: if the heavy lane is full of deep prompts (> fast_thresh) and no fast-cold
+    # job is currently prefilling, let ONE short cold prompt (<= fast_thresh) enter so SRTF drains it fast.
+    if (
+        heavy_slots == 0
+        and active_fast_cold_prefills is not None
+        and int(active_fast_cold_prefills) == 0
+        and heavy_candidates
+    ):
+        fast_cands = [it for it in heavy_candidates if it[2] <= fast_thresh]
+        if fast_cands:
+            chosen_heavy = [fast_cands[0]]
+
     deferred_heavy = max(0, len(heavy_candidates) - len(chosen_heavy))
 
-    # Preserve queue order for warm turns and put chosen heavy turns in shortest-cold-first order.
     selected_positions: list[tuple[int, int]] = [
         (pos, int(candidate_indices[pos])) for pos in warm_positions
     ]
-    for _cold_n, pos, idx in chosen_heavy:
+    for _tier, _score, _cold_n, pos, idx in chosen_heavy:
         selected_positions.append((pos, idx))
     selected_positions.sort(key=lambda item: item[0])
     return [idx for _pos, idx in selected_positions], deferred_heavy
@@ -260,14 +300,14 @@ def choose_prefill_pass_indices(
     has_active_decode: bool,
     has_heavy_backlog: bool = False,
     active_token_budget: int = 512,
-    backlog_token_budget: int = 2048,
+    backlog_token_budget: int = 1024,
     idle_token_budget: int = 2048,
     coalesced_max_chunk: int = 512,
     coalesced_batch_size: int = 4,
     head_hol_skips: int = 0,
-    max_hol_skips: int = 8,
+    max_hol_skips: int = 6,
     head_wait_s: float = 0.0,
-    max_head_wait_s: float = 10.0,
+    max_head_wait_s: float = 5.0,
 ) -> PrefillPassSelection:
     """Select strictly ONE bounded TPU prefill forward pass for the current interleave.
 
@@ -334,6 +374,9 @@ __all__ = [
     "DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL",
     "DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL",
     "DEFAULT_BACKLOG_PREFILL_TIME_SHARE",
+    "DEFAULT_FAST_COLD_TOKENS_THRESHOLD",
+    "DEFAULT_HEAVY_AGING_TAU_S",
+    "DEFAULT_HEAVY_MAX_WAIT_S",
     "DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS",
     "DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL",
     "DEFAULT_MAX_PREFILL_TIME_SHARE",

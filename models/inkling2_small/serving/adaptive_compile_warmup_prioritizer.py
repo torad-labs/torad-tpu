@@ -300,8 +300,12 @@ class TrafficDrivenWarmupPrioritizerV3:
         required: list[_Shape] = []
         if _REQUIRED_PREFILL in essential.prefill:
             required.append(_REQUIRED_PREFILL)
+        elif essential.prefill:
+            required.append(essential.prefill[0])
         if _REQUIRED_DECODE in essential.decode:
             required.append(_REQUIRED_DECODE)
+        elif essential.decode:
+            required.append(essential.decode[0])
         remaining = budget - sum(candidates[shape].estimated_compile_ms for shape in required)
         foreground = list(required)
         background = []

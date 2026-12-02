@@ -18,26 +18,31 @@ def test_first_traffic_waits_only_for_essential_shapes():
     assert plan.essential.slot_page_helpers
     assert not plan.secondary.slot_page_helpers
     assert _prefill(plan.essential) == {
-        (1, 256, "last"), (1, 512, "last"), (1, 2048, "last"),
-        (1, 512, "none"), (1, 2048, "none"),
+        (1, 2048, "last"),
+        (1, 2048, "none"),
     }
     assert _decode(plan.essential) == {
-        *((b, "full_vocab", False, False) for b in (1, 4, 8, 12)),
-        (1, "full_vocab", False, True),
-        *((b, "top_p", False, False) for b in (1, 4, 8, 12)),
+        (1, "full_vocab", False, False),
+        (8, "full_vocab", False, False),
     }
 
 
 def test_secondary_covers_remaining_live_shapes_without_dead_none_variants():
     plan = build_tiered_warmup_plan()
     assert _prefill(plan.secondary) == {
-        (1, 16, "last"), (1, 64, "last"), (1, 1024, "last"),
+        (1, 16, "last"), (1, 64, "last"), (1, 256, "last"),
+        (1, 512, "last"), (1, 512, "none"), (1, 1024, "last"), (1, 1024, "none"),
         (4, 256, "last"), (4, 512, "last"),
     }
+    # High-value interactive buckets warm first in secondary.
+    sec_prefill_qs = [s.q_len for s in plan.secondary.prefill if s.batch_size == 1 and s.logits_mode == "last"]
+    assert sec_prefill_qs.index(512) < sec_prefill_qs.index(16)
+    assert sec_prefill_qs.index(256) < sec_prefill_qs.index(16)
     assert _decode(plan.secondary) == {
-        *((b, "full_vocab", False, False) for b in (2, 16, 24, 32)),
+        *((b, "full_vocab", False, False) for b in (2, 4, 12, 16, 24, 32)),
+        (1, "full_vocab", False, True),
         *((b, "full_vocab", True, False) for b in (2, 4, 8, 12, 16, 24, 32)),
-        *((b, "top_p", False, False) for b in (16, 24, 32)),
+        *((b, "top_p", False, False) for b in (1, 4, 8, 12, 16, 24, 32)),
         (1, "greedy", False, False),
     }
     combined = plan.select("all")
@@ -291,5 +296,5 @@ def test_essential_dummy_dispatch_warms_helpers_and_leaves_reserved_state_unchan
     assert helpers == [True]
     assert summary["ran_slot_page_helpers"]
     assert summary["workers"] == 1
-    assert summary["compiled"] == 6  # two prefill modes, one commit, and three B=1 decode programs (full_vocab, plain, top_p)
+    assert summary["compiled"] == 4  # two 512-token fallback prefill modes, one commit, and B=1 full_vocab decode
     assert tuple(int(arr[0]) for arr in (engine.gkv, engine.slots, engine.dkv)) == (0, 0, 0)

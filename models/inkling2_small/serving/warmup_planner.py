@@ -12,9 +12,11 @@ from models.inkling2_small.serving.prefill_ici import PADDED_PREFILL_BUCKETS
 
 
 WARMUP_DECODE_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32)
-_ESSENTIAL_PREFILL = (256, 512, 2048)
-_PREFILL_WITHOUT_LOGITS = (512, 2048)
-ESSENTIAL_DECODE_BUCKETS = (1, 4, 8, 12)
+_ESSENTIAL_PREFILL = (2048,)
+_PREFILL_WITHOUT_LOGITS = (512, 1024, 2048)
+ESSENTIAL_DECODE_BUCKETS = (1, 8)
+_SECONDARY_PREFILL_PRIORITY = (1024, 512, 256, 64, 16)
+_SECONDARY_DECODE_PRIORITY = (4, 12, 2, 16, 24, 32)
 
 
 @dataclass(frozen=True)
@@ -72,15 +74,31 @@ def build_tiered_warmup_plan(
     include_batched_prefill: bool | None = None,
 ) -> TieredWarmupPlan:
     """Restrict warmup by engine capacity and enabled paths; other shapes stay lazy."""
+    eligible_prefill = [
+        q for q in dict.fromkeys(prefill_chunks)
+        if max_context is None or q <= max_context
+    ]
+    essential_prefill_qs = {q for q in eligible_prefill if q in _ESSENTIAL_PREFILL}
+    if not essential_prefill_qs and eligible_prefill:
+        essential_prefill_qs = {max(eligible_prefill)}
+
     essential_prefill: list[PrefillShape] = []
+    secondary_prefill_qs: list[int] = []
+    for q in eligible_prefill:
+        if q in essential_prefill_qs:
+            essential_prefill.append(PrefillShape(1, q, "last"))
+            if q in _PREFILL_WITHOUT_LOGITS:
+                essential_prefill.append(PrefillShape(1, q, "none"))
+        else:
+            secondary_prefill_qs.append(q)
+
+    priority_prefill = {q: idx for idx, q in enumerate(_SECONDARY_PREFILL_PRIORITY)}
+    secondary_prefill_qs.sort(key=lambda q: (priority_prefill.get(q, len(priority_prefill)), q))
     secondary_prefill: list[PrefillShape] = []
-    for q in dict.fromkeys(prefill_chunks):
-        if max_context is not None and q > max_context:
-            continue
-        shapes = essential_prefill if q in _ESSENTIAL_PREFILL else secondary_prefill
-        shapes.append(PrefillShape(1, q, "last"))
+    for q in secondary_prefill_qs:
+        secondary_prefill.append(PrefillShape(1, q, "last"))
         if q in _PREFILL_WITHOUT_LOGITS:
-            shapes.append(PrefillShape(1, q, "none"))
+            secondary_prefill.append(PrefillShape(1, q, "none"))
 
     warm_coalesced = include_shared_prefix if include_batched_prefill is None else include_batched_prefill
     if warm_coalesced and (max_slots is None or max_slots >= COALESCED_BATCH_SIZE):
@@ -90,23 +108,50 @@ def build_tiered_warmup_plan(
             if max_context is None or q <= max_context
         )
 
+    eligible_decode = [
+        b for b in dict.fromkeys(decode_batches)
+        if max_slots is None or b <= max_slots
+    ]
+    essential_decode_set = set(essential_decode_batches)
+    priority_decode = {b: idx for idx, b in enumerate(_SECONDARY_DECODE_PRIORITY)}
+
     essential_decode: list[DecodeShape] = []
-    secondary_decode: list[DecodeShape] = []
-    for b in dict.fromkeys(decode_batches):
-        if max_slots is not None and b > max_slots:
-            continue
+    secondary_decode_primary: list[DecodeShape] = []
+    secondary_decode_top_p: list[DecodeShape] = []
+    secondary_decode_shared: list[DecodeShape] = []
+    secondary_decode_tail: list[DecodeShape] = []
+
+    for b in eligible_decode:
         if include_stochastic:
-            shapes = essential_decode if b in essential_decode_batches else secondary_decode
-            shapes.append(DecodeShape(b, "full_vocab"))
+            if b in essential_decode_set:
+                essential_decode.append(DecodeShape(b, "full_vocab"))
+            else:
+                secondary_decode_primary.append(DecodeShape(b, "full_vocab"))
             if b == 1:
-                shapes.append(DecodeShape(b, "full_vocab", plain=True))
+                secondary_decode_primary.append(DecodeShape(b, "full_vocab", plain=True))
             if include_shared_prefix and b >= 2:
-                secondary_decode.append(DecodeShape(b, "full_vocab", shared_prefix=True))
-        if include_top_p and (b in essential_decode_batches or b >= 8):
-            top_p_shapes = essential_decode if b in essential_decode_batches else secondary_decode
-            top_p_shapes.append(DecodeShape(b, "top_p"))
+                secondary_decode_shared.append(DecodeShape(b, "full_vocab", shared_prefix=True))
+        if include_top_p and (b in essential_decode_set or b == 1 or b == 4 or b >= 8):
+            if not include_stochastic and b in essential_decode_set:
+                essential_decode.append(DecodeShape(b, "top_p"))
+            else:
+                secondary_decode_top_p.append(DecodeShape(b, "top_p"))
         if include_greedy and b == 1:
-            secondary_decode.append(DecodeShape(b, "greedy"))
+            secondary_decode_tail.append(DecodeShape(b, "greedy"))
+
+    secondary_decode_primary.sort(
+        key=lambda s: (0 if s.plain else 1, priority_decode.get(s.batch_size, len(priority_decode)), s.batch_size)
+    )
+    secondary_decode_top_p.sort(
+        key=lambda s: (0 if s.batch_size in essential_decode_set else 1, priority_decode.get(s.batch_size, len(priority_decode)), s.batch_size)
+    )
+    secondary_decode = (
+        secondary_decode_top_p[:1]
+        + secondary_decode_primary
+        + secondary_decode_top_p[1:]
+        + secondary_decode_shared
+        + secondary_decode_tail
+    )
 
     return TieredWarmupPlan(
         essential=WarmupTier(tuple(essential_prefill), tuple(essential_decode), slot_page_helpers=True),

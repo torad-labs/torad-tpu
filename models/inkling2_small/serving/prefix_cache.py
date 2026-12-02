@@ -619,19 +619,22 @@ class V3PagePrefixCache:
                     if not entry.children:
                         self._enqueue_evictable_leaf_locked(entry)
 
-    def evict_pages(self, num_needed: int) -> list[int]:
+    def evict_pages_with_meta(
+        self, num_needed: int
+    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
         """Evict up to `num_needed` unreferenced (`refcount == 0`) leaf-first LRU pages.
 
-        Returns the list of freed `phys_page` IDs so `LiveTPUv3Engine._ensure_pages` can
-        reclaim HBM3 physical pages cleanly when `_free_pages` runs low.
+        Returns `[(page_hash, phys_page, snapshot, boundary_tokens, parent_hash), ...]` so callers
+        can lazily mirror actually-evicted pages in topological ancestor-first order before
+        recycling their `phys_page` IDs into `_free_pages`.
         """
         target = int(num_needed)
         if target <= 0:
             return []
 
         with self._lock:
-            freed: list[int] = []
-            while len(freed) < target and self._leaf_heap:
+            evicted: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
+            while len(evicted) < target and self._leaf_heap:
                 _, _, gen, h = heapq.heappop(self._leaf_heap)
                 if self._leaf_heap_gen.get(h) != gen:
                     continue
@@ -641,6 +644,8 @@ class V3PagePrefixCache:
                 if entry is None or entry.refcount != 0 or entry.children:
                     continue
 
+                snap = entry.snapshot
+                b_toks = int(getattr(snap, "boundary_tokens", 0) or 0) if snap is not None else 0
                 if entry.snapshot is not None:
                     self._detach_snapshot_locked(entry)
 
@@ -655,9 +660,17 @@ class V3PagePrefixCache:
                         if parent.refcount == 0 and not parent.children:
                             self._enqueue_evictable_leaf_locked(parent)
 
-                freed.append(entry.phys_page)
+                evicted.append((h, entry.phys_page, snap, b_toks, entry.parent_hash))
                 self._evictions += 1
-            return freed
+            return evicted
+
+    def evict_pages(self, num_needed: int) -> list[int]:
+        """Evict up to `num_needed` unreferenced (`refcount == 0`) leaf-first LRU pages.
+
+        Returns the list of freed `phys_page` IDs so `LiveTPUv3Engine._ensure_pages` can
+        reclaim HBM3 physical pages cleanly when `_free_pages` runs low.
+        """
+        return [phys for _h, phys, _snap, _bt, _par in self.evict_pages_with_meta(num_needed)]
 
     def clear(self, *, force: bool = False) -> list[int]:
         """Remove all cached entries and return their `phys_page` IDs.

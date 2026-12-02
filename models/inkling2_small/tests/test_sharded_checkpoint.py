@@ -304,7 +304,8 @@ def test_compile_cache_archive_roundtrip_and_fingerprint_check(tmp_path: Path):
     assert maybe_restore_compile_cache_from_checkpoint(str(ckpt_dir), tmp_path / "incompatible") is False
 
 
-def test_tagged_compile_cache_merges_legacy_entries_and_skips_reupload(tmp_path: Path):
+def test_tagged_compile_cache_per_entry_incremental_and_skips_stale_legacy_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from models.inkling2_small.loader import sharded_checkpoint as checkpoint
     from models.inkling2_small.loader.sharded_checkpoint import (
         count_compile_cache_entries,
         snapshot_compile_cache_keys,
@@ -313,28 +314,60 @@ def test_tagged_compile_cache_merges_legacy_entries_and_skips_reupload(tmp_path:
     prefix = str(tmp_path / "ckpt")
     shared = tmp_path / "shared"
     shared.mkdir()
-    (shared / "common-cache").write_bytes(b"common")
+    (shared / "stale-legacy-cache").write_bytes(b"old-288-ctx")
     legacy = upload_compile_cache_to_checkpoint(shared, prefix)
     del legacy["entry_keys"], legacy["entries_sha256"]
     (Path(prefix) / COMPILE_CACHE_META_NAME).write_text(json.dumps(legacy))
 
     cache = tmp_path / "cache"
     cache.mkdir()
-    (cache / "shape-cache").write_bytes(b"shape")
-    (cache / "shape-atime").write_bytes(b"access time")
-    tag = "context=320K/kv=int8"
+    (cache / "shape-a").write_bytes(b"exec-a")
+    (cache / "shape-a-atime").write_bytes(b"access time")
+    tag = "ctx327680-int8-d7-b32"
     first = upload_compile_cache_to_checkpoint(cache, prefix, cache_tag=tag)
+    assert first["storage"] == "per_entry_v1"
     assert first["num_files"] == count_compile_cache_entries(cache) == 1
-    assert snapshot_compile_cache_keys(cache) == {"shape-cache"}
-    (cache / "shape-atime").write_bytes(b"new access time")
+    assert snapshot_compile_cache_keys(cache) == {"shape-a"}
+    # Updating -atime alone must skip re-upload cleanly.
+    (cache / "shape-a-atime").write_bytes(b"new access time")
     assert upload_compile_cache_to_checkpoint(cache, prefix, cache_tag=tag) == first
 
+    # Incremental second upload must write ONLY the newly compiled entry (not re-upload shape-a).
+    written_paths: list[str] = []
+    orig_write = checkpoint._write_object
+
+    def track_write(p, rel, data, **kw):
+        written_paths.append(rel)
+        return orig_write(p, rel, data, **kw)
+
+    monkeypatch.setattr(checkpoint, "_write_object", track_write)
+    (cache / "shape-b").write_bytes(b"exec-b")
+    second = upload_compile_cache_to_checkpoint(cache, prefix, cache_tag=tag)
+    assert second["num_files"] == 2
+    assert any(p.endswith("/shape-b") for p in written_paths)
+    assert not any(p.endswith("/shape-a") for p in written_paths)
+
+    # Another VM publishing shape-c merges into the tag manifest without clobbering shape-a / shape-b.
+    other_vm = tmp_path / "other_vm"
+    other_vm.mkdir()
+    (other_vm / "shape-c").write_bytes(b"exec-c")
+    merged = upload_compile_cache_to_checkpoint(other_vm, prefix, cache_tag=tag)
+    assert set(merged["entry_keys"]) == {"shape-a", "shape-b", "shape-c"}
+
+    # Tagged restore skips stale untagged legacy entries by default.
     restored = tmp_path / "restored"
     assert maybe_restore_compile_cache_from_checkpoint(prefix, restored, cache_tag=tag)
-    assert snapshot_compile_cache_keys(restored) == {"common-cache", "shape-cache"}
+    assert snapshot_compile_cache_keys(restored) == {"shape-a", "shape-b", "shape-c"}
+    assert (restored / "shape-b").read_bytes() == b"exec-b"
+
+    # Unmatched tag must NOT pull in stale legacy tarball unless explicitly opted in.
     other = tmp_path / "other"
-    assert maybe_restore_compile_cache_from_checkpoint(prefix, other, cache_tag="context=4K")
-    assert snapshot_compile_cache_keys(other) == {"common-cache"}
+    assert maybe_restore_compile_cache_from_checkpoint(prefix, other, cache_tag="ctx4096-int8-d0-b4") is False
+    assert snapshot_compile_cache_keys(other) == set()
+    assert maybe_restore_compile_cache_from_checkpoint(
+        prefix, other, cache_tag="ctx4096-int8-d0-b4", allow_legacy_fallback=True
+    ) is True
+    assert snapshot_compile_cache_keys(other) == {"stale-legacy-cache"}
 
 
 def test_failed_tagged_publish_keeps_previous_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -477,14 +510,31 @@ def test_remote_weight_reads_overlap_cache_restore_and_isolate_tensors(
             use_multiproc_shm=use_multiproc_shm,
             shm_min_total_bytes=0,
             compile_cache_dir=tmp_path / "restored",
+            large_tensor_isolate_bytes=0,
         )
         assert overlaps == {"cache": True}
-        # Strictly non-decreasing tensor rank proves largest-first per-tensor HBM isolation.
+        # Strictly non-decreasing tensor rank proves largest-first per-tensor HBM isolation
+        # for tensors at or above `large_tensor_isolate_bytes`.
         assert seen_ranks and seen_ranks == sorted(seen_ranks)
         assert len(checkpoint._SLICE_UPDATE_JIT_CACHE) == 0
         assert (tmp_path / "restored" / "executable-cache").read_bytes() == b"warm"
         assert rep.total_bytes > 0
         assert verify_weights_exact_parity(w_ref, w_loaded, ref_dspark=ds_ref, cand_dspark=ds_loaded)["exact_match"]
+
+        # Verify batched small-tensor + bundle streaming path (default 4 GiB isolate threshold)
+        # preserves exact parity across both SHM (4-chip parallel H2D) and threaded readers.
+        w_batched, ds_batched, _, rep_b = load_sharded_checkpoint(
+            url,
+            load_dspark=True,
+            max_chunk_workers=4,
+            range_workers_per_chunk=2,
+            verify_sha256=True,
+            use_multiproc_shm=use_multiproc_shm,
+            shm_min_total_bytes=0,
+        )
+        assert len(checkpoint._SLICE_UPDATE_JIT_CACHE) == 0
+        assert rep_b.total_bytes == rep.total_bytes
+        assert verify_weights_exact_parity(w_ref, w_batched, ref_dspark=ds_ref, cand_dspark=ds_batched)["exact_match"]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -531,3 +581,94 @@ def test_subchunk_plan_and_bit_exact_subchunked_int4_load(tmp_path: Path, monkey
     )
     assert len(checkpoint._SLICE_UPDATE_JIT_CACHE) == 0
     assert verify_weights_exact_parity(w_ref, w_loaded, ref_dspark=ds_ref, cand_dspark=ds_loaded)["exact_match"]
+
+
+def test_align_u8_transfer_shape_for_w_gu_i4_and_bit_exact_roundtrip(tmp_path: Path):
+    """Unaligned packed uint8 minor dims (e.g. w_gu_i4 576 % 128 != 0) reshape zero-copy to 128-lane tiles."""
+    from models.inkling2_small.loader import sharded_checkpoint as checkpoint
+
+    # Real Inkling 2 Small w_gu_i4 subchunk (576 % 128 == 64) -> (1, 48, 2304, 1152) where 1152 == 9 * 128
+    assert checkpoint._align_u8_transfer_shape((1, 48, 4608, 576)) == (1, 48, 2304, 1152)
+    # Real w_dn_i4 subchunk (2304 == 18 * 128) is already aligned -> unchanged
+    assert checkpoint._align_u8_transfer_shape((1, 96, 576, 2304)) == (1, 96, 576, 2304)
+    # Odd row dim cannot fold -> unchanged
+    assert checkpoint._align_u8_transfer_shape((1, 4, 17, 576)) == (1, 4, 17, 576)
+
+    # Bit-exact unpack + dynamic_update_slice roundtrip with reshaped transfer_shape (packed last=192 -> 384)
+    rng = np.random.default_rng(7)
+    ref = jnp.asarray(rng.integers(-8, 8, (1, 2, 4, 16, 384), dtype=np.int8), dtype=jnp.int4)
+    packed = checkpoint.pack_int4_to_u8_jax(ref[0, 0:1])  # (1, 4, 16, 192) uint8
+    packed_np = np.ascontiguousarray(np.asarray(packed, dtype=np.uint8))
+    t_shape = checkpoint._align_u8_transfer_shape(packed_np.shape)
+    assert t_shape == (1, 4, 8, 384)  # 384 = 3 * 128, 8 = 1 * 8
+
+    buf = jnp.zeros(ref.shape, dtype=jnp.int4)
+    upd_fn = checkpoint._get_slice_update_jit(
+        ref.shape, packed_np.shape, "int4", 384, split_ax1=False, transfer_shape=t_shape
+    )
+    buf = upd_fn(buf, jnp.asarray(packed_np.reshape(t_shape)), jnp.int32(0))
+    assert bool(jnp.all(buf[0, 0] == ref[0, 0]))
+    checkpoint._SLICE_UPDATE_JIT_CACHE.clear()
+
+
+def test_gcs_compile_cache_cas_merges_concurrent_boots_with_immutable_blobs(tmp_path: Path, monkeypatch):
+    """Concurrent GCS boots use content-addressed immutable blobs and retry 412 CAS without losing entries."""
+    import hashlib
+    from models.inkling2_small.loader import sharded_checkpoint as checkpoint
+
+    cache_a = tmp_path / "vm_a"
+    cache_a.mkdir()
+    (cache_a / "shape-a").write_bytes(b"exec-a-v1")
+
+    prefix = "gs://fake-bucket/ckpt"
+    tag = "ctx327680-int8-d7-b32"
+    fp = checkpoint._runtime_compile_cache_fingerprint()
+    obj_dir = checkpoint._compile_cache_object_dir(tag, fp)
+    meta_rel = obj_dir + COMPILE_CACHE_META_NAME
+
+    # Simulated GCS store with per-object integer generation.
+    store: dict[str, tuple[bytes, int]] = {}
+    injected_race = False
+
+    def fake_read_gen(p: str, rel: str, *, timeout_s: float = 30.0):
+        assert p == prefix
+        if rel not in store:
+            raise FileNotFoundError(rel)
+        data, gen = store[rel]
+        return data, str(gen)
+
+    def fake_write(p: str, rel: str, data: bytes | bytearray | memoryview, *, content_type: str = "", if_generation_match=None):
+        nonlocal injected_race
+        assert p == prefix
+        raw = bytes(data)
+        cur_gen = store[rel][1] if rel in store else 0
+        # Inject a concurrent VM_B commit right before VM_A's first manifest CAS write!
+        if rel == meta_rel and not injected_race:
+            injected_race = True
+            sha_b = hashlib.sha256(b"exec-b-v1").hexdigest()
+            b_path = checkpoint._compile_cache_entry_object_name(fp, "shape-b", sha_b)
+            store[b_path] = (b"exec-b-v1", 1)
+            concurrent_meta = {
+                "format_version": checkpoint.CHECKPOINT_FORMAT_VERSION,
+                "storage": checkpoint._COMPILE_CACHE_PER_ENTRY_STORAGE,
+                "cache_tag": tag,
+                "fingerprint": fp,
+                "num_files": 1,
+                "entry_keys": ["shape-b"],
+                "entries": {"shape-b": {"path": b_path, "nbytes": 9, "sha256": sha_b}},
+            }
+            store[meta_rel] = (json.dumps(concurrent_meta).encode("utf-8"), 1)
+            cur_gen = 1
+        if if_generation_match is not None and str(cur_gen) != str(if_generation_match):
+            raise checkpoint._GCSPreconditionFailed(f"412 on {rel}: expected {if_generation_match}, got {cur_gen}")
+        store[rel] = (raw, cur_gen + 1)
+        return len(raw)
+
+    monkeypatch.setattr(checkpoint, "_read_small_object_with_generation", fake_read_gen)
+    monkeypatch.setattr(checkpoint, "_write_object", fake_write)
+
+    merged = upload_compile_cache_to_checkpoint(cache_a, prefix, cache_tag=tag)
+    assert set(merged["entry_keys"]) == {"shape-a", "shape-b"}
+    # Blob path must be content-addressed by full sha256 (immutable!).
+    sha_a = hashlib.sha256(b"exec-a-v1").hexdigest()
+    assert f"/{sha_a}/shape-a" in merged["entries"]["shape-a"]["path"]

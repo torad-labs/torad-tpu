@@ -11,6 +11,14 @@ from typing import Any, Callable
 _LOG = logging.getLogger(__name__)
 
 
+def _is_compile_cache_entry(rel: Path) -> bool:
+    """Match JAX executable cache keys, ignoring LRU -atime, lock, and hidden temp files."""
+    return not (
+        rel.name.endswith(("-atime", ".lock"))
+        or any(part.startswith(".") for part in rel.parts)
+    )
+
+
 class BackgroundShapeWarmer:
     """Run essential work on the caller and compile secondary shapes on one daemon.
 
@@ -27,12 +35,17 @@ class BackgroundShapeWarmer:
         compile_cache_dir: Path | None = None,
         on_cache_dirty_fn: Callable[[], int | None] | None = None,
         clock_fn: Callable[[], float] = time.perf_counter,
+        expected_uploads: int | None = None,
     ):
         self._secondary_fn = secondary_fn
         self._cache_dir = compile_cache_dir
         self._on_cache_dirty_fn = on_cache_dirty_fn
         self._clock = clock_fn
+        self._expected_uploads = (
+            max(1, int(expected_uploads)) if expected_uploads is not None else None
+        )
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._stopping = threading.Event()
         self._thread = None
         self._entries = self._cache_entries()
@@ -47,6 +60,12 @@ class BackgroundShapeWarmer:
             "cache_entries_before": entry_count,
             "cache_entries_after": entry_count,
         }
+
+    def sync_completed_cache(self) -> None:
+        """Flush newly completed cache entries at a quiescent barrier (0 compiles in flight)."""
+        if self._stopping.is_set():
+            return
+        self._sync_cache_if_dirty()
 
     def warm_essential(self, essential_fn: Callable[[], None]) -> None:
         with self._lock:
@@ -103,33 +122,39 @@ class BackgroundShapeWarmer:
             return set()
         try:
             return {
-                path.relative_to(self._cache_dir)
+                rel
                 for path in self._cache_dir.rglob("*")
-                if path.is_file()
+                if not path.is_symlink()
+                and path.is_file()
+                and _is_compile_cache_entry(rel := path.relative_to(self._cache_dir))
             }
         except OSError as exc:
             _LOG.warning("Could not inspect the JAX compile cache: %s", exc)
             return None
 
     def _sync_cache_if_dirty(self) -> None:
-        entries = self._cache_entries()
-        if entries is None:
-            return
-        previous = self._entries
-        with self._lock:
-            self._status["cache_entries_after"] = len(entries)
-        if previous is not None and entries - previous and self._on_cache_dirty_fn is not None:
-            try:
-                uploaded = self._on_cache_dirty_fn()
-            except Exception as exc:
-                _LOG.warning("Could not upload the JAX compile cache: %s", exc)
+        with self._sync_lock:
+            entries = self._cache_entries()
+            if entries is None:
                 return
-            count = 1 if uploaded is None else uploaded
-            if count <= 0:
-                return
+            previous = self._entries
             with self._lock:
-                self._status["cache_uploads"] += count
-        self._entries = entries
+                self._status["cache_entries_after"] = len(entries)
+            if previous is not None and entries - previous and self._on_cache_dirty_fn is not None:
+                try:
+                    uploaded = self._on_cache_dirty_fn()
+                except Exception as exc:
+                    _LOG.warning("Could not upload the JAX compile cache: %s", exc)
+                    return
+                count = 1 if uploaded is None else uploaded
+                if count <= 0:
+                    return
+                with self._lock:
+                    self._status["cache_uploads"] += count
+                if self._expected_uploads is not None and count < self._expected_uploads:
+                    # Partial mirror failure: keep previous watermark so the next barrier retries.
+                    return
+            self._entries = entries
 
     def _run(self) -> None:
         # Linux nice is per-thread; do not change the serving process priority on other hosts.

@@ -552,23 +552,28 @@ def test_v5p_sparsecore_aot_compile_gather_and_gather_reduce():
     )
 
     # 2. `sparsecore_moe_gather_reduce_top8_v3` AOT across T in {1, 8, 64, 192, 256, 1024}
-    for num_tokens in (1, 8, 64, 192, 256, 1024):
-        m_src = max(16, num_tokens * 4)
-        aot_gr = check_aot(
-            lambda x, idx, w, vm: sparsecore_moe_gather_reduce_top8_v3(
-                x, idx, w, vm, scheduling_group_slot=11
-            ),
-            (
-                jax.ShapeDtypeStruct((m_src, HIDDEN_SIZE), jnp.bfloat16),
-                jax.ShapeDtypeStruct((num_tokens, NUM_EXPERTS_PER_TOK), jnp.int32),
-                jax.ShapeDtypeStruct((num_tokens, NUM_EXPERTS_PER_TOK), jnp.float32),
-                jax.ShapeDtypeStruct((num_tokens, NUM_EXPERTS_PER_TOK), jnp.bool_),
-            ),
-            target="v5p",
-        )
-        print(f"[gather_reduce_top8_v3 T={num_tokens}] {aot_gr.summary()}")
-        assert aot_gr.target == "v5p"
-        assert aot_gr.generated_code_bytes > 0
+    import warnings
+    with warnings.catch_warnings(record=True) as caught_warnings:
+        warnings.simplefilter("always")
+        for num_tokens in (1, 8, 64, 192, 256, 1024):
+            m_src = max(16, num_tokens * 4)
+            aot_gr = check_aot(
+                lambda x, idx, w, vm: sparsecore_moe_gather_reduce_top8_v3(
+                    x, idx, w, vm, scheduling_group_slot=11
+                ),
+                (
+                    jax.ShapeDtypeStruct((m_src, HIDDEN_SIZE), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((num_tokens, NUM_EXPERTS_PER_TOK), jnp.int32),
+                    jax.ShapeDtypeStruct((num_tokens, NUM_EXPERTS_PER_TOK), jnp.float32),
+                    jax.ShapeDtypeStruct((num_tokens, NUM_EXPERTS_PER_TOK), jnp.bool_),
+                ),
+                target="v5p",
+            )
+            print(f"[gather_reduce_top8_v3 T={num_tokens}] {aot_gr.summary()}")
+            assert aot_gr.target == "v5p"
+            assert aot_gr.generated_code_bytes > 0
+    push_warnings = [w for w in caught_warnings if "SparseCorePushStreamWarning" in type(w.message).__name__ or "push streams" in str(w.message)]
+    assert push_warnings == [], f"Unexpected SparseCore push-stream warnings: {push_warnings}"
 
     # Also AOT-test pre-packed metadata path (`T = 1024 -> 0 B` output slice overhead!)
     expected_slot11_gid = str(slot_scheduling_group_ids(11, 1))

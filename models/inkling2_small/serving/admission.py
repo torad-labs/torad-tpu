@@ -175,6 +175,7 @@ def _lookup_prefix_chain_readonly(
 
     lock = getattr(prefix_cache, "_lock", None)
     raw_entries = getattr(prefix_cache, "_entries", None)
+    parked_counts = getattr(prefix_cache, "_parked_page_counts", None)
 
     if lock is not None and isinstance(raw_entries, dict):
         with lock:
@@ -185,7 +186,11 @@ def _lookup_prefix_chain_readonly(
                     break
                 entries.append(entry)
                 has_snapshot.append(entry.snapshot is not None)
-                is_unpinned.append(entry.refcount == 0)
+                evictable_now = entry.refcount == 0 or (
+                    isinstance(parked_counts, dict)
+                    and entry.refcount <= parked_counts.get(h, 0)
+                )
+                is_unpinned.append(evictable_now)
                 expected_parent = h
         return entries, has_snapshot, is_unpinned
 
@@ -196,7 +201,11 @@ def _lookup_prefix_chain_readonly(
             break
         entries.append(entry)
         has_snapshot.append(entry.snapshot is not None)
-        is_unpinned.append(entry.refcount == 0)
+        evictable_now = entry.refcount == 0 or (
+            isinstance(parked_counts, dict)
+            and entry.refcount <= parked_counts.get(h, 0)
+        )
+        is_unpinned.append(evictable_now)
         expected_parent = h
     return entries, has_snapshot, is_unpinned
 
@@ -205,12 +214,15 @@ def inspect_prefix_match_v3(
     prefix_cache: Optional[V3PagePrefixCache],
     prompt_tokens: Sequence[int],
     page_size: int = V3_PREFIX_PAGE_SIZE,
+    *,
+    precomputed_hashes: Optional[Sequence[bytes]] = None,
 ) -> PrefixInspectionV3:
     """Inspect cached prefix state and select `<= 2` snapshot targets with zero cache mutation.
 
-    Computes rolling SHA-256 hashes outside `prefix_cache._lock`, inspects the contiguous prefix
-    chain in a single read-only pass (without modifying `refcount`, LRU order, or hit/miss stats),
-    and selects at most two 1-based page counts (`pos // page_size`) for `BoundarySnapshot` capture:
+    Computes rolling SHA-256 hashes outside `prefix_cache._lock` (or reuses `precomputed_hashes`),
+    inspects the contiguous prefix chain in a single read-only pass (without modifying `refcount`,
+    LRU order, or hit/miss stats), and selects at most two 1-based page counts (`pos // page_size`)
+    for `BoundarySnapshot` capture:
       1. `deepest_matched_pages` when `deepest_matched_pages > deepest_restorable_pages`
          (promotes ONLY the branch point instead of every intermediate snapshotless page), and
       2. `num_full_pages` (`len(prompt_tokens) // page_size`) so follow-up turns restore in O(1).
@@ -240,9 +252,13 @@ def inspect_prefix_match_v3(
     total_pages = (n_tokens + ps - 1) // ps
     num_full_pages = n_tokens // ps
     max_restorable_pages = (n_tokens - 1) // ps if n_tokens > ps else 0
-    page_hashes = (
-        compute_page_hashes(prompt_tokens, page_size=ps) if num_full_pages > 0 else []
-    )
+    if num_full_pages > 0:
+        if precomputed_hashes is not None and len(precomputed_hashes) >= num_full_pages:
+            page_hashes = list(precomputed_hashes[:num_full_pages])
+        else:
+            page_hashes = compute_page_hashes(prompt_tokens, page_size=ps)
+    else:
+        page_hashes = []
 
     if prefix_cache is None or num_full_pages == 0:
         return PrefixInspectionV3(
@@ -355,15 +371,19 @@ def plan_prefix_replay_and_snapshot_targets(
     page_size: int = V3_PREFIX_PAGE_SIZE,
     *,
     inspection: Optional[PrefixInspectionV3] = None,
+    precomputed_hashes: Optional[Sequence[bytes]] = None,
 ) -> PrefixReplayPlanV3:
     """Plan prefix restoration offset, precomputed page hashes, and `<= 2` snapshot target pages.
 
     Drop-in planner for `LiveTPUv3Engine.begin_prefill` / `prefill_one_chunk`. Reuses a precomputed
-    `inspection` when supplied by the admission layer so page hashing runs only once per request.
+    `inspection` or `precomputed_hashes` when supplied by the admission layer so page hashing runs
+    only once per request.
     """
     if inspection is not None:
         return inspection
-    return inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=page_size)
+    return inspect_prefix_match_v3(
+        prefix_cache, prompt_tokens, page_size=page_size, precomputed_hashes=precomputed_hashes
+    )
 
 
 def should_capture_boundary_snapshot_v3(
@@ -425,6 +445,8 @@ def decompose_engine_page_pool_v3(engine: Any) -> Tuple[int, int]:
 def _estimate_parked_match_tokens_safe(
     prefix_cache: Optional[V3PagePrefixCache],
     prompt_tokens: Sequence[int],
+    *,
+    precomputed_hashes: Optional[Sequence[bytes]] = None,
 ) -> int:
     """Read-only parked/pinned turn match estimate via `estimate_parked_match_tokens` when exposed."""
     if prefix_cache is None or not prompt_tokens:
@@ -433,9 +455,56 @@ def _estimate_parked_match_tokens_safe(
     if not callable(parked_fn):
         return 0
     try:
+        if precomputed_hashes is not None:
+            try:
+                return max(
+                    0,
+                    min(
+                        len(prompt_tokens) - 1,
+                        int(parked_fn(prompt_tokens, precomputed_hashes=precomputed_hashes)),
+                    ),
+                )
+            except TypeError:
+                pass
         return max(0, min(len(prompt_tokens) - 1, int(parked_fn(prompt_tokens))))
     except Exception:
         return 0
+
+
+def _estimate_tier2_restorable_pages(
+    prefix_cache: Optional[V3PagePrefixCache],
+    tiered_kv: Any,
+    page_hashes: Sequence[bytes],
+    max_restorable_pages: int,
+    hbm_restorable_pages: int,
+) -> int:
+    """Count deepest contiguous restorable prefix page across HBM + Tier-2 Host/NVMe (`0` if none deeper)."""
+    if tiered_kv is None or max_restorable_pages <= hbm_restorable_pages or not page_hashes:
+        return 0
+    raw_entries = getattr(tiered_kv, "_entries", None)
+    nvme = getattr(tiered_kv, "_nvme_tier", None)
+    if isinstance(raw_entries, dict) and not raw_entries and nvme is None:
+        return 0
+    get_meta = getattr(tiered_kv, "get_entry_metadata", None)
+    if not callable(get_meta):
+        return 0
+    limit = min(int(max_restorable_pages), len(page_hashes))
+    best_pages = 0
+    for idx in range(limit):
+        h = page_hashes[idx]
+        if prefix_cache is not None and prefix_cache.get_entry(h) is not None:
+            continue
+        try:
+            in_host, in_hbm, snap, _ = get_meta(h)
+        except Exception:
+            break
+        has_nvme = bool(nvme is not None and nvme.has_page(h))
+        if in_host or in_hbm or has_nvme:
+            if snap is not None or (nvme is not None and nvme.has_snapshot(h)):
+                best_pages = idx + 1
+            continue
+        break
+    return best_pages
 
 
 def estimate_cold_prefill_tokens_v3(
@@ -444,12 +513,15 @@ def estimate_cold_prefill_tokens_v3(
     *,
     page_size: int = V3_PREFIX_PAGE_SIZE,
     inspection: Optional[PrefixInspectionV3] = None,
+    precomputed_hashes: Optional[Sequence[bytes]] = None,
+    tiered_kv: Any = None,
 ) -> int:
     """Estimate uncached/cold tokens for two-lane admission without mutating cache state.
 
-    Combines page-aligned restorable prefix hits (`info.replay_start_tokens`) with parked-turn /
-    pinned sub-page hits (`prefix_cache.estimate_parked_match_tokens(prompt_tokens)`) so a
-    long follow-up turn parked at e.g. 218K/220K tokens is classified as warm (`<= 2048` cold).
+    Combines HBM page-aligned restorable prefix hits (`info.replay_start_tokens`), parked-turn /
+    pinned sub-page hits (`estimate_parked_match_tokens`), and Tier-2 Host/NVMe offloaded prefix
+    hits so a long follow-up turn parked or offloaded at e.g. 218K/220K tokens is classified as
+    warm (`<= 2048` cold) instead of being starved behind heavy cold prefills.
     """
     n_tokens = len(prompt_tokens)
     if n_tokens <= 0:
@@ -458,19 +530,40 @@ def estimate_cold_prefill_tokens_v3(
         return n_tokens
 
     replay_tokens = 0
-    if inspection is not None:
-        replay_tokens = max(0, int(inspection.replay_start_tokens))
+    info: Optional[PrefixInspectionV3] = inspection
+    if info is not None:
+        replay_tokens = max(0, int(info.replay_start_tokens))
     else:
         pc_has_entries = bool(getattr(prefix_cache, "_entries", True))
-        if pc_has_entries:
+        if pc_has_entries or tiered_kv is not None:
             try:
-                info = inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=page_size)
+                info = inspect_prefix_match_v3(
+                    prefix_cache, prompt_tokens, page_size=page_size, precomputed_hashes=precomputed_hashes
+                )
                 replay_tokens = max(0, int(info.replay_start_tokens))
             except Exception:
                 replay_tokens = 0
+                info = None
 
-    parked_tokens = _estimate_parked_match_tokens_safe(prefix_cache, prompt_tokens)
-    return max(0, n_tokens - max(replay_tokens, parked_tokens))
+    hashes_for_lookup = (
+        info.page_hashes
+        if (info is not None and info.page_hashes)
+        else precomputed_hashes
+    )
+    parked_tokens = _estimate_parked_match_tokens_safe(
+        prefix_cache, prompt_tokens, precomputed_hashes=hashes_for_lookup
+    )
+    tier2_tokens = 0
+    if tiered_kv is not None and info is not None:
+        t2_pages = _estimate_tier2_restorable_pages(
+            prefix_cache,
+            tiered_kv,
+            info.page_hashes,
+            info.max_restorable_pages,
+            info.deepest_restorable_pages,
+        )
+        tier2_tokens = t2_pages * info.page_size
+    return max(0, n_tokens - max(replay_tokens, parked_tokens, tier2_tokens))
 
 
 def estimate_required_new_pages_v3(
@@ -525,7 +618,12 @@ def plan_pending_admissions_v3(
     first_waiter_skips: int = 0,
     tracked_waiter_index: int = 0,
     warm_only_threshold: Optional[int] = None,
+    fast_cold_overflow_threshold: Optional[int] = None,
+    max_fast_cold_overflow: int = 1,
+    reserved_pages: int = 0,
     page_size: int = V3_PREFIX_PAGE_SIZE,
+    precomputed_hashes_list: Optional[Sequence[Optional[Sequence[bytes]]]] = None,
+    tiered_kv: Any = None,
 ) -> AdmissionBatchPlanV3:
     """Select pending request indices admissible in the current tick with exact KV pool accounting.
 
@@ -554,7 +652,7 @@ def plan_pending_admissions_v3(
     slots_avail = max(0, int(max_batch_slots_available))
     init_free = max(0, int(free_unpinned_pages))
     init_evictable = max(0, int(evictable_cached_pages))
-    decode_reserve = max(0, int(active_decode_count))
+    decode_reserve = max(0, int(active_decode_count)) + max(0, int(reserved_pages))
     prior_head_skips = max(0, int(first_waiter_skips))
 
     n_pending = len(pending_prompt_tokens_list)
@@ -588,6 +686,8 @@ def plan_pending_admissions_v3(
     blocked_head_idx: Optional[int] = None
     blocked_head_skips: int = 0
     deferred_heavy = 0
+    fast_cold_admitted = 0
+    fast_cold_cap = max(0, int(max_fast_cold_overflow))
 
     for idx, prompt_tokens in enumerate(pending_prompt_tokens_list):
         if len(admitted) >= slots_avail:
@@ -602,12 +702,30 @@ def plan_pending_admissions_v3(
             break
 
         if prefix_cache is not None:
-            info = inspect_prefix_match_v3(prefix_cache, prompt_tokens, page_size=ps)
-            parked_tokens = _estimate_parked_match_tokens_safe(prefix_cache, prompt_tokens)
+            pre_h = (
+                precomputed_hashes_list[idx]
+                if (precomputed_hashes_list is not None and idx < len(precomputed_hashes_list))
+                else None
+            )
+            info = inspect_prefix_match_v3(
+                prefix_cache, prompt_tokens, page_size=ps, precomputed_hashes=pre_h
+            )
+            parked_tokens = _estimate_parked_match_tokens_safe(
+                prefix_cache, prompt_tokens, precomputed_hashes=info.page_hashes
+            )
             parked_full_pages = min(info.max_restorable_pages, parked_tokens // ps)
             effective_restorable = max(info.deepest_restorable_pages, parked_full_pages)
             need_new = max(0, info.total_pages - effective_restorable)
-            cold_tokens = len(prompt_tokens) - max(info.replay_start_tokens, parked_tokens)
+            tier2_pages = _estimate_tier2_restorable_pages(
+                prefix_cache,
+                tiered_kv,
+                info.page_hashes,
+                info.max_restorable_pages,
+                info.deepest_restorable_pages,
+            )
+            cold_tokens = len(prompt_tokens) - max(
+                info.replay_start_tokens, parked_tokens, tier2_pages * ps
+            )
             new_unpinned_for_cand = info.unpinned_restorable_hashes - claimed_unpinned_hashes
         else:
             n_tok = len(prompt_tokens)
@@ -619,10 +737,19 @@ def plan_pending_admissions_v3(
         per_cand_cold.append(max(0, cold_tokens))
 
         # When the heavy lane is occupied, inspect past cold waiters without reserving pages
-        # or slots. They cannot use the capacity this tick, regardless of their KV fit.
+        # or slots. An optional bounded fast-cold overflow candidate may be admitted if it fits,
+        # but a non-fitting fast-cold candidate MUST NOT become `blocked_head_idx` or stall warm work!
+        is_fast_cold_overflow = False
         if warm_only_threshold is not None and cold_tokens > warm_only_threshold:
-            deferred_heavy += 1
-            continue
+            if (
+                fast_cold_overflow_threshold is not None
+                and cold_tokens <= fast_cold_overflow_threshold
+                and fast_cold_admitted < fast_cold_cap
+            ):
+                is_fast_cold_overflow = True
+            else:
+                deferred_heavy += 1
+                continue
 
         total_claimed_after = len(claimed_unpinned_hashes) + len(new_unpinned_for_cand)
         pinned_from_caller_evictable = max(0, total_claimed_after - excluded_by_caller)
@@ -641,8 +768,13 @@ def plan_pending_admissions_v3(
             if new_unpinned_for_cand:
                 claimed_unpinned_hashes.update(new_unpinned_for_cand)
             admitted.append(idx)
+            if is_fast_cold_overflow:
+                fast_cold_admitted += 1
             if blocked_head_idx is not None:
                 blocked_head_skips += 1
+        elif is_fast_cold_overflow:
+            deferred_heavy += 1
+            continue
         else:
             if blocked_head_idx is None:
                 blocked_head_idx = idx
@@ -725,11 +857,18 @@ class PrefixAwareAdmissionControllerV3:
         max_batch_slots_available: int,
         prefix_cache: Optional[V3PagePrefixCache] = None,
         warm_only_threshold: Optional[int] = None,
+        fast_cold_overflow_threshold: Optional[int] = None,
+        max_fast_cold_overflow: int = 1,
+        reserved_pages: int = 0,
+        tiered_kv: Any = None,
     ) -> AdmissionBatchPlanV3:
-        """Plan admission and reuse each candidate's cache inspection for cold-lane selection."""
+        """Plan admission and reuse each candidate's cache inspection & precomputed page hashes."""
 
         tokens_list: list[Sequence[int]] = [
             getattr(r, "prompt_tokens", r) for r in pending_requests
+        ]
+        hashes_list: list[Optional[Sequence[bytes]]] = [
+            getattr(r, "page_hashes", None) for r in pending_requests
         ]
         tracked_waiter_index = -1
         if self._tracked_waiter_key is not None:
@@ -750,7 +889,12 @@ class PrefixAwareAdmissionControllerV3:
             first_waiter_skips=self._first_waiter_skips if tracked_waiter_index >= 0 else 0,
             tracked_waiter_index=tracked_waiter_index,
             warm_only_threshold=warm_only_threshold,
+            fast_cold_overflow_threshold=fast_cold_overflow_threshold,
+            max_fast_cold_overflow=max_fast_cold_overflow,
+            reserved_pages=reserved_pages,
             page_size=self.page_size,
+            precomputed_hashes_list=hashes_list,
+            tiered_kv=tiered_kv,
         )
 
         if plan.blocked_head_index is None:

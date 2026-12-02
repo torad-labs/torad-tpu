@@ -972,7 +972,45 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
     # ------------------------------------------------------------------ #
     # Unified matching
     # ------------------------------------------------------------------ #
-    def estimate_parked_match_tokens(self, prompt_tokens: Sequence[int]) -> int:
+    def _pin_matches(
+        self,
+        pin: PinnedPrefix,
+        cand_hashes: Sequence[bytes],
+        prompt_tokens: Sequence[int],
+    ) -> bool:
+        """O(pages + tail) pinned-prefix match avoiding full-prompt Python tuple copies."""
+        n_pages = len(pin.page_hashes)
+        if n_pages > 0:
+            if len(cand_hashes) < n_pages:
+                return False
+            # Reject mismatched rolling hashes in O(1) at the boundary (strongest collision-free check),
+            # then verify the page chain and only the sub-page tail (< page_size ints).
+            if cand_hashes[n_pages - 1] != pin.page_hashes[n_pages - 1]:
+                return False
+            for i in range(n_pages - 1):
+                if cand_hashes[i] != pin.page_hashes[i]:
+                    return False
+            tail_start = n_pages * self.page_size
+            if tail_start >= pin.total_tokens:
+                return True
+            tail_len = pin.total_tokens - tail_start
+            pin_tail = pin.tokens[tail_start:]
+            for j in range(tail_len):
+                if int(prompt_tokens[tail_start + j]) != pin_tail[j]:
+                    return False
+            return True
+        # Sub-page pin (< page_size tokens): short direct comparison.
+        for j in range(pin.total_tokens):
+            if int(prompt_tokens[j]) != pin.tokens[j]:
+                return False
+        return True
+
+    def estimate_parked_match_tokens(
+        self,
+        prompt_tokens: Sequence[int],
+        *,
+        precomputed_hashes: Sequence[bytes] | None = None,
+    ) -> int:
         """Fast, read-only lookup returning longest parked or pinned match (0 if none).
 
         Has zero mutation, zero LRU/stats side effects, and acquires `self._lock` briefly
@@ -985,9 +1023,16 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         with self._lock:
             if not self._parked and not self._pinned_prefixes:
                 return 0
-            max_full = max((e.full_pages for e in self._parked.values()), default=0)
-        hash_limit = min(n, max_full * page_size)
-        cand_hashes = compute_page_hashes(prompt_tokens[:hash_limit], page_size=page_size) if hash_limit >= page_size else []
+            max_parked_full = max((e.full_pages for e in self._parked.values()), default=0)
+            max_pin_full = max((len(p.page_hashes) for p in self._pinned_prefixes.values()), default=0)
+            max_full = max(max_parked_full, max_pin_full)
+        need_pages = min(n // page_size, max_full)
+        if precomputed_hashes is not None and len(precomputed_hashes) >= need_pages:
+            cand_hashes: Sequence[bytes] = precomputed_hashes[:need_pages]
+        elif need_pages > 0:
+            cand_hashes = compute_page_hashes(prompt_tokens[: need_pages * page_size], page_size=page_size)
+        else:
+            cand_hashes = ()
         now = float(self._clock())
         best = 0
         with self._lock:
@@ -1007,7 +1052,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             for pin in self._pinned_prefixes.values():
                 if not best < pin.total_tokens < n:
                     continue
-                if tuple(prompt_tokens[:pin.total_tokens]) != pin.tokens:
+                if not self._pin_matches(pin, cand_hashes, prompt_tokens):
                     continue
                 if not all(h in self._entries for h in pin.page_hashes):
                     continue
@@ -1018,7 +1063,12 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                     best = pin.total_tokens
         return best
 
-    def match_prompt(self, token_ids: Sequence[int]) -> ParkedTurnMatch:
+    def match_prompt(
+        self,
+        token_ids: Sequence[int],
+        *,
+        precomputed_hashes: Sequence[bytes] | None = None,
+    ) -> ParkedTurnMatch:
         """Return the longest match (parked turn > pinned sub-page > page prefix)."""
         tokens = list(token_ids)
         n = len(tokens)
@@ -1026,7 +1076,11 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             return ParkedTurnMatch(0, 0, [], [], None, None, "miss")
 
         page_size = self.page_size
-        cand_hashes = compute_page_hashes(tokens, page_size=page_size) if n > 0 else []
+        num_full_pages = n // page_size
+        if precomputed_hashes is not None and len(precomputed_hashes) >= num_full_pages:
+            cand_hashes = list(precomputed_hashes[:num_full_pages])
+        else:
+            cand_hashes = compute_page_hashes(tokens, page_size=page_size) if num_full_pages > 0 else []
         now = float(self._clock())
 
         with self._lock:
@@ -1070,7 +1124,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             for pin in self._pinned_prefixes.values():
                 if pin.total_tokens >= n:
                     continue
-                if tuple(tokens[: pin.total_tokens]) != pin.tokens:
+                if not self._pin_matches(pin, cand_hashes, tokens):
                     continue
                 matched = pin.total_tokens
                 cand = (matched, 3)
@@ -1233,8 +1287,10 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                 if entry.refcount <= self._parked_page_counts.get(h, 0)
             )
 
-    def evict_pages(self, num_needed: int) -> list[int]:
-        """Evict up to `num_needed` pages, unparking lowest-utility completed turns if needed.
+    def evict_pages_with_meta(
+        self, num_needed: int
+    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
+        """Evict up to `num_needed` pages with metadata, unparking lowest-utility completed turns if needed.
 
         Active sessions and explicitly pinned system prefixes (`pin_prefix`) are never evicted.
         """
@@ -1242,21 +1298,28 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         if target <= 0:
             return []
         with self._lock:
-            freed = super().evict_pages(target)
-            if len(freed) >= target or not self._parked:
-                return freed
+            evicted = super().evict_pages_with_meta(target)
+            if len(evicted) >= target or not self._parked:
+                return evicted
             now = float(self._clock())
             self._expire_parked(now)
-            if len(freed) < target:
-                freed.extend(super().evict_pages(target - len(freed)))
-            while len(freed) < target and self._parked:
+            if len(evicted) < target:
+                evicted.extend(super().evict_pages_with_meta(target - len(evicted)))
+            while len(evicted) < target and self._parked:
                 victim_key = min(self._parked, key=lambda k: self._entry_utility(self._parked[k], now))
                 self._unpark_entry_locked(victim_key)
                 self._parked_evictions += 1
-                more = super().evict_pages(target - len(freed))
+                more = super().evict_pages_with_meta(target - len(evicted))
                 if more:
-                    freed.extend(more)
-            return freed
+                    evicted.extend(more)
+            return evicted
+
+    def evict_pages(self, num_needed: int) -> list[int]:
+        """Evict up to `num_needed` pages, unparking lowest-utility completed turns if needed.
+
+        Active sessions and explicitly pinned system prefixes (`pin_prefix`) are never evicted.
+        """
+        return [phys for _h, phys, _snap, _bt, _par in self.evict_pages_with_meta(num_needed)]
 
     def clear(self, *, force: bool = False) -> list[int]:
         """Clear cache entries, automatically unparking idle parked turns first."""

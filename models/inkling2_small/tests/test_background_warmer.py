@@ -26,12 +26,14 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setenv("TORAD_TPU_COMPILE_CACHE_DIR", str(cache))
     monkeypatch.setenv("TORAD_TPU_WEIGHTS_DIR", str(tmp_path / "weights"))
     monkeypatch.delenv("TORAD_TPU_STAGED_WARMUP", raising=False)
+    monkeypatch.delenv("TORAD_TPU_COMPILE_CACHE_MIRRORS", raising=False)
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
     monkeypatch.setattr(jax, "config", SimpleNamespace(update=lambda *_: None))
     monkeypatch.setattr(prefill_ici, "ensure_v5p_libtpu_flags", lambda: None)
     monkeypatch.setattr(sharded_checkpoint, "is_sharded_checkpoint_source", lambda _: True)
 
     def fake_load(_source, *, compile_cache_dir=None, cache_tag=None, **_kwargs):
-        assert cache_tag == "ctx8192-int8-d0"
+        assert cache_tag == "ctx8192-int8-d0-b4"
         if compile_cache_dir is not None:
             (Path(compile_cache_dir) / "restored-cache").touch()
         return (None, None, tmp_path / "tokenizer.json", {})
@@ -88,7 +90,7 @@ def test_health_serves_during_secondary_and_uploads_each_dirty_tier(server):
 
     def upload(directory, prefix, *, cache_tag=None, **_kwargs):
         assert get_ident() != main_thread
-        assert cache_tag == "ctx8192-int8-d0"
+        assert cache_tag == "ctx8192-int8-d0-b4"
         uploads.append((prefix, {p.name for p in directory.iterdir()}))
 
     def run_uvicorn(app, **_kwargs):
@@ -308,3 +310,90 @@ def test_probe_gcp_preempted_metadata_handles_preempted_and_maintenance(
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     assert http_app._probe_gcp_preempted_metadata(timeout_s=0.1) is expected
+
+
+def test_background_warmer_ignores_atime_and_retains_watermark_on_partial_mirror_failure(tmp_path: Path):
+    from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
+
+    (tmp_path / "restored-entry").write_bytes(b"v1")
+    uploaded_snapshots: list[set[str]] = []
+    returns = iter([1, 2])  # First barrier: 1/2 mirrors succeeded -> retry on next barrier!
+
+    def on_dirty():
+        keys = {
+            p.name for p in tmp_path.iterdir()
+            if p.is_file() and not p.name.endswith(("-atime", ".lock")) and not p.name.startswith(".")
+        }
+        uploaded_snapshots.append(keys)
+        return next(returns)
+
+    warmer = BackgroundShapeWarmer(
+        compile_cache_dir=tmp_path,
+        on_cache_dirty_fn=on_dirty,
+        expected_uploads=2,
+    )
+    # Touching JAX LRU -atime / lock / hidden temp files must not trigger uploads.
+    (tmp_path / "restored-entry-atime").write_bytes(b"ts")
+    (tmp_path / "restored-entry.lock").write_bytes(b"lk")
+    (tmp_path / ".tmp-writing").write_bytes(b"tmp")
+    warmer.sync_completed_cache()
+    assert uploaded_snapshots == []
+
+    # Quiescent wave barrier flushes completed entries; partial mirror failure retains dirty watermark.
+    (tmp_path / "wave-1-entry").write_bytes(b"exec1")
+    warmer.sync_completed_cache()
+    assert len(uploaded_snapshots) == 1
+    assert warmer.status()["cache_uploads"] == 1
+    # Retry on next barrier succeeds across all expected mirrors and advances watermark.
+    warmer.sync_completed_cache()
+    assert len(uploaded_snapshots) == 2
+    assert warmer.status()["cache_uploads"] == 3
+    # Subsequent quiescent call with no new entries must be a no-op.
+    warmer.sync_completed_cache()
+    assert len(uploaded_snapshots) == 2
+
+
+def test_compile_cache_tag_and_cross_region_mirrors(server, monkeypatch):
+    run, cache, _main_thread = server
+    tag_a = http_app._build_compile_cache_tag(
+        max_context=327680, kv_mode="int8", draft_depth=7, max_batch_size=32, libtpu_init_args="--flag=1"
+    )
+    tag_b = http_app._build_compile_cache_tag(
+        max_context=327680, kv_mode="int8", draft_depth=7, max_batch_size=16, libtpu_init_args="--flag=1"
+    )
+    tag_c = http_app._build_compile_cache_tag(
+        max_context=327680, kv_mode="int8", draft_depth=7, max_batch_size=32, libtpu_init_args="--flag=2"
+    )
+    assert tag_a != tag_b and tag_a != tag_c
+
+    monkeypatch.setenv(
+        "TORAD_TPU_COMPILE_CACHE_MIRRORS",
+        "gs://torad-rig-weights-us-central1/ckpt, gs://torad-rig-weights-us-east5/ckpt",
+    )
+    uploads: list[str] = []
+    failed_once = False
+
+    def warmup_shapes(*, tier, run_dummy_exec=True, **_kwargs):
+        if tier == "essential":
+            (cache / "essential-cache").touch()
+
+    def upload(_directory, prefix, **_kwargs):
+        nonlocal failed_once
+        uploads.append(prefix)
+        if "us-east5" in prefix and not failed_once:
+            failed_once = True
+            raise PermissionError("transient mirror error")
+
+    def run_uvicorn(app, **_kwargs):
+        client = TestClient(app)
+        with client:
+            assert client.get("/health").status_code == 200
+        # First sync: 2/3 succeeded (watermark retained); post-secondary retry: 3/3 succeeded -> 5 total.
+        assert client.get("/metrics").json()["warmup"]["cache_uploads"] == 5
+
+    run(warmup_shapes, run_uvicorn, upload)
+    assert set(uploads) == {
+        "gs://test-bucket/checkpoint",
+        "gs://torad-rig-weights-us-central1/ckpt",
+        "gs://torad-rig-weights-us-east5/ckpt",
+    }

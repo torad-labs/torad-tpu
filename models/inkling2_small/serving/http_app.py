@@ -15,9 +15,15 @@ Endpoints:
 
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 from functools import partial
+import hashlib
 import hmac
 import inspect
 import json
@@ -410,12 +416,19 @@ class _ActivityTracker:
         self._clock = clock
         self._lock = threading.Lock()
         self._inflight: int = 0
+        self._total_requests: int = 0
         self._last_activity: float = float(clock())
 
     def enter(self) -> None:
         with self._lock:
             self._inflight += 1
+            self._total_requests += 1
             self._last_activity = float(self._clock())
+
+    @property
+    def total_requests(self) -> int:
+        with self._lock:
+            return self._total_requests
 
     def exit(self) -> None:
         with self._lock:
@@ -1149,6 +1162,7 @@ def build_v3_app(
         )
         out_metrics: dict[str, Any] = {
             "model_id": model_id,
+            "total_requests": activity.total_requests,
             "total_prefill_tokens": int(getattr(eng, "total_prefill_tokens", 0)),
             "total_decode_tokens": int(getattr(eng, "total_decode_tokens", 0)),
             "dspark_steps": ds_steps,
@@ -4295,6 +4309,30 @@ def build_v3_app(
     return app
 
 
+def _build_compile_cache_tag(
+    *,
+    max_context: int,
+    kv_mode: str,
+    draft_depth: int,
+    max_batch_size: int,
+    quest_topk_pages: int = 0,
+    libtpu_init_args: Optional[str] = None,
+) -> str:
+    """Build a deterministic compile-cache tag covering static HLO shapes and XLA flags."""
+    parts = [f"ctx{int(max_context)}", str(kv_mode), f"d{int(draft_depth)}", f"b{int(max_batch_size)}"]
+    if int(quest_topk_pages) > 0:
+        parts.append(f"q{int(quest_topk_pages)}")
+    raw_flags = (
+        os.environ.get("LIBTPU_INIT_ARGS", "")
+        if libtpu_init_args is None
+        else str(libtpu_init_args)
+    ).strip()
+    if raw_flags:
+        flags_sha8 = hashlib.sha256(raw_flags.encode("utf-8")).hexdigest()[:8]
+        parts.append(f"f{flags_sha8}")
+    return "-".join(parts)
+
+
 def run_v3_gguf_server(
     *,
     model_source: str,
@@ -4357,9 +4395,29 @@ def run_v3_gguf_server(
         "TORAD_TPU_COMPILE_CACHE_DIR", str(Path.home() / ".cache" / "torad-tpu-jax-cache")
     ).strip()
     compile_cache_path = None
+    compile_cache_lock_fh = None
     if compile_cache_raw and compile_cache_raw.lower() != "none":
-        compile_cache_path = Path(compile_cache_raw).expanduser()
-        compile_cache_path.mkdir(parents=True, exist_ok=True)
+        base_cache_path = Path(compile_cache_raw).expanduser()
+        base_cache_path.mkdir(parents=True, exist_ok=True)
+        # Claim exclusive per-process ownership of the local JAX compile cache directory so a
+        # second process on the same host can never write partial files concurrently with our
+        # uploader; if another live process owns `base_cache_path`, isolate into a PID-scoped dir.
+        compile_cache_path = base_cache_path
+        if fcntl is not None:
+            lock_path = base_cache_path.parent / f".{base_cache_path.name}.lock"
+            fh = open(lock_path, "a+b")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                compile_cache_lock_fh = fh
+            except BlockingIOError:
+                fh.close()
+                compile_cache_path = base_cache_path.parent / f"{base_cache_path.name}.pid-{os.getpid()}"
+                compile_cache_path.mkdir(parents=True, exist_ok=True)
+                iso_fh = open(
+                    compile_cache_path.parent / f".{compile_cache_path.name}.lock", "a+b"
+                )
+                fcntl.flock(iso_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                compile_cache_lock_fh = iso_fh
         jax.config.update("jax_compilation_cache_dir", str(compile_cache_path))
         jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
@@ -4384,7 +4442,13 @@ def run_v3_gguf_server(
     cache_dir = Path(os.environ.get("TORAD_TPU_WEIGHTS_DIR", str(Path.home() / "weights"))).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    compile_cache_tag = f"ctx{max_context}-{kv_mode}-d{draft_depth}"
+    compile_cache_tag = _build_compile_cache_tag(
+        max_context=max_context,
+        kv_mode=kv_mode,
+        draft_depth=draft_depth,
+        max_batch_size=max_batch_size,
+        quest_topk_pages=quest_topk_pages,
+    )
     sharded_source = is_sharded_checkpoint_source(model_source)
     if sharded_source:
         weights, dspark_w, ckpt_tok_path, _ = load_sharded_checkpoint(
@@ -4485,35 +4549,65 @@ def run_v3_gguf_server(
     foreground = partial(warmup, tier="essential" if staged else "all") if "tier" in keyword_params else warmup
     if "run_dummy_exec" in keyword_params:
         foreground = partial(foreground, run_dummy_exec=True)
-    secondary = partial(warmup, tier="secondary", run_dummy_exec=False) if staged else None
 
+    raw_mirrors = os.environ.get("TORAD_TPU_COMPILE_CACHE_MIRRORS", "")
+    mirror_prefixes = [
+        item.strip() for item in raw_mirrors.split(",") if item.strip()
+    ]
     checkpoint_prefixes = dict.fromkeys(
         prefix.rstrip("/") or prefix
         for prefix in (
             model_source if sharded_source and model_source.startswith("gs://") else None,
             export_checkpoint,
+            *mirror_prefixes,
         )
         if prefix
     )
 
+    quiesce_fn = getattr(engine, "quiesce_compiles_for_cache_snapshot", None)
+
+    def _upload_one_prefix(prefix: str) -> bool:
+        try:
+            up_kw: dict[str, Any] = {"cache_tag": compile_cache_tag}
+            if callable(quiesce_fn):
+                up_kw["snapshot_quiesce_ctx"] = quiesce_fn
+            res = upload_compile_cache_to_checkpoint(compile_cache_path, prefix, **up_kw)
+            # Empty dict means the compile quiesce barrier timed out while a live compile was running.
+            if isinstance(res, dict) and not res:
+                return False
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Could not upload the JAX compile cache to %s: %s", prefix, exc)
+            return False
+        return True
+
     def upload_compile_cache() -> int:
-        uploaded = 0
-        for prefix in checkpoint_prefixes:
-            try:
-                upload_compile_cache_to_checkpoint(
-                    compile_cache_path, prefix, cache_tag=compile_cache_tag
-                )
-            except Exception as exc:
-                logging.getLogger(__name__).warning("Could not upload the JAX compile cache: %s", exc)
-            else:
-                uploaded += 1
-        return uploaded
+        prefixes = list(checkpoint_prefixes)
+        if len(prefixes) <= 1:
+            return sum(1 for p in prefixes if _upload_one_prefix(p))
+        with ThreadPoolExecutor(max_workers=min(4, len(prefixes)), thread_name_prefix="ckpt-cache-up") as pool:
+            return sum(1 for ok in pool.map(_upload_one_prefix, prefixes) if ok)
+
+    warmer_ref: list[BackgroundShapeWarmer] = []
+
+    def _on_secondary_wave_done() -> None:
+        if warmer_ref:
+            warmer_ref[0].sync_completed_cache()
+
+    if staged:
+        sec_kw: dict[str, Any] = {"tier": "secondary", "run_dummy_exec": False}
+        if "on_wave_done" in keyword_params:
+            sec_kw["on_wave_done"] = _on_secondary_wave_done
+        secondary = partial(warmup, **sec_kw)
+    else:
+        secondary = None
 
     background_warmer = BackgroundShapeWarmer(
         secondary_fn=secondary,
         compile_cache_dir=compile_cache_path,
         on_cache_dirty_fn=upload_compile_cache if checkpoint_prefixes and compile_cache_path is not None else None,
+        expected_uploads=(len(checkpoint_prefixes) if checkpoint_prefixes else None),
     )
+    warmer_ref.append(background_warmer)
     background_warmer.warm_essential(foreground)
     if system_prefix_file:
         sys_txt = Path(system_prefix_file).read_text(encoding="utf-8")
@@ -4576,6 +4670,13 @@ def run_v3_gguf_server(
         if numerical_canary is not None:
             numerical_canary.stop()
         hang_watchdog.stop()
+        if compile_cache_lock_fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(compile_cache_lock_fh.fileno(), fcntl.LOCK_UN)
+                compile_cache_lock_fh.close()
+            except OSError:
+                pass
     return 0
 
 

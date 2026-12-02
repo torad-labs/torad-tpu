@@ -19,8 +19,13 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import gc
 import hashlib
 import http.client
@@ -38,7 +43,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import quote, urlparse
 import urllib.request
 
@@ -141,6 +146,10 @@ def _split_gcs_uri(uri: str) -> tuple[str, str]:
     return bucket, obj
 
 
+class _GCSPreconditionFailed(IOError):
+    """Raised when a GCS conditional upload (`ifGenerationMatch`) returns HTTP 412."""
+
+
 def _gcs_upload_bytes(
     gcs_uri: str,
     data: bytes | bytearray | memoryview,
@@ -148,6 +157,7 @@ def _gcs_upload_bytes(
     content_type: str = "application/octet-stream",
     retries: int = 8,
     timeout_s: float = 180.0,
+    if_generation_match: Optional[str] = None,
 ) -> int:
     """Upload raw bytes to `gs://bucket/object` via GCS JSON media upload API.
 
@@ -158,6 +168,8 @@ def _gcs_upload_bytes(
         f"/upload/storage/v1/b/{quote(bucket, safe='')}/o"
         f"?uploadType=media&name={quote(obj, safe='')}"
     )
+    if if_generation_match is not None:
+        path += f"&ifGenerationMatch={quote(str(if_generation_match), safe='')}"
     mv = memoryview(data)
     nbytes = len(mv)
     last_err: Exception | None = None
@@ -193,6 +205,10 @@ def _gcs_upload_bytes(
             body = resp.read()
             if 200 <= status < 300:
                 return nbytes
+            if status == 412:
+                raise _GCSPreconditionFailed(
+                    f"GCS conditional upload HTTP 412 for {gcs_uri}: {body[:400]!r}"
+                )
             raise IOError(f"GCS upload HTTP {status} for {gcs_uri}: {body[:400]!r}")
         except Exception as exc:
             if status == 401 and not refreshed:
@@ -221,25 +237,40 @@ def _write_object(
     data: bytes | bytearray | memoryview,
     *,
     content_type: str = "application/octet-stream",
+    if_generation_match: Optional[str] = None,
 ) -> int:
     dst = _join_prefix(prefix, rel_path)
     if _is_gcs_uri(dst):
+        if if_generation_match is not None:
+            return _gcs_upload_bytes(
+                dst, data, content_type=content_type, if_generation_match=if_generation_match
+            )
         return _gcs_upload_bytes(dst, data, content_type=content_type)
     if _is_http_uri(dst):
         raise ValueError(f"Cannot upload sharded checkpoint to plain HTTP(S) URI: {dst!r}")
     p = Path(dst)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-    tmp.replace(p)
+    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        tmp.replace(p)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return len(data)
 
 
-def _read_small_object(prefix: str, rel_path: str, *, timeout_s: float = 30.0) -> bytes:
+def _read_small_object_with_generation(
+    prefix: str, rel_path: str, *, timeout_s: float = 30.0
+) -> tuple[bytes, Optional[str]]:
     src = _join_prefix(prefix, rel_path)
     if not _is_remote_prefix(src):
-        return Path(src).read_bytes()
+        return Path(src).read_bytes(), None
     norm_url = _normalize_remote_url(src)
     host = urlparse(norm_url).hostname or ""
     last_err: Exception | None = None
@@ -251,7 +282,8 @@ def _read_small_object(prefix: str, rel_path: str, *, timeout_s: float = 30.0) -
         req = urllib.request.Request(norm_url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                return resp.read()
+                gen = resp.headers.get("x-goog-generation") if hasattr(resp, "headers") else None
+                return resp.read(), (str(gen) if gen else None)
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and host.endswith("storage.googleapis.com"):
                 force_refresh = True
@@ -264,6 +296,29 @@ def _read_small_object(prefix: str, rel_path: str, *, timeout_s: float = 30.0) -
             last_err = exc
         time.sleep(min(0.25 * (2**attempt), 4.0))
     raise IOError(f"Failed to read {src}: {last_err}")
+
+
+def _read_small_object(prefix: str, rel_path: str, *, timeout_s: float = 30.0) -> bytes:
+    raw, _ = _read_small_object_with_generation(prefix, rel_path, timeout_s=timeout_s)
+    return raw
+
+
+_DEFAULT_READ_SMALL_OBJECT = _read_small_object
+
+
+@contextmanager
+def _local_meta_lock(prefix: str, object_dir: str):
+    if _is_remote_prefix(prefix) or fcntl is None:
+        yield
+        return
+    lock_path = Path(_join_prefix(prefix, object_dir + ".compile_cache_meta.lock"))
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _read_object_bytes(
@@ -383,10 +438,43 @@ def unpack_u8_to_int4_jax(packed_u8: jax.Array, orig_last: int) -> jax.Array:
 
 _PACK_JIT_CACHE: dict[tuple[tuple[int, ...], str], Any] = {}
 _EXTRACT_PACK_JIT_CACHE: dict[tuple[tuple[int, ...], int, str], Any] = {}
-_SLICE_UPDATE_JIT_CACHE: dict[tuple[tuple[int, ...], tuple[int, ...], str, int, bool], Any] = {}
+_SLICE_UPDATE_JIT_CACHE: dict[
+    tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], str, int, bool], Any
+] = {}
 _JIT_LOCK = threading.Lock()
 _SUBCHUNK_TARGET_BYTES: int = 128 * 1024 * 1024
 _SUBCHUNK_MAX_SPLITS: int = 32
+_DEFAULT_LARGE_TENSOR_ISOLATE_BYTES: int = 4 * 1024 * 1024 * 1024  # 4 GiB/chip (isolates w_gu_i4 & w_dn_i4)
+_TPU_MINOR_TILE_LANES: int = 128
+_TPU_SUBLANE_ROWS: int = 8
+
+
+def _align_u8_transfer_shape(packed_shape: tuple[int, ...]) -> tuple[int, ...]:
+    """Return a zero-copy 128-lane-aligned transfer shape for packed `uint8` H2D DMA.
+
+    On Cloud TPU v5p, PJRT re-tiles/pads host `uint8` arrays whose minor dimension is not
+    a multiple of 128 (e.g. `main.moe.w_gu_i4` packed `(1, 48, 4608, 576)` where `576 % 128 == 64`).
+    Folding an even factor `k` from `shape[-2]` into `shape[-1]` (e.g. `(1, 48, 2304, 1152)`)
+    hits PJRT's fast aligned-tile DMA path with zero host copy and reshapes back inside XLA.
+    """
+    if len(packed_shape) < 2:
+        return packed_shape
+    rows = int(packed_shape[-2])
+    cols = int(packed_shape[-1])
+    if cols <= 0 or cols % _TPU_MINOR_TILE_LANES == 0:
+        return packed_shape
+    for require_sublane_align in (True, False):
+        for k in (2, 4, 8, 16):
+            if rows % k != 0:
+                continue
+            new_rows = rows // k
+            new_cols = cols * k
+            if new_cols % _TPU_MINOR_TILE_LANES != 0:
+                continue
+            if require_sublane_align and (new_rows % _TPU_SUBLANE_ROWS != 0):
+                continue
+            return packed_shape[:-2] + (new_rows, new_cols)
+    return packed_shape
 
 
 def _choose_exact_divisor_step(dim: int, max_step: int, max_splits: int = _SUBCHUNK_MAX_SPLITS) -> int:
@@ -488,9 +576,18 @@ def _get_slice_update_jit(
     orig_last: int,
     *,
     split_ax1: bool = False,
+    transfer_shape: tuple[int, ...] | None = None,
 ) -> Any:
     """Return a `donate_argnums=0` in-place `dynamic_update_slice` JIT (compiles once per tensor!)."""
-    key = (full_shard_shape, packed_slice_shape, dtype_name, orig_last, bool(split_ax1))
+    eff_transfer_shape = packed_slice_shape if transfer_shape is None else transfer_shape
+    key = (
+        full_shard_shape,
+        packed_slice_shape,
+        eff_transfer_shape,
+        dtype_name,
+        orig_last,
+        bool(split_ax1),
+    )
     fn = _SLICE_UPDATE_JIT_CACHE.get(key)
     if fn is not None:
         return fn
@@ -498,6 +595,7 @@ def _get_slice_update_jit(
         fn = _SLICE_UPDATE_JIT_CACHE.get(key)
         if fn is None:
             ndim = len(full_shard_shape)
+            need_reshape = eff_transfer_shape != packed_slice_shape
             if split_ax1 and ndim >= 3:
                 zero_tail = (0,) * (ndim - 3)
                 if dtype_name == "int4":
@@ -505,6 +603,8 @@ def _get_slice_update_jit(
                     def _upd_i4_2d(
                         buf: jax.Array, raw_u8: jax.Array, start_idx: jax.Array, start_ax1: jax.Array
                     ) -> jax.Array:
+                        if need_reshape:
+                            raw_u8 = raw_u8.reshape(packed_slice_shape)
                         vals = unpack_u8_to_int4_jax(raw_u8, orig_last)
                         return lax.dynamic_update_slice(
                             buf, vals[None, ...], (0, start_idx, start_ax1) + zero_tail
@@ -534,6 +634,8 @@ def _get_slice_update_jit(
                 if dtype_name == "int4":
                     @jax.jit(donate_argnums=(0,))
                     def _upd_i4(buf: jax.Array, raw_u8: jax.Array, start_idx: jax.Array) -> jax.Array:
+                        if need_reshape:
+                            raw_u8 = raw_u8.reshape(packed_slice_shape)
                         vals = unpack_u8_to_int4_jax(raw_u8, orig_last)
                         return lax.dynamic_update_slice(buf, vals[None, ...], (0, start_idx) + zero_tail)
                     fn = _upd_i4
@@ -1213,7 +1315,15 @@ class _ShmParallelFetcher:
         self._procs: list[subprocess.Popen[bytes]] = []
         self._shms: list[shared_memory.SharedMemory] = []
         self._sel = selectors.DefaultSelector()
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
         try:
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+            self._wake_r = wake_r
+            self._wake_w = wake_w
+            self._sel.register(wake_r, selectors.EVENT_READ, data=-1)
             for i in range(self.num_workers):
                 shm = shared_memory.SharedMemory(create=True, size=self.slot_bytes)
                 self._shms.append(shm)
@@ -1235,6 +1345,14 @@ class _ShmParallelFetcher:
             self._sel.close()
         except Exception:
             pass
+        for fd_attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, fd_attr, None)
+            if fd is not None:
+                setattr(self, fd_attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         for p in self._procs:
             try:
                 if p.stdin is not None:
@@ -1269,20 +1387,75 @@ class _ShmParallelFetcher:
     def __exit__(self, *_exc: Any) -> None:
         self.close()
 
+    def _wake_selector(self) -> None:
+        fd = self._wake_w
+        if fd is None:
+            return
+        try:
+            os.write(fd, b"\x01")
+        except OSError:
+            pass
+
+    def _drain_wake_pipe(self) -> None:
+        fd = self._wake_r
+        if fd is None:
+            return
+        while True:
+            try:
+                if not os.read(fd, 4096):
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
     def stream_objects(
         self,
         items: list[tuple[Any, str, int, str]],
         on_ready: Callable[[Any, memoryview, int], None],
         *,
         chunk_bytes: int = 32 * 1024 * 1024,
+        chip_of_tag: Callable[[Any], int] | None = None,
+        num_chip_workers: int = 0,
     ) -> None:
-        """Fetch `(tag, url, nbytes, expected_sha256)` items out-of-order and invoke `on_ready(tag, mv, nbytes)`."""
+        """Fetch `(tag, url, nbytes, expected_sha256)` items out-of-order and invoke `on_ready(tag, mv, nbytes)`.
+
+        When `chip_of_tag` and `num_chip_workers > 1` are provided, `on_ready` is offloaded to
+        one dedicated worker thread per chip so all chips perform H2D DMA in parallel without
+        blocking GCS worker dispatch or exceeding one in-flight subchunk per chip.
+        """
         if not items:
             return
         idle: deque[int] = deque(range(self.num_workers))
         active: dict[int, tuple[Any, int]] = {}
         idx = 0
         total = len(items)
+        use_chip_pools = chip_of_tag is not None and int(num_chip_workers) > 1
+        chip_pools: list[ThreadPoolExecutor] = (
+            [
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"ckpt-h2d-c{c}")
+                for c in range(int(num_chip_workers))
+            ]
+            if use_chip_pools
+            else []
+        )
+        released_lock = threading.Lock()
+        released_wids: deque[int] = deque()
+        h2d_errors: list[BaseException] = []
+        h2d_inflight = 0
+
+        def _run_h2d(wid: int, tag: Any, nbytes: int) -> None:
+            mv = self._shms[wid].buf[:nbytes]
+            try:
+                on_ready(tag, mv, nbytes)
+            except BaseException as exc:
+                with released_lock:
+                    h2d_errors.append(exc)
+            finally:
+                mv.release()
+                with released_lock:
+                    released_wids.append(wid)
+                self._wake_selector()
 
         def _dispatch() -> None:
             nonlocal idx
@@ -1312,38 +1485,64 @@ class _ShmParallelFetcher:
                 proc.stdin.flush()
                 active[wid] = (tag, nbytes)
 
-        _dispatch()
-        while active:
-            events = self._sel.select(timeout=30.0)
-            if not events:
-                # Verify workers are still alive while waiting on large transfers
-                for wid in list(active):
-                    rc = self._procs[wid].poll()
-                    if rc is not None:
-                        err_out = b""
-                        if self._procs[wid].stderr is not None:
-                            err_out = self._procs[wid].stderr.read()
-                        raise IOError(f"SharedMemory fetch worker {wid} died (rc={rc}): {err_out.decode('utf-8', 'replace')[:400]}")
-                continue
-            for key, _mask in events:
-                wid = int(key.data)
-                proc = self._procs[wid]
-                assert proc.stdout is not None
-                line = proc.stdout.readline()
-                if not line:
-                    err_out = proc.stderr.read() if proc.stderr is not None else b""
-                    raise IOError(f"SharedMemory fetch worker {wid} closed unexpectedly: {err_out.decode('utf-8', 'replace')[:400]}")
-                resp = json.loads(line.decode("utf-8"))
-                tag, nbytes = active.pop(wid)
-                if not resp.get("ok"):
-                    raise IOError(f"SharedMemory fetch failed for {tag!r}: {resp.get('err')}")
-                mv = self._shms[wid].buf[:nbytes]
-                try:
-                    on_ready(tag, mv, nbytes)
-                finally:
-                    mv.release()
-                idle.append(wid)
-                _dispatch()
+        self._drain_wake_pipe()
+        try:
+            _dispatch()
+            while active or h2d_inflight > 0:
+                if use_chip_pools:
+                    with released_lock:
+                        while released_wids:
+                            idle.append(released_wids.popleft())
+                            h2d_inflight -= 1
+                        first_err = h2d_errors[0] if h2d_errors else None
+                    if first_err is not None:
+                        raise first_err
+                    _dispatch()
+                    if not active and h2d_inflight == 0:
+                        break
+                events = self._sel.select(timeout=30.0)
+                if not events:
+                    # Verify workers are still alive while waiting on large transfers
+                    for wid in list(active):
+                        rc = self._procs[wid].poll()
+                        if rc is not None:
+                            err_out = b""
+                            if self._procs[wid].stderr is not None:
+                                err_out = self._procs[wid].stderr.read()
+                            raise IOError(f"SharedMemory fetch worker {wid} died (rc={rc}): {err_out.decode('utf-8', 'replace')[:400]}")
+                    continue
+                for key, _mask in events:
+                    wid = int(key.data)
+                    if wid < 0:
+                        self._drain_wake_pipe()
+                        continue
+                    proc = self._procs[wid]
+                    assert proc.stdout is not None
+                    line = proc.stdout.readline()
+                    if not line:
+                        err_out = proc.stderr.read() if proc.stderr is not None else b""
+                        raise IOError(f"SharedMemory fetch worker {wid} closed unexpectedly: {err_out.decode('utf-8', 'replace')[:400]}")
+                    resp = json.loads(line.decode("utf-8"))
+                    tag, nbytes = active.pop(wid)
+                    if not resp.get("ok"):
+                        raise IOError(f"SharedMemory fetch failed for {tag!r}: {resp.get('err')}")
+                    if use_chip_pools:
+                        assert chip_of_tag is not None
+                        chip_idx = int(chip_of_tag(tag)) % len(chip_pools)
+                        h2d_inflight += 1
+                        chip_pools[chip_idx].submit(_run_h2d, wid, tag, nbytes)
+                    else:
+                        mv = self._shms[wid].buf[:nbytes]
+                        try:
+                            on_ready(tag, mv, nbytes)
+                        finally:
+                            mv.release()
+                        idle.append(wid)
+                        _dispatch()
+        finally:
+            for pool in chip_pools:
+                pool.shutdown(wait=True)
+            self._drain_wake_pipe()
 
 
 # ---------------------------------------------------------------------------
@@ -1365,14 +1564,16 @@ def load_sharded_checkpoint(
     mesh: Mesh | None = None,
     load_dspark: bool = True,
     tokenizer_dst: Path | None = None,
-    max_chunk_workers: int = 16,
+    max_chunk_workers: int = 24,
     range_workers_per_chunk: int = 8,
-    max_prefetch_chunks: int = 16,
+    max_prefetch_chunks: int = 24,
     verify_sha256: bool = False,
     use_multiproc_shm: bool = True,
     shm_min_total_bytes: int = 64 * 1024 * 1024,
     compile_cache_dir: str | Path | None = None,
     cache_tag: Optional[str] = None,
+    allow_legacy_cache_fallback: bool = False,
+    large_tensor_isolate_bytes: int = _DEFAULT_LARGE_TENSOR_ISOLATE_BYTES,
 ) -> tuple[Inkling2WeightsV3, TunedDSparkWeightsV3 | None, Path | None, CheckpointLoadReport]:
     """Stream weights from a checkpoint directly to TPU HBM without staging them on disk.
 
@@ -1383,12 +1584,16 @@ def load_sharded_checkpoint(
     with ThreadPoolExecutor(max_workers=1) as cache_pool:
         if compile_cache_dir is not None:
             cache_pool.submit(
-                maybe_restore_compile_cache_from_checkpoint, prefix, compile_cache_dir, cache_tag=cache_tag
+                maybe_restore_compile_cache_from_checkpoint,
+                prefix,
+                compile_cache_dir,
+                cache_tag=cache_tag,
+                allow_legacy_fallback=allow_legacy_cache_fallback,
             )
         return _load_sharded_weights(
             prefix, mesh, load_dspark, tokenizer_dst, max_chunk_workers,
             range_workers_per_chunk, max_prefetch_chunks, verify_sha256,
-            use_multiproc_shm, shm_min_total_bytes,
+            use_multiproc_shm, shm_min_total_bytes, large_tensor_isolate_bytes,
         )
 
 
@@ -1403,6 +1608,7 @@ def _load_sharded_weights(
     verify_sha256: bool,
     use_multiproc_shm: bool,
     shm_min_total_bytes: int,
+    large_tensor_isolate_bytes: int = _DEFAULT_LARGE_TENSOR_ISOLATE_BYTES,
 ) -> tuple[Inkling2WeightsV3, TunedDSparkWeightsV3 | None, Path | None, CheckpointLoadReport]:
     t0 = time.perf_counter()
     manifest_raw = _read_small_object(prefix, MANIFEST_FILENAME)
@@ -1428,16 +1634,22 @@ def _load_sharded_weights(
     sharding_tp = NamedSharding(mesh, P("tp")) if mesh is not None else None
     chip_devices = list(mesh.devices) if mesh is not None else [devices[0]] * num_chips
 
-    tok_out_path: Path | None = None
-    if tokenizer_dst is not None and manifest.get("has_tokenizer"):
+    def _fetch_tokenizer() -> Path | None:
+        if tokenizer_dst is None or not manifest.get("has_tokenizer"):
+            return None
         tok_rel = str(manifest.get("tokenizer_path") or TOKENIZER_FILENAME)
         tok_src = _join_prefix(prefix, tok_rel)
         if _is_remote_prefix(tok_src):
-            tok_out_path = download_file_parallel(tok_src, tokenizer_dst, max_workers=8)
-        else:
-            tokenizer_dst.parent.mkdir(parents=True, exist_ok=True)
-            tokenizer_dst.write_bytes(Path(tok_src).read_bytes())
-            tok_out_path = tokenizer_dst
+            return download_file_parallel(tok_src, tokenizer_dst, max_workers=8)
+        tokenizer_dst.parent.mkdir(parents=True, exist_ok=True)
+        tokenizer_dst.write_bytes(Path(tok_src).read_bytes())
+        return tokenizer_dst
+
+    tok_pool: ThreadPoolExecutor | None = None
+    tok_fut: Future[Path | None] | None = None
+    if tokenizer_dst is not None and manifest.get("has_tokenizer"):
+        tok_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-tok")
+        tok_fut = tok_pool.submit(_fetch_tokenizer)
 
     tensors_meta: list[dict[str, Any]] = list(manifest["tensors"])
     arrays_by_name: dict[str, jax.Array | None] = {}
@@ -1455,6 +1667,8 @@ def _load_sharded_weights(
     )
     bundle_files = sorted(manifest.get("bundle_files", []), key=lambda x: int(x["chip"]))
     if len(bundle_files) != num_chips:
+        if tok_pool is not None:
+            tok_pool.shutdown(wait=False)
         raise ValueError(f"Expected {num_chips} bundle files in manifest, got {len(bundle_files)}")
 
     max_obj_bytes = 0
@@ -1493,6 +1707,14 @@ def _load_sharded_weights(
                 print(f"[ckpt_load] SharedMemory prefetcher unavailable ({exc}); using threaded reader", flush=True)
                 shm_fetcher = None
 
+    tok_out_path: Path | None = None
+    if tok_pool is not None:
+        try:
+            assert tok_fut is not None
+            tok_out_path = tok_fut.result()
+        finally:
+            tok_pool.shutdown(wait=True)
+
     def _fetch_chunk(rel: str, nbytes: int, expected_sha: str) -> bytearray:
         raw = _read_object_bytes(prefix, rel, nbytes, max_workers=range_workers_per_chunk)
         if expected_sha:
@@ -1529,14 +1751,26 @@ def _load_sharded_weights(
                     sub_np = host_np
                 if not sub_np.flags.c_contiguous or (shm_fetcher is not None and is_cpu):
                     sub_np = np.ascontiguousarray(sub_np).copy()
+                packed_shape = tuple(int(d) for d in sub_np.shape)
+                transfer_shape = (
+                    _align_u8_transfer_shape(packed_shape)
+                    if dtype_name == "int4"
+                    else packed_shape
+                )
+                sub_put = (
+                    sub_np.reshape(transfer_shape)
+                    if transfer_shape != packed_shape
+                    else sub_np
+                )
                 upd_fn = _get_slice_update_jit(
                     full_shape,
-                    tuple(int(d) for d in sub_np.shape),
+                    packed_shape,
                     dtype_name,
                     orig_last,
                     split_ax1=split_ax1,
+                    transfer_shape=transfer_shape,
                 )
-                dev_slice = jax.device_put(sub_np, chip_devices[c])
+                dev_slice = jax.device_put(sub_put, chip_devices[c])
                 dev_lo = jax.device_put(np.int32(lo + i0), chip_devices[c])
                 if split_ax1:
                     dev_ax1 = jax.device_put(np.int32(i1), chip_devices[c])
@@ -1548,14 +1782,24 @@ def _load_sharded_weights(
                     chip_bufs[c].block_until_ready()
                 dev_slice.delete()
                 dev_lo.delete()
+                sub_put = None
                 sub_np = None
         host_np = None
 
+    isolate_threshold = max(0, int(large_tensor_isolate_bytes))
+    large_chunked = [
+        m for m in chunked_metas if int(m.get("nbytes_per_chip", 0)) >= isolate_threshold
+    ]
+    small_chunked = [
+        m for m in chunked_metas if int(m.get("nbytes_per_chip", 0)) < isolate_threshold
+    ]
+    bundle_raws: list[bytearray] = [bytearray() for _ in range(num_chips)]
+
     try:
-        # 1. Load chunked tensors largest-first, strictly one tensor at a time, so HBM3
-        # never interleaves multi-tensor buffers or pins transient slices underneath PJRT's
-        # bottom-of-memory XLA program reservation.
-        for m in chunked_metas:
+        # 1. Load large chunked tensors (e.g. w_gu_i4, w_dn_i4) largest-first, strictly one
+        # tensor at a time so HBM3 never interleaves huge allocations, while dispatching
+        # per-chip H2D across 4 dedicated threads (max 1 subchunk in-flight per chip).
+        for m in large_chunked:
             name = str(m["name"])
             per_chip_shape = tuple(int(d) for d in m["per_chip_shape"])
             dtype_name = str(m["dtype"])
@@ -1577,17 +1821,22 @@ def _load_sharded_weights(
                     sha = str(obj.get("sha256", "")) if verify_sha256 else ""
                     tensor_items.append(((int(obj["chip"]), lo, slice_shape, rel), _join_prefix(prefix, rel), nb, sha))
 
-            tensor_bytes_box = [0]
+            chip_bytes = [0] * num_chips
 
             def _on_tensor_chunk(tag: Any, raw: memoryview | bytearray, nbytes: int) -> None:
                 c_idx, lo_idx, sl_shape, _rel = tag
                 _apply_chunk_to_chip(
                     chip_bufs, c_idx, lo_idx, sl_shape, full_shape, dtype_name, orig_last, raw
                 )
-                tensor_bytes_box[0] += nbytes
+                chip_bytes[c_idx] += nbytes
 
             if shm_fetcher is not None:
-                shm_fetcher.stream_objects(tensor_items, _on_tensor_chunk)
+                shm_fetcher.stream_objects(
+                    tensor_items,
+                    _on_tensor_chunk,
+                    chip_of_tag=lambda tag: int(tag[0]),
+                    num_chip_workers=num_chips,
+                )
             else:
                 inflight: deque[tuple[Future[bytearray], Any, int]] = deque()
                 with ThreadPoolExecutor(max_workers=max(1, max_chunk_workers)) as pool:
@@ -1610,55 +1859,108 @@ def _load_sharded_weights(
             else:
                 arr = jnp.concatenate(chip_bufs, axis=0)
             arrays_by_name[name] = arr
-            bytes_loaded += tensor_bytes_box[0]
+            tensor_total = sum(chip_bytes)
+            bytes_loaded += tensor_total
             with _JIT_LOCK:
                 _SLICE_UPDATE_JIT_CACHE.clear()
             dt_t = max(time.perf_counter() - t_tensor, 1e-6)
             print(
-                f"[ckpt_load] Loaded {name}: {tensor_bytes_box[0] / 1e9:.2f} GB in {dt_t:.1f}s "
-                f"({tensor_bytes_box[0] / 1e6 / dt_t:.1f} MB/s)",
+                f"[ckpt_load] Loaded {name}: {tensor_total / 1e9:.2f} GB in {dt_t:.1f}s "
+                f"({tensor_total / 1e6 / dt_t:.1f} MB/s)",
                 flush=True,
             )
 
-        # 2. Fetch all per-chip small-tensor bundles in parallel and place onto devices
-        bundle_raws: list[bytearray] = [bytearray() for _ in range(num_chips)]
-        if shm_fetcher is not None:
-            b_items = [
-                (
-                    int(bf["chip"]),
-                    _join_prefix(prefix, str(bf["path"])),
-                    int(bf["nbytes"]),
-                    str(bf.get("sha256", "")) if verify_sha256 else "",
-                )
-                for bf in bundle_files
+        # 2. Batch all remaining small chunked tensors + per-chip bundles into ONE queue
+        # so GCS workers never drain across 6 small tensor boundaries.
+        t_small = time.perf_counter()
+        small_specs: list[tuple[str, tuple[int, ...], str, tuple[int, ...], int, list[jax.Array]]] = []
+        small_chip_bytes: list[list[int]] = []
+        batch_items: list[tuple[Any, str, int, str]] = []
+        for t_idx, m in enumerate(small_chunked):
+            name = str(m["name"])
+            per_chip_shape = tuple(int(d) for d in m["per_chip_shape"])
+            dtype_name = str(m["dtype"])
+            full_shape = (1,) + per_chip_shape
+            orig_last = per_chip_shape[-1] if per_chip_shape else 1
+            chip_bufs = [
+                jnp.zeros(full_shape, dtype=_DTYPE_NAME_TO_JNP[dtype_name], device=device)
+                for device in chip_devices
             ]
+            small_specs.append((name, per_chip_shape, dtype_name, full_shape, orig_last, chip_bufs))
+            small_chip_bytes.append([0] * num_chips)
+            for ch in m["chunks"]:
+                lo = int(ch["start"])
+                slice_shape = tuple(int(d) for d in ch["slice_shape"])
+                for obj in ch["objects"]:
+                    nb = int(obj["nbytes"])
+                    rel = str(obj["path"])
+                    sha = str(obj.get("sha256", "")) if verify_sha256 else ""
+                    batch_items.append((("chunk", t_idx, int(obj["chip"]), lo, slice_shape, rel), _join_prefix(prefix, rel), nb, sha))
 
-            def _on_bundle_ready(chip_idx: int, mv: memoryview, nbytes: int) -> None:
-                nonlocal bytes_loaded
-                bundle_raws[chip_idx] = bytearray(mv[:nbytes])
-                bytes_loaded += nbytes
+        for bf in bundle_files:
+            rel = str(bf["path"])
+            sha = str(bf.get("sha256", "")) if verify_sha256 else ""
+            batch_items.append((("bundle", int(bf["chip"]), rel), _join_prefix(prefix, rel), int(bf["nbytes"]), sha))
 
-            shm_fetcher.stream_objects(b_items, _on_bundle_ready)
+        bundle_chip_bytes = [0] * num_chips
+
+        def _on_small_or_bundle(tag: Any, raw: memoryview | bytearray, nbytes: int) -> None:
+            kind = tag[0]
+            if kind == "bundle":
+                _, c_idx, _rel = tag
+                bundle_raws[c_idx] = bytearray(raw[:nbytes])
+                bundle_chip_bytes[c_idx] += nbytes
+                return
+            _, t_idx, c_idx, lo_idx, sl_shape, _rel = tag
+            _name, _pcs, dt_name, f_shape, o_last, c_bufs = small_specs[t_idx]
+            _apply_chunk_to_chip(
+                c_bufs, c_idx, lo_idx, sl_shape, f_shape, dt_name, o_last, raw
+            )
+            small_chip_bytes[t_idx][c_idx] += nbytes
+
+        if shm_fetcher is not None:
+            shm_fetcher.stream_objects(
+                batch_items,
+                _on_small_or_bundle,
+                chip_of_tag=lambda tag: int(tag[1] if tag[0] == "bundle" else tag[2]),
+                num_chip_workers=num_chips,
+            )
         else:
-            with ThreadPoolExecutor(max_workers=num_chips) as pool:
-                b_futs = [
-                    pool.submit(
-                        _read_object_bytes,
-                        prefix,
-                        str(bf["path"]),
-                        int(bf["nbytes"]),
-                        max_workers=max(4, max_chunk_workers // max(1, num_chips)),
-                    )
-                    for bf in bundle_files
-                ]
-                bundle_raws = [f.result() for f in b_futs]
+            inflight_small: deque[tuple[Future[bytearray], Any, int]] = deque()
+            with ThreadPoolExecutor(max_workers=max(1, max_chunk_workers)) as pool:
+                for tag, _url, nbytes, sha in batch_items:
+                    rel = tag[-1]
+                    fut = pool.submit(_fetch_chunk, rel, nbytes, sha)
+                    inflight_small.append((fut, tag, nbytes))
+                    if len(inflight_small) >= max(1, max_prefetch_chunks):
+                        ready, ready_tag, ready_nbytes = inflight_small.popleft()
+                        _on_small_or_bundle(ready_tag, ready.result(), ready_nbytes)
+                while inflight_small:
+                    ready, ready_tag, ready_nbytes = inflight_small.popleft()
+                    _on_small_or_bundle(ready_tag, ready.result(), ready_nbytes)
 
-            for bf, raw in zip(bundle_files, bundle_raws):
-                bytes_loaded += len(raw)
-                if verify_sha256 and bf.get("sha256"):
-                    got = hashlib.sha256(raw).hexdigest()
-                    if got != bf["sha256"]:
-                        raise IOError(f"SHA-256 mismatch for {bf['path']}: {got} != {bf['sha256']}")
+        small_batch_total = sum(bundle_chip_bytes)
+        for t_idx, (name, per_chip_shape, _dt, _fs, _ol, chip_bufs) in enumerate(small_specs):
+            for buf in chip_bufs:
+                buf.block_until_ready()
+            if sharding_tp is not None:
+                arr = jax.make_array_from_single_device_arrays(
+                    (num_chips,) + per_chip_shape, sharding_tp, chip_bufs
+                )
+            else:
+                arr = jnp.concatenate(chip_bufs, axis=0)
+            arrays_by_name[name] = arr
+            small_batch_total += sum(small_chip_bytes[t_idx])
+        bytes_loaded += small_batch_total
+        if small_specs:
+            with _JIT_LOCK:
+                _SLICE_UPDATE_JIT_CACHE.clear()
+            dt_s = max(time.perf_counter() - t_small, 1e-6)
+            print(
+                f"[ckpt_load] Loaded {len(small_specs)} small chunked tensors + {num_chips} bundles: "
+                f"{small_batch_total / 1e9:.2f} GB in {dt_s:.1f}s ({small_batch_total / 1e6 / dt_s:.1f} MB/s)",
+                flush=True,
+            )
     finally:
         if shm_fetcher is not None:
             shm_fetcher.close()
@@ -1764,6 +2066,23 @@ def _compile_cache_object_dir(cache_tag: Optional[str], fingerprint: dict[str, A
     return f"jax_compile_cache/{hashlib.sha256(key).hexdigest()}/"
 
 
+_COMPILE_CACHE_PER_ENTRY_STORAGE = "per_entry_v1"
+
+
+def _compile_cache_entry_object_name(
+    fingerprint: dict[str, Any], rel_key: str, content_sha: str
+) -> str:
+    rel = Path(rel_key)
+    if rel.is_absolute() or ".." in rel.parts or not _is_compile_cache_key(rel):
+        raise ValueError(f"Unsafe compile-cache entry key: {rel_key!r}")
+    if len(content_sha) != 64 or any(c not in "0123456789abcdef" for c in content_sha):
+        raise ValueError("Invalid compile-cache entry content digest")
+    fp_sha = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    # Immutable content-addressed path: concurrent boots can never overwrite a blob
+    # referenced by an existing manifest's digest.
+    return f"jax_compile_cache/entries/{fp_sha}/{content_sha}/{rel.as_posix()}"
+
+
 def _compile_cache_archive_name(object_dir: str, sha: str) -> str:
     if not object_dir:
         return COMPILE_CACHE_ARCHIVE_NAME
@@ -1774,12 +2093,40 @@ def _compile_cache_archive_name(object_dir: str, sha: str) -> str:
     return f"{object_dir}{sha}/{COMPILE_CACHE_ARCHIVE_NAME}"
 
 
-def _read_compile_cache_meta(prefix: str, object_dir: str) -> dict[str, Any]:
-    raw = _read_small_object(prefix, object_dir + COMPILE_CACHE_META_NAME, timeout_s=10.0)
+def _read_compile_cache_meta_with_generation(
+    prefix: str, object_dir: str
+) -> tuple[dict[str, Any], Optional[str]]:
+    rel_path = object_dir + COMPILE_CACHE_META_NAME
+    if _is_gcs_uri(prefix) and _read_small_object is _DEFAULT_READ_SMALL_OBJECT:
+        raw, gen = _read_small_object_with_generation(prefix, rel_path, timeout_s=10.0)
+    else:
+        raw = _read_small_object(prefix, rel_path, timeout_s=10.0)
+        gen = None
     meta = json.loads(raw)
     if not isinstance(meta, dict):
         raise ValueError("Compile-cache metadata must be a JSON object")
+    return meta, gen
+
+
+def _read_compile_cache_meta(prefix: str, object_dir: str) -> dict[str, Any]:
+    meta, _ = _read_compile_cache_meta_with_generation(prefix, object_dir)
     return meta
+
+
+def _extract_saved_per_entry_map(
+    saved: dict[str, Any], fingerprint: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    if (
+        saved.get("fingerprint") == fingerprint
+        and saved.get("storage") == _COMPILE_CACHE_PER_ENTRY_STORAGE
+        and isinstance(saved.get("entries"), dict)
+    ):
+        return {
+            str(k): dict(v)
+            for k, v in saved["entries"].items()
+            if isinstance(v, dict)
+        }
+    return {}
 
 
 def upload_compile_cache_to_checkpoint(
@@ -1788,11 +2135,18 @@ def upload_compile_cache_to_checkpoint(
     *,
     cache_tag: Optional[str] = None,
     allow_errors: bool = False,
+    max_workers: int = 8,
+    only_keys: Optional[Sequence[str]] = None,
+    snapshot_quiesce_ctx: Optional[Callable[[], Any]] = None,
 ) -> dict[str, Any]:
     """Publish the executable key set, or return matching metadata without uploading.
 
-    Tagged uploads use a separate runtime-scoped archive; untagged archives
-    keep their original paths. With `allow_errors`, a failure returns an empty dict.
+    Tagged uploads (`cache_tag is not None`) store immutable content-addressed per-entry
+    objects and publish manifest merges with GCS generation CAS (`ifGenerationMatch`) or a
+    local file lock so concurrent TPU boots never clobber entries or overwrite live blobs.
+    When `snapshot_quiesce_ctx` is provided, local directory scanning and file reads happen
+    exclusively inside that brief quiesce window (0 active XLA compiles) before network I/O.
+    Untagged uploads keep the original tarball layout. With `allow_errors`, a failure returns {}.
     """
     try:
         cdir = Path(cache_dir).expanduser()
@@ -1801,14 +2155,163 @@ def upload_compile_cache_to_checkpoint(
         t0 = time.perf_counter()
         fingerprint = _runtime_compile_cache_fingerprint()
         object_dir = _compile_cache_object_dir(cache_tag, fingerprint)
-        keys = sorted(snapshot_compile_cache_keys(cdir))
+
+        def _load_saved() -> tuple[dict[str, Any], Optional[str]]:
+            try:
+                return _read_compile_cache_meta_with_generation(prefix, object_dir)
+            except FileNotFoundError:
+                return {}, ("0" if _is_gcs_uri(prefix) else None)
+            except ValueError:
+                return {}, None
+
+        saved, saved_gen = _load_saved()
+
+        if cache_tag is not None:
+            saved_entries = _extract_saved_per_entry_map(saved, fingerprint)
+            local_blobs: dict[str, bytes] = {}
+            if snapshot_quiesce_ctx is not None:
+                with snapshot_quiesce_ctx() as quiescent:
+                    if not quiescent:
+                        return {}
+                    local_keys = snapshot_compile_cache_keys(cdir)
+                    keys = (
+                        sorted(k for k in set(only_keys) if k in local_keys)
+                        if only_keys is not None
+                        else sorted(local_keys)
+                    )
+                    missing_keys = [k for k in keys if k not in saved_entries]
+                    for rel_key in missing_keys:
+                        local_blobs[rel_key] = (cdir / rel_key).read_bytes()
+            else:
+                local_keys = snapshot_compile_cache_keys(cdir)
+                keys = (
+                    sorted(k for k in set(only_keys) if k in local_keys)
+                    if only_keys is not None
+                    else sorted(local_keys)
+                )
+                missing_keys = [k for k in keys if k not in saved_entries]
+
+            if (
+                not missing_keys
+                and saved.get("fingerprint") == fingerprint
+                and saved.get("storage") == _COMPILE_CACHE_PER_ENTRY_STORAGE
+            ):
+                return saved
+
+            is_gcs = _is_gcs_uri(prefix)
+
+            def _upload_entry(rel_key: str) -> tuple[str, dict[str, Any]]:
+                data = local_blobs[rel_key] if rel_key in local_blobs else (cdir / rel_key).read_bytes()
+                sha = hashlib.sha256(data).hexdigest()
+                obj_path = _compile_cache_entry_object_name(fingerprint, rel_key, sha)
+                try:
+                    if is_gcs:
+                        _write_object(
+                            prefix,
+                            obj_path,
+                            data,
+                            content_type="application/octet-stream",
+                            if_generation_match="0",
+                        )
+                    else:
+                        _write_object(
+                            prefix,
+                            obj_path,
+                            data,
+                            content_type="application/octet-stream",
+                        )
+                except _GCSPreconditionFailed:
+                    # Identical content-addressed immutable blob already exists in GCS.
+                    pass
+                return rel_key, {"path": obj_path, "nbytes": len(data), "sha256": sha}
+
+            uploaded_bytes = 0
+            uploaded_entries: dict[str, dict[str, Any]] = {}
+            if missing_keys:
+                workers = max(1, min(int(max_workers), len(missing_keys)))
+                if workers == 1:
+                    for rel_key in missing_keys:
+                        k_out, spec = _upload_entry(rel_key)
+                        uploaded_entries[k_out] = spec
+                        uploaded_bytes += int(spec["nbytes"])
+                else:
+                    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ckpt-cache-put") as pool:
+                        for k_out, spec in pool.map(_upload_entry, missing_keys):
+                            uploaded_entries[k_out] = spec
+                            uploaded_bytes += int(spec["nbytes"])
+
+            max_cas_attempts = 8 if is_gcs else 1
+            meta: dict[str, Any] = {}
+            for cas_attempt in range(max_cas_attempts):
+                with _local_meta_lock(prefix, object_dir):
+                    if cas_attempt > 0 or not is_gcs:
+                        saved, saved_gen = _load_saved()
+                    cur_entries = _extract_saved_per_entry_map(saved, fingerprint)
+                    merged_entries = dict(cur_entries)
+                    for k_out, spec in uploaded_entries.items():
+                        merged_entries.setdefault(k_out, spec)
+                    if (
+                        merged_entries == cur_entries
+                        and saved.get("fingerprint") == fingerprint
+                        and saved.get("storage") == _COMPILE_CACHE_PER_ENTRY_STORAGE
+                    ):
+                        return saved
+                    merged_keys = sorted(merged_entries.keys())
+                    total_bytes = sum(int(e.get("nbytes", 0)) for e in merged_entries.values())
+                    meta = {
+                        "format_version": CHECKPOINT_FORMAT_VERSION,
+                        "storage": _COMPILE_CACHE_PER_ENTRY_STORAGE,
+                        "cache_tag": cache_tag,
+                        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                        "fingerprint": fingerprint,
+                        "num_files": len(merged_keys),
+                        "total_bytes": total_bytes,
+                        "archive_bytes": total_bytes,
+                        "entry_keys": merged_keys,
+                        "entries_sha256": hashlib.sha256(json.dumps(merged_keys).encode("utf-8")).hexdigest(),
+                        "entries": merged_entries,
+                    }
+                    payload = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
+                    try:
+                        if is_gcs and saved_gen is not None:
+                            _write_object(
+                                prefix,
+                                object_dir + COMPILE_CACHE_META_NAME,
+                                payload,
+                                content_type="application/json",
+                                if_generation_match=saved_gen,
+                            )
+                        else:
+                            _write_object(
+                                prefix,
+                                object_dir + COMPILE_CACHE_META_NAME,
+                                payload,
+                                content_type="application/json",
+                            )
+                        break
+                    except _GCSPreconditionFailed:
+                        if cas_attempt + 1 >= max_cas_attempts:
+                            raise
+                        time.sleep(min(0.1 * (2**cas_attempt), 1.0))
+
+            dt = max(time.perf_counter() - t0, 1e-6)
+            print(
+                f"[ckpt_cache] Uploaded {len(missing_keys)} new JAX compile-cache entries "
+                f"(total {meta['num_files']}, {uploaded_bytes / 1e6:.1f} MB) to {prefix} in {dt:.1f}s",
+                flush=True,
+            )
+            return meta
+
+        # Legacy untagged tarball format (cache_tag is None)
         # JAX cache keys describe compilation inputs. Hash their set, not
         # gzip headers or mutable LRU files.
+        local_keys = snapshot_compile_cache_keys(cdir)
+        keys = (
+            sorted(k for k in set(only_keys) if k in local_keys)
+            if only_keys is not None
+            else sorted(local_keys)
+        )
         key_digest = hashlib.sha256(json.dumps(keys).encode("utf-8")).hexdigest()
-        try:
-            saved = _read_compile_cache_meta(prefix, object_dir)
-        except (FileNotFoundError, ValueError):
-            saved = {}
         if saved.get("fingerprint") == fingerprint and saved.get("entries_sha256") == key_digest:
             return saved
 
@@ -1827,8 +2330,6 @@ def upload_compile_cache_to_checkpoint(
                 "entry_keys": keys,
                 "entries_sha256": key_digest,
             }
-            if cache_tag is not None:
-                meta["cache_tag"] = cache_tag
             name = _compile_cache_archive_name(object_dir, meta["sha256"])
             _write_object(prefix, name, archive, content_type="application/gzip")
         _write_object(
@@ -1849,6 +2350,73 @@ def upload_compile_cache_to_checkpoint(
             raise
         print(f"[ckpt_cache] JAX compile-cache upload skipped: {exc}", flush=True)
         return {}
+
+
+def _write_cache_entry_atomic(cdir: Path, rel_key: str, raw: bytes | bytearray) -> bool:
+    rel = Path(rel_key)
+    if rel.is_absolute() or ".." in rel.parts or not _is_compile_cache_key(rel):
+        raise ValueError(f"Unsafe compile-cache entry path: {rel_key!r}")
+    dst = cdir / rel
+    if dst.exists() or dst.is_symlink():
+        return False
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except (FileExistsError, NotADirectoryError):
+        return False
+    if not dst.parent.resolve().is_relative_to(cdir):
+        raise ValueError(f"Compile-cache entry escapes cache directory: {rel_key!r}")
+    with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".restore-") as tmp:
+        tmp.write(raw)
+        tmp.flush()
+        try:
+            os.link(tmp.name, dst)
+        except FileExistsError:
+            return False
+    return True
+
+
+def _restore_per_entry_compile_cache(
+    prefix: str,
+    cdir: Path,
+    meta: dict[str, Any],
+    *,
+    max_workers: int = 16,
+) -> int:
+    entries = meta.get("entries")
+    if not isinstance(entries, dict) or not entries:
+        return 0
+    existing_local = snapshot_compile_cache_keys(cdir)
+    to_fetch: list[tuple[str, dict[str, Any]]] = [
+        (str(k), spec)
+        for k, spec in entries.items()
+        if str(k) not in existing_local and isinstance(spec, dict)
+    ]
+    if not to_fetch:
+        return 0
+
+    def _fetch_one(item: tuple[str, dict[str, Any]]) -> int:
+        rel_key, spec = item
+        obj_path = str(spec.get("path") or "")
+        obj_rel = Path(obj_path)
+        if not obj_path or obj_rel.is_absolute() or ".." in obj_rel.parts:
+            raise ValueError(f"Unsafe compile-cache object path: {obj_path!r}")
+        exp_nbytes = int(spec.get("nbytes", -1))
+        exp_sha = str(spec.get("sha256") or "")
+        if _is_remote_prefix(prefix) and exp_nbytes > 16 * 1024 * 1024:
+            raw: bytes | bytearray = _read_object_bytes(prefix, obj_path, exp_nbytes, max_workers=4)
+        else:
+            raw = _read_small_object(prefix, obj_path, timeout_s=30.0)
+        if exp_nbytes >= 0 and len(raw) != exp_nbytes:
+            raise ValueError(f"Compile-cache entry size mismatch for {rel_key!r}: {len(raw)} != {exp_nbytes}")
+        if exp_sha and hashlib.sha256(raw).hexdigest() != exp_sha:
+            raise ValueError(f"Compile-cache entry SHA-256 mismatch for {rel_key!r}")
+        return 1 if _write_cache_entry_atomic(cdir, rel_key, raw) else 0
+
+    workers = max(1, min(int(max_workers), len(to_fetch)))
+    if workers == 1:
+        return sum(_fetch_one(item) for item in to_fetch)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ckpt-cache-get") as pool:
+        return sum(pool.map(_fetch_one, to_fetch))
 
 
 def _merge_compile_cache_archive(archive: Path, cdir: Path, meta: dict[str, Any]) -> int:
@@ -1894,8 +2462,16 @@ def maybe_restore_compile_cache_from_checkpoint(
     cache_dir: str | Path,
     *,
     cache_tag: Optional[str] = None,
+    allow_legacy_fallback: bool = False,
+    max_workers: int = 16,
 ) -> bool:
-    """Merge compatible tagged and shared archives; return True if entries were added."""
+    """Restore compatible compile-cache entries; return True if any entries were added.
+
+    When `cache_tag` is set, reads only that tag's runtime-scoped cache by default so
+    stale untagged archives (e.g. from older context lengths or builds) never pollute the
+    local cache directory. Pass `allow_legacy_fallback=True` to also merge the legacy
+    untagged archive.
+    """
     try:
         cdir = Path(cache_dir).expanduser().resolve()
         cdir.mkdir(parents=True, exist_ok=True)
@@ -1905,8 +2481,13 @@ def maybe_restore_compile_cache_from_checkpoint(
         print(f"[ckpt_cache] JAX compile-cache restore skipped: {exc}", flush=True)
         return False
 
+    if object_dir:
+        locations: tuple[str, ...] = (object_dir, "") if allow_legacy_fallback else (object_dir,)
+    else:
+        locations = ("",)
+
     restored = 0
-    for location in (object_dir, "") if object_dir else ("",):
+    for location in locations:
         try:
             meta = _read_compile_cache_meta(prefix, location)
             if meta.get("fingerprint") != fingerprint:
@@ -1914,6 +2495,9 @@ def maybe_restore_compile_cache_from_checkpoint(
                 continue
             keys = meta.get("entry_keys")
             if keys is not None and snapshot_compile_cache_keys(cdir).issuperset(keys):
+                continue
+            if meta.get("storage") == _COMPILE_CACHE_PER_ENTRY_STORAGE:
+                restored += _restore_per_entry_compile_cache(prefix, cdir, meta, max_workers=max_workers)
                 continue
             src = _join_prefix(prefix, _compile_cache_archive_name(location, str(meta.get("sha256") or "")))
             if _is_remote_prefix(src):

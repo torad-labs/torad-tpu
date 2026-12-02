@@ -63,10 +63,12 @@ from models.inkling2_small.serving.admission import (
     partition_batch_by_sampling_regime_v3,
 )
 from models.inkling2_small.serving.prefill_storm_guard import (
+    DEFAULT_FAST_COLD_TOKENS_THRESHOLD,
     PrefillStormGuard,
     choose_prefill_pass_indices,
     filter_two_lane_admission_indices,
 )
+from models.inkling2_small.serving.prefix_cache import compute_page_hashes
 from models.inkling2_small.serving.async_decode_pipeline import (
     AsyncDecodePipelineController,
     MaterializedDecodeStep,
@@ -383,6 +385,7 @@ class _PendingRequest:
     created_at: float = field(default_factory=time.perf_counter)
     cancelled: threading.Event = field(default_factory=threading.Event)
     prefill_viability_check: Optional[Callable[[int], Optional[str]]] = None
+    page_hashes: Tuple[bytes, ...] = ()
 
 
 @dataclass
@@ -502,6 +505,9 @@ class AsyncLiveTPUv3Scheduler:
             if idle_prefill_token_budget is not None
             else max(self.active_prefill_token_budget, 2048)
         )
+        self.backlog_prefill_token_budget = min(
+            self.idle_prefill_token_budget, max(self.active_prefill_token_budget, 1024)
+        )
         self.active_decode_steps_per_prefill = max(1, int(active_decode_steps_per_prefill))
         self._decode_steps_since_prefill: int = 0
         self._prefill_accepts_max_chunk: bool = False
@@ -515,16 +521,19 @@ class AsyncLiveTPUv3Scheduler:
             except (TypeError, ValueError):
                 self._prefill_accepts_max_chunk = False
         self._begin_prefill_accepts_tenant: bool = False
+        self._begin_prefill_accepts_hashes: bool = False
         bp_fn = getattr(engine, "begin_prefill", None)
         if bp_fn is not None:
             try:
                 import inspect as _inspect_bp
 
-                self._begin_prefill_accepts_tenant = (
-                    "tenant_id" in _inspect_bp.signature(bp_fn).parameters
-                )
+                bp_params = _inspect_bp.signature(bp_fn).parameters
+                self._begin_prefill_accepts_tenant = "tenant_id" in bp_params
+                self._begin_prefill_accepts_hashes = "precomputed_hashes" in bp_params
             except (TypeError, ValueError):
                 self._begin_prefill_accepts_tenant = False
+                self._begin_prefill_accepts_hashes = False
+        self._deferred_heavy_req_ids: set[str] = set()
 
         # Precompute stop token IDs ONCE at scheduler init (0 `get_vocab()` calls per request!)
         self._stop_token_ids: frozenset[int] = resolve_stop_token_ids(tokenizer)
@@ -691,6 +700,13 @@ class AsyncLiveTPUv3Scheduler:
         clean_stops = tuple(s for s in stop_strings if s)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         q = _AsyncOutQueue(loop=loop)
+        pc = getattr(self.engine, "prefix_cache", None)
+        ps = int(getattr(pc, "page_size", BLOCKSPEC_PAGE_SIZE) or BLOCKSPEC_PAGE_SIZE)
+        pre_hashes: Tuple[bytes, ...] = (
+            tuple(compute_page_hashes(prompt_tokens, page_size=ps))
+            if (pc is not None and ps > 0 and len(prompt_tokens) >= ps)
+            else ()
+        )
         self._inbox.put(
             _PendingRequest(
                 req_id=req_id,
@@ -704,6 +720,7 @@ class AsyncLiveTPUv3Scheduler:
                 tenant_id=str(tenant_id or "default"),
                 cancelled=cancelled or threading.Event(),
                 prefill_viability_check=prefill_viability_check,
+                page_hashes=pre_hashes,
             )
         )
         return req_id, q
@@ -1034,16 +1051,49 @@ class AsyncLiveTPUv3Scheduler:
                 self._pending.append(item)
                 self._pending_admission_paused = False
 
+    @staticmethod
+    def _shared_full_pages_between(
+        tokens_a: Sequence[int],
+        hashes_a: Sequence[bytes],
+        tokens_b: Sequence[int],
+        hashes_b: Sequence[bytes],
+        *,
+        max_pages_a: int,
+    ) -> int:
+        """Count contiguous shared full pages between two prompts (O(pages) via precomputed hashes)."""
+        ps = BLOCKSPEC_PAGE_SIZE
+        max_p = min(max_pages_a, len(tokens_b) // ps)
+        if max_p <= 0:
+            return 0
+        if len(hashes_a) >= max_p and len(hashes_b) >= max_p:
+            if hashes_a[0] != hashes_b[0]:
+                return 0
+            matched = 1
+            while matched < max_p and hashes_a[matched] == hashes_b[matched]:
+                matched += 1
+            return matched
+        if tokens_a[:ps] != tokens_b[:ps]:
+            return 0
+        matched = 1
+        while matched < max_p:
+            lo = matched * ps
+            hi = lo + ps
+            if tokens_a[lo:hi] != tokens_b[lo:hi]:
+                break
+            matched += 1
+        return matched
+
     def _find_peer_shared_prefix_page(
         self,
         prompt_tokens: Sequence[int],
         peers: Sequence[_PendingRequest],
         *,
+        own_hashes: Sequence[bytes] = (),
         max_peers: int = 16,
     ) -> Optional[int]:
         """Find the deepest full-page shared prefix between `prompt_tokens` and waiting peers.
 
-        On a cold restart (empty prefix cache), hinting this single branch-point page on the
+        On a cold restart or subagent burst, hinting this single branch-point page on the
         first admitted heavy session ensures subsequent queued sessions hit the cached boundary
         snapshot in O(1) instead of replaying the shared system/repo prefix.
         """
@@ -1058,33 +1108,145 @@ class AsyncLiveTPUv3Scheduler:
             if pt is prompt_tokens:
                 continue
             checked += 1
-            max_p = min(own_full_pages - 1, len(pt) // ps)
-            if max_p <= best_pages:
+            if min(own_full_pages - 1, len(pt) // ps) <= best_pages:
                 if checked >= max_peers:
                     break
                 continue
-            # Fast reject if page 0 doesn't match
-            if prompt_tokens[:ps] != pt[:ps]:
-                if checked >= max_peers:
-                    break
-                continue
-            matched = 1
-            while matched < max_p:
-                lo = matched * ps
-                hi = lo + ps
-                if prompt_tokens[lo:hi] != pt[lo:hi]:
-                    break
-                matched += 1
+            matched = self._shared_full_pages_between(
+                prompt_tokens,
+                own_hashes,
+                pt,
+                peer.page_hashes,
+                max_pages_a=own_full_pages - 1,
+            )
             if matched > best_pages:
                 best_pages = matched
             if checked >= max_peers:
                 break
         return best_pages if best_pages >= 1 else None
 
+    def _filter_shared_prefix_singleflight(
+        self,
+        admitted_idx: list[int],
+        pending_list: Sequence[_PendingRequest],
+        cold_by_idx: dict[int, int],
+        warm_thresh: int,
+        *,
+        dedup_within_batch: bool = True,
+    ) -> tuple[list[int], int]:
+        """Hold heavy followers whose uncached prefix (`>= 2` pages) is already being prefilled by a leader.
+
+        Prevents 5 simultaneous subagents sharing a cold 74K system prompt from running redundant
+        parallel cold prefills, while unrelated cold requests still use all heavy lanes freely.
+        """
+        ps = BLOCKSPEC_PAGE_SIZE
+        sessions_map = getattr(self.engine, "sessions", {})
+        d_ctx = int(getattr(self.engine, "dspark_ctx_len", 4096) or 4096)
+        min_shared_uncached_pages = 2
+
+        # Active heavy prefilling jobs that have not yet reached their end.
+        active_leaders: list[tuple[Sequence[int], Sequence[bytes], int, Any]] = []
+        for job in self._prefilling:
+            if not self._is_heavy_prefill_job(job, warm_thresh):
+                continue
+            sess = sessions_map.get(job.session_id)
+            cur_pos = int(getattr(sess, "prefill_pos", 0) or 0) if sess is not None else 0
+            active_leaders.append((job.req.prompt_tokens, job.req.page_hashes, cur_pos, sess))
+
+        kept: list[int] = []
+        held = 0
+        batch_leaders: list[tuple[Sequence[int], Sequence[bytes], int]] = []
+        for idx in admitted_idx:
+            req = pending_list[idx]
+            cold_n = cold_by_idx.get(idx, len(req.prompt_tokens))
+            if cold_n <= warm_thresh or len(req.prompt_tokens) < 2 * ps:
+                kept.append(idx)
+                continue
+            cached_pages_est = max(0, (len(req.prompt_tokens) - cold_n) // ps)
+            own_max_p = max(0, (len(req.prompt_tokens) - 1) // ps)
+            is_follower = False
+
+            # Check already-prefilling heavy leaders first.
+            for l_toks, l_hashes, l_pos, l_sess in active_leaders:
+                l_max_p = max(0, (len(l_toks) - 1) // ps)
+                shared_p = self._shared_full_pages_between(
+                    req.prompt_tokens,
+                    req.page_hashes,
+                    l_toks,
+                    l_hashes,
+                    max_pages_a=min(own_max_p, l_max_p),
+                )
+                if shared_p >= cached_pages_est + min_shared_uncached_pages and l_pos < shared_p * ps:
+                    # Only hold as singleflight follower if the leader will actually snapshot `shared_p`
+                    # (either already targeted, or still before its DSpark tap window so we can add it).
+                    cur_snaps = getattr(l_sess, "snapshot_target_pages", None) if l_sess is not None else None
+                    if l_sess is None or (isinstance(cur_snaps, frozenset) and shared_p in cur_snaps):
+                        is_follower = True
+                        break
+                    if isinstance(cur_snaps, frozenset) and (l_pos + d_ctx <= shared_p * ps):
+                        l_sess.snapshot_target_pages = cur_snaps | frozenset((shared_p,))
+                        is_follower = True
+                        break
+
+            # Also deduplicate two peers sharing an uncached prefix admitted in the SAME tick.
+            if dedup_within_batch and not is_follower:
+                for l_toks, l_hashes, l_max_p in batch_leaders:
+                    shared_p = self._shared_full_pages_between(
+                        req.prompt_tokens,
+                        req.page_hashes,
+                        l_toks,
+                        l_hashes,
+                        max_pages_a=min(own_max_p, l_max_p),
+                    )
+                    if shared_p >= cached_pages_est + min_shared_uncached_pages:
+                        is_follower = True
+                        break
+
+            if is_follower:
+                held += 1
+            else:
+                kept.append(idx)
+                batch_leaders.append((req.prompt_tokens, req.page_hashes, own_max_p))
+
+        return kept, held
+
+    def _call_begin_prefill(self, sid: str, req: _PendingRequest) -> Any:
+        kw: dict[str, Any] = {}
+        if self._begin_prefill_accepts_tenant:
+            kw["tenant_id"] = req.tenant_id
+        if self._begin_prefill_accepts_hashes and req.page_hashes:
+            kw["precomputed_hashes"] = req.page_hashes
+        return self.engine.begin_prefill(sid, req.prompt_tokens, **kw)
+
+    def _record_heavy_deferrals(
+        self, pending_list: Sequence[_PendingRequest], admitted_set: set[int], warm_thresh: int,
+        cold_by_idx: dict[int, int],
+    ) -> None:
+        """Count each deferred heavy request once instead of spin-incrementing every scheduler tick."""
+        still_pending_ids = {
+            pending_list[i].req_id for i in range(len(pending_list)) if i not in admitted_set
+        }
+        self._deferred_heavy_req_ids &= still_pending_ids
+        newly_deferred = 0
+        for i, req in enumerate(pending_list):
+            if i in admitted_set:
+                continue
+            if cold_by_idx.get(i, len(req.prompt_tokens)) > warm_thresh:
+                if req.req_id not in self._deferred_heavy_req_ids:
+                    self._deferred_heavy_req_ids.add(req.req_id)
+                    newly_deferred += 1
+        self._storm_guard.heavy_admission_deferrals += newly_deferred
+
     def _is_heavy_prefill_job(self, job: _PrefillJob, warm_thresh: int) -> bool:
         """Keep a heavy prefill counted until it finishes so #2 waits for #1's prefix cache commit."""
         init_cold = max(0, len(job.req.prompt_tokens) - int(job.cached_tokens))
         return init_cold > warm_thresh or self._remaining_prefill_tokens(job) > warm_thresh
+
+    def _is_fast_cold_prefill_job(self, job: _PrefillJob, warm_thresh: int) -> bool:
+        if not self._is_heavy_prefill_job(job, warm_thresh):
+            return False
+        init_cold = max(0, len(job.req.prompt_tokens) - int(job.cached_tokens))
+        return init_cold <= DEFAULT_FAST_COLD_TOKENS_THRESHOLD
 
     def _has_heavy_prefill_backlog(self) -> bool:
         thresh = self._storm_guard.warm_cold_tokens_threshold
@@ -1193,35 +1355,51 @@ class AsyncLiveTPUv3Scheduler:
         if self._pending_admission_paused:
             return
 
+        now = time.perf_counter()
+        tier2 = getattr(self.engine, "tiered_kv", None)
         if not engine_tracks_kv_pages_v3(self.engine):
             pending_list = list(self._pending)
             warm_thresh = self._storm_guard.warm_cold_tokens_threshold
             active_heavy = sum(
                 1 for j in self._prefilling if self._is_heavy_prefill_job(j, warm_thresh)
             )
+            active_fast_cold = sum(
+                1 for j in self._prefilling if self._is_fast_cold_prefill_job(j, warm_thresh)
+            )
             cands = list(range(len(pending_list)))
             pc = getattr(self.engine, "prefix_cache", None)
             cold_ests = [
-                estimate_cold_prefill_tokens_v3(pc, pending_list[i].prompt_tokens)
+                estimate_cold_prefill_tokens_v3(
+                    pc,
+                    pending_list[i].prompt_tokens,
+                    precomputed_hashes=pending_list[i].page_hashes or None,
+                    tiered_kv=tier2,
+                )
                 if len(pending_list[i].prompt_tokens) > warm_thresh else len(pending_list[i].prompt_tokens)
                 for i in cands
             ]
-            kept, deferred_heavy = filter_two_lane_admission_indices(
+            wait_secs = [max(0.0, now - pending_list[i].created_at) for i in cands]
+            kept, _ = filter_two_lane_admission_indices(
                 cands,
                 cold_ests,
                 active_heavy_prefills=active_heavy,
                 max_concurrent_heavy_prefills=self._storm_guard.max_concurrent_heavy_prefills,
                 warm_cold_tokens_threshold=warm_thresh,
+                wait_seconds_by_candidate=wait_secs,
+                active_fast_cold_prefills=active_fast_cold,
             )
-            self._storm_guard.heavy_admission_deferrals += deferred_heavy
+            cold_by_idx = {i: cold_ests[i] for i in cands}
+            kept, _ = self._filter_shared_prefix_singleflight(kept, pending_list, cold_by_idx, warm_thresh)
             admitted_idx = kept[:slots_avail]
+            admitted_set = set(admitted_idx)
+            self._record_heavy_deferrals(pending_list, admitted_set, warm_thresh, cold_by_idx)
             if not admitted_idx:
                 self._pending_admission_paused = True
                 return
-            admitted_set = set(admitted_idx)
             self._pending = deque(r for i, r in enumerate(pending_list) if i not in admitted_set)
             if self._pending:
                 self._pending_admission_paused = True
+            waiting_peers = list(self._pending)
             for idx in admitted_idx:
                 req = pending_list[idx]
                 sid = f"sess-{req.req_id}"
@@ -1233,14 +1411,19 @@ class AsyncLiveTPUv3Scheduler:
                             self._beat_watchdog(
                                 "prefill", active_work=self._watchdog_active_work() + 1
                             )
-                        sess = (
-                            self.engine.begin_prefill(
-                                sid, req.prompt_tokens, tenant_id=req.tenant_id
-                            )
-                            if self._begin_prefill_accepts_tenant
-                            else self.engine.begin_prefill(sid, req.prompt_tokens)
-                        )
+                        sess = self._call_begin_prefill(sid, req)
                         cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
+                        if (
+                            waiting_peers
+                            and (len(req.prompt_tokens) - cached_toks) > warm_thresh
+                            and hasattr(sess, "snapshot_target_pages")
+                        ):
+                            peer_p = self._find_peer_shared_prefix_page(
+                                req.prompt_tokens, waiting_peers, own_hashes=req.page_hashes
+                            )
+                            cur_snaps = getattr(sess, "snapshot_target_pages", None)
+                            if peer_p is not None and isinstance(cur_snaps, frozenset):
+                                sess.snapshot_target_pages = cur_snaps | frozenset((peer_p,))
                     cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
                     if req.prefill_viability_check is not None:
                         reject_reason = req.prefill_viability_check(cold_toks)
@@ -1265,51 +1448,114 @@ class AsyncLiveTPUv3Scheduler:
         else:
             pending_list = pending_raw
         free_unpinned, evictable_cached = decompose_engine_page_pool_v3(self.engine)
+        # Reserve unallocated pages for in-progress incremental prefills via `reserved_pages`
+        # (never by reducing `evictable_cached_pages`, which would credit those pages to cache pins!).
+        reserved_prefill = 0
+        sessions_map = getattr(self.engine, "sessions", None)
+        if isinstance(sessions_map, dict):
+            for _sess in sessions_map.values():
+                _ptoks = getattr(_sess, "prefill_tokens", None)
+                _ptab = getattr(_sess, "page_table", None)
+                if _ptoks and isinstance(_ptab, list):
+                    _need_p = (len(_ptoks) + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+                    if _need_p > len(_ptab):
+                        reserved_prefill += _need_p - len(_ptab)
         pc = getattr(self.engine, "prefix_cache", None)
         warm_thresh = self._storm_guard.warm_cold_tokens_threshold
         active_heavy = sum(
             1 for job in self._prefilling if self._is_heavy_prefill_job(job, warm_thresh)
         )
+        active_fast_cold = sum(
+            1 for job in self._prefilling if self._is_fast_cold_prefill_job(job, warm_thresh)
+        )
         heavy_cap = self._storm_guard.max_concurrent_heavy_prefills
         heavy_lane_occupied = active_heavy >= heavy_cap and bool(self._prefilling)
+        # When heavy cap is full, keep `warm_only_threshold = warm_thresh` so cold waiters can NEVER
+        # become `blocked_head_idx` and stall warm turns behind them; optionally permit at most 1
+        # fitting fast-cold overflow (<= 16K cold tokens) when `active_fast_cold == 0`.
+        plan_warm_only_thresh: Optional[int] = warm_thresh if heavy_lane_occupied else None
+        plan_fast_cold_overflow: Optional[int] = (
+            DEFAULT_FAST_COLD_TOKENS_THRESHOLD
+            if (heavy_lane_occupied and active_fast_cold == 0)
+            else None
+        )
+        # Exclude heavy followers already covered by an active singleflight leader BEFORE page/slot
+        # planning so a held follower never consumes `slots_avail` or blocks a warm turn behind it.
+        sf_held: set[int] = set()
+        if active_heavy > 0:
+            active_cand_cold = {
+                i: (
+                    estimate_cold_prefill_tokens_v3(
+                        pc,
+                        pending_list[i].prompt_tokens,
+                        precomputed_hashes=pending_list[i].page_hashes or None,
+                        tiered_kv=tier2,
+                    )
+                    if len(pending_list[i].prompt_tokens) > warm_thresh
+                    else len(pending_list[i].prompt_tokens)
+                )
+                for i in range(len(pending_list))
+            }
+            kept_vs_active, _ = self._filter_shared_prefix_singleflight(
+                list(range(len(pending_list))), pending_list, active_cand_cold, warm_thresh,
+                dedup_within_batch=False,
+            )
+            sf_held = set(range(len(pending_list))) - set(kept_vs_active)
+        eligible_indices = [i for i in range(len(pending_list)) if i not in sf_held]
+        eligible_reqs = [pending_list[i] for i in eligible_indices]
+
         plan = self._admission_ctrl.plan_from_requests(
-            pending_list,
+            eligible_reqs,
             free_unpinned_pages=free_unpinned,
             evictable_cached_pages=evictable_cached,
             active_decode_count=len(self._active),
             max_batch_slots_available=slots_avail,
             prefix_cache=pc,
-            warm_only_threshold=warm_thresh if heavy_lane_occupied else None,
+            warm_only_threshold=plan_warm_only_thresh,
+            fast_cold_overflow_threshold=plan_fast_cold_overflow,
+            reserved_pages=reserved_prefill,
+            tiered_kv=tier2,
         )
-        self._storm_guard.heavy_admission_deferrals += plan.deferred_heavy
-        admitted_idx = plan.admitted_indices
+        cold_by_idx: dict[int, int] = {
+            i: len(pending_list[i].prompt_tokens) for i in range(len(pending_list))
+        }
+        for pos, orig_i in enumerate(eligible_indices):
+            if pos < len(plan.per_candidate_cold_tokens):
+                cold_by_idx[orig_i] = plan.per_candidate_cold_tokens[pos]
+        admitted_idx = [eligible_indices[j] for j in plan.admitted_indices]
         # Preserve idle fail-fast contract: if completely idle and head prompt exceeds total pool,
         # admit index 0 so `begin_prefill` immediately returns a clean capacity error to the caller.
         if not admitted_idx and not self._active and not self._prefilling:
             admitted_idx = [0]
 
         if not admitted_idx:
+            self._record_heavy_deferrals(pending_list, set(), warm_thresh, cold_by_idx)
             self._pending_admission_paused = True
             return
 
-        # Two-lane prefill storm admission: warm/cached turns enter immediately while heavy cold
-        # prefills (`> 2048` uncached tokens) stay strictly bounded (default 1, shortest-cold-first)
-        # so restarted sessions release 1-by-1 and warm the shared prefix cache for subsequent turns.
-        if not heavy_lane_occupied and (len(admitted_idx) > 1 or self._prefilling):
-            cold_ests = [plan.per_candidate_cold_tokens[idx] for idx in admitted_idx]
-            admitted_idx, deferred_heavy = filter_two_lane_admission_indices(
+        # Two-lane + aged heavy + fast-cold bypass + singleflight shared-prefix admission.
+        if len(admitted_idx) > 1 or self._prefilling:
+            cold_ests = [cold_by_idx[idx] for idx in admitted_idx]
+            wait_secs = [max(0.0, now - pending_list[idx].created_at) for idx in admitted_idx]
+            admitted_idx, _ = filter_two_lane_admission_indices(
                 admitted_idx,
                 cold_ests,
                 active_heavy_prefills=active_heavy,
                 max_concurrent_heavy_prefills=heavy_cap,
                 warm_cold_tokens_threshold=warm_thresh,
+                wait_seconds_by_candidate=wait_secs,
+                active_fast_cold_prefills=active_fast_cold,
             )
-            self._storm_guard.heavy_admission_deferrals += deferred_heavy
+            admitted_idx, _ = self._filter_shared_prefix_singleflight(
+                admitted_idx, pending_list, cold_by_idx, warm_thresh
+            )
             if not admitted_idx:
+                self._record_heavy_deferrals(pending_list, set(), warm_thresh, cold_by_idx)
                 self._pending_admission_paused = True
                 return
 
         admitted_set = set(admitted_idx)
+        self._record_heavy_deferrals(pending_list, admitted_set, warm_thresh, cold_by_idx)
         self._pending = deque(r for i, r in enumerate(pending_list) if i not in admitted_set)
         if self._pending:
             self._pending_admission_paused = True
@@ -1325,20 +1571,16 @@ class AsyncLiveTPUv3Scheduler:
                         self._beat_watchdog(
                             "prefill", active_work=self._watchdog_active_work() + 1
                         )
-                    sess = (
-                        self.engine.begin_prefill(
-                            sid, req.prompt_tokens, tenant_id=req.tenant_id
-                        )
-                        if self._begin_prefill_accepts_tenant
-                        else self.engine.begin_prefill(sid, req.prompt_tokens)
-                    )
+                    sess = self._call_begin_prefill(sid, req)
                     cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
                     if (
                         waiting_peers
                         and (len(req.prompt_tokens) - cached_toks) > warm_thresh
                         and hasattr(sess, "snapshot_target_pages")
                     ):
-                        peer_p = self._find_peer_shared_prefix_page(req.prompt_tokens, waiting_peers)
+                        peer_p = self._find_peer_shared_prefix_page(
+                            req.prompt_tokens, waiting_peers, own_hashes=req.page_hashes
+                        )
                         cur_snaps = getattr(sess, "snapshot_target_pages", None)
                         if peer_p is not None and isinstance(cur_snaps, frozenset):
                             sess.snapshot_target_pages = cur_snaps | frozenset((peer_p,))
@@ -1422,6 +1664,61 @@ class AsyncLiveTPUv3Scheduler:
             self._active.append(act)
             detok_entries.append(PackedDetokEntry(act=act, token_ids=(ti,)))
 
+    def _partition_decode_by_page_budget(
+        self,
+        dspark_meta: PackedDecodeStepMeta,
+        plain_meta: PackedDecodeStepMeta,
+    ) -> tuple[PackedDecodeStepMeta, PackedDecodeStepMeta, list[_ActiveDecode]]:
+        """Defer ONLY individual decoders needing a new page blocked by an admitted prefill reservation."""
+        res_fn = getattr(self.engine, "_reserved_prefill_pages", None)
+        if not callable(res_fn):
+            return dspark_meta, plain_meta, []
+        reserved_pf = int(res_fn() or 0)
+        if reserved_pf <= 0:
+            return dspark_meta, plain_meta, []
+
+        free_unpinned, evictable_cached = decompose_engine_page_pool_v3(self.engine)
+        avail = free_unpinned + evictable_cached - reserved_pf
+        sessions_map = getattr(self.engine, "sessions", {})
+        verify_q = max(1, int(getattr(self.engine, "draft_depth", 7) or 7) + 1)
+        deferred: list[_ActiveDecode] = []
+
+        def _filter_meta(meta: PackedDecodeStepMeta, step_tokens: int) -> PackedDecodeStepMeta:
+            nonlocal avail
+            if not meta.acts:
+                return meta
+            kept_idx: list[int] = []
+            for i, act in enumerate(meta.acts):
+                sess = sessions_map.get(act.session_id)
+                if sess is None:
+                    kept_idx.append(i)
+                    continue
+                need_p = (len(sess.token_ids) + step_tokens + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+                extra = max(0, need_p - len(sess.page_table))
+                if extra == 0:
+                    kept_idx.append(i)
+                elif avail >= extra:
+                    avail -= extra
+                    kept_idx.append(i)
+                else:
+                    deferred.append(act)
+            if len(kept_idx) == len(meta.acts):
+                return meta
+            if not kept_idx:
+                return PackedDecodeStepMeta.empty()
+            return PackedDecodeStepMeta(
+                acts=[meta.acts[i] for i in kept_idx],
+                session_ids=[meta.session_ids[i] for i in kept_idx],
+                input_tokens=[meta.input_tokens[i] for i in kept_idx],
+                temperatures=[meta.temperatures[i] for i in kept_idx],
+                top_ps=[meta.top_ps[i] for i in kept_idx],
+                has_stochastic=any(meta.temperatures[i] > 0.0 for i in kept_idx),
+            )
+
+        ds_kept = _filter_meta(dspark_meta, verify_q)
+        pl_kept = _filter_meta(plain_meta, 1)
+        return ds_kept, pl_kept, deferred
+
     def _step_prefill_chunk(self, token_budget: int) -> float:
         spent = 0
         started = time.perf_counter()
@@ -1454,13 +1751,14 @@ class AsyncLiveTPUv3Scheduler:
                 has_active_decode=bool(self._active),
                 has_heavy_backlog=heavy_backlog,
                 active_token_budget=min(token_budget - spent, self.active_prefill_token_budget),
-                backlog_token_budget=min(token_budget - spent, self.idle_prefill_token_budget),
+                backlog_token_budget=min(token_budget - spent, self.backlog_prefill_token_budget),
                 idle_token_budget=max(1, token_budget - spent),
                 coalesced_max_chunk=512,
                 coalesced_batch_size=4,
                 head_hol_skips=head.hol_skips,
                 head_wait_s=time.perf_counter() - head_wait_since,
-                max_hol_skips=8,
+                max_hol_skips=6,
+                max_head_wait_s=5.0,
             )
             if sel.mode == "none":
                 break
@@ -1520,6 +1818,8 @@ class AsyncLiveTPUv3Scheduler:
                 head.hol_skips += 1
             job = self._prefilling[best_idx]
             chunk_cap = max(1, min(token_budget - spent, sel.token_budget))
+            sess_before = getattr(self.engine, "sessions", {}).get(job.session_id)
+            prev_snap_page = int(getattr(sess_before, "last_snapshot_committed_page", 0) or 0)
             t_pf_slice0 = time.perf_counter()
             try:
                 self._beat_watchdog("prefill")
@@ -1558,7 +1858,14 @@ class AsyncLiveTPUv3Scheduler:
             spent += obs_n
             job.last_slice_at = time.perf_counter()
             if first_tok is None:
-                if not self._inbox.empty():
+                sess_after = getattr(self.engine, "sessions", {}).get(job.session_id)
+                cur_snap_page = int(getattr(sess_after, "last_snapshot_committed_page", 0) or 0)
+                if cur_snap_page > prev_snap_page and self._pending:
+                    # A shared branch-point snapshot just committed: immediately wake waiting
+                    # singleflight followers so they hit the warm prefix cache without waiting
+                    # for the leader's unique suffix to finish!
+                    self._pending_admission_paused = False
+                if (not self._inbox.empty()) or (self._pending and not self._pending_admission_paused):
                     t_admit = time.perf_counter()
                     self._admit_pending()
                     admission_s += time.perf_counter() - t_admit
@@ -2050,6 +2357,9 @@ class AsyncLiveTPUv3Scheduler:
                         if self._active:
                             detok_entries = []
                             dspark_meta, plain_meta = self._pack_decode_step(max_ctx, detok_entries)
+                            dspark_meta, plain_meta, deferred_for_pages = self._partition_decode_by_page_budget(
+                                dspark_meta, plain_meta
+                            )
 
                             still_active: list[_ActiveDecode] = []
 
@@ -2273,8 +2583,9 @@ class AsyncLiveTPUv3Scheduler:
                                         del still_active[survivor_start:]
                                         self._fail_decode_group(plain_meta.acts, err_msg, detok_entries)
 
+                            still_active.extend(deferred_for_pages)
                             self._active = still_active
-                            ran_decode_step = True
+                            ran_decode_step = bool(dspark_meta.acts or plain_meta.acts)
                             if detok_entries:
                                 self._detok_queue.put(PackedDetokBatch(entries=tuple(detok_entries)))
                             self.last_host_post_step_us = (time.perf_counter() - t_post0) * 1e6
@@ -2292,7 +2603,7 @@ class AsyncLiveTPUv3Scheduler:
                                 has_heavy_backlog=heavy_backlog,
                             )
                         if self._prefilling:
-                            if self._active:
+                            if self._active and ran_decode_step:
                                 self._decode_steps_since_prefill += 1
                                 if self._storm_guard.should_interleave_prefill(
                                     has_active_decode=True,
@@ -2301,7 +2612,7 @@ class AsyncLiveTPUv3Scheduler:
                                 ):
                                     self._decode_steps_since_prefill = 0
                                     step_budget = (
-                                        self.idle_prefill_token_budget
+                                        self.backlog_prefill_token_budget
                                         if heavy_backlog
                                         else self.active_prefill_token_budget
                                     )

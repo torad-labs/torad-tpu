@@ -349,8 +349,8 @@ def _bloom_kv_directory_and_spillover_handoff_routing(seed: int) -> dict[str, An
 
 def _traffic_warmup_shield_and_draft_arbitration(seed: int) -> dict[str, Any]:
     priority = TrafficDrivenWarmupPrioritizerV3()
-    safety_prefill = PrefillShape(1, 256, "last")
-    safety_decode = DecodeShape(1, "full_vocab", plain=True)
+    safety_prefill = PrefillShape(1, 2048, "last")
+    safety_decode = DecodeShape(1, "full_vocab")
     hot_prefill = PrefillShape(1, 1024, "last")
     hot_decode = DecodeShape(16, "full_vocab")
     for shape, hit_count, compile_ms in (

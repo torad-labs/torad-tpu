@@ -65,12 +65,19 @@ def build_batch_restore_gkv_pages_fn(mesh: Mesh) -> Callable:
             (vs_1x.shape[0], vs_1x.shape[1], vs_1x.shape[2], g.v_scales.shape[3], vs_1x.shape[3]),
         )
 
-        out = g._replace(
-            k_pages=g.k_pages.at[l_idx, safe_phys].set(kp.astype(g.k_pages.dtype), mode="drop"),
-            v_pages=g.v_pages.at[l_idx, safe_phys].set(vp.astype(g.v_pages.dtype), mode="drop"),
-            k_scales=g.k_scales.at[l_idx, safe_phys].set(ks_8x.astype(g.k_scales.dtype), mode="drop"),
-            v_scales=g.v_scales.at[l_idx, safe_phys].set(vs_8x.astype(g.v_scales.dtype), mode="drop"),
-        )
+        replace_kw: dict[str, Any] = {
+            "k_pages": g.k_pages.at[l_idx, safe_phys].set(kp.astype(g.k_pages.dtype), mode="drop"),
+            "v_pages": g.v_pages.at[l_idx, safe_phys].set(vp.astype(g.v_pages.dtype), mode="drop"),
+            "k_scales": g.k_scales.at[l_idx, safe_phys].set(ks_8x.astype(g.k_scales.dtype), mode="drop"),
+            "v_scales": g.v_scales.at[l_idx, safe_phys].set(vs_8x.astype(g.v_scales.dtype), mode="drop"),
+        }
+        if getattr(g, "quest_k_min", None) is not None and getattr(g, "quest_k_max", None) is not None:
+            k_deq = kp.astype(jnp.bfloat16) * ks_1x[..., None].astype(jnp.bfloat16)
+            k_min_p = jnp.min(k_deq, axis=-2).astype(g.quest_k_min.dtype)
+            k_max_p = jnp.max(k_deq, axis=-2).astype(g.quest_k_max.dtype)
+            replace_kw["quest_k_min"] = g.quest_k_min.at[l_idx, safe_phys].set(k_min_p, mode="drop")
+            replace_kw["quest_k_max"] = g.quest_k_max.at[l_idx, safe_phys].set(k_max_p, mode="drop")
+        out = g._replace(**replace_kw)
         return jax.tree.map(lambda a: a[None, ...], out)
 
     return jax.jit(

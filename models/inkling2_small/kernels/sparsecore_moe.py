@@ -871,7 +871,6 @@ def _moe_gather_reduce_sc_kernel(
     out_hbm_ref: jax.Ref,
     accum_vmem_ref: jax.Ref,
     out_tile_vmem_ref: jax.Ref,
-    sem_ref: jax.Ref,
     *,
     core_axis_name: str,
     subcore_axis_name: str,
@@ -908,7 +907,7 @@ def _moe_gather_reduce_sc_kernel(
         out_specs=(),
     )
     def token_block_pipeline(
-        route_metadata_ref, route_weights_ref, route_counts_ref, output_sem_ref
+        route_metadata_ref, route_weights_ref, route_counts_ref
     ):
         block_id = pl.program_id(0)
         global_block_id = row_partition_id * blocks_per_row_partition + block_id
@@ -1034,7 +1033,7 @@ def _moe_gather_reduce_sc_kernel(
                         pl.ds(output_row_packed, out_u32_rows),
                         pl.ds(col_start, col_size),
                     ],
-                    output_sem_ref.at[output_buffer],
+                    None,
                 )
                 copy.start()
                 copies.append(copy)
@@ -1045,7 +1044,6 @@ def _moe_gather_reduce_sc_kernel(
         route_metadata_hbm_ref,
         route_weights_hbm_ref,
         route_counts_hbm_ref,
-        scratches=(sem_ref,),
     )
 
 
@@ -1207,7 +1205,6 @@ def sparsecore_moe_gather_reduce_top8_v3(
         scratch_types=(
             pltpu.VMEM((_TOKEN_BLOCK, col_size), jnp.float32),
             pltpu.VMEM((2, out_u32_rows, col_size), jnp.uint32),
-            pltpu.SemaphoreType.DMA((2,)),
         ),
         mesh=vector_mesh,
         name="sc_inkling2_moe_gather_reduce_top8_v3",
