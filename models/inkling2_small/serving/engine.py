@@ -235,6 +235,7 @@ from models.inkling2_small.serving.warmup_planner import (
     decode_sampling_mode,
     format_batch_draft_depths_spec,
     parse_batch_draft_depths,
+    prefill_chunk_buckets,
     resolve_draft_k_for_batch,
     uses_shared_prefix_program,
 )
