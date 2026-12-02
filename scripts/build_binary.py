@@ -23,10 +23,12 @@ import concurrent.futures
 from dataclasses import dataclass
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import stat
@@ -38,6 +40,7 @@ import tempfile
 import time
 from typing import Any, Sequence
 import urllib.request
+import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -735,10 +738,34 @@ def build_native_launcher(bundle_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 # 4. Verification, Tarball, SHA256SUMS & Cloudflare R2 Manifest
 # ---------------------------------------------------------------------------
+# Cloud TPU v5p VM base images run Ubuntu 22.04.2 LTS (glibc 2.35).
+MAX_TPU_VM_GLIBC_VERSION: tuple[int, int] = (2, 35)
+_GLIBC_VER_RE = re.compile(rb"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?\x00")
+_MANYLINUX_TAG_RE = re.compile(r"manylinux_(\d+)_(\d+)_x86_64")
+
+
 def _verify_elf64_x86_64(path: Path) -> None:
-    raw = path.read_bytes()[:20]
+    raw = path.read_bytes()
     if len(raw) < 20 or raw[:4] != b"\x7fELF" or raw[4] != 2 or int.from_bytes(raw[18:20], "little") != 62:
         raise RuntimeError(f"Expected 64-bit x86_64 ELF binary: {path}")
+    _verify_elf_max_glibc(raw, str(path))
+
+
+def _verify_elf_max_glibc(
+    raw: bytes,
+    label: str,
+    max_glibc: tuple[int, int] = MAX_TPU_VM_GLIBC_VERSION,
+) -> None:
+    versions = sorted({(int(maj), int(mn)) for maj, mn, _ in _GLIBC_VER_RE.findall(raw)})
+    if not versions:
+        return
+    highest = versions[-1]
+    if highest > max_glibc:
+        raise RuntimeError(
+            f"GLIBC compatibility check FAILED for {label}: requires GLIBC_{highest[0]}.{highest[1]}, "
+            f"exceeding Cloud TPU VM Ubuntu 22.04 limit GLIBC_{max_glibc[0]}.{max_glibc[1]}. "
+            "Build using portable CPython (`uv python install 3.12`) or inside an Ubuntu 22.04 environment."
+        )
 
 
 def _verify_source_free_bundle(bundle_dir: Path) -> None:
@@ -757,6 +784,15 @@ def _verify_source_free_bundle(bundle_dir: Path) -> None:
         raise RuntimeError(f"No compiled .so modules found under {bundle_dir}")
     for so_f in so_files:
         _verify_elf64_x86_64(so_f)
+    wheels_dir = bundle_dir / "wheels"
+    if wheels_dir.is_dir():
+        for whl in sorted(wheels_dir.glob("*.whl")):
+            with zipfile.ZipFile(whl, "r") as zf:
+                for zn in zf.namelist():
+                    if zn.endswith(".so") or ".so." in zn:
+                        wraw = zf.read(zn)
+                        if wraw[:4] == b"\x7fELF":
+                            _verify_elf_max_glibc(wraw, f"{whl.name}:{zn}")
 
 
 def pack_tarball_and_checksums(bundle_dir: Path, out_dir: Path) -> tuple[Path, str, Path]:
@@ -809,6 +845,9 @@ def _download_pypi_linux_x86_64_wheel(pkg_name: str, wheels_dir: Path, py_nodot:
         fn = str(entry.get("filename", ""))
         if "manylinux" not in fn or "x86_64" not in fn:
             continue
+        ml_tags = [(int(a), int(b)) for a, b in _MANYLINUX_TAG_RE.findall(fn)]
+        if ml_tags and min(ml_tags) > MAX_TPU_VM_GLIBC_VERSION:
+            continue
         if f"cp{py_nodot}-" in fn or "abi3-" in fn or "py3-none-" in fn:
             best = entry
             break
@@ -849,8 +888,15 @@ def bundle_multimodal_wheels(
     wheels_dir.mkdir(parents=True, exist_ok=True)
     py_nodot = f"{sys.version_info.major}{sys.version_info.minor}"
 
+    prebuilt_dir = os.environ.get("TORAD_PREBUILT_WHEELS_DIR", "").strip()
+    if prebuilt_dir and Path(prebuilt_dir).is_dir():
+        for whl in sorted(Path(prebuilt_dir).glob("*.whl")):
+            shutil.copy2(whl, wheels_dir / whl.name)
+
     is_linux_x86_64 = platform.system() == "Linux" and platform.machine() == "x86_64"
-    if is_linux_x86_64:
+    if is_linux_x86_64 and any(
+        not _has_linux_x86_64_wheel(wheels_dir, pkg) for pkg in REQUIRED_MULTIMODAL_WHEEL_PACKAGES
+    ):
         try:
             subprocess.run(
                 [
@@ -860,6 +906,10 @@ def bundle_multimodal_wheels(
                     "download",
                     "--only-binary=:all:",
                     "--no-deps",
+                    "--timeout",
+                    "5",
+                    "--retries",
+                    "1",
                     "-d",
                     str(wheels_dir),
                     "Pillow>=10.4",

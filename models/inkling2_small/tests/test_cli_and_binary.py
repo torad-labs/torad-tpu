@@ -190,3 +190,24 @@ def test_launcher_sigpipe_and_bundle_wheel_and_skip_tarball_contracts(tmp_path: 
     assert any(d.startswith("pillow") for d in deps_lower)
     assert any(d.startswith("pypdfium2") for d in deps_lower)
 
+
+def test_verify_source_free_bundle_enforces_ubuntu_2204_glibc_2_35_ceiling(tmp_path: Path):
+    import scripts.build_binary as bb
+
+    elf64_x86_64_hdr = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (62).to_bytes(2, "little")
+    bdir = tmp_path / "torad-tpu-serve"
+    (bdir / "lib").mkdir(parents=True)
+    (bdir / "lib_so").mkdir(parents=True)
+    (bdir / "torad-tpu-serve").write_bytes(elf64_x86_64_hdr + b"GLIBC_2.34\x00")
+    (bdir / "lib" / "libpython3.12.so.1.0").write_bytes(elf64_x86_64_hdr + b"GLIBC_2.17\x00")
+    (bdir / "lib_so" / "mod.so").write_bytes(elf64_x86_64_hdr + b"GLIBC_2.14\x00")
+
+    # Ubuntu 22.04 compatible bundle passes cleanly
+    bb._verify_source_free_bundle(bdir)
+
+    # Bundling Ubuntu 24.04 libpython requiring GLIBC_2.38 MUST fail immediately
+    (bdir / "lib" / "libpython3.12.so.1.0").write_bytes(elf64_x86_64_hdr + b"GLIBC_2.38\x00")
+    with pytest.raises(RuntimeError, match=r"GLIBC_2\.38.*GLIBC_2\.35"):
+        bb._verify_source_free_bundle(bdir)
+
+
