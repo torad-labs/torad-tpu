@@ -298,3 +298,44 @@ def test_essential_dummy_dispatch_warms_helpers_and_leaves_reserved_state_unchan
     assert summary["workers"] == 1
     assert summary["compiled"] == 4  # two 512-token fallback prefill modes, one commit, and B=1 full_vocab decode
     assert tuple(int(arr[0]) for arr in (engine.gkv, engine.slots, engine.dkv)) == (0, 0, 0)
+
+
+def test_adaptive_verify_defaults_off_even_on_large_batches(tiny_engine, monkeypatch):
+    engine = tiny_engine
+    seen_adaptive: list[tuple[int, bool]] = []
+    orig = engine._decode_program
+
+    def spy_decode_program(**kwargs):
+        if not kwargs.get("plain"):
+            seen_adaptive.append((int(kwargs["batch"]), bool(kwargs["adaptive"])))
+        return orig(**kwargs)
+
+    monkeypatch.setattr(engine, "_decode_program", spy_decode_program)
+    engine.enable_adaptive_verify = None
+    engine.warmup_shapes(
+        tier="all",
+        run_dummy_exec=False,
+        prefill_chunks=(),
+        decode_batches=(4, 8),
+        include_shared_prefix=False,
+        include_batched_prefill=False,
+        include_top_p=False,
+        include_greedy=False,
+        max_compile_workers=1,
+    )
+    assert set(seen_adaptive) == {(4, False), (8, False)}
+
+    seen_adaptive.clear()
+    engine.enable_adaptive_verify = True
+    engine.warmup_shapes(
+        tier="all",
+        run_dummy_exec=False,
+        prefill_chunks=(),
+        decode_batches=(8,),
+        include_shared_prefix=False,
+        include_batched_prefill=False,
+        include_top_p=False,
+        include_greedy=False,
+        max_compile_workers=1,
+    )
+    assert seen_adaptive == [(8, True)]

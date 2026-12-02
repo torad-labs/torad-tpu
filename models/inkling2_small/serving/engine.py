@@ -3366,7 +3366,7 @@ class LiveTPUv3Engine:
         kv_disk_cache_dir: str | None = None,
         kv_disk_budget_bytes: int = 256 * 1024**3,
         ici_wire_mode: str = "bf16",
-        enable_adaptive_verify: bool | None = None,
+        enable_adaptive_verify: bool | None = False,
         adaptive_min_survival: float = 0.15,
         async_prefix_snapshots: bool = True,
         async_turn_parking: bool = True,
@@ -6288,7 +6288,7 @@ class LiveTPUv3Engine:
         def _submit_decode(shape, executor):
             b = shape.batch_size
             plain = shape.plain or not fused_decode
-            adaptive = (b >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
+            adaptive = bool(self.enable_adaptive_verify)
             width = (_PLAIN_META_HDR if plain else self._dspark_meta_hdr) + pb
             state_args = (dw, dkv) if has_dspark else ()
             args = (*weights, gkv, slots, *state_args, spec(np.int32, b, width))
@@ -6920,7 +6920,10 @@ class LiveTPUv3Engine:
         if stochastic_mode != "greedy":
             rng_seed = int(self._rng.integers(0, 2**31 - 1))
             meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
-        use_adaptive = (b_pad >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
+        # Default OFF across all batch sizes (matching llama.cpp p_min=0): at T=1.0,
+        # `conf7 = 1/Z = max_v q(v)` tracks entropy rather than Leviathan P(accept) and
+        # forcibly trims valid draft tokens on multi-session batches (`b_pad >= 4`).
+        use_adaptive = bool(self.enable_adaptive_verify)
         meta[0, c_base + 3] = int(np.float32(self.adaptive_min_survival).view(np.int32))
         meta[0, c_base + 4] = int(shared_p)
 
