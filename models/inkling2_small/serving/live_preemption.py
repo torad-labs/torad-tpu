@@ -3,13 +3,17 @@
 `LivePreemptionCoordinatorV3` lets the decode scheduler suspend a low-priority
 (background) decode stream to free an HBM decode slot / KV pages, and resume it
 later from the exact next token — without dropping, duplicating, or disconnecting
-its SSE stream. The suspended stream's KV pages move HBM -> host (via
+its SSE stream. It also pauses a stream whose next step finds no free KV page, so
+one session crossing a page boundary on a full pool does not fail its whole batch. The suspended stream's KV pages move HBM -> host (via
 `TieredKVManagerV3.swap_out_session`) or are registered with the prefix cache, the
 boundary state is captured via ``engine._capture_slot_boundary`` /
 ``engine._capture_subpage_tail``, and the engine session is closed with
 ``commit_turn=False`` so the slot returns to the pool. Resume allocates a fresh
-session, puts pages back, restores the boundary/tail snapshots, and rebuilds the
-`_ActiveDecode` with the *same* decoder, parser and out-queue the stream had.
+session, puts pages back, restores the boundary/tail snapshots, and hands back the
+*same* `_ActiveDecode` object. The detokenizer thread may still be working through
+the stream's last step when it pauses; it writes its text buffers and stop flags
+into that object, so a copy taken at pause time would replay or lose text and miss
+a stop string.
 
 Anti-thrash guards:
   - `min_preempt_interval_s` — global cooldown between preemptions.
@@ -29,6 +33,7 @@ from dataclasses import dataclass
 from typing import Any, Optional, Sequence, Tuple
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
+from models.inkling2_small.serving.admission import KVPagePoolExhausted
 from models.inkling2_small.serving.fair_batch_prefill import PreemptionCandidate
 from models.inkling2_small.serving.prefix_cache import compute_page_hashes
 from models.inkling2_small.serving.scheduler import _ActiveDecode
@@ -56,20 +61,11 @@ def _hash_full_pages(committed: Sequence[int], full_pages: int, page_size: int) 
 class PausedDecodeSession:
     """Exact mid-stream state of a preempted `_ActiveDecode`."""
 
+    act: _ActiveDecode
     req: Any
     session_id: str
     tenant_id: str
     committed_token_ids: Tuple[int, ...]
-    next_input_token: int
-    tpu_emitted_tokens: int
-    cached_tokens: int
-    is_stochastic: bool
-    decoder: Any
-    parser: Any
-    emitted_tokens: int
-    first_token_time: Optional[float]
-    stop_tail: str
-    stop_hold_buf: str
     page_hashes: Tuple[bytes, ...]
     boundary_snapshot: Any
     tail_snapshot: Any
@@ -313,20 +309,11 @@ class LivePreemptionCoordinatorV3:
         preempt_count = int(getattr(act, "preempt_count", 0) or 0) + 1
 
         paused = PausedDecodeSession(
+            act=act,
             req=act.req,
             session_id=act.session_id,
             tenant_id=self._tenant(act),
             committed_token_ids=committed,
-            next_input_token=int(act.next_input_token),
-            tpu_emitted_tokens=int(act.tpu_emitted_tokens),
-            cached_tokens=int(getattr(act, "cached_tokens", 0)),
-            is_stochastic=bool(getattr(act, "is_stochastic", False)),
-            decoder=act.decoder,
-            parser=act.parser,
-            emitted_tokens=int(getattr(act, "emitted_tokens", 0)),
-            first_token_time=getattr(act, "first_token_time", None),
-            stop_tail=act.stop_tail,
-            stop_hold_buf=act._stop_hold_buf,
             page_hashes=tuple(hashes),
             boundary_snapshot=boundary,
             tail_snapshot=tail_snapshot,
@@ -406,14 +393,42 @@ class LivePreemptionCoordinatorV3:
         cancelled = [p.session_id for p in self._paused if self._is_finished_or_cancelled(p)]
         return sum(self.discard_paused(engine, session_id) for session_id in cancelled)
 
-    def can_resume_next(self, engine: Any, *, active_count: int = 0) -> bool:
+    def can_resume_next(self, engine: Any, *, active_count: int = 0, vtc: Any = None) -> bool:
         self.prune_cancelled(engine)
         if not self._paused:
             return False
         max_slots = getattr(engine, "max_slots", None)
         if max_slots is None:
             max_slots = 32
-        return int(active_count) < int(max_slots)
+        if int(active_count) >= int(max_slots):
+            return False
+        return self._pool_can_take(engine, self._pick_resume(vtc))
+
+    def next_to_resume(self, vtc: Any = None) -> Optional[PausedDecodeSession]:
+        return self._pick_resume(vtc) if self._paused else None
+
+    @staticmethod
+    def _pool_can_take(engine: Any, paused: PausedDecodeSession) -> bool:
+        """Whether the KV pool has room to resume `paused` now.
+
+        Pages still in the prefix cache are reused in place; the rest, the partial
+        tail page and the next step's page come from free or evictable pages not
+        already reserved for an admitted prefill. A stream paused because the pool
+        ran out stays paused until this holds, instead of resuming into the same
+        shortage or taking the pages a prefill in progress was admitted with.
+        """
+        available = getattr(engine, "free_page_count", None)  # drains async reclaims
+        if available is None:
+            return True
+        reserved_fn = getattr(engine, "_reserved_prefill_pages", None)
+        if callable(reserved_fn):
+            available = int(available) - int(reserved_fn())
+        cache = getattr(engine, "prefix_cache", None)
+        get_entry = getattr(cache, "get_entry", None) if cache is not None else None
+        missing = sum(
+            1 for h in paused.page_hashes if not callable(get_entry) or get_entry(h) is None
+        )
+        return missing + 2 <= int(available)
 
     def _vtc_set_active(self, vtc: Any, tenant: str, delta: int) -> None:
         if vtc is None or delta == 0:
@@ -546,7 +561,10 @@ class LivePreemptionCoordinatorV3:
                 sess.tenant_id = pick.tenant_id
                 if not used_materializer:
                     sess.cached_page_hashes = list(pick.page_hashes)
-        except Exception:
+        except Exception as exc:
+            # Pages ran short between the check and the restore: the stream and its
+            # swapped-out KV stay paused and are retried when pages free up.
+            stays_paused = isinstance(exc, KVPagePoolExhausted)
             try:
                 if sess is not None:
                     with getattr(engine, "_exec_lock", None) or nullcontext():
@@ -557,27 +575,16 @@ class LivePreemptionCoordinatorV3:
                             sess.cached_page_hashes = []
                         self._close_session(engine, pick.session_id)
             finally:
-                if pick in self._paused:
-                    self._paused.remove(pick)
-                self._discard_swap(engine, pick)
-                pick.req.out_queue.put({"error": "could not resume paused decode"})
-                pick.req.out_queue.put(None)
+                if not stays_paused:
+                    if pick in self._paused:
+                        self._paused.remove(pick)
+                    self._discard_swap(engine, pick)
+                    pick.req.out_queue.put({"error": "could not resume paused decode"})
+                    pick.req.out_queue.put(None)
             raise
 
-        act = _ActiveDecode(
-            req=pick.req,
-            session_id=sess.session_id,
-            next_input_token=pick.next_input_token,
-            decoder=pick.decoder,
-            parser=pick.parser,
-            is_stochastic=pick.is_stochastic,
-            cached_tokens=pick.cached_tokens,
-            tpu_emitted_tokens=pick.tpu_emitted_tokens,
-        )
-        act.emitted_tokens = pick.emitted_tokens
-        act.first_token_time = pick.first_token_time
-        act.stop_tail = pick.stop_tail
-        act._stop_hold_buf = pick.stop_hold_buf
+        act = pick.act
+        act.session_id = sess.session_id
         act.preempt_count = pick.preempt_count
 
         if pick.swap_record is not None:

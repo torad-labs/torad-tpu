@@ -57,6 +57,20 @@ from models.inkling2_small.serving.prefix_cache import (
 )
 
 V3_LONG_CONTEXT_PAGE_SIZE: int = V3_PREFIX_PAGE_SIZE
+
+
+class KVPagePoolExhausted(RuntimeError):
+    """No free or evictable KV page is left for these sessions' next decode step.
+
+    Raised before any device work, so the caller can set just these sessions aside
+    and run the step for everyone else.
+    """
+
+    def __init__(self, session_ids: Sequence[str]) -> None:
+        self.session_ids = tuple(session_ids)
+        super().__init__(
+            f"Global KV page pool exhausted for {len(self.session_ids)} session(s)"
+        )
 V3_GREEDY_TEMP_EPS: float = 1e-5
 V3_FULL_VOCAB_TOP_P_MIN: float = 1.0 - 1e-6
 V3_DECODE_BATCH_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32)

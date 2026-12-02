@@ -165,9 +165,9 @@ def test_legacy_engine_blocks_once_and_upload_errors_are_nonfatal(server, write_
     calls = []
     uploads = []
 
-    def warmup_shapes(*, decode_batches, include_stochastic, include_top_p,
-                      include_greedy, include_shared_prefix):
-        calls.append((get_ident(), decode_batches))
+    def warmup_shapes():
+        # Without tiers the engine warms every shape in one call; shapes are its own.
+        calls.append(get_ident())
         if write_new_file:
             # A fresh file still makes the cache dirty if an old entry was evicted.
             (cache / "restored-cache").unlink()
@@ -179,7 +179,7 @@ def test_legacy_engine_blocks_once_and_upload_errors_are_nonfatal(server, write_
         raise PermissionError("read-only checkpoint")
 
     def run_uvicorn(app, **_kwargs):
-        assert calls == [(main_thread, (1, 2, 4))]
+        assert calls == [main_thread]
         client = TestClient(app)
         with client:
             assert client.get("/health").status_code == 200
@@ -190,7 +190,7 @@ def test_legacy_engine_blocks_once_and_upload_errors_are_nonfatal(server, write_
         assert warmup["cache_entries_before"] == warmup["cache_entries_after"] == 1
 
     run(warmup_shapes, run_uvicorn, upload)
-    assert calls == [(main_thread, (1, 2, 4))]
+    assert calls == [main_thread]
     assert uploads == (["gs://test-bucket/checkpoint"] if write_new_file else [])
 
 

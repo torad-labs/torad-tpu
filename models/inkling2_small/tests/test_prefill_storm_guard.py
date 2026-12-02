@@ -570,8 +570,10 @@ def test_decode_cannot_steal_pages_reserved_for_in_progress_prefill():
     eng.sessions["dec"] = runtime.LiveSession(
         session_id="dec", slot_id=1, token_ids=[2] * size, page_table=[2]
     )
-    with pytest.raises(RuntimeError, match="reserved for in-progress prefill"):
+    # Reported as this one session's shortage, so the scheduler pauses it alone.
+    with pytest.raises(runtime.KVPagePoolExhausted) as starved:
         eng._ensure_pages(eng.sessions["dec"], size + 1, respect_prefill_reservations=True)
+    assert starved.value.session_ids == ("dec",)
     # Both reserved pages remain intact for the in-progress prefill!
     assert eng._free_pages == [10, 11]
     eng._ensure_pages(eng.sessions["pf"], 3 * size)

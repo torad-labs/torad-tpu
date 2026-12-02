@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from models.inkling2_small.serving.admission import KVPagePoolExhausted
 from models.inkling2_small.serving.chat_format import (
     CONTENT_TEXT,
     CONTENT_TOOL_JSON,
@@ -357,24 +358,76 @@ def test_preempted_stream_matches_uninterrupted():
     paused = coord.suspend_active_decode(eng, act, now=1000.0)
 
     assert isinstance(paused, PausedDecodeSession)
-    assert paused.tpu_emitted_tokens == 10
+    assert paused.act is act
     assert len(paused.committed_token_ids) == 12
-    assert paused.next_input_token == act.next_input_token
+    next_input = act.next_input_token
 
     act2 = coord.pop_and_resume_next(eng, now=1000.1)
-    assert act2 is not None
-    assert act2.req is act.req
-    assert act2.parser is act.parser
-    assert act2.decoder is act.decoder
+    assert act2 is act
     assert act2.tpu_emitted_tokens == 10
-    assert act2.emitted_tokens == act.emitted_tokens
-    assert act2.next_input_token == paused.next_input_token
+    assert act2.next_input_token == next_input
     run_decode(eng, act2, 25)
 
     got_msgs = drain(act.req.out_queue)
     assert got_msgs == ref_msgs
     assert act2.parser.full_content == act_ref.parser.full_content
     assert act2.tpu_emitted_tokens == 25
+
+
+def test_detokenizer_writes_after_pause_survive_resume():
+    # The detokenizer thread may still process the stream's last step after the
+    # scheduler pauses it: its held stop-string text and stop flag must not be
+    # rolled back to what they were at pause time.
+    eng = FakeEngine()
+    coord = LivePreemptionCoordinatorV3()
+    act = fresh_stream(eng, "s-late", "t1")
+    run_decode(eng, act, 8)
+    act._stop_hold_buf = "held-at-pause"
+    coord.suspend_active_decode(eng, act, now=50.0)
+
+    act._stop_hold_buf = "held-after-late-step"
+    act.emitted_tokens += 3
+    act._matched_stop_sequence = "STOP"
+    act._detok_stopped = True
+    act.async_stopped = True
+
+    resumed = coord.pop_and_resume_next(eng, now=50.1)
+    assert resumed is act
+    assert resumed._stop_hold_buf == "held-after-late-step"
+    assert resumed._matched_stop_sequence == "STOP"
+    assert resumed._detok_stopped and resumed.async_stopped
+
+
+def test_resume_waits_for_kv_pages_and_a_shortage_keeps_the_stream_paused():
+    eng = FakeEngine()
+    coord = LivePreemptionCoordinatorV3()
+    act = fresh_stream(eng, "s-pages", "t1")
+    run_decode(eng, act, 3 * PAGE)
+    coord.suspend_active_decode(eng, act, now=1.0)
+
+    eng.free_page_count = 0
+    assert not coord.can_resume_next(eng, active_count=0)
+    eng.free_page_count = 10_000
+    # Pages reserved for an admitted prefill are not room to resume into.
+    eng._reserved_prefill_pages = lambda: 10_000
+    assert not coord.can_resume_next(eng, active_count=0)
+    eng._reserved_prefill_pages = lambda: 0
+    assert coord.can_resume_next(eng, active_count=0)
+
+    restore = eng.materialize_handoff_pages
+
+    def pool_ran_short(*args, **kwargs):
+        raise KVPagePoolExhausted(())
+
+    eng.materialize_handoff_pages = pool_ran_short
+    with pytest.raises(KVPagePoolExhausted):
+        coord.pop_and_resume_next(eng, now=2.0)
+    assert [p.act for p in coord.paused_sessions] == [act]
+    assert not any("error" in item for item in drain(act.req.out_queue) if isinstance(item, dict))
+
+    eng.materialize_handoff_pages = restore
+    assert coord.pop_and_resume_next(eng, now=3.0) is act
+    assert not coord.paused_sessions
 
 
 def test_preemption_preserves_dspark_and_cached_state():

@@ -120,7 +120,8 @@ def test_probe_runs_uncached_chunks_and_uses_only_final_logits(engine, monkeypat
 
     monkeypatch.setattr(engine, "_run_forward_raw", forward)
     assert engine.run_numerical_canary_probe([1] * 2051)[0] == (2, 4)
-    assert calls == [(2048, 2048, "none"), (16, 3, "last")]
+    # Every chunk runs the one prefill program per width; only the final logits are used.
+    assert calls == [(2048, 2048, "last"), (16, 3, "last")]
     assert len(engine._free_pages) == 4
 
 

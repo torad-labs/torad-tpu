@@ -158,6 +158,19 @@ class VirtualTokenCounterSchedulerV3:
         ]
         return min(candidates) if candidates else 0.0
 
+    def lift_on_arrival(self, tenant_id: str, busy_tenants: Iterable[str]) -> float:
+        """Raise an arriving idle tenant's counter so idle time is not banked as credit.
+
+        The floor is the least-served busy tenant; with nobody busy it is the highest
+        counter seen, so a quiet spell doesn't hand the next arrival priority over
+        everyone who returns after it.
+        """
+        others = [self._v.get(t, 0.0) for t in busy_tenants if t != tenant_id]
+        floor = min(others) if others else max(self._v.values(), default=0.0)
+        vt = max(self._v.get(tenant_id, 0.0), floor)
+        self._v[tenant_id] = vt
+        return vt
+
     # -- accounting ------------------------------------------------------------
     def charge_tokens(
         self,

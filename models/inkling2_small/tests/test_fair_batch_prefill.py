@@ -392,3 +392,18 @@ class TestBatchAwareDraftController:
             g_lo = ctl.goodput(4, k, 0.1, 4096)
             g_hi = ctl.goodput(4, k, 0.9, 4096)
             assert g_hi >= g_lo
+
+
+def test_arriving_tenants_start_level_with_busy_ones_not_at_zero():
+    vtc = VirtualTokenCounterSchedulerV3()
+    vtc.charge_tokens("busy", decode=5000)
+    # A never-seen tenant would otherwise sit at 0 and jump every busy tenant.
+    assert vtc.lift_on_arrival("new", {"busy"}) == vtc.virtual_time("busy")
+    # The lift never lowers a counter.
+    vtc.charge_tokens("heavy", decode=90_000)
+    heavy = vtc.virtual_time("heavy")
+    assert vtc.lift_on_arrival("heavy", {"busy"}) == heavy
+    # With nobody busy, a quiet spell earns no credit: start at the highest counter.
+    idle = VirtualTokenCounterSchedulerV3()
+    idle.charge_tokens("earlier", decode=900)
+    assert idle.lift_on_arrival("fresh", ()) == idle.virtual_time("earlier")

@@ -149,13 +149,9 @@ def test_custom_essential_batches_select_essential_and_secondary_top_p_shapes():
     plan = build_tiered_warmup_plan(decode_batches=(2, 4, 8), essential_decode_batches=(2,))
     assert [s.batch_size for s in plan.essential.decode if s.stochastic_mode == "full_vocab"] == [2]
     assert [s.batch_size for s in plan.essential.decode if s.stochastic_mode == "top_p"] == []
-    assert sorted(s.batch_size for s in plan.secondary.decode if s.stochastic_mode == "top_p") == [2, 4, 8]
-
-    top_p_only = build_tiered_warmup_plan(
-        decode_batches=(2, 4, 8), essential_decode_batches=(2,), include_stochastic=False
-    )
-    assert [s.batch_size for s in top_p_only.essential.decode if s.stochastic_mode == "top_p"] == [2]
-    assert sorted(s.batch_size for s in top_p_only.secondary.decode if s.stochastic_mode == "top_p") == [4, 8]
+    # Every reachable batch still warms top_p, in the background, the essential batch first.
+    assert [s.batch_size for s in plan.secondary.decode
+            if s.stochastic_mode == "top_p" and not s.plain] == [2, 4, 8]
 
 
 def test_empty_tenant_keeps_label_on_every_per_tenant_summary():

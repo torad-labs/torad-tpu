@@ -15,6 +15,7 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel
 from tokenizers.trainers import BpeTrainer
 
+from models.inkling2_small.serving.admission import KVPagePoolExhausted
 from models.inkling2_small.serving.scheduler import (
     AsyncLiveTPUv3Scheduler,
     DualAsyncQueue,
@@ -104,6 +105,7 @@ class _ScriptedEngine:
         self.dspark_calls: int = 0
         self.plain_calls: int = 0
         self.fail_next_plain: bool = False
+        self.starve_next_plain: Optional[str] = None
         self.slow_decode_ev: Optional[threading.Event] = None
         self.lock = threading.Lock()
 
@@ -181,6 +183,9 @@ class _ScriptedEngine:
             if self.fail_next_plain:
                 self.fail_next_plain = False
                 raise RuntimeError("injected plain decode error")
+            if self.starve_next_plain in sids:
+                starved, self.starve_next_plain = self.starve_next_plain, None
+                raise KVPagePoolExhausted([starved])
             out: list[int] = []
             for sid, inp in zip(sids, inps):
                 self.sessions[sid].token_ids.append(int(inp))
@@ -557,6 +562,33 @@ def test_adaptive_prefill_budget_coalescing_and_error_recovery():
         assert any(len(c) >= 2 for c in batched_calls), (
             f"Expected coalesced batched prefill call with >= 2 sessions, got {batched_calls}"
         )
+    finally:
+        sched.stop()
+
+
+def test_one_page_starved_session_does_not_fail_its_batch():
+    tok = _CountingVocabTokenizer()
+    eng = _ScriptedEngine(max_slots=8, supports_stochastic_dspark=False)
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=8)
+    try:
+        gate = threading.Event()
+        eng.slow_decode_ev = gate
+        req_a, q_a = sched.submit([1, 2], max_tokens=6, temperature=0.0, top_p=1.0)
+        _, q_b = sched.submit([3, 4], max_tokens=6, temperature=0.0, top_p=1.0)
+        eng.starve_next_plain = f"sess-{req_a}"
+        gate.set()
+        eng.slow_decode_ev = None
+
+        items_a, items_b = [], []
+        while (it := q_a.get(timeout=3.0)) is not None:
+            items_a.append(it)
+        while (it := q_b.get(timeout=3.0)) is not None:
+            items_b.append(it)
+        # The scripted engine can't be paused, so the starved stream alone gets the error.
+        assert any("error" in x for x in items_a)
+        assert not any("error" in x for x in items_b)
+        assert any(x.get("done") for x in items_b)
+        assert sched._thread.is_alive()
     finally:
         sched.stop()
 

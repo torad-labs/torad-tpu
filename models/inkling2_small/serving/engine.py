@@ -148,6 +148,7 @@ from models.inkling2_small.serving.adaptive_spec import (
     is_residual_rejection_v3,
 )
 from models.inkling2_small.serving.admission import (
+    KVPagePoolExhausted,
     plan_prefix_replay_and_snapshot_targets,
     should_capture_boundary_snapshot_v3,
 )
@@ -172,7 +173,6 @@ from models.inkling2_small.serving.prefill_ici import (
 )
 from models.inkling2_small.serving.batched_prefill_driver import (
     COALESCED_BATCH_SIZE,
-    COALESCED_Q_BUCKETS,
     build_multi_session_padded_prefill_batch,
     plan_session_prefill_slice,
     select_coalesced_prefill_group,
@@ -189,6 +189,7 @@ from models.inkling2_small.serving.quest_and_h2d_bridge import (
     build_batch_restore_gkv_pages_fn,
     pack_host_pages_for_batch_restore,
     reset_quest_page_bounds_v3,
+    restored_page_quest_bounds_v3,
     select_layer_quest_block_tables_v3,
     update_quest_page_bounds_scatter_v3,
 )
@@ -217,8 +218,14 @@ from models.inkling2_small.serving.scan_pipeline import (
     select_accepted_conv_window_v3,
 )
 from models.inkling2_small.serving.warmup_planner import (
-    WARMUP_DECODE_BUCKETS,
+    DECODE_BATCH_BUCKETS,
+    PREFILL_LOGITS_MODE,
     build_tiered_warmup_plan,
+    coalesced_q_buckets,
+    decode_batch_bucket,
+    decode_batch_buckets,
+    decode_sampling_mode,
+    uses_shared_prefix_program,
 )
 from models.inkling2_small.spec import (
     D_REL,
@@ -1513,24 +1520,23 @@ def _target_forward_core(
                 and gkv.quest_k_max is not None
                 and block_tables.shape[1] > quest_top_k_pages
             ):
-                bt_far = select_layer_quest_block_tables_v3(
+                bt_far: jax.Array | None = select_layer_quest_block_tables_v3(
                     q_for_far,
                     QuestPageBoundsV3(k_min=gkv.quest_k_min, k_max=gkv.quest_k_max),
                     blk_idx_arr,
                     block_tables,
-                    seq_lens,
+                    q_positions,
                     top_k_pages=quest_top_k_pages,
                     page_size=BLOCKSPEC_PAGE_SIZE,
-                    near_window_tokens=(GLOBAL_NEAR_RING_SIZE if has_hybrid_near else BLOCKSPEC_PAGE_SIZE),
                 )
                 sp_far: int | jax.Array = 0
             else:
-                bt_far = block_tables
+                bt_far = None
                 sp_far = shared_prefix_pages
             attn_out = global_paged_attention_v3(
                 q_for_far, r_h, sinks, glob_w.rel_bias[blk_idx],
                 g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro,
-                bt_far, q_positions, seq_lens,
+                block_tables, q_positions, seq_lens,
                 k_new=k_new_q, v_new=v_new_q,
                 layer_idx=blk_idx_arr,
                 num_splits=global_num_splits,
@@ -1543,6 +1549,7 @@ def _target_forward_core(
                 near_k_sc=(g_nks_ro[blk_idx, slot_ids] if has_hybrid_near else None),
                 near_v_sc=(g_nvs_ro[blk_idx, slot_ids] if has_hybrid_near else None),
                 near_ring_pos=(g_nrp_ro[slot_ids] if has_hybrid_near else None),
+                far_block_tables=bt_far,
             )
 
         gated = attn_out.reshape(bsz, q_len, 1536)
@@ -3335,7 +3342,7 @@ class LiveTPUv3Engine:
     """Complete live 4-chip TPU `v5p-8` engine for abliterated Inkling 2 Small + Tuned DSpark."""
 
     PREFILL_CHUNKS: tuple[int, ...] = PADDED_PREFILL_BUCKETS
-    BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+    BATCH_BUCKETS: tuple[int, ...] = DECODE_BATCH_BUCKETS
     # Single static full-context page-table width (320 * 1024 = 327,680 tokens, +32K compaction headroom):
     # `blockspec_far_splitk_pallas` drives its loop dynamically via SMEM `active_pages_per_split`
     # and skips far attention entirely when `num_far_pages == 0`, so eliminating smaller buckets
@@ -4072,6 +4079,10 @@ class LiveTPUv3Engine:
                 k_scales=g.k_scales.at[:, phys_page].set(ks_8x.astype(g.k_scales.dtype)),
                 v_scales=g.v_scales.at[:, phys_page].set(vs_8x.astype(g.v_scales.dtype)),
             )
+            if g.quest_k_min is not None:
+                # Bounds of the page as restored (a sub-page tail's zero padding included).
+                l_all = jnp.arange(g.k_pages.shape[0], dtype=jnp.int32)
+                out = out._replace(**restored_page_quest_bounds_v3(g, l_all, phys_page, kp, ks_1x))
             return jax.tree.map(lambda a: a[None, ...], out)
 
         return jax.jit(
@@ -4462,7 +4473,7 @@ class LiveTPUv3Engine:
                         )
                     )
                 if not self._free_pages:
-                    raise RuntimeError("No free HBM3 KV pages available for materialization")
+                    raise KVPagePoolExhausted(())
                 phys = self._free_pages.pop()
                 allocated.add(phys)
                 phys_ids.append(phys)
@@ -4748,20 +4759,31 @@ class LiveTPUv3Engine:
         return self._fused_dspark_fns[key]
 
     @_serialize_engine_execution
-    def _drain_async_reclaims(self) -> None:
+    def _drain_async_reclaims(self) -> int:
+        """Take back slots and pages the async parker and cache released; return how many."""
+        returned = 0
         if self._async_turn_parker is not None:
             freed_slots, freed_pages = self._async_turn_parker.drain_reclaimed()
             if freed_slots:
                 self._free_slots.extend(freed_slots)
+                returned += len(freed_slots)
             if freed_pages:
                 self._free_pages.extend(freed_pages)
+                returned += len(freed_pages)
             hashes = self._async_turn_parker.drain_reclaimed_hashes()
             if hashes and self.prefix_cache is not None:
                 self.prefix_cache.release_pages(hashes)
+                returned += len(hashes)
         if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
             z_rec = self.prefix_cache.drain_reclaimed_pages()
             if z_rec:
                 self._free_pages.extend(z_rec)
+                returned += len(z_rec)
+        return returned
+
+    def wait_until_idle(self) -> None:
+        """Block until every program already dispatched has finished on the device."""
+        jax.block_until_ready((self.gkv, self.slots))
 
     @property
     def free_slot_count(self) -> int:
@@ -5239,9 +5261,8 @@ class LiveTPUv3Engine:
                     self._async_turn_parker.flush()
                     self._drain_async_reclaims()
                 if _avail_for_decode() < extra:
-                    raise RuntimeError(
-                        "Global KV page pool exhausted (remaining pages reserved for in-progress prefill)!"
-                    )
+                    # The remaining pages are reserved for in-progress prefill.
+                    raise KVPagePoolExhausted([sess.session_id])
         sync_budget = (
             mirror_budget_ref if mirror_budget_ref is not None else [self._evict_mirror_budget()]
         )
@@ -5284,7 +5305,7 @@ class LiveTPUv3Engine:
                     if reclaimed:
                         self._free_pages.extend(reclaimed)
             if not self._free_pages:
-                raise RuntimeError("Global KV page pool exhausted!")
+                raise KVPagePoolExhausted([sess.session_id])
             alloc_p = self._free_pages[-1]
             if self._reset_quest_page_fn is not None:
                 self.gkv = self._reset_quest_page_fn(self.gkv, jnp.int32(alloc_p))
@@ -5499,7 +5520,14 @@ class LiveTPUv3Engine:
             self._prefill_compiled, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc,
         )
 
-    def _decode_program(self, *, plain, batch, pages, mode, shared, adaptive, has_dspark, args, executor=None):
+    def _uses_adaptive_verify(self, batch: int) -> bool:
+        return (batch >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
+
+    def _decode_program(self, *, plain, batch, pages, mode, has_dspark, args, executor=None):
+        # Shared-prefix and adaptive verify follow from the batch, so warmup and dispatch
+        # cannot ask for different programs for the same batch.
+        shared = uses_shared_prefix_program(batch)
+        adaptive = (not plain) and self._uses_adaptive_verify(batch)
         if plain:
             cache = self._plain_decode_compiled
             key = (batch, pages, mode, shared, has_dspark)
@@ -5743,7 +5771,7 @@ class LiveTPUv3Engine:
                         else:
                             padded_chunk = min(
                                 (q for q in self.PREFILL_CHUNKS if q >= rem
-                                 and (q > 1, 1, q, pb, "last", True) in self._prefill_compiled),
+                                 and (q > 1, 1, q, pb, PREFILL_LOGITS_MODE, True) in self._prefill_compiled),
                                 default=padded_chunk,
                             )
                             pinned_chunks[pin_key] = padded_chunk
@@ -5761,7 +5789,7 @@ class LiveTPUv3Engine:
                         seq_lens=batch.seq_lens,
                         write_phys=batch.write_phys,
                         write_offs=batch.write_offs,
-                        logits_mode="last" if is_last else "none",
+                        logits_mode=PREFILL_LOGITS_MODE,
                         valid_tok_mask=batch.valid_tok_mask,
                         n_valid_tokens=batch.n_valid_arr,
                     )
@@ -5914,20 +5942,21 @@ class LiveTPUv3Engine:
         processed_pages = (pos + n_valid + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
         pb = self._choose_page_bucket([sess], override_pages=processed_pages)
         bt = self._build_bt_array([sess], pb, limit_pages=processed_pages)
-        logits_mode = "last" if (pos + n_valid == total) else "none"
+        completes_prompt = pos + n_valid == total
         # While secondary background warmup is still compiling smaller buckets (e.g. Q=1024/512/256),
         # pad up to the smallest already-compiled bucket >= n_valid (e.g. Q=2048 from essential)
-        # so live traffic never hits an on-request XLA compile stall.
+        # so live traffic never hits an on-request XLA compile stall. Only warmed keys qualify,
+        # and once every tier has compiled `padded_chunk` itself is warm, so this never runs.
         if (
             self._prefill_compiled
-            and (padded_chunk > 1, 1, padded_chunk, pb, logits_mode, True) not in self._prefill_compiled
+            and (padded_chunk > 1, 1, padded_chunk, pb, PREFILL_LOGITS_MODE, True) not in self._prefill_compiled
         ):
             padded_chunk = min(
                 (
                     q
                     for q in self.PREFILL_CHUNKS
                     if q >= n_valid
-                    and (q > 1, 1, q, pb, logits_mode, True) in self._prefill_compiled
+                    and (q > 1, 1, q, pb, PREFILL_LOGITS_MODE, True) in self._prefill_compiled
                 ),
                 default=padded_chunk,
             )
@@ -5950,11 +5979,11 @@ class LiveTPUv3Engine:
             seq_lens=batch.seq_lens,
             write_phys=batch.write_phys,
             write_offs=batch.write_offs,
-            logits_mode=logits_mode,
+            logits_mode=PREFILL_LOGITS_MODE,
             valid_tok_mask=batch.valid_tok_mask,
             n_valid_tokens=batch.n_valid_arr,
         )
-        if logits_mode == "last":
+        if completes_prompt:
             last_greedy = int(np.asarray(greedy)[0, -1])
             last_tv = np.asarray(tv)[0, -1]
             self._check_live_prefill_logits(last_tv, last_greedy, source="prefill", session_id=session_id)
@@ -6102,7 +6131,8 @@ class LiveTPUv3Engine:
                 )
             )
 
-        max_short_q = min(max(COALESCED_Q_BUCKETS), self.max_context)
+        eff_q_buckets = coalesced_q_buckets(self.max_context)
+        max_short_q = min(max(eff_q_buckets), self.max_context)
         short_group, rest_group = select_coalesced_prefill_group(
             plans,
             max_group_size=COALESCED_BATCH_SIZE,
@@ -6119,9 +6149,6 @@ class LiveTPUv3Engine:
                 for sl in short_group
             )
             pb = self._choose_page_bucket(active_sess, override_pages=max_pages_needed)
-            eff_q_buckets = tuple(qb for qb in COALESCED_Q_BUCKETS if qb <= self.max_context)
-            if not eff_q_buckets:
-                eff_q_buckets = (min(self.PREFILL_CHUNKS),)
             mbatch = build_multi_session_padded_prefill_batch(
                 short_group,
                 {s.session_id: s.prefill_tokens for s in active_sess},
@@ -6141,7 +6168,7 @@ class LiveTPUv3Engine:
                 seq_lens=mbatch.seq_lens,
                 write_phys=mbatch.write_phys,
                 write_offs=mbatch.write_offs,
-                logits_mode="last",
+                logits_mode=PREFILL_LOGITS_MODE,
                 valid_tok_mask=mbatch.valid_tok_mask,
                 n_valid_tokens=mbatch.n_valid_arr,
             )
@@ -6210,34 +6237,24 @@ class LiveTPUv3Engine:
     def warmup_shapes(
         self,
         *,
-        prefill_chunks: tuple[int, ...] = PADDED_PREFILL_BUCKETS,
-        decode_batches: tuple[int, ...] = WARMUP_DECODE_BUCKETS,
-        include_stochastic: bool = True,
-        include_top_p: bool = True,
-        include_greedy: bool = True,
-        include_shared_prefix: bool = True,
-        include_batched_prefill: bool | None = None,
         tier: str = "all",
         max_compile_workers: Optional[int] = None,
         run_dummy_exec: bool = True,
         on_wave_done: Optional[Callable[[], None]] = None,
     ) -> dict[str, Any]:
-        """Compile the selected shapes. Run dummy kernels/helpers only before serving.
+        """Compile every program dispatch can reach at this engine's capacity, by tier.
 
-        Compile-only warmup uses abstract sharded arguments captured at engine init. It
-        can run during serving, even while live decode is donating KV/slot buffers.
+        The shapes come from this engine's own buckets, slots and context through the
+        planner functions dispatch uses, so callers pass no shape lists. Run dummy
+        kernels/helpers only before serving: compile-only warmup uses abstract sharded
+        arguments captured at engine init and can run while live decode donates buffers.
         """
         t0 = time.perf_counter()
         plan = build_tiered_warmup_plan(
-            prefill_chunks=prefill_chunks,
-            decode_batches=decode_batches,
             max_context=self.max_context,
             max_slots=self.max_slots,
-            include_stochastic=include_stochastic,
-            include_top_p=include_top_p,
-            include_greedy=include_greedy,
-            include_shared_prefix=include_shared_prefix,
-            include_batched_prefill=include_batched_prefill,
+            prefill_chunks=self.PREFILL_CHUNKS,
+            decode_batches=decode_batch_buckets(self.max_slots, self.BATCH_BUCKETS),
         ).select(tier)
         if max_compile_workers is None:
             is_tpu = bool(self.devices and self.devices[0].platform == "tpu")
@@ -6288,14 +6305,12 @@ class LiveTPUv3Engine:
         def _submit_decode(shape, executor):
             b = shape.batch_size
             plain = shape.plain or not fused_decode
-            adaptive = (b >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
             width = (_PLAIN_META_HDR if plain else self._dspark_meta_hdr) + pb
             state_args = (dw, dkv) if has_dspark else ()
             args = (*weights, gkv, slots, *state_args, spec(np.int32, b, width))
             request = self._decode_program(
                 plain=plain, batch=b, pages=pb, mode=shape.stochastic_mode,
-                shared=shape.shared_prefix, adaptive=adaptive, has_dspark=has_dspark,
-                args=args, executor=executor,
+                has_dspark=has_dspark, args=args, executor=executor,
             )
             requests.append(request)
             decode_runs.append((b, plain, width, request[0]))
@@ -6452,7 +6467,6 @@ class LiveTPUv3Engine:
         b_pad: int,
         pb: int,
         stochastic_mode: str,
-        use_shared_prefix: bool,
         meta_j: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         """Dispatch one compiled Plain decode step asynchronously on TPU without blocking."""
@@ -6466,8 +6480,7 @@ class LiveTPUv3Engine:
             args += (self._dspark_arrs, self.dkv)
         args += (meta_j,)
         program, _ = self._decode_program(
-            plain=True, batch=b_pad, pages=pb, mode=stochastic_mode, shared=use_shared_prefix,
-            adaptive=False, has_dspark=has_dspark, args=args,
+            plain=True, batch=b_pad, pages=pb, mode=stochastic_mode, has_dspark=has_dspark, args=args,
         )
         result = _compiled_result(program)(*args)
         if has_dspark:
@@ -6489,7 +6502,7 @@ class LiveTPUv3Engine:
     ) -> tuple[PipelineBatchSignature, jax.Array, jax.Array]:
         """Pack metadata and dispatch a Plain decode step asynchronously (returns device futures)."""
         n_act = len(session_ids)
-        b_pad = next((b for b in self.BATCH_BUCKETS if b >= n_act), ((n_act + 7) // 8) * 8)
+        b_pad = decode_batch_bucket(n_act, self.BATCH_BUCKETS)
         temps = list(temperatures) if temperatures is not None else [0.0] * n_act
         tps = list(top_ps) if top_ps is not None else [top_p] * n_act
 
@@ -6497,9 +6510,16 @@ class LiveTPUv3Engine:
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
         # Pass 1: satisfy EVERY mandatory page across the entire batch BEFORE optional lookahead
         # so an earlier row's lookahead can never steal a later row's mandatory page!
+        # A row that finds no page is reported, not fatal: the caller pauses just that session.
+        starved: list[str] = []
         for i in range(n_act):
             s = active_sess[i]
-            self._ensure_pages(s, len(s.token_ids) + 1, respect_prefill_reservations=True)
+            try:
+                self._ensure_pages(s, len(s.token_ids) + 1, respect_prefill_reservations=True)
+            except KVPagePoolExhausted:
+                starved.append(s.session_id)
+        if starved:
+            raise KVPagePoolExhausted(starved)
         if preallocate_lookahead:
             reserved_pf = self._reserved_prefill_pages()
             for i in range(n_act):
@@ -6547,16 +6567,10 @@ class LiveTPUv3Engine:
                 meta[i, 1] = pad_pos
                 meta[i, 4] = pad_pos + 1
 
-        if not any(t > 1e-5 for t in temps):
-            stochastic_mode = "greedy"
-        elif all(tp >= 1.0 - 1e-6 for tp, t in zip(tps, temps) if t > 1e-5):
-            stochastic_mode = "full_vocab"
-        else:
-            stochastic_mode = "top_p"
-
-        if stochastic_mode != "greedy":
-            rng_seed = int(self._rng.integers(0, 2**31 - 1))
-            meta[0, 9] = int(np.uint32(rng_seed).view(np.int32))
+        # Greedy rows emit the target argmax in either sampling program.
+        stochastic_mode = decode_sampling_mode(temps, tps)
+        rng_seed = int(self._rng.integers(0, 2**31 - 1))
+        meta[0, 9] = int(np.uint32(rng_seed).view(np.int32))
         meta[0, 10] = int(shared_p)
 
         sig = make_batch_signature(
@@ -6572,9 +6586,7 @@ class LiveTPUv3Engine:
             use_adaptive=False,
         )
         meta_j = jax.device_put(meta, self._sharding_rep)
-        next_tokens, next_meta = self._dispatch_plain_meta(
-            b_pad, pb, stochastic_mode, use_shared_prefix, meta_j
-        )
+        next_tokens, next_meta = self._dispatch_plain_meta(b_pad, pb, stochastic_mode, meta_j)
         return sig, next_tokens, next_meta
 
     @_serialize_engine_execution
@@ -6584,13 +6596,7 @@ class LiveTPUv3Engine:
         meta_dev: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         """Dispatch a chained Plain decode step directly from on-device `next_meta` (zero H2D!)."""
-        return self._dispatch_plain_meta(
-            sig.b_pad,
-            sig.pb,
-            sig.stochastic_mode,
-            sig.shared_p > 0,
-            meta_dev,
-        )
+        return self._dispatch_plain_meta(sig.b_pad, sig.pb, sig.stochastic_mode, meta_dev)
 
     def configure_session_tools(
         self,
@@ -6825,15 +6831,12 @@ class LiveTPUv3Engine:
         b_pad: int,
         pb: int,
         stochastic_mode: str,
-        use_adaptive: bool,
-        use_shared_prefix: bool,
         meta_j: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Dispatch one compiled DSpark step asynchronously on TPU without blocking."""
         args = (*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j)
         program, _ = self._decode_program(
-            plain=False, batch=b_pad, pages=pb, mode=stochastic_mode, shared=use_shared_prefix,
-            adaptive=use_adaptive, has_dspark=True, args=args,
+            plain=False, batch=b_pad, pages=pb, mode=stochastic_mode, has_dspark=True, args=args,
         )
         self.gkv, self.slots, self.dkv, emitted8, n_accepts, next_meta = _compiled_result(program)(*args)
         return emitted8, n_accepts, next_meta
@@ -6857,14 +6860,21 @@ class LiveTPUv3Engine:
         temps = list(temperatures) if temperatures is not None else [0.0] * n_act
         tps = list(top_ps) if top_ps is not None else [top_p] * n_act
 
-        b_pad = next((b for b in self.BATCH_BUCKETS if b >= n_act), ((n_act + 7) // 8) * 8)
+        b_pad = decode_batch_bucket(n_act, self.BATCH_BUCKETS)
         active_sess = [self.sessions[sid] for sid in session_ids]
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
         # Pass 1: satisfy EVERY mandatory page across the entire batch BEFORE optional lookahead
         # so an earlier row's lookahead can never steal a later row's mandatory page!
+        # A row that finds no page is reported, not fatal: the caller pauses just that session.
+        starved: list[str] = []
         for i in range(n_act):
             s = active_sess[i]
-            self._ensure_pages(s, len(s.token_ids) + verify_q, respect_prefill_reservations=True)
+            try:
+                self._ensure_pages(s, len(s.token_ids) + verify_q, respect_prefill_reservations=True)
+            except KVPagePoolExhausted:
+                starved.append(s.session_id)
+        if starved:
+            raise KVPagePoolExhausted(starved)
         if preallocate_lookahead:
             reserved_pf = self._reserved_prefill_pages()
             for i in range(n_act):
@@ -6910,17 +6920,11 @@ class LiveTPUv3Engine:
                 ]
                 meta[i, 1] = pad_pos
 
-        if not any(t > 1e-5 for t in temps):
-            stochastic_mode = "greedy"
-        elif all(tp >= 1.0 - 1e-6 for tp, t in zip(tps, temps) if t > 1e-5):
-            stochastic_mode = "full_vocab"
-        else:
-            stochastic_mode = "top_p"
-
-        if stochastic_mode != "greedy":
-            rng_seed = int(self._rng.integers(0, 2**31 - 1))
-            meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
-        use_adaptive = (b_pad >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
+        # Greedy rows draft and verify by argmax in either sampling program.
+        stochastic_mode = decode_sampling_mode(temps, tps)
+        rng_seed = int(self._rng.integers(0, 2**31 - 1))
+        meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
+        use_adaptive = self._uses_adaptive_verify(b_pad)
         meta[0, c_base + 3] = int(np.float32(self.adaptive_min_survival).view(np.int32))
         meta[0, c_base + 4] = int(shared_p)
 
@@ -6937,9 +6941,7 @@ class LiveTPUv3Engine:
             use_adaptive=use_adaptive,
         )
         meta_j = jax.device_put(meta, self._sharding_rep)
-        emitted8, n_accepts, next_meta = self._dispatch_dspark_meta(
-            b_pad, pb, stochastic_mode, use_adaptive, use_shared_prefix, meta_j
-        )
+        emitted8, n_accepts, next_meta = self._dispatch_dspark_meta(b_pad, pb, stochastic_mode, meta_j)
         return sig, emitted8, n_accepts, next_meta
 
     @_serialize_engine_execution
@@ -6949,14 +6951,7 @@ class LiveTPUv3Engine:
         meta_dev: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Dispatch a chained DSpark decode step directly from on-device `next_meta` (zero H2D!)."""
-        return self._dispatch_dspark_meta(
-            sig.b_pad,
-            sig.pb,
-            sig.stochastic_mode,
-            sig.use_adaptive,
-            sig.shared_p > 0,
-            meta_dev,
-        )
+        return self._dispatch_dspark_meta(sig.b_pad, sig.pb, sig.stochastic_mode, meta_dev)
 
     def commit_dspark_materialized(
         self,
@@ -7045,10 +7040,10 @@ class LiveTPUv3Engine:
 
         Returns for each session `i` a list of `1..8` newly emitted tokens (`[accepted_drafts..., bonus_token]`),
         where the last token in the list becomes the next step's `anchor_token`!
-        - When all `temperatures <= 1e-5` (or `temperatures is None`), runs the zero-overhead greedy fast path.
-        - When any `temperature > 1e-5` and all stochastic rows have `top_p >= 1.0 - 1e-6`, runs the
+        - When every stochastic row has `top_p >= 1.0 - 1e-6` (including all-greedy batches), runs the
           zero-`top_k` full-vocab distributed Gumbel-max Leviathan path (`stochastic_mode="full_vocab"`).
         - Otherwise runs exact on-device top-256 nucleus (`top_p`) Leviathan verification (`stochastic_mode="top_p"`).
+        - Greedy rows (`temperature <= 1e-5`) draft by argmax and emit the target argmax in both programs.
         Sessions within 7 tokens of `max_context` automatically fall back to `decode_step_plain`.
         """
         n_total = len(session_ids)

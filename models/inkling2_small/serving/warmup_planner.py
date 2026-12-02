@@ -1,7 +1,16 @@
-"""Executable shapes to compile before and after the serving readiness gate."""
+"""The program shapes live dispatch can reach, and the warmup that compiles them first.
+
+Dispatch in `engine.py` and warmup both derive program keys from the functions here,
+so every shape a request can reach is one warmup compiles before traffic. A shape
+decided only at a call site is invisible to warmup and compiles on the scheduler
+thread while it holds the engine lock, freezing every session. Put a new dispatch
+axis here, or better, find a way to run it in a program that already exists.
+"""
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from models.inkling2_small.serving.batched_prefill_driver import (
@@ -11,12 +20,79 @@ from models.inkling2_small.serving.batched_prefill_driver import (
 from models.inkling2_small.serving.prefill_ici import PADDED_PREFILL_BUCKETS
 
 
-WARMUP_DECODE_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32)
-_ESSENTIAL_PREFILL = (2048,)
-_PREFILL_WITHOUT_LOGITS = (512, 1024, 2048)
+DECODE_BATCH_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+# Greedy rows (temperature <= 1e-5) take the target argmax in both programs, so they
+# need no program of their own.
+SAMPLING_MODES = ("full_vocab", "top_p")
+GREEDY_MAX_TEMPERATURE = 1e-5
+FULL_VOCAB_MIN_TOP_P = 1.0 - 1e-6
+# Every prefill chunk returns its last token's logits, even when the caller discards
+# them: one LM-head row is negligible next to the chunk's forward pass, and a
+# logits-free variant would double the prefill programs.
+PREFILL_LOGITS_MODE = "last"
+# Capacity assumed when the engine's slot count is unknown (the engine's default).
+DEFAULT_MAX_SLOTS = 32
+
+# Boot compiles only the essential tier, so readiness waits for as few programs as
+# possible. Until the narrower prefill widths finish compiling in the background, live
+# B=1 prefill pads each chunk up to the widest one, which every chunk fits
+# (`LiveTPUv3Engine.prefill_one_chunk`).
+ESSENTIAL_PREFILL_CHUNKS = (2048,)
 ESSENTIAL_DECODE_BUCKETS = (1, 8)
+# Background compile order: the widths and batches live traffic reaches most come first.
 _SECONDARY_PREFILL_PRIORITY = (1024, 512, 256, 64, 16)
 _SECONDARY_DECODE_PRIORITY = (4, 12, 2, 16, 24, 32)
+
+
+def decode_batch_bucket(n_active: int, buckets: Sequence[int] = DECODE_BATCH_BUCKETS) -> int:
+    """The padded batch of the decode program that runs `n_active` rows."""
+    return next((b for b in buckets if b >= n_active), ((n_active + 7) // 8) * 8)
+
+
+def decode_sampling_mode(temperatures: Sequence[float], top_ps: Sequence[float]) -> str:
+    """`top_p` only when a sampled row truncates its distribution, else `full_vocab`."""
+    truncates = any(
+        float(t) > GREEDY_MAX_TEMPERATURE and float(tp) < FULL_VOCAB_MIN_TOP_P
+        for t, tp in zip(temperatures, top_ps)
+    )
+    return "top_p" if truncates else "full_vocab"
+
+
+def uses_shared_prefix_program(batch_size: int) -> bool:
+    """Multi-row programs always carry the shared-prefix attention path.
+
+    With no shared pages it adds an empty partial that merges exactly, so one program
+    serves batches with and without a shared prefix. One row has nothing to share.
+    """
+    return batch_size >= 2
+
+
+def decode_batch_buckets(
+    max_slots: int, buckets: Sequence[int] = DECODE_BATCH_BUCKETS
+) -> tuple[int, ...]:
+    """Every padded batch that some count of 1..`max_slots` active rows dispatches."""
+    return tuple(sorted({decode_batch_bucket(n, buckets) for n in range(1, max(1, int(max_slots)) + 1)}))
+
+
+def prefill_chunk_buckets(
+    max_context: int | None, buckets: Sequence[int] = PADDED_PREFILL_BUCKETS
+) -> tuple[int, ...]:
+    """Every padded chunk width a prompt of at most `max_context` tokens runs.
+
+    A chunk holds at most `min(max_context, max(buckets))` real tokens and pads to the
+    smallest bucket that fits them, which can exceed `max_context`.
+    """
+    ordered = sorted(set(int(b) for b in buckets))
+    longest = ordered[-1] if max_context is None else min(ordered[-1], max(1, int(max_context)))
+    return tuple(sorted({ordered[bisect_left(ordered, n)] for n in range(1, longest + 1)}))
+
+
+def coalesced_q_buckets(max_context: int | None) -> tuple[int, ...]:
+    """Query widths of the coalesced multi-session prefill at this context limit."""
+    return prefill_chunk_buckets(max_context, COALESCED_Q_BUCKETS)
+
+
+WARMUP_DECODE_BUCKETS = decode_batch_buckets(DEFAULT_MAX_SLOTS)
 
 
 @dataclass(frozen=True)
@@ -28,10 +104,19 @@ class PrefillShape:
 
 @dataclass(frozen=True)
 class DecodeShape:
+    """A decode program. `plain` marks the plain kernel run while speculative decode is on.
+
+    `shared_prefix` follows from the batch size (`uses_shared_prefix_program`); any
+    value passed in is replaced, so a shape dispatch cannot reach cannot be built.
+    """
+
     batch_size: int
     stochastic_mode: str
     shared_prefix: bool = False
     plain: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shared_prefix", uses_shared_prefix_program(self.batch_size))
 
 
 @dataclass(frozen=True)
@@ -62,95 +147,70 @@ class TieredWarmupPlan:
 
 def build_tiered_warmup_plan(
     *,
-    prefill_chunks: tuple[int, ...] = PADDED_PREFILL_BUCKETS,
-    decode_batches: tuple[int, ...] = WARMUP_DECODE_BUCKETS,
-    essential_decode_batches: tuple[int, ...] = ESSENTIAL_DECODE_BUCKETS,
     max_context: int | None = None,
     max_slots: int | None = None,
-    include_stochastic: bool = True,
-    include_top_p: bool = True,
-    include_greedy: bool = True,
-    include_shared_prefix: bool = True,
-    include_batched_prefill: bool | None = None,
+    prefill_chunks: Sequence[int] = PADDED_PREFILL_BUCKETS,
+    decode_batches: Sequence[int] | None = None,
+    essential_decode_batches: Sequence[int] = ESSENTIAL_DECODE_BUCKETS,
 ) -> TieredWarmupPlan:
-    """Restrict warmup by engine capacity and enabled paths; other shapes stay lazy."""
-    eligible_prefill = [
-        q for q in dict.fromkeys(prefill_chunks)
-        if max_context is None or q <= max_context
+    """Every shape dispatch can reach at this capacity, split by when it compiles.
+
+    Which shapes exist comes from the dispatch functions above, so once both tiers
+    have compiled, live dispatch compiles nothing. The essential tier gates readiness
+    and holds only the widest reachable B=1 prefill chunk (live B=1 prefill pads up to
+    it meanwhile) and the full_vocab programs of `essential_decode_batches`. The
+    secondary tier compiles in the background, most-requested shapes first.
+
+    `decode_batches` defaults to every bucket `max_slots` active rows can pad to. With
+    speculative decode off the engine skips the `plain` shapes, whose primary twins
+    already run the plain kernel.
+    """
+    reachable_prefill = prefill_chunk_buckets(max_context, prefill_chunks)
+    # The widest reachable width holds every chunk, so B=1 prefill always has a
+    # compiled program to pad up to even when 2048 is out of reach.
+    essential_qs = {q for q in reachable_prefill if q in ESSENTIAL_PREFILL_CHUNKS} or {reachable_prefill[-1]}
+    prefill_rank = {q: i for i, q in enumerate(_SECONDARY_PREFILL_PRIORITY)}
+    essential_prefill = [PrefillShape(1, q, PREFILL_LOGITS_MODE) for q in reachable_prefill if q in essential_qs]
+    secondary_prefill = [
+        PrefillShape(1, q, PREFILL_LOGITS_MODE)
+        for q in sorted(
+            (q for q in reachable_prefill if q not in essential_qs),
+            key=lambda q: (prefill_rank.get(q, len(prefill_rank)), q),
+        )
     ]
-    essential_prefill_qs = {q for q in eligible_prefill if q in _ESSENTIAL_PREFILL}
-    if not essential_prefill_qs and eligible_prefill:
-        essential_prefill_qs = {max(eligible_prefill)}
-
-    essential_prefill: list[PrefillShape] = []
-    secondary_prefill_qs: list[int] = []
-    for q in eligible_prefill:
-        if q in essential_prefill_qs:
-            essential_prefill.append(PrefillShape(1, q, "last"))
-            if q in _PREFILL_WITHOUT_LOGITS:
-                essential_prefill.append(PrefillShape(1, q, "none"))
-        else:
-            secondary_prefill_qs.append(q)
-
-    priority_prefill = {q: idx for idx, q in enumerate(_SECONDARY_PREFILL_PRIORITY)}
-    secondary_prefill_qs.sort(key=lambda q: (priority_prefill.get(q, len(priority_prefill)), q))
-    secondary_prefill: list[PrefillShape] = []
-    for q in secondary_prefill_qs:
-        secondary_prefill.append(PrefillShape(1, q, "last"))
-        if q in _PREFILL_WITHOUT_LOGITS:
-            secondary_prefill.append(PrefillShape(1, q, "none"))
-
-    warm_coalesced = include_shared_prefix if include_batched_prefill is None else include_batched_prefill
-    if warm_coalesced and (max_slots is None or max_slots >= COALESCED_BATCH_SIZE):
+    if max_slots is None or max_slots >= COALESCED_BATCH_SIZE:
         secondary_prefill.extend(
-            PrefillShape(COALESCED_BATCH_SIZE, q, "last")
-            for q in COALESCED_Q_BUCKETS
-            if max_context is None or q <= max_context
+            PrefillShape(COALESCED_BATCH_SIZE, q, PREFILL_LOGITS_MODE)
+            for q in coalesced_q_buckets(max_context)
         )
 
-    eligible_decode = [
-        b for b in dict.fromkeys(decode_batches)
-        if max_slots is None or b <= max_slots
-    ]
-    essential_decode_set = set(essential_decode_batches)
-    priority_decode = {b: idx for idx, b in enumerate(_SECONDARY_DECODE_PRIORITY)}
+    if decode_batches is None:
+        decode_batches = decode_batch_buckets(DEFAULT_MAX_SLOTS if max_slots is None else max_slots)
+    batches = list(dict.fromkeys(decode_batches))
+    hot = set(essential_decode_batches)
+    decode_rank = {b: i for i, b in enumerate(_SECONDARY_DECODE_PRIORITY)}
 
-    essential_decode: list[DecodeShape] = []
-    secondary_decode_primary: list[DecodeShape] = []
-    secondary_decode_top_p: list[DecodeShape] = []
-    secondary_decode_shared: list[DecodeShape] = []
-    secondary_decode_tail: list[DecodeShape] = []
+    def background_order(b: int) -> tuple[int, int, int]:
+        # Essential batches first, then the most-requested sizes, then by size.
+        return (b not in hot, decode_rank.get(b, len(decode_rank)), b)
 
-    for b in eligible_decode:
-        if include_stochastic:
-            if b in essential_decode_set:
-                essential_decode.append(DecodeShape(b, "full_vocab"))
-            else:
-                secondary_decode_primary.append(DecodeShape(b, "full_vocab"))
-            if b == 1:
-                secondary_decode_primary.append(DecodeShape(b, "full_vocab", plain=True))
-            if include_shared_prefix and b >= 2:
-                secondary_decode_shared.append(DecodeShape(b, "full_vocab", shared_prefix=True))
-        if include_top_p and (b in essential_decode_set or b == 1 or b == 4 or b >= 8):
-            if not include_stochastic and b in essential_decode_set:
-                essential_decode.append(DecodeShape(b, "top_p"))
-            else:
-                secondary_decode_top_p.append(DecodeShape(b, "top_p"))
-        if include_greedy and b == 1:
-            secondary_decode_tail.append(DecodeShape(b, "greedy"))
-
-    secondary_decode_primary.sort(
-        key=lambda s: (0 if s.plain else 1, priority_decode.get(s.batch_size, len(priority_decode)), s.batch_size)
-    )
-    secondary_decode_top_p.sort(
-        key=lambda s: (0 if s.batch_size in essential_decode_set else 1, priority_decode.get(s.batch_size, len(priority_decode)), s.batch_size)
-    )
+    essential_decode = [DecodeShape(b, "full_vocab") for b in batches if b in hot]
+    top_p = [DecodeShape(b, "top_p") for b in sorted(batches, key=background_order)]
+    # The plain kernel also runs beside speculative decode: for rows too close to the
+    # context limit to verify a draft, and for whole batches the draft controller turns
+    # speculation off for. A lone row near the limit is the likeliest, so B=1 leads.
+    lead_plain = [DecodeShape(1, "full_vocab", plain=True)] if 1 in batches else []
     secondary_decode = (
-        secondary_decode_top_p[:1]
-        + secondary_decode_primary
-        + secondary_decode_top_p[1:]
-        + secondary_decode_shared
-        + secondary_decode_tail
+        top_p[:1]
+        + lead_plain
+        + [DecodeShape(b, "full_vocab") for b in sorted(batches, key=background_order) if b not in hot]
+        + top_p[1:]
+        + [
+            DecodeShape(b, mode, plain=True)
+            for b in sorted(batches, key=background_order)
+            for mode in SAMPLING_MODES
+            if DecodeShape(b, mode, plain=True) not in lead_plain
+        ]
     )
 
     return TieredWarmupPlan(

@@ -329,6 +329,11 @@ def test_default_transport_uses_get_and_preserves_sse_and_safe_headers(monkeypat
             "connection": "x-private-hop", "x-private-hop": "never",
         })
     assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/models"), ("POST", CHAT)]
+    # The replica may hold stream headers until admission: wait as long as the
+    # forwarded budget (600 s by default), not a fixed shorter cap.
+    budget_s = int(requests[-1].headers["x-torad-remaining-budget-ms"]) / 1000
+    assert budget_s > 120
+    assert requests[-1].extensions["timeout"]["read"] == pytest.approx(budget_s)
     assert requests[-1].headers["host"] == "a"
     assert "x-private-hop" not in requests[-1].headers
     assert response.content == FIRST + LAST

@@ -113,6 +113,18 @@ def scatter_global_kv_pages(
     return k_pages, v_pages, k_scales, v_scales
 
 
+def global_num_far_pages_v3(q_pos_min: jax.Array, *, page_size: int = BLOCKSPEC_PAGE_SIZE) -> jax.Array:
+    """Number of leading logical pages a global layer reads through Far Split-K for queries `>= q_pos_min`.
+
+    A page is Far only when every one of its tokens is at least `REL_EXTENT - 1` behind the earliest
+    query, so no relative bias reaches it; the Near window covers `[n * page_size, q_pos_min)` instead.
+    Anything that picks Far pages on the attention's behalf (Quest selection) must use this same count,
+    or a page is dropped from both stages or attended by both.
+    """
+    far_tok_limit = jnp.maximum(q_pos_min.astype(jnp.int32) - REL_EXTENT + 1, 0)
+    return far_tok_limit // page_size
+
+
 # ---------------------------------------------------------------------------
 # BlockSpec Far-Page Split-K Pallas Kernel (Dynamic Grid Bound + Shared Prefix)
 # ---------------------------------------------------------------------------
@@ -681,10 +693,14 @@ def global_paged_attention_v3(
     near_k_sc: jax.Array | None = None,
     near_v_sc: jax.Array | None = None,
     near_ring_pos: jax.Array | None = None,
+    far_block_tables: jax.Array | None = None,
 ) -> jax.Array:
     """Exact Inkling 2 global paged attention supporting `qg=1`, `qg=8` (DSpark verify-8), & 291K+.
 
     Accepts either 4D `(num_pages, H_kv, P, D)` OR 5D `(L_glob, num_pages, H_kv, P, D)` KV pools.
+    `block_tables` is always the logical page table; the Near tail reads it. `far_block_tables`
+    (`(B, K)`, e.g. Quest's top-K pages in ascending logical order) replaces it for the Far stage only,
+    which then attends `min(num_far_pages, K)` of its entries.
     When `k_new, v_new` (`(B, Q_len, H_kv, HEAD_DIM)`) are provided, `k_pages/v_pages` are treated
     as **strictly read-only** prior history (`k_pos < q_pos_min`) and the current `Q_len` tokens
     are attended to directly in-register (zero in-loop KV pool scatter copy in XLA `lax.scan`!).
@@ -711,10 +727,9 @@ def global_paged_attention_v3(
         q_padded = q_h
 
     q_pos_min = jnp.min(q_positions, axis=1)  # (B,)
-    prior_limit_1d = q_pos_min if (k_new is not None and v_new is not None) else seq_lens
-    prior_pages = (prior_limit_1d + page_size - 1) // page_size  # (B,)
-    far_tok_limit = jnp.maximum(q_pos_min - REL_EXTENT + 1, 0)
-    num_far_pages = jnp.minimum(far_tok_limit // page_size, prior_pages)
+    num_far_pages = global_num_far_pages_v3(q_pos_min, page_size=page_size)  # (B,)
+    far_bt = block_tables if far_block_tables is None else far_block_tables
+    far_max_pages = far_bt.shape[1]
 
     def _empty_far(_):
         return (
@@ -748,14 +763,14 @@ def global_paged_attention_v3(
             n_shared > 0,
             lambda _: blockspec_shared_prefix_splitk_pallas(
                 q_h, k_pages, v_pages, k_scales, v_scales,
-                block_tables[0], n_shared,
+                far_bt[0], n_shared,
                 layer_idx=layer_idx, num_splits=num_splits, scale=scale, use_pallas=use_pallas,
             ),
             _empty_far,
             None,
         )
-        cols = jnp.minimum(jnp.arange(max_pages, dtype=jnp.int32) + n_shared, max_pages - 1)
-        priv_bt = block_tables[:, cols]
+        cols = jnp.minimum(jnp.arange(far_max_pages, dtype=jnp.int32) + n_shared, far_max_pages - 1)
+        priv_bt = far_bt[:, cols]
         priv_nfar = jnp.maximum(num_far_pages - n_shared, 0)
         acc_pr, m_pr, l_pr = jax.lax.cond(
             jnp.any(priv_nfar > 0),
@@ -773,7 +788,7 @@ def global_paged_attention_v3(
         has_far = jnp.any(num_far_pages > 0)
         acc_far, m_far, l_far = jax.lax.cond(
             has_far,
-            lambda _: _run_per_seq_far(block_tables, num_far_pages),
+            lambda _: _run_per_seq_far(far_bt, num_far_pages),
             _empty_far,
             None,
         )
@@ -822,8 +837,10 @@ def global_paged_attention_v3(
     else:
         k_pos = near_k_start[:, None] + jnp.arange(2 * page_size, dtype=jnp.int32)[None, :]
         dist = q_pos_g[:, :, None] - k_pos[:, None, :]      # (B, q_grp, 2*page_size)
-        prior_limit = prior_limit_1d[:, None, None]
-        valid_near = (k_pos[:, None, :] < prior_limit) & (dist >= 0)
+        # Near slots some query may read. The rest (a recycled page's tail, a ring slot left by an
+        # earlier session) hold stale K/V/scales; p == 0 there, but 0 * NaN == NaN in `p * v_scale`,
+        # so the V scale is zeroed by the same per-key mask before the product.
+        near_key_ok = (k_pos < prior_limit_1d[:, None]) & (k_pos <= jnp.max(q_positions, axis=1)[:, None])
 
         if near_k_ring is not None:
             assert near_v_ring is not None and near_k_sc is not None and near_v_sc is not None
@@ -836,7 +853,7 @@ def global_paged_attention_v3(
             vs_f32 = jnp.take_along_axis(near_v_sc, idx_3d, axis=2).astype(jnp.float32)
             if near_ring_pos is not None:
                 rp_u = jnp.take_along_axis(near_ring_pos, slot_u, axis=1)
-                valid_near = valid_near & (rp_u[:, None, :] == k_pos[:, None, :]) & (rp_u[:, None, :] >= 0)
+                near_key_ok = near_key_ok & (rp_u == k_pos)
         else:
             p0_idx = jnp.minimum(num_far_pages, max_pages - 1)
             p1_idx = jnp.minimum(num_far_pages + 1, max_pages - 1)
@@ -869,6 +886,8 @@ def global_paged_attention_v3(
                 bsz, h_kv, 2 * page_size
             ).astype(jnp.float32)
 
+        valid_near = near_key_ok[:, None, :] & (dist >= 0)
+        vs_f32 = jnp.where(near_key_ok[:, None, :], vs_f32, 0.0)
         rel_bias = _compute_rel_bias_fast(
             r, rel_bias_w, q_positions, k_pos, h_kv=h_kv, k_start=near_k_start
         )
@@ -1117,7 +1136,9 @@ def global_near_subpage_pallas_v3(
                 p_c = jnp.where(valid_c, jnp.exp2(lg_c - m_new), jnp.float32(0.0))
                 l_new = l_prev * alpha + jnp.sum(p_c, axis=-1, keepdims=True)
 
-                p_vs = (p_c * vs_t).astype(jnp.bfloat16)
+                # Tail rows past `plim` belong to whoever used the page before: mask the product so a
+                # stale NaN V scale there cannot turn 0 * NaN into NaN.
+                p_vs = jnp.where(valid_c, p_c * vs_t, jnp.float32(0.0)).astype(jnp.bfloat16)
                 acc_c = jax.lax.dot_general(
                     p_vs, v_t, dimension_numbers=(((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
                 )
@@ -1304,8 +1325,9 @@ def swa_ring_m1_pallas_v3(
         k_t = kr_ref[0].astype(jnp.bfloat16)                            # (1024, 128) bf16
         v_t = vr_ref[0].astype(jnp.bfloat16)                            # (1024, 128) bf16
         ks_t = ks_ref[0, 0:1, :].astype(jnp.float32) * scale_log2
-        vs_t = vs_ref[0, 0:1, :].astype(jnp.float32)
         vf_t = vf_ref[0:1, :]
+        # Ring slots outside the window may hold another session's NaN scale; 0 * NaN is NaN.
+        vs_t = jnp.where(vf_t > 0.5, vs_ref[0, 0:1, :].astype(jnp.float32), jnp.float32(0.0))
 
         if use_rev_t:
             rb_rev_scores = jax.lax.dot_general(
@@ -1586,8 +1608,9 @@ def swa_fused_m1_pallas_v3(
         k_t = kr_ref[0].astype(jnp.bfloat16)  # (1024, 128)
         v_t = vr_ref[0].astype(jnp.bfloat16)  # (1024, 128)
         ks_t = ks_ref[0:1, :].astype(jnp.float32) * jnp.float32(scale_log2)
-        vs_t = vs_ref[0:1, :].astype(jnp.float32)
         vf_t = vf_ref[0:1, :]
+        # Ring slots outside the window may hold another session's NaN scale; 0 * NaN is NaN.
+        vs_t = jnp.where(vf_t > 0.5, vs_ref[0:1, :].astype(jnp.float32), jnp.float32(0.0))
 
         # Zero-pad rbw (16, 1024) -> (128, 1024) in VMEM so MXU runs 1 full 128-wide tile with 0 lane slice!
         rbw_128 = jnp.pad(rbw_ref[...], ((0, 128 - d_rel), (0, 0)))
@@ -1805,11 +1828,14 @@ def swa_ring_attention_v3(
                 t_idx, q_t, r_t, sinks_t, qp_t = scan_inp
                 qp_t_g = jnp.repeat(qp_t, g_ratio, axis=1)  # (B, qt_grp)
                 tile_q_min = jnp.min(qp_t, axis=1)          # (B,)
-                has_ring_t = jnp.any(
+                # Ring slots any query of this tile reads (every query is >= q_pos_min > ring_pos, so
+                # only the window's lower edge depends on the query, and the earliest query is loosest).
+                ring_ok_t = (
                     (ring_pos >= 0)
                     & (ring_pos < q_pos_min[:, None])
                     & ((tile_q_min[:, None] - ring_pos) < sliding_window)
                 )
+                has_ring_t = jnp.any(ring_ok_t)
 
                 def _do_ring_t(_):
                     dist = qp_t_g[:, :, None] - ring_pos[:, None, :]
@@ -1833,7 +1859,8 @@ def swa_ring_attention_v3(
                         0.0,
                     )
                     l_r = jnp.sum(p_r, axis=-1)
-                    p_r_vs = (p_r * vs_ring_f32[:, :, None, :]).astype(jnp.bfloat16)
+                    vs_ok = jnp.where(ring_ok_t[:, None, :], vs_ring_f32, 0.0)
+                    p_r_vs = (p_r * vs_ok[:, :, None, :]).astype(jnp.bfloat16)
                     acc_r = jnp.einsum(
                         "bhqw,bhwd->bhqd", p_r_vs, v_ring.astype(jnp.bfloat16), preferred_element_type=jnp.float32
                     )
@@ -1921,7 +1948,8 @@ def swa_ring_attention_v3(
                 m_max = jnp.maximum(jnp.max(logits, axis=-1), sinks_t)
                 probs = jnp.where(valid[:, None, :, :], jnp.exp2((logits - m_max[:, :, :, None]) * LOG2E), 0.0)
                 l_sum = jnp.sum(probs, axis=-1) + jnp.exp2((sinks_t - m_max) * LOG2E)
-                probs_vs = (probs * vs_ring_f32[:, :, None, :]).astype(jnp.bfloat16)
+                vs_ok = jnp.where(jnp.any(valid, axis=1)[:, None, :], vs_ring_f32, 0.0)
+                probs_vs = (probs * vs_ok[:, :, None, :]).astype(jnp.bfloat16)
                 out_h = jnp.einsum(
                     "bhqw,bhwd->bhqd", probs_vs, v_ring.astype(jnp.bfloat16), preferred_element_type=jnp.float32
                 ) / jnp.maximum(l_sum[:, :, :, None], 1e-12)
@@ -1978,6 +2006,11 @@ def swa_ring_attention_v3(
 
     if k_new is not None and v_new is not None:
         q_pos_min = jnp.min(q_positions, axis=1)  # (B,)
+        # Ring slots any query reads (all queries are >= q_pos_min > ring_pos; the earliest has the
+        # loosest window edge). Other slots may hold a previous session's NaN V scale.
+        ring_ok = (
+            (ring_pos >= 0) & (ring_pos < q_pos_min[:, None]) & ((q_pos_min[:, None] - ring_pos) < sliding_window)
+        )
 
         def _run_ring(_):
             dist = q_pos_g[:, :, None] - ring_pos[:, None, :]  # (B, q_grp, W)
@@ -2002,7 +2035,8 @@ def swa_ring_attention_v3(
                 0.0,
             )
             l_r = jnp.sum(p_r, axis=-1)
-            p_r_vs = (p_r * vs_ring_f32[:, :, None, :]).astype(jnp.bfloat16)
+            vs_ok = jnp.where(ring_ok[:, None, :], vs_ring_f32, 0.0)
+            p_r_vs = (p_r * vs_ok[:, :, None, :]).astype(jnp.bfloat16)
             acc_r = jnp.einsum(
                 "bhqw,bhwd->bhqd", p_r_vs, v_ring.astype(jnp.bfloat16), preferred_element_type=jnp.float32
             )
@@ -2013,9 +2047,7 @@ def swa_ring_attention_v3(
             # safely to 0.0 when empty), so skipping 40x jax.lax.cond saves -0.16ms and unlocks fusion!
             m_ring, l_ring, acc_ring = _run_ring(None)
         else:
-            has_ring = jnp.any(
-                (ring_pos >= 0) & (ring_pos < q_pos_min[:, None]) & ((q_pos_min[:, None] - ring_pos) < sliding_window)
-            )
+            has_ring = jnp.any(ring_ok)
 
             def _empty_ring(_):
                 return (
@@ -2079,7 +2111,8 @@ def swa_ring_attention_v3(
     m_max = jnp.maximum(jnp.max(logits, axis=-1), sinks_h)
     probs = jnp.where(valid[:, None, :, :], jnp.exp2((logits - m_max[:, :, :, None]) * LOG2E), 0.0)
     l_sum = jnp.sum(probs, axis=-1) + jnp.exp2((sinks_h - m_max) * LOG2E)
-    probs_vs = (probs * vs_ring_f32[:, :, None, :]).astype(jnp.bfloat16)
+    vs_ok = jnp.where(jnp.any(valid, axis=1)[:, None, :], vs_ring_f32, 0.0)
+    probs_vs = (probs * vs_ok[:, :, None, :]).astype(jnp.bfloat16)
     out_h = jnp.einsum(
         "bhqw,bhwd->bhqd", probs_vs, v_ring.astype(jnp.bfloat16), preferred_element_type=jnp.float32
     ) / jnp.maximum(l_sum[:, :, :, None], 1e-12)
@@ -2128,7 +2161,12 @@ def _scan_prior_pages_for_queries(
         k_start_p = p_i * page_size
         k_pos_p = k_start_p + jnp.arange(page_size, dtype=jnp.int32)
         dist = q_pos_g[:, None] - k_pos_p[None, :]
-        valid_p = in_bounds & (k_pos_p[None, :] < start_pos_i32) & (dist >= 0)
+        # Page slots any query may read (all queries are >= start_pos > k_pos; the earliest query has
+        # the loosest window edge). Slots past start_pos are a recycled page's stale tail.
+        key_ok_p = in_bounds & (k_pos_p < start_pos_i32)
+        if is_swa:
+            key_ok_p = key_ok_p & ((jnp.min(q_pos_g) - k_pos_p) < sliding_window)
+        valid_p = key_ok_p[None, :] & (dist >= 0)
         if is_swa:
             valid_p = valid_p & (dist < sliding_window)
 
@@ -2148,7 +2186,7 @@ def _scan_prior_pages_for_queries(
             kp_bf16 = kp_g[0]
             vp_bf16 = vp_g[0]
             ks_f32 = ks_g[0].astype(jnp.float32) * scale
-            vs_f32 = vs_g[0].astype(jnp.float32)
+            vs_f32 = jnp.where(key_ok_p[None, :], vs_g[0].astype(jnp.float32), 0.0)
 
             rb = _compute_rel_bias_fast(
                 r_b, rel_bias_w, q_pos_b, k_pos_p[None, :],
@@ -2214,7 +2252,7 @@ def _attend_prior_near_ring_for_queries(
         kp_bf16 = kr_3d[:, slot_u, :].astype(jnp.bfloat16)
         vp_bf16 = vr_3d[:, slot_u, :].astype(jnp.bfloat16)
         ks_f32 = ks_2d[:, slot_u].astype(jnp.float32) * scale
-        vs_f32 = vs_2d[:, slot_u].astype(jnp.float32)
+        vs_f32 = jnp.where(valid_u[None, :], vs_2d[:, slot_u].astype(jnp.float32), 0.0)
         rb = _compute_rel_bias_fast(
             r_b, rel_bias_w, q_pos_b, k_pos_u[None, :],
             h_kv=h_kv, k_start=k0_near, q_contiguous=True,
@@ -2305,8 +2343,7 @@ def chunked_prefill_attention_v3(
     if has_prior_pool and not is_swa:
         page_size = k_pages.shape[-2]
         n_prior_pages = block_table.shape[0]
-        far_tok_limit = jnp.maximum(start_pos_i32 - REL_EXTENT + 1, 0)
-        num_far_pages = jnp.minimum(far_tok_limit // page_size, n_prior_pages)
+        num_far_pages = jnp.minimum(global_num_far_pages_v3(start_pos_i32, page_size=page_size), n_prior_pages)
         q_pad = ((q_grp + 7) // 8) * 8
         if q_pad > q_grp:
             q_padded = jnp.pad(q_h[None, ...], ((0, 0), (0, 0), (0, q_pad - q_grp), (0, 0)))
