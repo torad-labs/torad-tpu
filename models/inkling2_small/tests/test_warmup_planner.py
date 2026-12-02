@@ -32,11 +32,22 @@ def test_first_traffic_waits_only_for_essential_shapes():
     plan = build_tiered_warmup_plan()
     assert plan.essential.slot_page_helpers
     assert not plan.secondary.slot_page_helpers
-    # Boot waits for one prefill width (B=1 prefill pads up to it) and two decode programs.
+    # Boot waits for one prefill width (B=1 prefill pads up to it), essential (1, 8, 16, 32)
+    # DSpark decode programs, and (1, 32) plain fallback programs so live decode never compiles.
     assert _prefill(plan.essential) == {(1, 2048, "last")}
     assert _decode(plan.essential) == {
         (1, "full_vocab", False, False),
+        (1, "top_p", False, False),
         (8, "full_vocab", True, False),
+        (8, "top_p", True, False),
+        (16, "full_vocab", True, False),
+        (16, "top_p", True, False),
+        (32, "full_vocab", True, False),
+        (32, "top_p", True, False),
+        (1, "full_vocab", False, True),
+        (1, "top_p", False, True),
+        (32, "full_vocab", True, True),
+        (32, "top_p", True, True),
     }
 
 
@@ -107,7 +118,10 @@ def test_explicit_buckets_are_respected():
     combined = plan.select("all")
     assert _prefill(combined) == {(1, 64, "last"), (1, 256, "last")}
     assert len(combined.decode) == len(_decode(combined)) == 8
-    assert _decode(plan.essential) == {(2, "full_vocab", True, False)}
+    assert _decode(plan.essential) == {
+        (2, "full_vocab", True, False),
+        (2, "top_p", True, False),
+    }
 
 
 @pytest.fixture
@@ -250,7 +264,7 @@ def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_
     engine.max_context = 16
     engine.max_slots = 16
     get_fused = engine._get_fused_dspark_fn
-    held = (2, 16)
+    held = (2, 12)
     compile_started = {b: Event() for b in held}
     release = {b: Event() for b in held}
     joined = Event()
@@ -325,8 +339,8 @@ def test_essential_dummy_dispatch_warms_helpers_and_leaves_reserved_state_unchan
     assert helpers == [True]
     assert summary["ran_slot_page_helpers"]
     assert summary["workers"] == 1
-    # The widest reachable prefill width (B=1 prefill pads up to it) and its commit, and B=1 full_vocab decode.
-    assert summary["compiled"] == 3
+    # The widest reachable prefill width + commit, plus B=1 and ceiling B=2 fused & plain decode in both modes.
+    assert summary["compiled"] == 10
     assert tuple(int(arr[0]) for arr in (engine.gkv, engine.slots, engine.dkv)) == (0, 0, 0)
 
 
@@ -388,8 +402,7 @@ def _dispatch_engine(*, max_slots, max_context, dspark, prefix_cache):
     engine.PAGE_BUCKETS = (engine.max_pages_per_seq,)
     engine.draft_depth = 7 if dspark else 0
     engine._verify_q = engine.draft_depth + 1
-    engine._dspark_meta_c_base = 4 + 2 * engine._verify_q
-    engine._dspark_meta_hdr = engine._dspark_meta_c_base + 5
+    engine._init_batch_draft_depths(None)
     engine.enable_adaptive_verify = None
     engine.adaptive_min_survival = 0.15
     state = object() if dspark else None
@@ -404,6 +417,11 @@ def _dispatch_engine(*, max_slots, max_context, dspark, prefix_cache):
     engine.weights = SimpleNamespace(unpadded_vocab_size=_VOCAB)
     engine._rng = np.random.default_rng(0)
     engine.total_prefill_tokens = 0
+    engine.total_decode_tokens = 0
+    engine.dspark_steps = 0
+    engine.dspark_accepted_total = 0
+    engine._dspark_bucket_stats = {}
+    engine._dspark_last_dispatch_ts = {}
     # Session and allocator state the numerical canary probe opens and closes.
     engine.sessions = {}
     engine._free_slots = list(range(max_slots, 0, -1))
@@ -435,8 +453,11 @@ def _fake_program(kind, key):
         return gkv, slots, meta[:, 0], meta
 
     def fused(gkv, slots, dw, dkv, meta):
-        b = np.asarray(meta).shape[0]
-        return gkv, slots, dkv, np.zeros((b, 8), np.int32), np.ones((b,), np.int32), meta
+        meta_arr = np.asarray(meta)
+        b = meta_arr.shape[0]
+        pb = int(key[1]) if isinstance(key, tuple) and len(key) >= 2 else 0
+        vq = max(1, (meta_arr.shape[1] - pb - 9) // 2) if pb > 0 else 8
+        return gkv, slots, dkv, np.zeros((b, vq), np.int32), np.ones((b,), np.int32), meta
 
     return {"prefill": prefill, "prefill_commit": commit, "plain_decode": plain, "dspark_decode": fused}[kind]
 
@@ -617,6 +638,89 @@ def test_before_background_warmup_ends_b1_prefill_pads_up_to_an_essential_progra
                 first = None
                 while first is None:
                     _, first = engine.prefill_one_chunk("p", max_chunk_tokens=cap)
+    assert compiled_while_serving == []
+
+
+def test_before_background_warmup_ends_all_live_decode_and_prefill_compile_nothing():
+    """Permanent invariant: after ONLY `tier='essential'` (before background secondary warmup completes),
+    ALL live traffic across `n in 1..max_slots` (`max_slots=32`) — DSpark decode, plain decode fallback
+    (including near-`max_context` spillover), `B=1` text + vision prefill, and `prefill_batched_chunks` —
+    MUST pad into already-warm essential programs and compile NOTHING on the live serving thread!
+    """
+    from models.inkling2_small.serving import engine as runtime
+
+    engine, caches = _dispatch_engine(
+        max_slots=32, max_context=8192, dspark=True, prefix_cache=True,
+    )
+    engine.vision_encoder = object()
+    names = {id(cache): name for name, cache in caches.items()}
+    serving = False
+    compiled_while_serving = []
+
+    def compile_once(cache, key, lower, executor=None, shape_desc=None):
+        if serving or executor is None:
+            compiled_while_serving.append((names[id(cache)], key))
+        program = cache[key] = _fake_program(names[id(cache)], key)
+        return program, True
+
+    engine._compile_once = compile_once
+    engine.warmup_shapes(tier="essential", run_dummy_exec=False, max_compile_workers=1)
+
+    serving = True
+    # 1. Drive ALL `n in 1..32` across DSpark & plain async pipeline decode in all sampling/shared-prefix regimes.
+    _drive_decode(engine, dspark=True)
+
+    # 2. Drive synchronous `decode_step_dspark` and near-`max_context` plain spillover across ALL `n in 1..32`.
+    for n in range(1, engine.max_slots + 1):
+        for mode_temps, mode_tps in (([0.0] * n, [1.0] * n), ([0.8] * n, [0.9] * n)):
+            engine.sessions = {}
+            engine._free_pages = list(range(10_000, 12_000))
+            sids = []
+            for i in range(n):
+                sid = f"sync-{i}"
+                sess = engine.sessions[sid] = _new_session(sid, i + 1)
+                # Mix normal-length rows with a near-max_context row (`max_context - 1`) that forces plain fallback!
+                tok_len = (engine.max_context - 1) if (i == 0 and n % 3 == 0) else 256
+                sess.token_ids = [1] * tok_len
+                engine._ensure_pages(sess, tok_len + 1)
+                sids.append(sid)
+            out = engine.decode_step_dspark(sids, [1] * n, temperatures=mode_temps, top_ps=mode_tps)
+            assert len(out) == n and all(len(row) >= 1 for row in out)
+
+    # 3. Drive `B=1` text prefill, `prefill_batched_chunks`, and canary probes while secondary is still cold.
+    _drive_prefill(engine)
+
+    # 4. Drive `B=1` vision prefill AND mixed vision + text `prefill_batched_chunks`.
+    emb = np.ones((8, runtime.HIDDEN_SIZE), dtype=np.float32)
+    for total in (64, 300, 1500, 2500):
+        for cap in (None, 256, 512):
+            engine.sessions = {}
+            engine._free_pages = list(range(1, 128))
+            s_vis = _new_session("vis", 1)
+            s_vis.prefill_tokens = [1] * 12 + list(range(-2008, -2000)) + [1] * (total - 20)
+            s_vis.vision_spans = ((12, 20, emb),)
+            engine.sessions["vis"] = s_vis
+            engine._ensure_pages(s_vis, total)
+            first = None
+            while first is None:
+                cn, first = engine.prefill_one_chunk("vis", max_chunk_tokens=cap)
+                assert cn > 0
+
+    engine.sessions = {}
+    engine._free_pages = list(range(1, 128))
+    s_v0 = _new_session("mv0", 1)
+    s_v0.prefill_tokens = [1] * 8 + list(range(-2008, -2000)) + [1] * 184
+    s_v0.vision_spans = ((8, 16, emb),)
+    engine.sessions["mv0"] = s_v0
+    engine._ensure_pages(s_v0, 200)
+    for j in range(1, 4):
+        _prefill_session(engine, f"mt{j}", j + 1, 200, 0)
+    pending_mix = ["mv0", "mt1", "mt2", "mt3"]
+    while pending_mix:
+        res_mix = engine.prefill_batched_chunks(pending_mix, max_total_tokens=2048)
+        pending_mix = [sid for sid, (_, ftok) in zip(pending_mix, res_mix) if ftok is None]
+    engine.sessions = {}
+
     assert compiled_while_serving == []
 
 

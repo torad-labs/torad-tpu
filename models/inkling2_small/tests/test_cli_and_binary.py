@@ -90,3 +90,103 @@ def test_pack_tarball_is_deterministic_and_launcher_honors_xla_preset(tmp_path):
     (b2 / "torad-tpu-serve").write_bytes(b"\x7fELF-stub")
     tar2, sha2, _ = pack_tarball_and_checksums(b2, tmp_path / "run2")
     assert sha1 == sha2 and tar1.read_bytes() == tar2.read_bytes()
+
+
+def test_cli_rejects_nonfinite_and_negative_float_args():
+    for bad in ("nan", "inf", "-inf", "-0.5"):
+        with pytest.raises(ValueError, match="--host-kv-gb"):
+            parse_server_args([f"--host-kv-gb={bad}"], environ={})
+        with pytest.raises(ValueError, match="--host-kv-gb"):
+            parse_server_args([], environ={"TORAD_TPU_HOST_KV_GB": bad})
+    assert parse_server_args(["--host-kv-gb", "0"], environ={}).host_kv_gb == 0.0
+
+    for bad in ("nan", "inf", "-inf"):
+        with pytest.raises(ValueError, match="--idle-offload-ttl-seconds"):
+            parse_server_args([f"--idle-offload-ttl-seconds={bad}"], environ={})
+        with pytest.raises(ValueError, match="--idle-offload-ttl-seconds"):
+            parse_server_args([], environ={"TORAD_TPU_IDLE_OFFLOAD_TTL_S": bad})
+    assert parse_server_args(["--idle-offload-ttl-seconds", "0"], environ={}).idle_offload_ttl_s == 0.0
+    assert parse_server_args(["--idle-offload-ttl-seconds=-10"], environ={}).idle_offload_ttl_s == -10.0
+
+    for bad in ("nan", "inf", "-inf", "0", "-4"):
+        with pytest.raises(ValueError, match="--kv-disk-gb"):
+            parse_server_args([f"--kv-disk-gb={bad}"], environ={})
+        with pytest.raises(ValueError, match="--kv-disk-gb"):
+            parse_server_args([], environ={"TORAD_TPU_KV_DISK_GB": bad})
+
+
+def test_disable_default_xla_flags_honored_by_prefill_ici():
+    from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
+
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        env: dict[str, str] = {"TORAD_TPU_DISABLE_DEFAULT_XLA_FLAGS": truthy}
+        out = ensure_v5p_libtpu_flags(env)
+        assert out == ""
+        assert "LIBTPU_INIT_ARGS" not in env
+
+    for falsy in ("0", "false", "no", "off", ""):
+        env_on: dict[str, str] = {"TORAD_TPU_DISABLE_DEFAULT_XLA_FLAGS": falsy}
+        out_on = ensure_v5p_libtpu_flags(env_on)
+        assert out_on == V5P_PRODUCTION_LIBTPU_FLAGS
+        assert env_on["LIBTPU_INIT_ARGS"] == V5P_PRODUCTION_LIBTPU_FLAGS
+
+    # Explicit TORAD_TPU_XLA_PRESET still takes precedence when set
+    env_preset: dict[str, str] = {
+        "TORAD_TPU_DISABLE_DEFAULT_XLA_FLAGS": "1",
+        "TORAD_TPU_XLA_PRESET": "lhs_async_collectives",
+    }
+    assert ensure_v5p_libtpu_flags(env_preset) != ""
+
+
+def test_launcher_sigpipe_and_bundle_wheel_and_skip_tarball_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+    import tomllib
+    import scripts.build_binary as bb
+
+    # B1: Launcher must install Python signal handlers & ignore SIGPIPE
+    assert "#include <signal.h>" in bb._LAUNCHER_C_TEMPLATE
+    assert "signal(SIGPIPE, SIG_IGN)" in bb._LAUNCHER_C_TEMPLATE
+    assert "config.install_signal_handlers = 1" in bb._LAUNCHER_C_TEMPLATE
+
+    # B2: Missing mandatory multimodal wheels must fail release builds by default
+    def _fail_run(*_a, **_kw):
+        return subprocess.CompletedProcess(args=["pip"], returncode=1, stdout="", stderr="offline")
+
+    monkeypatch.setattr(bb.subprocess, "run", _fail_run)
+    monkeypatch.setattr(bb, "_download_pypi_linux_x86_64_wheel", lambda *_a, **_kw: None)
+
+    with pytest.raises(RuntimeError, match="Pillow|pillow|pypdfium2"):
+        bb.bundle_multimodal_wheels(tmp_path / "fail_bundle")
+
+    # Offline opt-in (`allow_missing_wheels=True`) permits dry-run tests cleanly
+    assert bb.bundle_multimodal_wheels(tmp_path / "ok_offline_bundle", allow_missing_wheels=True) == []
+
+    # B4: skip_tarball=True must NOT emit an upload_command pointing to a stale tarball
+    stale_tar = tmp_path / "out" / "torad-tpu-serve-linux-x86_64.tar.gz"
+    stale_tar.parent.mkdir(parents=True, exist_ok=True)
+    stale_tar.write_bytes(b"stale-archive")
+
+    def _fake_launcher(bdir: Path) -> Path:
+        p = bdir / "torad-tpu-serve"
+        p.write_bytes(b"\x7fELF-launcher")
+        return p
+
+    monkeypatch.setattr(bb, "compile_cython_modules", lambda *_a, **_kw: {"m": {"path": "lib_so/m.so", "bytes": 8, "sha256": "00"}})
+    monkeypatch.setattr(bb, "build_native_launcher", _fake_launcher)
+    monkeypatch.setattr(bb, "_verify_source_free_bundle", lambda _b: None)
+
+    manifest = bb.build_bundle(
+        stale_tar.parent,
+        skip_tarball=True,
+        allow_missing_wheels=True,
+    )
+    assert manifest["tarball"] is None
+    assert manifest["r2_deploy"]["upload_command"] is None
+
+    # C2: pyproject.toml includes uvicorn, Pillow, and pypdfium2
+    pyproj = tomllib.loads((bb.REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps_lower = [d.lower() for d in pyproj["project"]["dependencies"]]
+    assert any(d.startswith("uvicorn") for d in deps_lower)
+    assert any(d.startswith("pillow") for d in deps_lower)
+    assert any(d.startswith("pypdfium2") for d in deps_lower)
+

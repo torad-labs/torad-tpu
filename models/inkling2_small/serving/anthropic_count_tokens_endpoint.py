@@ -1,16 +1,17 @@
 """Exact local Anthropic-style token counts without storing prompt content.
 
-Normalization follows the Inkling Anthropic text/tool rendering path. Unsupported
-content such as images and documents is rejected rather than assigned a made-up
-count. The caller supplies the same tokenizer and renderer used for inference.
+Normalization follows the Inkling Anthropic text/multimodal/tool rendering path.
+Malformed content blocks are rejected before reaching the encoder.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from hashlib import blake2b
+from hashlib import blake2b, sha256
 import json
 import math
 from operator import index
@@ -19,7 +20,7 @@ from threading import Lock
 import time
 from typing import Any
 
-from .chat_format import INKLING2_EFFORT_MAP
+from .chat_format import INKLING2_EFFORT_MAP, fetch_safe_remote_media_bytes
 from .compaction_guard import DEFAULT_ADVERTISED_CONTEXT, DEFAULT_PHYSICAL_MAX_CONTEXT
 
 
@@ -27,6 +28,7 @@ _Messages = list[dict[str, Any]]
 _Tools = list[dict[str, Any]] | None
 _Encode = Callable[[_Messages, _Tools, str | None], int]
 _CANONICAL_JSON = json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+_ALLOWED_IMAGE_MEDIA = frozenset(("image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"))
 
 
 @dataclass(frozen=True)
@@ -64,18 +66,157 @@ def _text_blocks(blocks: list[Any], field: str) -> str:
     return "\n".join(parts)
 
 
+def collapse_multimodal_parts(parts: list[dict[str, Any]]) -> str | list[dict[str, Any]]:
+    """Collapse pure-text or adjacent text blocks identically across count_tokens and generation."""
+    if not parts:
+        return ""
+    has_non_text = any(p.get("type") != "text" for p in parts)
+    if not has_non_text:
+        return "\n".join(str(p.get("text", "")) for p in parts)
+    merged: list[dict[str, Any]] = []
+    txt_buf: list[str] = []
+    for p in parts:
+        if p.get("type") == "text":
+            txt_buf.append(str(p.get("text", "")))
+        else:
+            if txt_buf:
+                merged.append({"type": "text", "text": "\n".join(txt_buf)})
+                txt_buf.clear()
+            merged.append(p)
+    if txt_buf:
+        merged.append({"type": "text", "text": "\n".join(txt_buf)})
+    return merged
+
+
+def _normalize_anthropic_image_block(
+    block: Mapping[str, Any],
+    field: str,
+    *,
+    vision_enabled: bool = True,
+    non_text_placeholder: str = "[{kind} omitted: TPU vision encoder not loaded yet]",
+) -> list[dict[str, Any]]:
+    kind = str(block.get("type") or "image")
+    if kind == "image_bytes":
+        raw = block.get("bytes")
+        if not isinstance(raw, (bytes, bytearray)) or len(raw) < 8:
+            raise ValueError(f"{field} image_bytes must contain valid image bytes")
+        if not vision_enabled:
+            return []
+        raw_b = bytes(raw)
+        media = str(block.get("media_type") or "image/png")
+        sha = block.get("sha256")
+        if not isinstance(sha, str) or len(sha) < 16:
+            sha = sha256(raw_b).hexdigest()
+        return [{"type": "image_bytes", "bytes": raw_b, "media_type": media, "sha256": sha}]
+
+    source = block.get("source")
+    if not isinstance(source, Mapping):
+        raise ValueError(f"{field} image.source must be an object")
+    stype = source.get("type")
+    if stype == "base64":
+        media = source.get("media_type")
+        if not isinstance(media, str) or media.lower() not in _ALLOWED_IMAGE_MEDIA:
+            raise ValueError(f"{field} image.source.media_type must be a supported image/* MIME type")
+        b64_data = source.get("data")
+        if not isinstance(b64_data, str) or not b64_data.strip():
+            raise ValueError(f"{field} image.source.data must be a non-empty base64 string")
+        try:
+            raw_b = base64.b64decode(b64_data, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"{field} invalid base64 image data: {exc}") from exc
+        if len(raw_b) < 8:
+            raise ValueError(f"{field} decoded image data is too short")
+        if not vision_enabled:
+            return [{"type": "text", "text": non_text_placeholder.format(kind=kind)}]
+        return [
+            {
+                "type": "image_bytes",
+                "bytes": raw_b,
+                "media_type": media.lower(),
+                "sha256": sha256(raw_b).hexdigest(),
+            }
+        ]
+    if stype == "url":
+        url = source.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError(f"{field} image.source.url must be a non-empty string")
+        u_str = url.strip()
+        u_low = u_str.lower()
+        if u_low.startswith("data:"):
+            comma = u_str.find(",")
+            if comma < 0 or ";base64" not in u_str[:comma].lower():
+                raise ValueError(f"{field} data URI image must be base64-encoded")
+            meta = u_str[5:comma].split(";", 1)[0].strip().lower()
+            if meta and meta not in _ALLOWED_IMAGE_MEDIA:
+                raise ValueError(f"{field} unsupported image data URI media_type: {meta!r}")
+            try:
+                raw_b = base64.b64decode(u_str[comma + 1 :], validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(f"{field} invalid base64 data URI: {exc}") from exc
+            if len(raw_b) < 8:
+                raise ValueError(f"{field} decoded image data URI is too short")
+            if not vision_enabled:
+                return [{"type": "text", "text": non_text_placeholder.format(kind=kind)}]
+            return [
+                {
+                    "type": "image_bytes",
+                    "bytes": raw_b,
+                    "media_type": meta or "image/png",
+                    "sha256": sha256(raw_b).hexdigest(),
+                }
+            ]
+        if u_low.startswith(("http://", "https://")):
+            if not vision_enabled:
+                return [{"type": "text", "text": non_text_placeholder.format(kind=kind)}]
+            mtype, raw_b = fetch_safe_remote_media_bytes(u_str)
+            if len(raw_b) < 8:
+                raise ValueError(f"{field} remote image data is too short")
+            return [
+                {
+                    "type": "image_bytes",
+                    "bytes": raw_b,
+                    "media_type": mtype,
+                    "sha256": sha256(raw_b).hexdigest(),
+                }
+            ]
+    raise ValueError(f"{field} unsupported or malformed image source")
+
+
+def _tool_result_content(
+    blocks: list[Any], field: str, *, vision_enabled: bool = True
+) -> str | list[dict[str, Any]]:
+    has_media = any(
+        isinstance(b, Mapping) and b.get("type") in ("image", "image_bytes")
+        for b in blocks
+    )
+    if not has_media:
+        return _text_blocks(blocks, field)
+    parts: list[dict[str, Any]] = []
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            raise ValueError(f"{field} blocks must be objects")
+        btype = block.get("type")
+        if btype == "text" and isinstance(block.get("text"), str):
+            parts.append({"type": "text", "text": block["text"]})
+        elif btype in ("image", "image_bytes"):
+            parts.extend(
+                _normalize_anthropic_image_block(block, field, vision_enabled=vision_enabled)
+            )
+        else:
+            raise ValueError(f"{field} contains unsupported block type {btype!r}")
+    return collapse_multimodal_parts(parts)
+
+
 def _tool_arguments(value: Any) -> str:
     if not isinstance(value, Mapping):
         raise ValueError("tool_use.input must be an object")
-    # The prompt renderer respects the original order of arguments. Keeping
-    # them as a string prevents the canonical digest from sorting their keys.
     try:
         return json.dumps(dict(value), ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         raise ValueError("tool_use.input must contain valid JSON") from None
 
 
-def _append_message(out: _Messages, message: Any) -> None:
+def _append_message(out: _Messages, message: Any, *, vision_enabled: bool = True) -> None:
     if not isinstance(message, Mapping) or message.get("role") not in ("user", "assistant"):
         raise ValueError("messages must contain user or assistant objects")
     role = message["role"]
@@ -86,17 +227,23 @@ def _append_message(out: _Messages, message: Any) -> None:
     if not isinstance(content, list):
         raise ValueError("message content must be text or a list of content blocks")
 
-    texts, reasons, calls, results = [], [], [], []
+    user_parts: list[dict[str, Any]] = []
+    reasons, calls, results = [], [], []
     for block in content:
         if not isinstance(block, Mapping):
             raise ValueError("message content blocks must be objects")
         kind = block.get("type")
         if kind == "text" and isinstance(block.get("text"), str):
-            texts.append(block["text"])
+            user_parts.append({"type": "text", "text": block["text"]})
+        elif role == "user" and kind in ("image", "image_bytes"):
+            user_parts.extend(
+                _normalize_anthropic_image_block(
+                    block, "message.content", vision_enabled=vision_enabled
+                )
+            )
         elif role == "assistant" and kind == "thinking" and isinstance(block.get("thinking"), str):
             reasons.append(block["thinking"])
         elif role == "assistant" and kind == "redacted_thinking" and isinstance(block.get("data"), str):
-            # Redacted history and thinking signatures are not rendered.
             continue
         elif role == "assistant" and kind == "tool_use":
             calls.append({
@@ -111,18 +258,21 @@ def _append_message(out: _Messages, message: Any) -> None:
             call_id = _required_text(block.get("tool_use_id"), "tool_result.tool_use_id")
             result = block.get("content", "")
             if isinstance(result, list):
-                result = _text_blocks(result, "tool_result.content")
-            if not isinstance(result, str):
-                raise ValueError("tool_result.content must be text or a list of text blocks")
+                result = _tool_result_content(
+                    result, "tool_result.content", vision_enabled=vision_enabled
+                )
+            elif not isinstance(result, str):
+                raise ValueError("tool_result.content must be text or a list of content blocks")
             results.append({"role": "tool", "tool_call_id": call_id, "content": result})
         else:
             raise ValueError("unsupported or malformed message content block")
 
     if results:
         out.extend(results)
-        if not texts:
+        if not user_parts:
             return
-    normalized: dict[str, Any] = {"role": role, "content": "\n".join(texts)}
+    normalized_content: Any = collapse_multimodal_parts(user_parts)
+    normalized: dict[str, Any] = {"role": role, "content": normalized_content}
     if reasons:
         normalized["reasoning_content"] = "\n".join(reasons)
     if calls:
@@ -207,7 +357,9 @@ def _normalize_effort(body: Mapping[str, Any]) -> str | None:
     return effort
 
 
-def normalize_count_tokens_body(body: Mapping[str, Any]) -> tuple[_Messages, _Tools, str | None]:
+def normalize_count_tokens_body(
+    body: Mapping[str, Any], *, vision_enabled: bool = True
+) -> tuple[_Messages, _Tools, str | None]:
     """Validate prompt-bearing fields and convert them to Inkling renderer input."""
     if not isinstance(body, Mapping):
         raise ValueError("count_tokens body must be an object")
@@ -229,7 +381,7 @@ def normalize_count_tokens_body(body: Mapping[str, Any]) -> tuple[_Messages, _To
         raise ValueError("system must be text or a list of text blocks")
 
     for message in messages:
-        _append_message(out, message)
+        _append_message(out, message, vision_enabled=vision_enabled)
     return out, _normalize_tools(body.get("tools")), _normalize_effort(body)
 
 
@@ -243,13 +395,34 @@ def _nonnegative_integer(value: Any, field: str) -> int:
     return integer
 
 
-class AnthropicCountTokensPlannerV3:
-    """Bound reuse to one renderer/tokenizer lifetime; never keep raw prompts.
+def _json_safe_messages_for_digest(messages: _Messages) -> list[dict[str, Any]]:
+    has_bytes = any(isinstance(m.get("content"), list) for m in messages)
+    if not has_bytes:
+        return messages
+    safe_msgs: list[dict[str, Any]] = []
+    for m in messages:
+        c = m.get("content")
+        if not isinstance(c, list):
+            safe_msgs.append(m)
+            continue
+        safe_parts = []
+        for p in c:
+            if isinstance(p, dict) and p.get("type") == "image_bytes":
+                safe_parts.append(
+                    {
+                        "type": "image_bytes",
+                        "media_type": p.get("media_type", "image/png"),
+                        "sha256": p.get("sha256") or sha256(p["bytes"]).hexdigest(),
+                    }
+                )
+            else:
+                safe_parts.append(p)
+        safe_msgs.append({**m, "content": safe_parts})
+    return safe_msgs
 
-    The process-local key prevents offline prompt guessing from exported
-    cache digests. LRU hits do not extend TTL. Concurrent misses may encode
-    independently; tokenization never holds the cache lock.
-    """
+
+class AnthropicCountTokensPlannerV3:
+    """Bound reuse to one renderer/tokenizer lifetime; never keep raw prompts."""
 
     normalize_count_tokens_body = staticmethod(normalize_count_tokens_body)
 
@@ -266,10 +439,19 @@ class AnthropicCountTokensPlannerV3:
         self._lock = Lock()
         self._hits = self._misses = self._evictions = self._expired = 0
 
-    def _digest(self, model: str | None, messages: _Messages, tools: _Tools, effort: str | None) -> bytes:
+    def _digest(
+        self,
+        model: str | None,
+        messages: _Messages,
+        tools: _Tools,
+        effort: str | None,
+        *,
+        vision_enabled: bool = True,
+    ) -> bytes:
         digest = blake2b(digest_size=32, key=self._digest_key)
+        safe_msgs = _json_safe_messages_for_digest(messages)
         try:
-            for chunk in _CANONICAL_JSON.iterencode((model, messages, tools, effort)):
+            for chunk in _CANONICAL_JSON.iterencode((model, bool(vision_enabled), safe_msgs, tools, effort)):
                 digest.update(chunk.encode("utf-8"))
         except (TypeError, ValueError, RecursionError):
             raise ValueError("prompt fields must be valid UTF-8 JSON") from None
@@ -301,7 +483,6 @@ class AnthropicCountTokensPlannerV3:
                 current = self._cache.get(digest)
                 if current is not None:
                     if current[1] > now:
-                        # A concurrent miss already published this count.
                         self._cache.move_to_end(digest)
                         return count, False
                     del self._cache[digest]
@@ -322,6 +503,7 @@ class AnthropicCountTokensPlannerV3:
         max_context: int = DEFAULT_PHYSICAL_MAX_CONTEXT,
         advertised_context: int = DEFAULT_ADVERTISED_CONTEXT,
         compaction_warn_ratio: float = 0.85,
+        vision_enabled: bool = True,
     ) -> CountTokensResultV3:
         maximum = _nonnegative_integer(max_context, "max_context")
         advertised = _nonnegative_integer(advertised_context, "advertised_context")
@@ -330,8 +512,12 @@ class AnthropicCountTokensPlannerV3:
         if not 0 <= compaction_warn_ratio <= 1:
             raise ValueError("compaction_warn_ratio must be in [0, 1]")
 
-        messages, tools, effort = self.normalize_count_tokens_body(body)
-        key = self._digest(body.get("model"), messages, tools, effort)
+        messages, tools, effort = self.normalize_count_tokens_body(
+            body, vision_enabled=vision_enabled
+        )
+        key = self._digest(
+            body.get("model"), messages, tools, effort, vision_enabled=vision_enabled
+        )
         count, cache_hit = self._exact_count(key, messages, tools, effort, encode_fn)
         return CountTokensResultV3(
             count, cache_hit, max(0, advertised - count), count >= maximum,

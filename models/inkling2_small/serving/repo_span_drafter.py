@@ -216,18 +216,36 @@ class TenantRepoIndexV3:
         return len(self.entries)
 
     def _hash_chunk(self, chunk_id: int, entry: SpanChunkEntry) -> None:
-        arr = entry.tokens.astype(np.uint64) + np.uint64(1)
+        raw_i64 = entry.tokens.astype(np.int64)
+        neg_mask = raw_i64 < 0
+        has_neg = bool(neg_mask.any())
+        arr = (
+            np.where(neg_mask, np.int64(0), raw_i64 + np.int64(1)).astype(np.uint64)
+            if has_neg
+            else (raw_i64.astype(np.uint64) + np.uint64(1))
+        )
         length = arr.shape[0]
         for n in self.ngram_sizes:
             m = length - n + 1
             if m <= 0:
                 continue
             h = np.zeros(m, dtype=np.uint64)
+            valid_win = np.ones(m, dtype=bool) if has_neg else None
             for j in range(n):
                 h += arr[j : j + m] * np.uint64(pow(int(_HASH_BASE), n - 1 - j, _MOD))
-            offs = np.arange(n - 1, length, dtype=np.int64)
-            ids = np.full(m, chunk_id, dtype=np.int64)
-            self.tables[n].append(h, ids, offs)
+                if valid_win is not None:
+                    valid_win &= ~neg_mask[j : j + m]
+            if valid_win is not None:
+                valid_idx = np.flatnonzero(valid_win)
+                if valid_idx.size == 0:
+                    continue
+                offs = valid_idx.astype(np.int64) + np.int64(n - 1)
+                ids = np.full(valid_idx.size, chunk_id, dtype=np.int64)
+                self.tables[n].append(h[valid_idx], ids, offs)
+            else:
+                offs = np.arange(n - 1, length, dtype=np.int64)
+                ids = np.full(m, chunk_id, dtype=np.int64)
+                self.tables[n].append(h, ids, offs)
 
     # -- lookup --------------------------------------------------------------
     def live_count(self) -> int:
@@ -239,12 +257,13 @@ class TenantRepoIndexV3:
         tl = len(tail)
         if tl == 0:
             return None
-        window_hash = 0
         # Rolling hash of suffix windows is computed per order below; orders are few.
         for n in self.ngram_sizes:
             if n < min_order or tl < n:
                 continue
             window = tail[-n:]
+            if any(t < 0 for t in window):
+                continue
             h = 0
             for t in window:
                 h = ((h * int(_HASH_BASE)) + (t + 1)) & _MASK
@@ -252,7 +271,7 @@ class TenantRepoIndexV3:
             if ids.size == 0:
                 continue
             win_arr = np.asarray(window, dtype=np.int32)
-            best = None  # (score, last_access, tokens, valid_len, ext)
+            best = None  # (score, last_access, entry, cont_list)
             for k in range(ids.shape[0]):
                 cid = int(ids[k])
                 off = int(offs[k])
@@ -264,6 +283,15 @@ class TenantRepoIndexV3:
                     continue  # no continuation tokens
                 if not np.array_equal(entry.tokens[off - n + 1 : off + 1], win_arr):
                     continue  # 64-bit hash collision
+                raw_cont = entry.tokens[cont_start : cont_start + draft_k]
+                cont_clean: list[int] = []
+                for ct in raw_cont:
+                    ci = int(ct)
+                    if ci < 0:
+                        break
+                    cont_clean.append(ci)
+                if not cont_clean:
+                    continue  # stop before negative vision token IDs
                 # Exact longest suffix-context extension before the window.
                 ctx_start = tl - n
                 ext = 0
@@ -272,22 +300,23 @@ class TenantRepoIndexV3:
                     and ctx_start - ext - 1 >= 0
                     and off - n - ext >= 0
                 ):
-                    if tail[ctx_start - 1 - ext] == int(entry.tokens[off - n - ext]):
+                    prev_tok = tail[ctx_start - 1 - ext]
+                    ent_tok = int(entry.tokens[off - n - ext])
+                    if prev_tok >= 0 and prev_tok == ent_tok:
                         ext += 1
                     else:
                         break
                 score = n + ext
-                cand = (score, entry.last_access, entry, cont_start)
+                cand = (score, entry.last_access, entry, cont_clean)
                 if best is None:
                     best = cand
                 else:
                     if (cand[0], cand[1]) > (best[0], best[1]):
                         best = cand
             if best is not None:
-                score, _, entry, cont_start = best
+                score, _, entry, cont = best
                 entry.last_access = now
                 self.lru.move_to_end(self.hash_to_id[entry.chunk_hash])
-                cont = entry.tokens[cont_start : cont_start + draft_k].astype(np.int64).tolist()
                 valid = len(cont)
                 padded = tuple(int(t) for t in cont) + (0,) * (draft_k - valid)
                 return PLDProposal(padded, n, valid)
@@ -337,6 +366,11 @@ class SharedRepoSpanCorpusV3:
         }
 
     # -- tenant management ---------------------------------------------------
+    @property
+    def has_tenants(self) -> bool:
+        """Lock-free O(1) check whether any tenant span chunks have been ingested."""
+        return bool(self._tenants)
+
     @staticmethod
     def _normalize_tenant(tenant_id) -> str:
         if not isinstance(tenant_id, str):
@@ -424,13 +458,17 @@ class SharedRepoSpanCorpusV3:
             local_prop = local_index.propose_continuation(context_tail, draft_k=draft_k)
             if local_prop.matched_order >= local_min_order and local_prop.valid_len > 0:
                 candidates.append((local_prop.matched_order, local_prop, "local_pld"))
-        with self._lock:
-            idx = self._tenant(tenant_id, create=False)
-            repo_prop = idx.propose(context_tail, draft_k, repo_min_order, self.clock()) if idx else None
-            if repo_prop is not None and repo_prop.valid_len > 0:
-                self._stats["proposals_hit"] += 1
-            else:
-                self._stats["proposals_miss"] += 1
+        if not self._tenants:
+            self._stats["proposals_miss"] += 1
+            repo_prop = None
+        else:
+            with self._lock:
+                idx = self._tenant(tenant_id, create=False)
+                repo_prop = idx.propose(context_tail, draft_k, repo_min_order, self.clock()) if idx else None
+                if repo_prop is not None and repo_prop.valid_len > 0:
+                    self._stats["proposals_hit"] += 1
+                else:
+                    self._stats["proposals_miss"] += 1
         if repo_prop is not None and repo_prop.valid_len > 0:
             candidates.append((repo_prop.matched_order, repo_prop, "repo_corpus"))
         if not candidates:

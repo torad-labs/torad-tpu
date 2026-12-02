@@ -55,15 +55,15 @@ def test_two_lane_admission_caps_heavy_cold_prefills_while_passing_warm_turns():
     cands = [0, 1, 2, 3, 4, 5, 6]
     cold = [50_000, 120, 80_000, 500, 100_000, 1800, 40_000]
 
-    # Default cap=1 admits ONLY the single shortest heavy cold request (6: 40K) + all warm turns!
+    # Default cap=2 admits the 2 shortest heavy cold requests (6: 40K, 0: 50K) + all warm turns!
     kept_default, deferred_default = filter_two_lane_admission_indices(
         cands,
         cold,
         active_heavy_prefills=0,
         warm_cold_tokens_threshold=2048,
     )
-    assert kept_default == [1, 3, 5, 6]
-    assert deferred_default == 3
+    assert kept_default == [0, 1, 3, 5, 6]
+    assert deferred_default == 2
 
     # Explicit cap=1 admits ONLY the single shortest heavy cold request (6: 40K) + all warm turns!
     kept_cap1, deferred_cap1 = filter_two_lane_admission_indices(
@@ -122,7 +122,7 @@ def test_backlog_mode_accelerates_prefill_drain_and_bounds_chunk_size():
         backlog_min_decode_steps_per_prefill=2,
         backlog_max_decode_steps_without_prefill=6,
     )
-    assert guard.max_concurrent_heavy_prefills == 1
+    assert guard.max_concurrent_heavy_prefills == 2
     # 200ms prefill slice under active decode
     guard.record_prefill_slice(0.200, while_decode_active=True)
     # Under restart backlog (65% share -> 1.857x credit ratio), two 60ms decode steps earn 223ms credit!

@@ -1118,6 +1118,7 @@ class PendingBoundarySnapshot:
         "seq_id",
         "canonical_phys_page",
         "deduped",
+        "dropped",
         "_overwrite",
         "_sliced_tuple",
         "_done_event",
@@ -1133,10 +1134,11 @@ class PendingBoundarySnapshot:
         slot_id: int,
         boundary_tokens: int,
         seq_id: int,
-        sliced_tuple: tuple[Any, Any, Any],
+        sliced_tuple: tuple[Any, Any, Any] | None,
         overwrite: bool,
         canonical_phys_page: int | None = None,
         deduped: bool = False,
+        dropped: bool = False,
     ) -> None:
         self.page_hash = page_hash
         self.slot_id = int(slot_id)
@@ -1144,6 +1146,7 @@ class PendingBoundarySnapshot:
         self.seq_id = int(seq_id)
         self.canonical_phys_page = canonical_phys_page
         self.deduped = bool(deduped)
+        self.dropped = bool(dropped)
         self._overwrite = bool(overwrite)
         self._sliced_tuple: tuple[Any, Any, Any] | None = sliced_tuple
         self._done_event = threading.Event()
@@ -1158,13 +1161,15 @@ class PendingBoundarySnapshot:
     def stored_in_cache(self) -> bool:
         return self._stored_in_cache
 
-    def wait(self, timeout: float | None = None) -> BoundarySnapshot:
+    def wait(self, timeout: float | None = None) -> BoundarySnapshot | None:
         if not self._done_event.wait(timeout=timeout):
             raise TimeoutError(
                 f"Timed out after {timeout}s waiting for BoundarySnapshot of page {self.page_hash.hex()}"
             )
         if self._error is not None:
             raise self._error
+        if self.dropped:
+            return self._snapshot
         assert self._snapshot is not None
         return self._snapshot
 
@@ -1210,6 +1215,7 @@ class AsyncBoundarySnapshotter:
         self._completed_seq: int = 0
         self._stored_count: int = 0
         self._dropped_missing_entry_count: int = 0
+        self._dropped_queue_full_count: int = 0
         self._last_error: BaseException | None = None
         self._closed: bool = False
 
@@ -1255,23 +1261,23 @@ class AsyncBoundarySnapshotter:
                         stored = False
             except BaseException as exc:  # noqa: BLE001
                 err = exc
+            finally:
+                with self._cond:
+                    item._snapshot = snap
+                    item._stored_in_cache = stored
+                    item._error = err
+                    if err is not None:
+                        self._last_error = err
+                    elif stored:
+                        self._stored_count += 1
+                    elif self.prefix_cache is not None:
+                        self._dropped_missing_entry_count += 1
 
-            with self._cond:
-                item._snapshot = snap
-                item._stored_in_cache = stored
-                item._error = err
-                if err is not None:
-                    self._last_error = err
-                elif stored:
-                    self._stored_count += 1
-                elif self.prefix_cache is not None:
-                    self._dropped_missing_entry_count += 1
-
-                if self._inflight.get(item.page_hash) is item:
-                    self._inflight.pop(item.page_hash, None)
-                self._completed_seq = max(self._completed_seq, item.seq_id)
-                item._done_event.set()
-                self._cond.notify_all()
+                    if self._inflight.get(item.page_hash) is item:
+                        self._inflight.pop(item.page_hash, None)
+                    self._completed_seq += 1
+                    item._done_event.set()
+                    self._cond.notify_all()
 
     def submit_boundary_snapshot(
         self,
@@ -1284,13 +1290,16 @@ class AsyncBoundarySnapshotter:
         parent_hash: bytes | None = None,
         phys_page: int | None = None,
         overwrite: bool = False,
+        timeout_s: float | None = None,
     ) -> PendingBoundarySnapshot:
         """Slice `slot_id` on device, initiate async D2H DMA, and enqueue cache attachment.
 
         If `phys_page` is supplied and `self.prefix_cache` is attached, synchronously registers the
         page via `insert_or_pin_page(parent_hash, page_hash, phys_page, snapshot=None)` before
         queuing the snapshot so `(canonical_phys_page, deduped)` is available immediately on the
-        returned `PendingBoundarySnapshot`.
+        returned `PendingBoundarySnapshot`. When `timeout_s` is provided and `self._queue` remains
+        at `self.max_pending` after `timeout_s`, skips queuing the optional snapshot (`dropped=True`)
+        without stalling the caller thread.
         """
         if not isinstance(page_hash, bytes) or not page_hash:
             raise ValueError("page_hash must be non-empty bytes")
@@ -1307,6 +1316,32 @@ class AsyncBoundarySnapshotter:
                 snapshot=None,
             )
 
+        deadline = None if timeout_s is None else (time.monotonic() + max(0.0, float(timeout_s)))
+        if deadline is not None:
+            with self._cond:
+                if self._closed:
+                    raise RuntimeError("AsyncBoundarySnapshotter is closed")
+                while len(self._queue) >= self.max_pending:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        self._dropped_queue_full_count += 1
+                        dropped_pending = PendingBoundarySnapshot(
+                            page_hash=page_hash,
+                            slot_id=slot_id,
+                            boundary_tokens=boundary_tokens,
+                            seq_id=self._submitted_seq,
+                            sliced_tuple=None,
+                            overwrite=overwrite,
+                            canonical_phys_page=canon_phys,
+                            deduped=deduped,
+                            dropped=True,
+                        )
+                        dropped_pending._done_event.set()
+                        return dropped_pending
+                    self._cond.wait(timeout=rem)
+                    if self._closed:
+                        raise RuntimeError("AsyncBoundarySnapshotter closed while waiting for queue slot")
+
         has_raw_np = _has_raw_numpy_input((slots, dkv))
         sliced_tuple = self._extract_fn(slots, dkv, jnp.int32(slot_id))
         _initiate_async_d2h(sliced_tuple, sync_borrowed_host_inputs=has_raw_np)
@@ -1315,21 +1350,41 @@ class AsyncBoundarySnapshotter:
             if self._closed:
                 raise RuntimeError("AsyncBoundarySnapshotter is closed")
             while len(self._queue) >= self.max_pending:
-                self._cond.wait()
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        self._dropped_queue_full_count += 1
+                        dropped_pending = PendingBoundarySnapshot(
+                            page_hash=page_hash,
+                            slot_id=slot_id,
+                            boundary_tokens=boundary_tokens,
+                            seq_id=self._submitted_seq,
+                            sliced_tuple=None,
+                            overwrite=overwrite,
+                            canonical_phys_page=canon_phys,
+                            deduped=deduped,
+                            dropped=True,
+                        )
+                        dropped_pending._done_event.set()
+                        return dropped_pending
+                    self._cond.wait(timeout=rem)
+                else:
+                    self._cond.wait()
                 if self._closed:
                     raise RuntimeError("AsyncBoundarySnapshotter closed while waiting for queue slot")
 
-            self._submitted_seq += 1
+            next_seq = self._submitted_seq + 1
             pending = PendingBoundarySnapshot(
                 page_hash=page_hash,
                 slot_id=slot_id,
                 boundary_tokens=boundary_tokens,
-                seq_id=self._submitted_seq,
+                seq_id=next_seq,
                 sliced_tuple=sliced_tuple,
                 overwrite=overwrite,
                 canonical_phys_page=canon_phys,
                 deduped=deduped,
             )
+            self._submitted_seq = next_seq
             self._inflight[page_hash] = pending
             self._queue.append(pending)
             self._cond.notify_all()
@@ -1362,18 +1417,35 @@ class AsyncBoundarySnapshotter:
         self,
         page_hashes: Sequence[bytes],
         *,
+        timeout_s: float | None = None,
         timeout: float | None = None,
     ) -> int:
-        """Await ONLY in-flight snapshots matching `page_hashes` (never stalls on unrelated sessions)."""
+        """Await ONLY in-flight snapshots matching `page_hashes` (returns cleanly on `timeout_s`)."""
         if not page_hashes:
             return 0
         with self._cond:
             if not self._inflight:
                 return 0
             to_wait = [self._inflight[h] for h in page_hashes if h in self._inflight]
+        if not to_wait:
+            return 0
+        eff_timeout = timeout_s if timeout_s is not None else timeout
+        if eff_timeout is None:
+            for pending in to_wait:
+                pending.wait(timeout=None)
+            return len(to_wait)
+        deadline = time.monotonic() + max(0.0, float(eff_timeout))
+        completed = 0
         for pending in to_wait:
-            pending.wait(timeout=timeout)
-        return len(to_wait)
+            rem = deadline - time.monotonic()
+            if rem <= 0.0 and not pending._done_event.is_set():
+                break
+            if not pending._done_event.wait(timeout=max(0.0, rem)):
+                break
+            if pending._error is not None:
+                raise pending._error
+            completed += 1
+        return completed
 
     def match_prefix(
         self,
@@ -1415,6 +1487,17 @@ class AsyncBoundarySnapshotter:
             raise err
 
     @property
+    def completed_seq(self) -> int:
+        return self._completed_seq
+
+    def is_hash_pending(self, page_hash: bytes) -> bool:
+        """Return True iff `page_hash` currently has an in-flight `BoundarySnapshot` D2H transfer."""
+        if not page_hash or not self._inflight:
+            return False
+        with self._cond:
+            return page_hash in self._inflight
+
+    @property
     def pending_count(self) -> int:
         with self._cond:
             return self._submitted_seq - self._completed_seq
@@ -1428,6 +1511,7 @@ class AsyncBoundarySnapshotter:
                 "inflight_hashes": len(self._inflight),
                 "stored_in_cache": self._stored_count,
                 "dropped_missing_entry": self._dropped_missing_entry_count,
+                "dropped_queue_full": self._dropped_queue_full_count,
             }
 
     def close(self, *, wait: bool = True, timeout: float | None = None) -> None:

@@ -433,10 +433,16 @@ def engine_tracks_kv_pages_v3(engine: Any) -> bool:
 def decompose_engine_page_pool_v3(engine: Any) -> Tuple[int, int]:
     """Decompose `engine`'s available KV capacity into `(free_unpinned_pages, evictable_cached_pages)`.
 
+    Drains completed `AsyncTurnParker` reclaims first when `_drain_async_reclaims` is present so
+    `len(engine._free_pages)` is never stale during continuous admission.
     Guards against the `LiveTPUv3Engine.free_page_count` trap: `engine.free_page_count` ALREADY
     sums `len(engine._free_pages) + engine.prefix_cache.evictable_page_count`, so adding
     `evictable_page_count` to `free_page_count` would double-count every evictable prefix page!
     """
+    drain_fn = getattr(engine, "_drain_async_reclaims", None)
+    if callable(drain_fn):
+        drain_fn()
+
     prefix_cache = getattr(engine, "prefix_cache", None)
     evictable = int(prefix_cache.evictable_page_count) if prefix_cache is not None else 0
 
@@ -1027,7 +1033,7 @@ class SamplingBatchPartitionV3:
 def partition_batch_by_sampling_regime_v3(
     items: Sequence[Any],
     *,
-    split_min_total_batch: int = 6,
+    split_min_total_batch: Optional[int] = None,
     batch_buckets: Sequence[int] = V3_DECODE_BATCH_BUCKETS,
 ) -> SamplingBatchPartitionV3:
     """Group or keep unified a decode batch across `'greedy'`, `'full_vocab'`, and `'top_p'`.
@@ -1038,19 +1044,26 @@ def partition_batch_by_sampling_regime_v3(
            - all `temp <= 1e-5` -> 1 unified `'greedy'` group;
            - mixed `greedy + (temp > 0, top_p >= 1.0)` or pure `top_p >= 1.0` -> 1 unified
              `'full_vocab'` group (`can_use_zero_sort_fast_path=True`, `was_split=False`).
-      2. **Pure `top_p`**:
-         When every item has `temp > 1e-5` and `top_p < 1.0 - 1e-6`, returns 1 unified `'top_p'` group.
-      3. **Mixed `(greedy / full_vocab)` + `top_p`**:
-         - If `len(items) < split_min_total_batch` (tiny weight-bandwidth-bound batch), keeps 1
-           unified `'top_p'` group so we never pay a second 48-layer weight sweep.
-         - If `len(items) >= split_min_total_batch` and isolating `top_p` shrinks the compiled
-           `top_p` batch bucket (`pad(n_top_p) < pad(n_total)`), splits into two groups:
-           `(fast_group, top_p_group)` where `fast_group.stochastic_mode` is `'greedy'` or
-           `'full_vocab'` (zero candidate sort) and `top_p_group.stochastic_mode` is `'top_p'`.
+      2. **Unified `greedy` + `top_p < 1.0` (`split_min_total_batch=None`)**:
+         `_make_fused_dspark_step_fn(..., stochastic_mode="top_p")` evaluates `temps <= 1e-5`
+         via exact full-vocab `greedy8` argmax, so `greedy` + `top_p < 1.0` stays in 1 unified
+         `'top_p'` group with zero loss of fidelity and only 1 weight sweep!
+      3. **Semantic preservation for stochastic `full_vocab` (`temp > 1e-5, top_p >= 1.0`)**:
+         `'top_p'` restricts target candidates to top-64 per chip (256 total), which would zero out
+         the tail beyond top-256 of a stochastic `full_vocab` row. Whenever a batch simultaneously
+         contains BOTH a stochastic `full_vocab` row AND a stochastic `top_p < 1.0` row, ALWAYS
+         split into `(fast_group ['full_vocab'], top_p_group ['top_p'])` so every request preserves
+         its exact sampling distribution.
+      4. **Explicit `split_min_total_batch` override**:
+         On `greedy` + `top_p < 1.0` batches, when an explicit `split_min_total_batch >= 1` is
+         passed and isolating `top_p` shrinks the compiled `top_p` batch bucket
+         (`pad(n_top_p) < pad(n_total)`), splits into `(fast_group, top_p_group)`.
     """
-    min_split = int(split_min_total_batch)
-    if min_split < 1:
-        raise ValueError(f"split_min_total_batch must be >= 1, got {split_min_total_batch}")
+    min_split: Optional[int] = None
+    if split_min_total_batch is not None:
+        min_split = int(split_min_total_batch)
+        if min_split < 1:
+            raise ValueError(f"split_min_total_batch must be >= 1, got {split_min_total_batch}")
 
     n_total = len(items)
     if n_total == 0:
@@ -1066,23 +1079,30 @@ def partition_batch_by_sampling_regime_v3(
     temps: list[float] = []
     tps: list[float] = []
     fast_indices: list[int] = []
+    stoch_full_indices: list[int] = []
     top_p_indices: list[int] = []
 
     for idx, item in enumerate(items):
         t, tp = _extract_sampling_params(item)
         temps.append(t)
         tps.append(tp)
-        if t <= V3_GREEDY_TEMP_EPS or tp >= V3_FULL_VOCAB_TOP_P_MIN:
+        if t <= V3_GREEDY_TEMP_EPS:
             fast_indices.append(idx)
+        elif tp >= V3_FULL_VOCAB_TOP_P_MIN:
+            fast_indices.append(idx)
+            stoch_full_indices.append(idx)
         else:
             top_p_indices.append(idx)
 
     unified_mode = classify_sampling_mode_v3(temps, tps)
     zero_sort_ok = unified_mode in ("greedy", "full_vocab")
 
-    # Fast path 1: zero `top_p` items, OR 100% `top_p` items, OR batch smaller than split threshold
+    # Always separate stochastic `full_vocab` from stochastic `top_p < 1.0` for exact support;
+    # keep `greedy + top_p < 1.0` unified unless an explicit `split_min_total_batch` shrinks `b_top_p`.
     should_split = False
-    if fast_indices and top_p_indices and n_total >= min_split:
+    if stoch_full_indices and top_p_indices:
+        should_split = True
+    elif min_split is not None and fast_indices and top_p_indices and n_total >= min_split:
         b_unified = _pad_to_batch_bucket(n_total, batch_buckets)
         b_top_p = _pad_to_batch_bucket(len(top_p_indices), batch_buckets)
         should_split = b_top_p < b_unified

@@ -327,13 +327,13 @@ def test_dspark_layer2_tier2_nvme_handoff_subpage_and_compact_snapshot_roundtrip
 
 
 def test_prefill_storm_guard_backlog_defaults_prevent_heavy_prefill_starvation():
-    """Verify backlog mode uses 72% share, 1 heavy lane, 2..5 decode steps, and 2048-token chunks so 100K-300K prefills drain fast."""
-    assert DEFAULT_BACKLOG_PREFILL_TIME_SHARE == pytest.approx(0.72)
-    assert DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL == 2
-    assert DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL == 5
+    """Verify backlog mode uses 78% share, 2 heavy lanes, 1..2 decode steps, and 2048-token chunks so 100K-300K prefills drain fast."""
+    assert DEFAULT_BACKLOG_PREFILL_TIME_SHARE == pytest.approx(0.78)
+    assert DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL == 1
+    assert DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL == 2
 
     guard = PrefillStormGuard()
-    assert guard.max_concurrent_heavy_prefills == 1
+    assert guard.max_concurrent_heavy_prefills == 2
     # One 350ms 2048-token backlog chunk under active decode
     guard.record_prefill_slice(0.350, while_decode_active=True)
     allowed_at = None
@@ -342,7 +342,7 @@ def test_prefill_storm_guard_backlog_defaults_prevent_heavy_prefill_starvation()
         if guard.should_interleave_prefill(has_active_decode=True, has_heavy_backlog=True):
             allowed_at = step
             break
-    assert allowed_at is not None and allowed_at <= 5
+    assert allowed_at is not None and allowed_at <= 2
 
     sel = choose_prefill_pass_indices(
         [308_000],

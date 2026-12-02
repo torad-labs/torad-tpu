@@ -153,34 +153,35 @@ def _far_splitk_ref(
 
         def _one_split(s_idx):
             def _step(p_idx, carry):
-                m_prev, l_prev, acc_prev = carry
                 gp = p_idx * num_splits + s_idx
                 is_v = gp < nfar_b
-                safe_p = jnp.minimum(gp, max_pages - 1)
-                phys_p = jnp.where(is_v, bt_b[safe_p], 0)
 
-                kp_bf16 = k_pages[phys_p].astype(jnp.bfloat16)
-                ks_f32 = k_scales[phys_p, :, 0, :].astype(jnp.float32)
-                logits2 = (
-                    jnp.einsum("hqd,hpd->hqp", q_b, kp_bf16, preferred_element_type=jnp.float32)
-                    * (ks_f32[:, None, :] * scale_log2)
-                )
-                p_max = jnp.max(logits2, axis=-1)
-                m_cand = jnp.maximum(m_prev, p_max)
-                alpha = jnp.exp2(m_prev - m_cand)
-                probs = jnp.exp2(logits2 - m_cand[:, :, None])
+                def _do_page(c):
+                    m_prev, l_prev, acc_prev = c
+                    safe_p = jnp.minimum(gp, max_pages - 1)
+                    phys_p = bt_b[safe_p]
 
-                vs_f32 = v_scales[phys_p, :, 0, :].astype(jnp.float32)
-                probs_vs = (probs * vs_f32[:, None, :]).astype(jnp.bfloat16)
-                vp_bf16 = v_pages[phys_p].astype(jnp.bfloat16)
-                pv = jnp.einsum("hqp,hpd->hqd", probs_vs, vp_bf16, preferred_element_type=jnp.float32)
+                    kp_bf16 = k_pages[phys_p].astype(jnp.bfloat16)
+                    ks_f32 = k_scales[phys_p, :, 0, :].astype(jnp.float32)
+                    logits2 = (
+                        jnp.einsum("hqd,hpd->hqp", q_b, kp_bf16, preferred_element_type=jnp.float32)
+                        * (ks_f32[:, None, :] * scale_log2)
+                    )
+                    p_max = jnp.max(logits2, axis=-1)
+                    m_cand = jnp.maximum(m_prev, p_max)
+                    alpha = jnp.exp2(m_prev - m_cand)
+                    probs = jnp.exp2(logits2 - m_cand[:, :, None])
 
-                l_cand = l_prev * alpha + jnp.sum(probs, axis=-1)
-                acc_cand = acc_prev * alpha[:, :, None] + pv
-                m_new = jnp.where(is_v, m_cand, m_prev)
-                l_new = jnp.where(is_v, l_cand, l_prev)
-                acc_new = jnp.where(is_v, acc_cand, acc_prev)
-                return (m_new, l_new, acc_new)
+                    vs_f32 = v_scales[phys_p, :, 0, :].astype(jnp.float32)
+                    probs_vs = (probs * vs_f32[:, None, :]).astype(jnp.bfloat16)
+                    vp_bf16 = v_pages[phys_p].astype(jnp.bfloat16)
+                    pv = jnp.einsum("hqp,hpd->hqd", probs_vs, vp_bf16, preferred_element_type=jnp.float32)
+
+                    l_cand = l_prev * alpha + jnp.sum(probs, axis=-1)
+                    acc_cand = acc_prev * alpha[:, :, None] + pv
+                    return (m_cand, l_cand, acc_cand)
+
+                return jax.lax.cond(is_v, _do_page, lambda c: c, carry)
 
             init_m = jnp.full((h_kv, q_pad), NEG_INF, dtype=jnp.float32)
             init_l = jnp.zeros((h_kv, q_pad), dtype=jnp.float32)
@@ -209,6 +210,7 @@ def blockspec_far_splitk_pallas(
     num_splits: int = 16,
     scale: float = 1.0 / math.sqrt(HEAD_DIM),
     use_pallas: bool | None = None,
+    n_valid_q_rows: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """BlockSpec-pipelined strided Split-K Pallas attention over full far pages (`211-213 us` @ 291K!).
 
@@ -242,7 +244,19 @@ def blockspec_far_splitk_pallas(
             bsz * n_qg, h_kv, max_q_group, head_dim
         )
         bt_tiled = jnp.repeat(block_tables, n_qg, axis=0)
-        nfar_tiled = jnp.repeat(num_far_pages, n_qg, axis=0)
+        if n_valid_q_rows is not None:
+            group_starts = jnp.arange(n_qg, dtype=jnp.int32)[None, :] * max_q_group
+            nv_col = jnp.broadcast_to(
+                jnp.asarray(n_valid_q_rows, dtype=jnp.int32).reshape(-1)[:, None],
+                (bsz, n_qg),
+            )
+            nfar_tiled = jnp.where(
+                group_starts < nv_col,
+                jnp.asarray(num_far_pages, dtype=jnp.int32)[:, None],
+                jnp.int32(0),
+            ).reshape(bsz * n_qg)
+        else:
+            nfar_tiled = jnp.repeat(num_far_pages, n_qg, axis=0)
         acc_t, m_t, l_t = blockspec_far_splitk_pallas(
             q_tiled, k_pages, v_pages, k_scales, v_scales, bt_tiled, nfar_tiled,
             layer_idx=layer_idx, num_splits=num_splits, scale=scale, use_pallas=use_pallas,
@@ -264,8 +278,13 @@ def blockspec_far_splitk_pallas(
         acc_a, m_a, l_a = blockspec_far_splitk_pallas(
             q_in, k_pages, v_pages, k_scales, v_scales, block_tables, num_far_pages,
             layer_idx=layer_idx, num_splits=num_splits, scale=scale, use_pallas=use_pallas,
+            n_valid_q_rows=n_valid_q_rows,
         )
         return acc_a[:, :, :, :q_pad, :], m_a[:, :, :, :q_pad], l_a[:, :, :, :q_pad]
+
+    if n_valid_q_rows is not None:
+        nv_1d = jnp.broadcast_to(jnp.asarray(n_valid_q_rows, dtype=jnp.int32).reshape(-1), (bsz,))
+        num_far_pages = jnp.where(nv_1d > 0, num_far_pages, jnp.int32(0))
 
     if not use_pallas:
         kp = k_pages[layer_idx] if is_5d else k_pages
@@ -1717,6 +1736,7 @@ def swa_ring_attention_v3(
     valid_f32: jax.Array | None = None,
     ring_is_modulo: bool = False,
     gate: jax.Array | None = None,
+    n_valid_tokens: jax.Array | int | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Exact O(1) SWA ring attention (`window=1024`) with deferred KV scale & Flash-Pallas fast paths."""
@@ -1728,6 +1748,17 @@ def swa_ring_attention_v3(
     g_ratio = h_q // h_kv
     q_grp = q_len * g_ratio
     scale = 1.0 / math.sqrt(head_dim)
+    nv_max = (
+        jnp.max(
+            jnp.clip(
+                jnp.broadcast_to(jnp.asarray(n_valid_tokens, dtype=jnp.int32).reshape(-1), (bsz,)),
+                0,
+                q_len,
+            )
+        )
+        if n_valid_tokens is not None
+        else None
+    )
 
     def _apply_gate_if_needed(out_arr: jax.Array) -> jax.Array:
         if gate is None:
@@ -1754,18 +1785,33 @@ def swa_ring_attention_v3(
             prefill_flash_band_pallas_v3,
         )
 
-        n_tiles = (q_len + 127) // 128
-        q0_vec = q_positions[:, 0]
-        kb, vb, pb = build_swa_prefill_kv_band_v3(
-            k_ring, v_ring, k_ring_sc, v_ring_sc, ring_pos,
-            k_new, v_new, q0_vec, q_padded_len=n_tiles * 128,
-        )
-        return prefill_flash_band_pallas_v3(
-            q, r, sinks, rel_bias_w, kb, vb, pb, q0_vec,
-            is_swa=True, sliding_window=sliding_window, gate=gate, interpret=interpret,
-        )
+        def _run_swa_flash(_):
+            n_tiles = (q_len + 127) // 128
+            q0_vec = q_positions[:, 0]
+            kb, vb, pb = build_swa_prefill_kv_band_v3(
+                k_ring, v_ring, k_ring_sc, v_ring_sc, ring_pos,
+                k_new, v_new, q0_vec, q_padded_len=n_tiles * 128,
+            )
+            return prefill_flash_band_pallas_v3(
+                q, r, sinks, rel_bias_w, kb, vb, pb, q0_vec,
+                is_swa=True, sliding_window=sliding_window, gate=gate,
+                n_valid_tokens=n_valid_tokens, interpret=interpret,
+            )
 
-    if flash_swa_ok and (q_len == 8 or (q_len == 1 and (bsz >= 2 or interpret))):
+        if nv_max is not None:
+            return jax.lax.cond(
+                nv_max > 0,
+                _run_swa_flash,
+                lambda _: jnp.zeros((bsz, q_len, h_q, head_dim), dtype=jnp.bfloat16),
+                None,
+            )
+        return _run_swa_flash(None)
+
+    if (
+        flash_swa_ok
+        and n_valid_tokens is None
+        and ((1 < q_len <= 8) or (q_len == 1 and (bsz >= 2 or interpret)))
+    ):
         from models.inkling2_small.kernels.flash_swa_prefill import (
             swa_ring_verify_flash_pallas_v3,
         )
@@ -2307,6 +2353,7 @@ def chunked_prefill_attention_v3(
     near_k_sc: jax.Array | None = None,
     near_v_sc: jax.Array | None = None,
     near_ring_pos: jax.Array | None = None,
+    n_valid_tokens: jax.Array | int | None = None,
 ) -> jax.Array:
     """Single-sequence chunked prefill attention (`Q_chunk` up to `4096+`) attending to cached pages + current chunk."""
     q_len, h_q, head_dim = q.shape
@@ -2315,6 +2362,11 @@ def chunked_prefill_attention_v3(
     q_grp = q_len * g_ratio
     scale = 1.0 / math.sqrt(head_dim)
     start_pos_i32 = jnp.asarray(start_pos, dtype=jnp.int32)
+    n_valid_i32 = (
+        jnp.clip(jnp.asarray(n_valid_tokens, dtype=jnp.int32), 0, q_len)
+        if n_valid_tokens is not None
+        else None
+    )
     has_prior_pool = k_pages is not None and block_table is not None and block_table.shape[0] > 0
 
     def _apply_gate_3d(out_arr: jax.Array) -> jax.Array:
@@ -2369,6 +2421,7 @@ def chunked_prefill_attention_v3(
                 q_padded, k_pages, v_pages, k_scales, v_scales,
                 block_table[None, :], num_far_pages[None],
                 layer_idx=layer_idx, num_splits=far_splits, scale=scale, use_pallas=use_pallas,
+                n_valid_q_rows=((n_valid_i32 * g_ratio)[None] if n_valid_i32 is not None else None),
             )
             a_s = a_s[0, :, :, :q_grp, :]
             m_s_raw = m_s_raw[0, :, :, :q_grp]
@@ -2390,8 +2443,13 @@ def chunked_prefill_attention_v3(
             a_new = a_c * w_c[:, :, None] + af * w_f[:, :, None]
             return (m_new, l_new, a_new)
 
+        should_run_far = (
+            (num_far_pages > 0) & (n_valid_i32 > 0)
+            if n_valid_i32 is not None
+            else (num_far_pages > 0)
+        )
         m_cur, l_cur, acc_cur = jax.lax.cond(
-            num_far_pages > 0, _run_far, lambda s: s, (m_cur, l_cur, acc_cur)
+            should_run_far, _run_far, lambda s: s, (m_cur, l_cur, acc_cur)
         )
 
     # Switch to unrotated `q` for Near + Current chunk when `hybrid_int4` rotated `q` for Far Split-K!
@@ -2422,37 +2480,48 @@ def chunked_prefill_attention_v3(
             prefill_flash_band_pallas_v3,
         )
 
-        n_tiles = (q_len + 127) // 128
-        kb_g, vb_g, pb_g = build_global_prefill_kv_band_v3(
-            k_pages, v_pages, k_scales, v_scales,
-            block_table, num_far_pages, start_pos_i32,
-            k_chunk, v_chunk,
-            layer_idx=layer_idx,
-            q_padded_len=n_tiles * 128,
-            unrotate_fwht=unrotate_near_pages_fwht,
-            near_k_ring=near_k_ring,
-            near_v_ring=near_v_ring,
-            near_k_sc=near_k_sc,
-            near_v_sc=near_v_sc,
-            near_ring_pos=near_ring_pos,
-        )
-        return prefill_flash_band_pallas_v3(
-            q_near[None, ...],
-            r[None, ...],
-            None,
-            rel_bias_w,
-            kb_g,
-            vb_g,
-            pb_g,
-            start_pos_i32[None],
-            is_swa=False,
-            sliding_window=sliding_window,
-            init_m=m_cur[None, ...],
-            init_l=l_cur[None, ...],
-            init_acc=acc_cur[None, ...],
-            gate=(gate[None, ...] if gate is not None else None),
-            interpret=interpret,
-        )[0]
+        def _run_flash_pf(_):
+            n_tiles = (q_len + 127) // 128
+            kb_g, vb_g, pb_g = build_global_prefill_kv_band_v3(
+                k_pages, v_pages, k_scales, v_scales,
+                block_table, num_far_pages, start_pos_i32,
+                k_chunk, v_chunk,
+                layer_idx=layer_idx,
+                q_padded_len=n_tiles * 128,
+                unrotate_fwht=unrotate_near_pages_fwht,
+                near_k_ring=near_k_ring,
+                near_v_ring=near_v_ring,
+                near_k_sc=near_k_sc,
+                near_v_sc=near_v_sc,
+                near_ring_pos=near_ring_pos,
+            )
+            return prefill_flash_band_pallas_v3(
+                q_near[None, ...],
+                r[None, ...],
+                None,
+                rel_bias_w,
+                kb_g,
+                vb_g,
+                pb_g,
+                start_pos_i32[None],
+                is_swa=False,
+                sliding_window=sliding_window,
+                init_m=m_cur[None, ...],
+                init_l=l_cur[None, ...],
+                init_acc=acc_cur[None, ...],
+                gate=(gate[None, ...] if gate is not None else None),
+                n_valid_tokens=n_valid_i32,
+                interpret=interpret,
+            )[0]
+
+        if n_valid_i32 is not None:
+            return jax.lax.cond(
+                n_valid_i32 > 0,
+                _run_flash_pf,
+                lambda _: jnp.zeros((q_len, h_q, head_dim), dtype=jnp.bfloat16),
+                None,
+            )
+        return _run_flash_pf(None)
 
     # Tiled Large-Q Prefill path (`q_len > 128` -> bounded `O(q_tile * (1024 + q_tile))` VMEM!)
     if q_len > q_tile_size:
@@ -2499,7 +2568,7 @@ def chunked_prefill_attention_v3(
             else:
                 kc_glob, vc_glob = kc_raw, vc_raw
 
-        def _scan_prefill_tile(_, tile_inp):
+        def _compute_prefill_tile(tile_inp):
             t_idx, q_t, r_t, m_t, l_t, a_t = tile_inp
             q_off = t_idx * q_tile_size
             qp_t = start_pos_i32 + q_off + jnp.arange(q_tile_size, dtype=jnp.int32)
@@ -2649,12 +2718,24 @@ def chunked_prefill_attention_v3(
                     m_t = m_n
 
             out_h_t = a_t / jnp.maximum(l_t[:, :, None], 1e-12)
-            out_t = (
+            return (
                 out_h_t.reshape(h_kv, q_tile_size, g_ratio, head_dim)
                 .transpose(1, 0, 2, 3)
                 .reshape(q_tile_size, h_q, head_dim)
                 .astype(jnp.bfloat16)
             )
+
+        def _scan_prefill_tile(_, tile_inp):
+            if n_valid_i32 is not None:
+                q_off = tile_inp[0] * q_tile_size
+                out_t = jax.lax.cond(
+                    q_off < n_valid_i32,
+                    _compute_prefill_tile,
+                    lambda _: jnp.zeros((q_tile_size, h_q, head_dim), dtype=jnp.bfloat16),
+                    tile_inp,
+                )
+            else:
+                out_t = _compute_prefill_tile(tile_inp)
             return None, out_t
 
         _, out_tiles = jax.lax.scan(
@@ -2665,79 +2746,90 @@ def chunked_prefill_attention_v3(
         return _apply_gate_3d(out_tiles.reshape(q_padded_len, h_q, head_dim)[:q_len, :, :])
 
     # Direct fast path (`q_len <= 128`)
-    q_pos = start_pos_i32 + jnp.arange(q_len, dtype=jnp.int32)
-    q_pos_g = jnp.repeat(q_pos, g_ratio, axis=0)
-    r_b = r[None, ...]
-    q_pos_b = q_pos[None, :]
+    def _run_direct_prefill(_):
+        m_d, l_d, acc_d = m_cur, l_cur, acc_cur
+        q_pos = start_pos_i32 + jnp.arange(q_len, dtype=jnp.int32)
+        q_pos_g = jnp.repeat(q_pos, g_ratio, axis=0)
+        r_b = r[None, ...]
+        q_pos_b = q_pos[None, :]
 
-    if has_prior_pool:
-        page_size = k_pages.shape[-2]
+        if has_prior_pool:
+            page_size = k_pages.shape[-2]
+            if is_swa:
+                first_swa_page = jnp.maximum(start_pos_i32 - sliding_window + 1, 0) // page_size
+                n_swa_pages = max(2, (sliding_window + 2 * page_size - 3) // page_size)
+                m_d, l_d, acc_d = jax.lax.cond(
+                    start_pos_i32 > 0,
+                    lambda s: _scan_prior_pages_for_queries(
+                        s, q_h, r_b, q_pos_b, q_pos_g, rel_bias_w,
+                        k_pages, v_pages, k_scales, v_scales, block_table,
+                        start_pos_i32, first_swa_page, n_swa_pages,
+                        is_swa=True, layer_idx=layer_idx, sliding_window=sliding_window, scale=scale,
+                    ),
+                    lambda s: s,
+                    (m_d, l_d, acc_d),
+                )
+            elif near_k_ring is not None:
+                assert (
+                    near_v_ring is not None
+                    and near_k_sc is not None
+                    and near_v_sc is not None
+                    and near_ring_pos is not None
+                )
+                m_d, l_d, acc_d = jax.lax.cond(
+                    start_pos_i32 > 0,
+                    lambda s: _attend_prior_near_ring_for_queries(
+                        s, q_h, r_b, q_pos_b, q_pos_g, rel_bias_w,
+                        near_k_ring, near_v_ring, near_k_sc, near_v_sc, near_ring_pos,
+                        start_pos_i32, num_far_pages, scale=scale,
+                    ),
+                    lambda s: s,
+                    (m_d, l_d, acc_d),
+                )
+            else:
+                n_near_pages = max(2, (REL_EXTENT + 2 * page_size - 3) // page_size)
+                m_d, l_d, acc_d = jax.lax.cond(
+                    start_pos_i32 > 0,
+                    lambda s: _scan_prior_pages_for_queries(
+                        s, q_h, r_b, q_pos_b, q_pos_g, rel_bias_w,
+                        k_pages, v_pages, k_scales, v_scales, block_table,
+                        start_pos_i32, num_far_pages, n_near_pages,
+                        is_swa=False, layer_idx=layer_idx, sliding_window=sliding_window, scale=scale,
+                    ),
+                    lambda s: s,
+                    (m_d, l_d, acc_d),
+                )
+
+        # 2. Attend to current chunk (causal, plus SWA window if is_swa)
+        kc = k_chunk.transpose(1, 0, 2).astype(jnp.bfloat16)  # (H_kv, q_len, D)
+        vc = v_chunk.transpose(1, 0, 2).astype(jnp.bfloat16)
+        dist_c = q_pos_g[:, None] - q_pos[None, :]            # (q_grp, q_len)
+        valid_c = dist_c >= 0
         if is_swa:
-            first_swa_page = jnp.maximum(start_pos_i32 - sliding_window + 1, 0) // page_size
-            n_swa_pages = max(2, (sliding_window + 2 * page_size - 3) // page_size)
-            m_cur, l_cur, acc_cur = jax.lax.cond(
-                start_pos_i32 > 0,
-                lambda s: _scan_prior_pages_for_queries(
-                    s, q_h, r_b, q_pos_b, q_pos_g, rel_bias_w,
-                    k_pages, v_pages, k_scales, v_scales, block_table,
-                    start_pos_i32, first_swa_page, n_swa_pages,
-                    is_swa=True, layer_idx=layer_idx, sliding_window=sliding_window, scale=scale,
-                ),
-                lambda s: s,
-                (m_cur, l_cur, acc_cur),
-            )
-        elif near_k_ring is not None:
-            assert (
-                near_v_ring is not None
-                and near_k_sc is not None
-                and near_v_sc is not None
-                and near_ring_pos is not None
-            )
-            m_cur, l_cur, acc_cur = jax.lax.cond(
-                start_pos_i32 > 0,
-                lambda s: _attend_prior_near_ring_for_queries(
-                    s, q_h, r_b, q_pos_b, q_pos_g, rel_bias_w,
-                    near_k_ring, near_v_ring, near_k_sc, near_v_sc, near_ring_pos,
-                    start_pos_i32, num_far_pages, scale=scale,
-                ),
-                lambda s: s,
-                (m_cur, l_cur, acc_cur),
-            )
-        else:
-            n_near_pages = max(2, (REL_EXTENT + 2 * page_size - 3) // page_size)
-            m_cur, l_cur, acc_cur = jax.lax.cond(
-                start_pos_i32 > 0,
-                lambda s: _scan_prior_pages_for_queries(
-                    s, q_h, r_b, q_pos_b, q_pos_g, rel_bias_w,
-                    k_pages, v_pages, k_scales, v_scales, block_table,
-                    start_pos_i32, num_far_pages, n_near_pages,
-                    is_swa=False, layer_idx=layer_idx, sliding_window=sliding_window, scale=scale,
-                ),
-                lambda s: s,
-                (m_cur, l_cur, acc_cur),
-            )
+            valid_c = valid_c & (dist_c < sliding_window)
+        rb_c = _compute_rel_bias_fast(
+            r_b, rel_bias_w, q_pos_b, q_pos_b, h_kv=h_kv, is_self=True
+        )[0]
+        lg_c = jnp.einsum("hqd,hkd->hqk", q_h, kc, preferred_element_type=jnp.float32) * scale + rb_c
+        lg_c = jnp.where(valid_c[None, :, :], lg_c, NEG_INF)
+        c_max = jnp.max(lg_c, axis=-1)
+        m_new = jnp.maximum(m_d, c_max)
+        alpha = jnp.exp2((m_d - m_new) * LOG2E)
+        probs_c = jnp.where(valid_c[None, :, :], jnp.exp2((lg_c - m_new[:, :, None]) * LOG2E), 0.0)
+        l_new = l_d * alpha + jnp.sum(probs_c, axis=-1)
+        a_new = acc_d * alpha[:, :, None] + jnp.einsum(
+            "hqk,hkd->hqd", probs_c.astype(jnp.bfloat16), vc, preferred_element_type=jnp.float32
+        )
 
-    # 2. Attend to current chunk (causal, plus SWA window if is_swa)
-    kc = k_chunk.transpose(1, 0, 2).astype(jnp.bfloat16)  # (H_kv, q_len, D)
-    vc = v_chunk.transpose(1, 0, 2).astype(jnp.bfloat16)
-    dist_c = q_pos_g[:, None] - q_pos[None, :]            # (q_grp, q_len)
-    valid_c = dist_c >= 0
-    if is_swa:
-        valid_c = valid_c & (dist_c < sliding_window)
-    rb_c = _compute_rel_bias_fast(
-        r_b, rel_bias_w, q_pos_b, q_pos_b, h_kv=h_kv, is_self=True
-    )[0]
-    lg_c = jnp.einsum("hqd,hkd->hqk", q_h, kc, preferred_element_type=jnp.float32) * scale + rb_c
-    lg_c = jnp.where(valid_c[None, :, :], lg_c, NEG_INF)
-    c_max = jnp.max(lg_c, axis=-1)
-    m_new = jnp.maximum(m_cur, c_max)
-    alpha = jnp.exp2((m_cur - m_new) * LOG2E)
-    probs_c = jnp.where(valid_c[None, :, :], jnp.exp2((lg_c - m_new[:, :, None]) * LOG2E), 0.0)
-    l_new = l_cur * alpha + jnp.sum(probs_c, axis=-1)
-    a_new = acc_cur * alpha[:, :, None] + jnp.einsum(
-        "hqk,hkd->hqd", probs_c.astype(jnp.bfloat16), vc, preferred_element_type=jnp.float32
-    )
+        out_h = a_new / jnp.maximum(l_new[:, :, None], 1e-12)
+        out = out_h.reshape(h_kv, q_len, g_ratio, head_dim).transpose(1, 0, 2, 3).reshape(q_len, h_q, head_dim)
+        return _apply_gate_3d(out.astype(jnp.bfloat16))
 
-    out_h = a_new / jnp.maximum(l_new[:, :, None], 1e-12)
-    out = out_h.reshape(h_kv, q_len, g_ratio, head_dim).transpose(1, 0, 2, 3).reshape(q_len, h_q, head_dim)
-    return _apply_gate_3d(out.astype(jnp.bfloat16))
+    if n_valid_i32 is not None:
+        return jax.lax.cond(
+            n_valid_i32 > 0,
+            _run_direct_prefill,
+            lambda _: jnp.zeros((q_len, h_q, head_dim), dtype=jnp.bfloat16),
+            None,
+        )
+    return _run_direct_prefill(None)

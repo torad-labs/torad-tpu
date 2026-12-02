@@ -10,8 +10,9 @@ axis here, or better, find a way to run it in a program that already exists.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import os
 
 from models.inkling2_small.serving.batched_prefill_driver import (
     COALESCED_BATCH_SIZE,
@@ -38,10 +39,87 @@ DEFAULT_MAX_SLOTS = 32
 # B=1 prefill pads each chunk up to the widest one, which every chunk fits
 # (`LiveTPUv3Engine.prefill_one_chunk`).
 ESSENTIAL_PREFILL_CHUNKS = (2048,)
-ESSENTIAL_DECODE_BUCKETS = (1, 8)
+ESSENTIAL_DECODE_BUCKETS = (1, 8, 16, 32)
 # Background compile order: the widths and batches live traffic reaches most come first.
 _SECONDARY_PREFILL_PRIORITY = (1024, 512, 256, 64, 16)
-_SECONDARY_DECODE_PRIORITY = (4, 12, 2, 16, 24, 32)
+_SECONDARY_DECODE_PRIORITY = (4, 12, 2, 24)
+DEFAULT_BATCH_DRAFT_DEPTHS: dict[int, int] = {
+    1: 7,
+    2: 7,
+    4: 7,
+    8: 3,
+    16: 3,
+    32: 2,
+}
+
+
+def parse_batch_draft_depths(
+    spec: str | Mapping[int, int] | None = None,
+    *,
+    max_draft_depth: int = 7,
+) -> dict[int, int]:
+    """Parse or normalize a padded-batch -> `draft_k` map clamped to `[1, max_draft_depth]`."""
+    max_k = int(max_draft_depth)
+    if max_k <= 0:
+        return {}
+    if isinstance(spec, Mapping):
+        raw_items = [(int(b), int(k)) for b, k in spec.items()]
+    else:
+        raw_str = (
+            spec.strip()
+            if isinstance(spec, str)
+            else os.environ.get("TORAD_TPU_BATCH_DRAFT_DEPTHS", "").strip()
+        )
+        if raw_str:
+            raw_items = []
+            for part in raw_str.split(","):
+                part = part.strip()
+                if not part or ":" not in part:
+                    continue
+                b_s, k_s = part.split(":", 1)
+                raw_items.append((int(b_s.strip()), int(k_s.strip())))
+        else:
+            raw_items = list(DEFAULT_BATCH_DRAFT_DEPTHS.items())
+    out: dict[int, int] = {}
+    for b_key, k_val in sorted(raw_items):
+        if b_key >= 1:
+            out[int(b_key)] = max(1, min(int(k_val), max_k))
+    return out
+
+
+def format_batch_draft_depths_spec(table: Mapping[int, int] | None) -> str:
+    if not table:
+        return ""
+    return ",".join(f"{int(b)}:{int(table[b])}" for b in sorted(table))
+
+
+def resolve_draft_k_for_batch(
+    batch_size: int,
+    *,
+    max_draft_depth: int = 7,
+    batch_draft_depths: Mapping[int, int] | None = None,
+) -> int:
+    """Resolve adaptive speculative `draft_k` for padded batch bucket `batch_size`."""
+    max_k = int(max_draft_depth)
+    if max_k <= 0:
+        return 0
+    table = (
+        batch_draft_depths
+        if batch_draft_depths is not None
+        else parse_batch_draft_depths(None, max_draft_depth=max_k)
+    )
+    if not table:
+        return max_k
+    b_pad = max(1, int(batch_size))
+    if b_pad in table:
+        return max(1, min(int(table[b_pad]), max_k))
+    ge_keys = [bk for bk in table if bk >= b_pad]
+    if ge_keys:
+        return max(1, min(int(table[min(ge_keys)]), max_k))
+    le_keys = [bk for bk in table if bk <= b_pad]
+    if le_keys:
+        return max(1, min(int(table[max(le_keys)]), max_k))
+    return max_k
 
 
 def decode_batch_bucket(n_active: int, buckets: Sequence[int] = DECODE_BATCH_BUCKETS) -> int:
@@ -100,6 +178,7 @@ class PrefillShape:
     batch_size: int
     q_len: int
     logits_mode: str
+    has_vision: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,15 +230,18 @@ def build_tiered_warmup_plan(
     max_slots: int | None = None,
     prefill_chunks: Sequence[int] = PADDED_PREFILL_BUCKETS,
     decode_batches: Sequence[int] | None = None,
-    essential_decode_batches: Sequence[int] = ESSENTIAL_DECODE_BUCKETS,
+    essential_decode_batches: Sequence[int] | None = None,
+    include_vision: bool = False,
 ) -> TieredWarmupPlan:
     """Every shape dispatch can reach at this capacity, split by when it compiles.
 
     Which shapes exist comes from the dispatch functions above, so once both tiers
     have compiled, live dispatch compiles nothing. The essential tier gates readiness
-    and holds only the widest reachable B=1 prefill chunk (live B=1 prefill pads up to
-    it meanwhile) and the full_vocab programs of `essential_decode_batches`. The
-    secondary tier compiles in the background, most-requested shapes first.
+    and holds the widest reachable B=1 prefill chunk (live B=1 prefill pads up to
+    it meanwhile), the full_vocab/top_p programs of `essential_decode_batches` (plus
+    the ceiling batch bucket so every `n_active` has an already-warm bucket `>= n_active`
+    to pad into), and the `(1, ceiling)` plain fallback programs. The secondary tier
+    compiles in the background, most-requested shapes first.
 
     `decode_batches` defaults to every bucket `max_slots` active rows can pad to. With
     speculative decode off the engine skips the `plain` shapes, whose primary twins
@@ -171,13 +253,25 @@ def build_tiered_warmup_plan(
     essential_qs = {q for q in reachable_prefill if q in ESSENTIAL_PREFILL_CHUNKS} or {reachable_prefill[-1]}
     prefill_rank = {q: i for i, q in enumerate(_SECONDARY_PREFILL_PRIORITY)}
     essential_prefill = [PrefillShape(1, q, PREFILL_LOGITS_MODE) for q in reachable_prefill if q in essential_qs]
+    if include_vision:
+        essential_prefill.extend(
+            PrefillShape(1, q, PREFILL_LOGITS_MODE, has_vision=True)
+            for q in reachable_prefill
+            if q in essential_qs
+        )
+    secondary_solo_qs = sorted(
+        (q for q in reachable_prefill if q not in essential_qs),
+        key=lambda q: (prefill_rank.get(q, len(prefill_rank)), q),
+    )
     secondary_prefill = [
         PrefillShape(1, q, PREFILL_LOGITS_MODE)
-        for q in sorted(
-            (q for q in reachable_prefill if q not in essential_qs),
-            key=lambda q: (prefill_rank.get(q, len(prefill_rank)), q),
-        )
+        for q in secondary_solo_qs
     ]
+    if include_vision:
+        secondary_prefill.extend(
+            PrefillShape(1, q, PREFILL_LOGITS_MODE, has_vision=True)
+            for q in secondary_solo_qs
+        )
     if max_slots is None or max_slots >= COALESCED_BATCH_SIZE:
         secondary_prefill.extend(
             PrefillShape(COALESCED_BATCH_SIZE, q, PREFILL_LOGITS_MODE)
@@ -187,29 +281,58 @@ def build_tiered_warmup_plan(
     if decode_batches is None:
         decode_batches = decode_batch_buckets(DEFAULT_MAX_SLOTS if max_slots is None else max_slots)
     batches = list(dict.fromkeys(decode_batches))
-    hot = set(essential_decode_batches)
+    if essential_decode_batches is None:
+        hot = set(ESSENTIAL_DECODE_BUCKETS)
+        if batches:
+            hot.add(batches[-1])
+        essential_plain = ({1, batches[-1]} & set(batches)) if batches else set()
+    else:
+        hot = set(essential_decode_batches)
+        essential_plain = set()
     decode_rank = {b: i for i, b in enumerate(_SECONDARY_DECODE_PRIORITY)}
 
     def background_order(b: int) -> tuple[int, int, int]:
         # Essential batches first, then the most-requested sizes, then by size.
         return (b not in hot, decode_rank.get(b, len(decode_rank)), b)
 
-    essential_decode = [DecodeShape(b, "full_vocab") for b in batches if b in hot]
-    top_p = [DecodeShape(b, "top_p") for b in sorted(batches, key=background_order)]
+    essential_decode = [
+        DecodeShape(b, mode)
+        for b in batches
+        if b in hot
+        for mode in SAMPLING_MODES
+    ] + [
+        DecodeShape(b, mode, plain=True)
+        for b in batches
+        if b in essential_plain
+        for mode in SAMPLING_MODES
+    ]
+    essential_set = set(essential_decode)
     # The plain kernel also runs beside speculative decode: for rows too close to the
     # context limit to verify a draft, and for whole batches the draft controller turns
-    # speculation off for. A lone row near the limit is the likeliest, so B=1 leads.
-    lead_plain = [DecodeShape(1, "full_vocab", plain=True)] if 1 in batches else []
+    # speculation off for. When B=1 plain isn't already in essential, B=1 leads.
+    lead_plain = (
+        [DecodeShape(1, "full_vocab", plain=True)]
+        if (1 in batches and DecodeShape(1, "full_vocab", plain=True) not in essential_set)
+        else []
+    )
     secondary_decode = (
-        top_p[:1]
-        + lead_plain
-        + [DecodeShape(b, "full_vocab") for b in sorted(batches, key=background_order) if b not in hot]
-        + top_p[1:]
+        lead_plain
+        + [
+            DecodeShape(b, "full_vocab")
+            for b in sorted(batches, key=background_order)
+            if DecodeShape(b, "full_vocab") not in essential_set
+        ]
+        + [
+            DecodeShape(b, "top_p")
+            for b in sorted(batches, key=background_order)
+            if DecodeShape(b, "top_p") not in essential_set
+        ]
         + [
             DecodeShape(b, mode, plain=True)
             for b in sorted(batches, key=background_order)
             for mode in SAMPLING_MODES
-            if DecodeShape(b, mode, plain=True) not in lead_plain
+            if DecodeShape(b, mode, plain=True) not in essential_set
+            and DecodeShape(b, mode, plain=True) not in lead_plain
         ]
     )
 

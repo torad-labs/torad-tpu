@@ -80,7 +80,12 @@ class _SortedHashIndex:
         self._pend_pos: list[int] = []
         self._pending_threshold = 256
 
-    def rebuild(self, tokens: list[int], arr: np.ndarray | None = None) -> None:
+    def rebuild(
+        self,
+        tokens: list[int],
+        arr: np.ndarray | None = None,
+        neg_mask: np.ndarray | None = None,
+    ) -> None:
         n = self.n
         m = len(tokens) - n + 1
         self._pend_keys = []
@@ -90,11 +95,28 @@ class _SortedHashIndex:
             self._pos = np.empty(0, dtype=np.int64)
             return
         if arr is None:
-            arr = np.asarray(tokens, dtype=np.uint64) + np.uint64(1)
+            raw_i64 = np.asarray(tokens, dtype=np.int64)
+            neg_mask = raw_i64 < 0
+            arr = np.where(neg_mask, np.int64(0), raw_i64 + np.int64(1)).astype(np.uint64)
+        has_neg = neg_mask is not None and bool(neg_mask.any())
         # Vectorized rolling polynomial hash: h[i] = sum_j arr[i+j] * BASE^(n-1-j) (mod 2^64)
         h = np.zeros(m, dtype=np.uint64)
+        valid_win = np.ones(m, dtype=bool) if has_neg else None
         for j in range(n):
             h += arr[j : j + m] * np.uint64(pow(int(_HASH_BASE), n - 1 - j, 1 << 64))
+            if valid_win is not None and neg_mask is not None:
+                valid_win &= ~neg_mask[j : j + m]
+        if valid_win is not None:
+            valid_idx = np.flatnonzero(valid_win)
+            if valid_idx.size == 0:
+                self._keys = np.empty(0, dtype=np.uint64)
+                self._pos = np.empty(0, dtype=np.int64)
+                return
+            h_valid = h[valid_idx]
+            order = np.argsort(h_valid, kind="heapsort")
+            self._keys = h_valid[order]
+            self._pos = valid_idx[order].astype(np.int64) + np.int64(n - 1)
+            return
         order = np.argsort(h, kind="heapsort")
         self._keys = h[order]
         # Store window-end positions (matches `append_tokens`), not start positions.
@@ -163,10 +185,16 @@ class PromptLookupIndexV3:
         return len(self._tokens)
 
     def build(self, token_ids: Sequence[int]) -> None:
-        self._tokens = list(token_ids)
-        arr = np.asarray(self._tokens, dtype=np.uint64) + np.uint64(1)
+        self._tokens = [int(t) for t in token_ids]
+        raw_i64 = np.asarray(self._tokens, dtype=np.int64)
+        neg_mask = raw_i64 < 0
+        arr = (
+            np.where(neg_mask, np.int64(0), raw_i64 + np.int64(1)).astype(np.uint64)
+            if bool(neg_mask.any())
+            else (raw_i64.astype(np.uint64) + np.uint64(1))
+        )
         for index in self._index.values():
-            index.rebuild(self._tokens, arr)
+            index.rebuild(self._tokens, arr, neg_mask=neg_mask)
 
     def append_tokens(self, new_tokens: Sequence[int]) -> None:
         toks = self._tokens
@@ -174,8 +202,12 @@ class PromptLookupIndexV3:
             t = int(t)
             pos = len(toks)
             toks.append(t)
+            if t < 0:
+                continue
             for n in self.ngram_sizes:
                 if pos >= n - 1:
+                    if any(toks[k] < 0 for k in range(pos + 1 - n, pos + 1)):
+                        continue
                     h = _hash_window(toks, n)
                     self._index[n].add(h, pos)
 
@@ -193,6 +225,8 @@ class PromptLookupIndexV3:
             if len(tail_tokens) < n:
                 continue
             window = tuple(int(t) for t in tail_tokens[-n:])
+            if any(t < 0 for t in window):
+                continue
             h = _hash_window(window, n)
             for pos in reversed(self._index[n].candidates(h)):
                 # Position must have at least one continuation token available.
@@ -200,9 +234,17 @@ class PromptLookupIndexV3:
                     continue
                 if tuple(buf[pos + 1 - n : pos + 1]) != window:
                     continue  # 64-bit hash collision
-                continuation = buf[pos + 1 : pos + 1 + draft_k]
+                raw_cont = buf[pos + 1 : pos + 1 + draft_k]
+                continuation: list[int] = []
+                for ct in raw_cont:
+                    ci = int(ct)
+                    if ci < 0:
+                        break
+                    continuation.append(ci)
                 valid = len(continuation)
-                padded = tuple(int(t) for t in continuation) + (0,) * (draft_k - valid)
+                if valid == 0:
+                    continue
+                padded = tuple(continuation) + (0,) * (draft_k - valid)
                 return PLDProposal(padded, n, valid)
         return PLDProposal((0,) * draft_k, 0, 0)
 

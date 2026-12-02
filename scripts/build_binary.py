@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
 import shutil
 import stat
@@ -36,6 +37,7 @@ import tarfile
 import tempfile
 import time
 from typing import Any, Sequence
+import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -77,6 +79,11 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
             "models/inkling2_small/serving/__init__",
             source_path=repo_root / "models/inkling2_small/serving/__init__.py",
         ),
+        ModuleTarget(
+            "models.inkling2_small.vision.__init__",
+            "models/inkling2_small/vision/__init__",
+            source_path=repo_root / "models/inkling2_small/vision/__init__.py",
+        ),
     ]
 
     runtime_modules = (
@@ -91,10 +98,13 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/kernels/moe_w4a8.py",
         "models/inkling2_small/kernels/quest_sparse_kv.py",
         "models/inkling2_small/kernels/sparsecore_moe.py",
-        # Zero-disk streaming GGUF & pre-quantized sharded checkpoint loaders
+        # Zero-disk streaming GGUF, mmproj & pre-quantized sharded checkpoint loaders
         "models/inkling2_small/loader/ggml_dequant.py",
         "models/inkling2_small/loader/gguf_stream_loader.py",
+        "models/inkling2_small/loader/mmproj_loader.py",
         "models/inkling2_small/loader/sharded_checkpoint.py",
+        # Inkling2v vision encoder & PDF multimodal extractor
+        "models/inkling2_small/vision/inkling2v.py",
         # Serving runtime
         "models/inkling2_small/serving/adaptive_chunked_prefill_planner.py",
         "models/inkling2_small/serving/adaptive_compile_warmup_prioritizer.py",
@@ -277,9 +287,7 @@ def compile_cython_modules(
     jobs: int = 4,
     opt_flag: str = "-O3",
 ) -> dict[str, dict[str, Any]]:
-    from Cython.Build import cythonize
     from Cython.Compiler import Options as cython_options
-    from setuptools import Extension
 
     cython_options.docstrings = False
 
@@ -298,8 +306,14 @@ def compile_cython_modules(
         src_stage.mkdir(parents=True, exist_ok=True)
         c_build_dir.mkdir(parents=True, exist_ok=True)
 
-        ext_specs: list[Extension] = []
+        directives = {
+            "language_level": "3",
+            "annotation_typing": False,
+            "binding": True,
+            "embedsignature": False,
+        }
         so_outputs: dict[str, Path] = {}
+        staged_targets: list[tuple[str, Path]] = []
 
         for tgt in targets:
             staged_py = src_stage / (tgt.rel_out_path + ".py")
@@ -310,28 +324,43 @@ def compile_cython_modules(
                 assert tgt.source_path is not None
                 staged_py.write_bytes(tgt.source_path.read_bytes())
 
-            ext_specs.append(Extension(tgt.dotted_name, [str(staged_py)]))
+            staged_targets.append((tgt.dotted_name, staged_py))
             so_outputs[tgt.dotted_name] = lib_so_dir / (tgt.rel_out_path + ext_suffix)
 
-        cythonized = cythonize(
-            ext_specs,
-            compiler_directives={
-                "language_level": "3",
-                "annotation_typing": False,
-                "binding": True,
-                "embedsignature": False,
-            },
-            build_dir=str(c_build_dir),
-            nthreads=1,
-            quiet=True,
-        )
+        try:
+            from Cython.Build import cythonize
+            from setuptools import Extension
+
+            ext_specs = [Extension(name, [str(spy)]) for name, spy in staged_targets]
+            cythonized = cythonize(
+                ext_specs,
+                compiler_directives=directives,
+                build_dir=str(c_build_dir),
+                nthreads=1,
+                quiet=True,
+            )
+            tasks = [
+                (ext_obj.name, ext_obj.sources[0], so_outputs[ext_obj.name])
+                for ext_obj in cythonized
+            ]
+        except ImportError:
+            from Cython.Compiler.Main import CompilationOptions, compile_single
+
+            tasks = []
+            for name, spy in staged_targets:
+                c_out = c_build_dir / (name.replace(".", "/") + ".c")
+                c_out.parent.mkdir(parents=True, exist_ok=True)
+                copts = CompilationOptions(
+                    language_level=3,
+                    output_file=str(c_out),
+                    compiler_directives=directives,
+                )
+                res = compile_single(str(spy), copts, full_module_name=name)
+                if res.num_errors > 0:
+                    raise RuntimeError(f"Cython compilation failed for {name} ({res.num_errors} errors)")
+                tasks.append((name, str(c_out), so_outputs[name]))
 
         max_workers = max(1, min(int(jobs), os.cpu_count() or 2))
-        tasks = [
-            (ext_obj.name, ext_obj.sources[0], so_outputs[ext_obj.name])
-            for ext_obj in cythonized
-        ]
-
         if max_workers == 1:
             for name, c_src, so_out in tasks:
                 _, sz = _compile_one_c_to_so(c_src, so_out, include_dir, opt_flag)
@@ -377,6 +406,7 @@ _LAUNCHER_C_TEMPLATE = r'''
 #include <ctype.h>
 #include <libgen.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -470,6 +500,9 @@ static int add_site_dir(PyObject *site_mod, PyObject *sys_path, const char *path
 }
 
 int main(int argc, char **argv) {
+#ifdef SIGPIPE
+    signal(SIGPIPE, SIG_IGN);
+#endif
     char exe_buf[PATH_MAX];
     ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
     if (exe_len <= 0) {
@@ -494,6 +527,7 @@ int main(int argc, char **argv) {
 
     PyConfig config;
     PyConfig_InitIsolatedConfig(&config);
+    config.install_signal_handlers = 1;
     config.parse_argv = 0;
     config.safe_path = 1;
     config.write_bytecode = 0;
@@ -761,12 +795,134 @@ def pack_tarball_and_checksums(bundle_dir: Path, out_dir: Path) -> tuple[Path, s
     return tar_path, tar_sha, sums_path
 
 
+def _download_pypi_linux_x86_64_wheel(pkg_name: str, wheels_dir: Path, py_nodot: str) -> Path | None:
+    """Fallback direct PyPI JSON resolver for `manylinux*x86_64` wheels when `pip` is absent in `uv` venvs."""
+    api_url = f"https://pypi.org/pypi/{pkg_name}/json"
+    req = urllib.request.Request(api_url, headers={"User-Agent": "torad-tpu-build/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        meta = json.loads(resp.read().decode("utf-8"))
+    urls = meta.get("urls") or []
+    best: dict[str, Any] | None = None
+    for entry in urls:
+        if entry.get("packagetype") != "bdist_wheel" or entry.get("yanked"):
+            continue
+        fn = str(entry.get("filename", ""))
+        if "manylinux" not in fn or "x86_64" not in fn:
+            continue
+        if f"cp{py_nodot}-" in fn or "abi3-" in fn or "py3-none-" in fn:
+            best = entry
+            break
+    if best is None:
+        return None
+    dst = wheels_dir / str(best["filename"])
+    wreq = urllib.request.Request(str(best["url"]), headers={"User-Agent": "torad-tpu-build/1.0"})
+    with urllib.request.urlopen(wreq, timeout=60) as wresp:
+        data = wresp.read()
+    exp_sha = (best.get("digests") or {}).get("sha256")
+    if exp_sha and hashlib.sha256(data).hexdigest() != exp_sha:
+        raise RuntimeError(f"Wheel SHA-256 mismatch for {dst.name}")
+    dst.write_bytes(data)
+    return dst
+
+
+REQUIRED_MULTIMODAL_WHEEL_PACKAGES: tuple[str, ...] = ("Pillow", "pypdfium2")
+
+
+def _has_linux_x86_64_wheel(wheels_dir: Path, pkg_name: str) -> bool:
+    prefix = f"{pkg_name.lower()}-"
+    for whl in wheels_dir.glob("*.whl"):
+        low = whl.name.lower()
+        if not low.startswith(prefix):
+            continue
+        if ("x86_64" in low or "py3-none-any" in low) and whl.stat().st_size > 0:
+            return True
+    return False
+
+
+def bundle_multimodal_wheels(
+    bundle_dir: Path,
+    *,
+    allow_missing_wheels: bool = False,
+) -> list[dict[str, Any]]:
+    """Bundle Linux x86_64 `Pillow` and `pypdfium2` wheels into `<bundle_dir>/wheels/` for offline Spot VMs."""
+    wheels_dir = bundle_dir / "wheels"
+    wheels_dir.mkdir(parents=True, exist_ok=True)
+    py_nodot = f"{sys.version_info.major}{sys.version_info.minor}"
+
+    is_linux_x86_64 = platform.system() == "Linux" and platform.machine() == "x86_64"
+    if is_linux_x86_64:
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "download",
+                    "--only-binary=:all:",
+                    "--no-deps",
+                    "-d",
+                    str(wheels_dir),
+                    "Pillow>=10.4",
+                    "pypdfium2>=4.30",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    fetch_errors: dict[str, str] = {}
+    for pkg in REQUIRED_MULTIMODAL_WHEEL_PACKAGES:
+        if _has_linux_x86_64_wheel(wheels_dir, pkg):
+            continue
+        try:
+            got = _download_pypi_linux_x86_64_wheel(pkg, wheels_dir, py_nodot)
+            if got is None:
+                fetch_errors[pkg] = f"no matching manylinux x86_64 wheel found for cp{py_nodot}"
+        except Exception as exc:
+            fetch_errors[pkg] = str(exc)
+
+    missing_pkgs = [
+        pkg for pkg in REQUIRED_MULTIMODAL_WHEEL_PACKAGES
+        if not _has_linux_x86_64_wheel(wheels_dir, pkg)
+    ]
+    if missing_pkgs:
+        detail = ", ".join(f"{p} ({fetch_errors.get(p, 'missing')})" for p in missing_pkgs)
+        if not allow_missing_wheels:
+            raise RuntimeError(
+                f"Failed to bundle mandatory Linux x86_64 multimodal wheels: {detail}. "
+                "Pass --allow-missing-wheels only for offline non-release tests."
+            )
+        print(
+            f"[build_binary] Warning: missing multimodal wheel(s) allowed via allow_missing_wheels=True: {detail}",
+            file=sys.stderr,
+        )
+
+    info: list[dict[str, Any]] = []
+    for whl in sorted(wheels_dir.glob("*.whl")):
+        info.append(
+            {
+                "filename": whl.name,
+                "bytes": whl.stat().st_size,
+                "sha256": _sha256_file(whl),
+            }
+        )
+    if not info:
+        try:
+            wheels_dir.rmdir()
+        except OSError:
+            pass
+    return info
+
+
 def build_bundle(
     out_dir: str | Path,
     *,
     skip_tarball: bool = False,
     jobs: int = 4,
     r2_bucket: str = "rig-packs",
+    allow_missing_wheels: bool = False,
 ) -> dict[str, Any]:
     t_start = time.perf_counter()
     out_path = Path(out_dir).resolve()
@@ -785,6 +941,8 @@ def build_bundle(
     t1 = time.perf_counter()
     launcher_path = build_native_launcher(bundle_dir)
     t_launcher = time.perf_counter() - t1
+
+    bundled_wheels = bundle_multimodal_wheels(bundle_dir, allow_missing_wheels=allow_missing_wheels)
 
     _verify_source_free_bundle(bundle_dir)
 
@@ -810,6 +968,7 @@ def build_bundle(
         "compiled_so_count": len(compiled_sos),
         "compiled_so_total_bytes": sum(v["bytes"] for v in compiled_sos.values()),
         "compiled_so_modules": compiled_sos,
+        "bundled_wheels": bundled_wheels,
         "tarball": (
             {
                 "path": str(tar_path),
@@ -825,8 +984,9 @@ def build_bundle(
             "object_key": r2_key,
             "public_url": f"https://packs.torad.ai/{r2_key}",
             "upload_command": (
-                f"rclone copyto {tar_path if tar_path else out_path / 'torad-tpu-serve-linux-x86_64.tar.gz'} "
-                f"rig-r2:{r2_bucket}/{r2_key}"
+                f"rclone copyto {tar_path} rig-r2:{r2_bucket}/{r2_key}"
+                if tar_path is not None
+                else None
             ),
             "start_command": (
                 "VIRTUAL_ENV=~/tpu_venv ./torad-tpu-serve --host 127.0.0.1 --port 8090 "
@@ -853,6 +1013,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--out-dir", default=str(REPO_ROOT / "dist"))
     parser.add_argument("--skip-tarball", action="store_true")
+    parser.add_argument("--allow-missing-wheels", action="store_true")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--r2-bucket", default="rig-packs")
     return parser.parse_args(argv)
@@ -865,6 +1026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_tarball=bool(ns.skip_tarball),
         jobs=int(ns.jobs),
         r2_bucket=str(ns.r2_bucket),
+        allow_missing_wheels=bool(ns.allow_missing_wheels),
     )
     print("=== Built source-free Linux x86_64 bundle ===")
     print(f"  Bundle dir:     {info['bundle_dir']}")

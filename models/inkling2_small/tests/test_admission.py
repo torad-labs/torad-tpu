@@ -504,19 +504,32 @@ def test_sampling_regime_fast_path_and_batch_partitioning():
     assert part_greedy.was_split is False
     assert part_greedy[0].stochastic_mode == "greedy"
 
-    # 3. Tiny mixed batch (`len=4 < split_min_total_batch=6`) stays unified to avoid 2nd weight sweep
-    tiny_mixed = [
+    # 3a. Tiny greedy + `top_p < 1.0` batch (`len=4 < split_min_total_batch=6`) stays unified (`greedy` is exact inside `top_p`)
+    tiny_greedy_top_p = [
         (0.0, 0.95),
-        (0.6, 1.0),
+        (0.0, 1.0),
         (0.7, 0.9),  # 0 < top_p < 1.0
         (0.0, 1.0),
     ]
-    part_tiny = partition_batch_by_sampling_regime_v3(tiny_mixed, split_min_total_batch=6)
+    part_tiny = partition_batch_by_sampling_regime_v3(tiny_greedy_top_p, split_min_total_batch=6)
     assert part_tiny.was_split is False
     assert part_tiny.requires_top_p_sort is True
     assert part_tiny.can_use_zero_sort_fast_path is False
     assert len(part_tiny) == 1
     assert part_tiny[0].stochastic_mode == "top_p"
+
+    # 3b. Simultaneous stochastic `full_vocab` (`temp=0.6, top_p=1.0`) + stochastic `top_p` (`temp=0.7, top_p=0.9`)
+    #     ALWAYS splits even at `len=4` so `full_vocab` rows never truncate their support to top-256!
+    tiny_stoch_conflict = [
+        (0.0, 0.95),
+        (0.6, 1.0),
+        (0.7, 0.9),
+        (0.0, 1.0),
+    ]
+    part_tiny_conflict = partition_batch_by_sampling_regime_v3(tiny_stoch_conflict, split_min_total_batch=6)
+    assert part_tiny_conflict.was_split is True
+    assert len(part_tiny_conflict) == 2
+    assert {g.stochastic_mode for g in part_tiny_conflict.groups} == {"full_vocab", "top_p"}
 
     # 4. Verify-8 batch (`len=8 >= 6`) with ONE `top_p=0.9` outlier polluting 7 greedy/full_vocab peers:
     #    splits cleanly into `(fast_group [7 items, full_vocab], top_p_group [1 item, b_pad=1])`!

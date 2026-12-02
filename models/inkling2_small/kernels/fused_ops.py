@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import functools
 import math
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -545,16 +546,38 @@ def _attn_res_mix_norm_compact_m1_kernel(
             out_ref[m, :, :] = y_m
 
 
+def _is_tpu_interpret_active() -> bool:
+    getter = getattr(pltpu, "get_tpu_interpret_mode_state", None)
+    if callable(getter):
+        try:
+            return getter() is not None
+        except Exception:
+            pass
+    try:
+        from jax._src import config as jax_config
+
+        if jax_config.pallas_tpu_interpret_mode_context_manager.value is not None:
+            return True
+    except Exception:
+        pass
+    state = getattr(pltpu, "_INTERPRET_MODE_STATE", None)
+    if state is not None:
+        return getattr(state, "params", None) is not None
+    return False
+
+
 def _mosaic_cparams(
     dimension_semantics: tuple[str, ...],
     *,
+    interpret: bool = False,
     vmem_limit_bytes: int | None = None,
 ) -> pltpu.CompilerParams:
+    is_interp = bool(interpret) or _is_tpu_interpret_active()
     kw: dict[str, Any] = {"dimension_semantics": dimension_semantics}
     if vmem_limit_bytes is not None:
         kw["vmem_limit_bytes"] = int(vmem_limit_bytes)
     try:
-        return pltpu.CompilerParams(**kw, disable_bounds_checks=True)
+        return pltpu.CompilerParams(**kw, disable_bounds_checks=(not is_interp))
     except TypeError:
         return pltpu.CompilerParams(dimension_semantics=dimension_semantics)
 
@@ -2037,8 +2060,8 @@ def _post_conv_res_q8_set_kernel(
 
 
 def post_conv_res_q8_pallas_v3(
-    res: jax.Array,           # (B, 8, D) bf16 residual stream
-    x: jax.Array,             # (B, 8, D) bf16 attention/MoE output after TP psum
+    res: jax.Array,           # (B, Q, D) bf16 residual stream (2 <= Q <= 8)
+    x: jax.Array,             # (B, Q, D) bf16 attention/MoE output after TP psum (2 <= Q <= 8)
     past_all_8: jax.Array,    # (L_all, B, 8, D) bf16 hoisted 3-tap conv past (rows 0..2 = [t-3, t-2, t-1])
     w_all: jax.Array,         # (L_w, 8, D) f32 static post-conv weights (rows 0..3 = [w0, w1, w2, w3])
     *,
@@ -2046,20 +2069,30 @@ def post_conv_res_q8_pallas_v3(
     w_idx: jax.Array | int,
     add_residual: bool = True,
     return_past_out: bool = False,
+    interpret: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Fused Dual-TC VMEM Post-ShortConv + Residual Add for `Q=8` (`B=1..32` Verify-8).
+    """Fused Dual-TC VMEM Post-ShortConv + Residual Add for `2 <= Q <= 8` (`B=1..32` Verify).
 
-    Eliminates all 96 per-step `(B, 11, D)` ShortConv `jnp.concatenate` + 4-tap mul-add +
+    Eliminates all 96 per-step `(B, 3 + Q, D)` ShortConv `jnp.concatenate` + 4-tap mul-add +
     residual-add HBM round-trips with ONE Dual-TC parallel Pallas launch (`grid=(B, D // bc)`,
     `bc=1152` on `D=4608` -> 4 parallel tiles even at `B=1`, scaling linearly to `B=24`/`B=32`).
     """
     if x.ndim != 3:
-        raise ValueError(f"Expected x with shape (B, 8, D), got {x.shape}")
+        raise ValueError(f"Expected x with shape (B, 2..8, D), got {x.shape}")
     bsz, q_len, d_dim = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
-    if q_len != 8:
-        raise ValueError(f"post_conv_res_q8_pallas_v3 requires Q=8, got x.shape={x.shape}")
-    if res.shape != (bsz, 8, d_dim):
-        raise ValueError(f"Expected res shape {(bsz, 8, d_dim)}, got {res.shape}")
+    add_res = bool(add_residual)
+    emit_past = bool(return_past_out)
+    if emit_past:
+        if q_len != 8:
+            raise ValueError(
+                f"post_conv_res_q8_pallas_v3 with return_past_out=True requires Q=8, got x.shape={x.shape}"
+            )
+    elif not (2 <= q_len <= 8):
+        raise ValueError(
+            f"post_conv_res_q8_pallas_v3 requires 2 <= Q <= 8, got x.shape={x.shape}"
+        )
+    if res.shape != (bsz, q_len, d_dim):
+        raise ValueError(f"Expected res shape {(bsz, q_len, d_dim)}, got {res.shape}")
     if past_all_8.ndim != 4 or past_all_8.shape[1:] != (bsz, 8, d_dim):
         raise ValueError(
             f"Expected past_all_8 shape (L_all, {bsz}, 8, {d_dim}), got {past_all_8.shape}"
@@ -2074,16 +2107,18 @@ def post_conv_res_q8_pallas_v3(
     )
     n_c = d_dim // bc
 
+    pad_q = 8 - q_len
     res_in = res if res.dtype == jnp.bfloat16 else res.astype(jnp.bfloat16)
     x_in = x if x.dtype == jnp.bfloat16 else x.astype(jnp.bfloat16)
+    if pad_q > 0:
+        if add_res:
+            res_in = jnp.pad(res_in, ((0, 0), (0, pad_q), (0, 0)))
+        x_in = jnp.pad(x_in, ((0, 0), (0, pad_q), (0, 0)))
     past_in = past_all_8 if past_all_8.dtype == jnp.bfloat16 else past_all_8.astype(jnp.bfloat16)
     w_in = w_all if w_all.dtype == jnp.float32 else w_all.astype(jnp.float32)
 
     il_arr = jnp.asarray(layer_idx, dtype=jnp.int32).reshape((1,))
     wi_arr = jnp.asarray(w_idx, dtype=jnp.int32).reshape((1,))
-
-    add_res = bool(add_residual)
-    emit_past = bool(return_past_out)
 
     if add_res and emit_past:
         kfn = functools.partial(_post_conv_res_q8_add_past_kernel, bc=bc)
@@ -2120,6 +2155,12 @@ def post_conv_res_q8_pallas_v3(
         bytes_accessed=int(bsz * 8 * d_dim * bytes_per_elem + 8 * d_dim * 4),
     )
 
+    pallas_interp = (
+        pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")
+        if (interpret and not _is_tpu_interpret_active())
+        else False
+    )
+
     out = pl.pallas_call(
         kfn,
         out_shape=out_shape,
@@ -2129,10 +2170,11 @@ def post_conv_res_q8_pallas_v3(
             in_specs=in_specs,
             out_specs=out_specs,
         ),
-        compiler_params=_mosaic_cparams(("parallel", "parallel")),
+        compiler_params=_mosaic_cparams(("parallel", "parallel"), interpret=interpret),
         cost_estimate=cost_est,
+        interpret=pallas_interp,
         name=f"inkling2_v5p_post_conv_res_q8_{'add' if add_res else 'set'}{'_past' if emit_past else ''}",
     )(il_arr, wi_arr, *vmem_args)
     if emit_past:
         return (out[0], out[1])
-    return out
+    return out[:, :q_len, :] if pad_q > 0 else out

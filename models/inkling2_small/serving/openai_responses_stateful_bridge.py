@@ -15,6 +15,32 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
+_TEXT_PART_KINDS = ("input_text", "output_text", "text")
+_MULTIMODAL_PART_KINDS = (
+    "input_image",
+    "image_url",
+    "image",
+    "image_bytes",
+    "input_file",
+    "file",
+    "document",
+)
+
+
+def _clone_containers(value: Any) -> Any:
+    """Fast container-only clone avoiding `copy.deepcopy` memo overhead on large transcripts."""
+    if isinstance(value, (str, int, float, bool, bytes)) or value is None:
+        return value
+    if isinstance(value, dict):
+        return {k: _clone_containers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_containers(x) for x in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_containers(x) for x in value)
+    if isinstance(value, Mapping):
+        return {k: _clone_containers(v) for k, v in value.items()}
+    return deepcopy(value)
+
 
 @dataclass(frozen=True)
 class ResolvedResponsesTurnV3:
@@ -88,22 +114,24 @@ def _call_to_chat(call: Any) -> dict[str, Any]:
     }
 
 
-def _message_content(content: Any) -> str | list[dict[str, str]]:
+def _message_content(content: Any, *, allow_multimodal: bool = False) -> str | list[dict[str, Any]]:
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
-        raise ValueError("message content must be text or a list of text parts")
-    parts = []
+        raise ValueError("message content must be text or a list of content parts")
+    parts: list[dict[str, Any]] = []
     for part in content:
         if isinstance(part, str):
-            text = part
-        elif isinstance(part, Mapping) and part.get("type") in ("input_text", "output_text", "text"):
+            parts.append({"type": "text", "text": part})
+        elif isinstance(part, Mapping) and part.get("type") in _TEXT_PART_KINDS:
             text = part.get("text")
+            if not isinstance(text, str):
+                raise ValueError("message content part requires text")
+            parts.append({"type": "text", "text": text})
+        elif allow_multimodal and isinstance(part, Mapping) and part.get("type") in _MULTIMODAL_PART_KINDS:
+            parts.append(_clone_containers(dict(part)))
         else:
             raise ValueError("unsupported message content part")
-        if not isinstance(text, str):
-            raise ValueError("message content part requires text")
-        parts.append({"type": "text", "text": text})
     return parts
 
 
@@ -133,9 +161,27 @@ def _input_message(item: Mapping[str, Any]) -> dict[str, Any]:
         message["name"] = item["name"]
     message["content"] = (
         None if content is None and (message.get("tool_calls") or message.get("reasoning_content"))
-        else _message_content(content)
+        else _message_content(content, allow_multimodal=(role in ("user", "tool")))
     )
     return message
+
+
+def _is_multimodal_tool_output_list(output: Any) -> bool:
+    if not isinstance(output, list) or not output:
+        return False
+    has_media = False
+    for elem in output:
+        if not isinstance(elem, Mapping):
+            return False
+        etype = elem.get("type")
+        if etype in _MULTIMODAL_PART_KINDS:
+            has_media = True
+        elif etype in _TEXT_PART_KINDS:
+            if not isinstance(elem.get("text"), str):
+                return False
+        else:
+            return False
+    return has_media
 
 
 def _input_messages(value: Any) -> list[dict[str, Any]]:
@@ -143,7 +189,7 @@ def _input_messages(value: Any) -> list[dict[str, Any]]:
         return [{"role": "user", "content": value}]
     if not isinstance(value, list):
         raise ValueError("input must be text or a list of items")
-    messages = []
+    messages: list[dict[str, Any]] = []
     for item in value:
         if not isinstance(item, Mapping):
             raise ValueError("input items must be objects")
@@ -155,11 +201,18 @@ def _input_messages(value: Any) -> list[dict[str, Any]]:
             if not isinstance(text, str):
                 raise ValueError("input_text requires text")
             messages.append({"role": "user", "content": text})
+        elif kind in _MULTIMODAL_PART_KINDS:
+            messages.append({"role": "user", "content": [_clone_containers(dict(item))]})
         elif kind == "function_call_output":
             call_id = item.get("call_id")
             if not isinstance(call_id, str) or not call_id or "output" not in item:
                 raise ValueError("function_call_output requires call_id and output")
-            messages.append({"role": "tool", "tool_call_id": call_id, "content": _json_text(item["output"])})
+            raw_out = item["output"]
+            if _is_multimodal_tool_output_list(raw_out):
+                tool_content: Any = _message_content(raw_out, allow_multimodal=True)
+            else:
+                tool_content = _json_text(raw_out)
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": tool_content})
         else:
             raise ValueError(f"unsupported input item type: {kind!r}")
     return messages
@@ -179,7 +232,7 @@ def _chat_tools(value: Any) -> list[dict[str, Any]] | None:
             raise ValueError("function tool requires a name")
         tools.append({
             "type": "function",
-            "function": deepcopy({k: function[k] for k in ("name", "description", "parameters", "strict") if k in function}),
+            "function": _clone_containers({k: function[k] for k in ("name", "description", "parameters", "strict") if k in function}),
         })
     return tools
 
@@ -203,7 +256,7 @@ def _response_format(text: Any) -> dict[str, Any] | None:
             raise ValueError("text.format json_schema requires a schema object")
         return {
             "type": kind,
-            "json_schema": deepcopy({k: schema[k] for k in ("name", "schema", "strict") if k in schema}),
+            "json_schema": _clone_containers({k: schema[k] for k in ("name", "schema", "strict") if k in schema}),
         }
     raise ValueError(f"unsupported text.format type: {kind!r}")
 
@@ -254,11 +307,7 @@ def _coalesce_lookup_scope(tenant_id: Any, owner_id: Any) -> str | None:
 
 
 class StatefulResponsesBridgeV3:
-    """Bounded Responses history scoped by the authenticated tenant/owner ID.
-
-    The caller supplies that ID; omitting it addresses only unowned responses
-    for single-tenant use. This class does not authenticate or tokenize.
-    """
+    """Bounded Responses history scoped by the authenticated tenant/owner ID."""
 
     def __init__(
         self, *, max_stored_responses: int = 512,
@@ -315,7 +364,7 @@ class StatefulResponsesBridgeV3:
                 raise KeyError(previous_id)
 
         prior = previous.record if previous is not None else None
-        messages = list(deepcopy(prior.full_messages)) if prior is not None else []
+        messages = [_clone_containers(m) for m in prior.full_messages] if prior is not None else []
         has_instructions = previous.has_instructions if previous is not None else False
         previous_instructions = messages[0] if has_instructions else None
         instructions_match = True
@@ -332,7 +381,7 @@ class StatefulResponsesBridgeV3:
             has_instructions = instructions is not None
 
         prior_tools = list(prior.tools) if prior is not None and prior.tools is not None else None
-        tools = _chat_tools(body["tools"]) if "tools" in body else deepcopy(prior_tools)
+        tools = _chat_tools(body["tools"]) if "tools" in body else (_clone_containers(prior_tools) if prior_tools is not None else None)
         tools_match = "tools" not in body or (
             _json_text(tools or [], sort_keys=True) == _json_text(prior_tools or [], sort_keys=True)
         )
@@ -396,11 +445,7 @@ class StatefulResponsesBridgeV3:
         _output_items: list[dict[str, Any]] | None = None,
         _created_at: int | None = None,
     ) -> dict[str, Any]:
-        """Build one completed Responses envelope and optionally save its transcript.
-
-        Committed token IDs supplied by the caller must describe this same
-        model, prompt configuration and assistant turn, not a parallel branch.
-        """
+        """Build one completed Responses envelope and optionally save its transcript."""
         if tenant_id is _UNSET and owner_id is _UNSET:
             effective_owner = resolved._tenant_id
         else:
@@ -470,15 +515,15 @@ class StatefulResponsesBridgeV3:
             if reasoning_content:
                 assistant["reasoning_content"] = reasoning_content
             if calls:
-                assistant["tool_calls"] = calls
+                assistant["tool_calls"] = _clone_containers(calls)
             record = StoredResponseRecord(
                 response_id=response_id,
                 created_at=now,
                 model=model,
-                full_messages=tuple(deepcopy(resolved.messages)) + (assistant,),
-                tools=tuple(deepcopy(resolved.tools)) if resolved.tools is not None else None,
+                full_messages=tuple(_clone_containers(m) for m in resolved.messages) + (assistant,),
+                tools=tuple(_clone_containers(t) for t in resolved.tools) if resolved.tools is not None else None,
                 committed_token_ids=tuple(index(t) for t in committed_token_ids) if committed_token_ids is not None else None,
-                response_object=deepcopy(response),
+                response_object=_clone_containers(response),
                 owner_id=effective_owner,
             )
             with self._lock:
@@ -496,12 +541,6 @@ class StatefulResponsesBridgeV3:
         return response
 
     def _evict_one_locked(self) -> None:
-        """Evict the least recently used response of the tenant holding the most.
-
-        With one shared LRU any tenant's traffic pushes out every other tenant's
-        conversations, so a `previous_response_id` can vanish within minutes. This
-        way a heavy tenant displaces only its own.
-        """
         held: dict[str | None, int] = {}
         for item in self._stored.values():
             held[item.tenant_id] = held.get(item.tenant_id, 0) + 1
@@ -526,8 +565,10 @@ class StatefulResponsesBridgeV3:
             return None
         record = saved.record
         return replace(
-            record, full_messages=deepcopy(record.full_messages), tools=deepcopy(record.tools),
-            response_object=deepcopy(record.response_object),
+            record,
+            full_messages=_clone_containers(record.full_messages),
+            tools=_clone_containers(record.tools),
+            response_object=_clone_containers(record.response_object),
         )
 
     def delete_stored(

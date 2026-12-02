@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
 import hashlib
+import inspect
 import math
 import os
 from threading import Condition, Lock, RLock
@@ -114,6 +115,7 @@ from models.inkling2_small.serving.compile_cache_manifest import (
     ABIEnvironmentSpec,
     WarmupCoverageAuditorV3,
     XLAShapeDescriptor,
+    build_expected_serving_shape_matrix,
 )
 from models.inkling2_small.serving.adaptive_compile_warmup_prioritizer import (
     TrafficDrivenWarmupPrioritizerV3,
@@ -157,6 +159,7 @@ from models.inkling2_small.serving.async_decode_pipeline import (
     PipelineBatchSignature,
     advance_dspark_meta_on_device,
     advance_plain_meta_on_device,
+    dspark_meta_layout,
     make_batch_signature,
 )
 from models.inkling2_small.serving.prefill_ici import (
@@ -181,6 +184,7 @@ from models.inkling2_small.serving.batched_prefill_driver import (
 from models.inkling2_small.serving.prefix_cache import (
     BoundarySnapshot,
     V3PagePrefixCache,
+    compute_page_hashes,
     copy_payload_to_host,
     hash_page,
 )
@@ -223,11 +227,15 @@ from models.inkling2_small.serving.scan_pipeline import (
 from models.inkling2_small.serving.warmup_planner import (
     DECODE_BATCH_BUCKETS,
     PREFILL_LOGITS_MODE,
+    PrefillShape,
     build_tiered_warmup_plan,
     coalesced_q_buckets,
     decode_batch_bucket,
     decode_batch_buckets,
     decode_sampling_mode,
+    format_batch_draft_depths_spec,
+    parse_batch_draft_depths,
+    resolve_draft_k_for_batch,
     uses_shared_prefix_program,
 )
 from models.inkling2_small.spec import (
@@ -633,6 +641,36 @@ def _sample_from_gathered_topk_on_device(
 # ---------------------------------------------------------------------------
 # Core 48-Layer Sharded Forward Step (works for Decode B x 1, Verify B x 8, & Prefill 1 x Q)
 # ---------------------------------------------------------------------------
+def _embed_tokens_with_optional_vision(
+    tok_ids: jax.Array,
+    token_embd: jax.Array,
+    token_embd_norm: jax.Array,
+    *,
+    v_start: int | jax.Array,
+    v_loc: int,
+    psum_fn: Callable[[jax.Array], jax.Array],
+    vision_embd: jax.Array | None = None,
+) -> jax.Array:
+    """Embed vocab-sharded positive `tok_ids` + `token_embd_norm`, bypassing norm where `tok_ids < 0`."""
+    if vision_embd is None:
+        local_ids = tok_ids - v_start
+        in_shard = (local_ids >= 0) & (local_ids < v_loc)
+        safe_ids = jnp.where(in_shard, local_ids, 0)
+        emb_loc = jnp.where(in_shard[..., None], token_embd[safe_ids], jnp.bfloat16(0.0))
+        emb = psum_fn(emb_loc)
+        return _rms_norm(emb, token_embd_norm, RMS_NORM_EPS)
+
+    safe_global = jnp.maximum(tok_ids, jnp.int32(0))
+    local_ids = safe_global - v_start
+    in_shard = (tok_ids >= 0) & (local_ids >= 0) & (local_ids < v_loc)
+    safe_ids = jnp.where(in_shard, local_ids, 0)
+    emb_loc = jnp.where(in_shard[..., None], token_embd[safe_ids], jnp.bfloat16(0.0))
+    emb = psum_fn(emb_loc)
+    text_cur = _rms_norm(emb, token_embd_norm, RMS_NORM_EPS)
+    vis_bf16 = vision_embd if vision_embd.dtype == jnp.bfloat16 else vision_embd.astype(jnp.bfloat16)
+    return jnp.where((tok_ids < 0)[:, :, None], vis_bf16, text_cur)
+
+
 def _target_forward_core(
     # Per-chip (unsqueezed) weights:
     token_embd,
@@ -685,6 +723,7 @@ def _target_forward_core(
     shared_prefix_pages: int | jax.Array = 0,
     ici_wire_mode: str = "bf16",
     quest_top_k_pages: int | None = None,
+    vision_embd: jax.Array | None = None,
 ):
     """Per-chip 48-layer forward core used inside `shard_map` (both standalone and fused DSpark)."""
     if logits_mode not in ("all", "last", "none"):
@@ -700,14 +739,16 @@ def _target_forward_core(
             return jax.lax.psum(arr, axis_name="tp")
         return ici_lowbit_psum_v3(arr, axis_name="tp", mode=ici_wire_mode)
 
-    # 1. Vocab-sharded Token Embedding + RMSNorm
-    v_start = rank * v_loc
-    local_ids = tok_ids - v_start
-    in_shard = (local_ids >= 0) & (local_ids < v_loc)
-    safe_ids = jnp.where(in_shard, local_ids, 0)
-    emb_loc = jnp.where(in_shard[..., None], token_embd[safe_ids], jnp.bfloat16(0.0))
-    emb = jax.lax.psum(emb_loc, axis_name="tp")
-    cur_raw = _rms_norm(emb, token_embd_norm, RMS_NORM_EPS)  # (B, Q, D)
+    # 1. Vocab-sharded Token Embedding + RMSNorm (bypassed where `tok_ids < 0` when `vision_embd` provided)
+    cur_raw = _embed_tokens_with_optional_vision(
+        tok_ids,
+        token_embd,
+        token_embd_norm,
+        v_start=rank * v_loc,
+        v_loc=v_loc,
+        psum_fn=lambda arr: jax.lax.psum(arr, axis_name="tp"),
+        vision_embd=vision_embd,
+    )  # (B, Q, D)
 
     # For B=1, Q=1 decode on TPU: keep `cur` natively 8-row-aligned (`(8, D)`, row 0 = live token,
     # rows 1..7 = 0) and `blocks_normed` compact 8-sublane `(8, D)` (`72 KiB` vs `576 KiB` = 8x less HBM!)
@@ -810,7 +851,7 @@ def _target_forward_core(
     use_fused_swa_q8 = bool(
         (not pad_m1_to_8)
         and (not is_prefill)
-        and (q_len == 8)
+        and (2 <= q_len <= 8)
         and save_conv_win
         and (jax.default_backend() == "tpu")
         and (swa_w.w_qkvgr_i8.shape[-1] == SWA_QKVGRS_PADDED_COLS)
@@ -871,7 +912,7 @@ def _target_forward_core(
     use_fused_post_conv_q8 = bool(
         (not pad_m1_to_8)
         and (not is_prefill)
-        and (q_len == 8)
+        and (2 <= q_len <= 8)
         and save_conv_win
         and (not post_conv_is_sharded)
         and (jax.default_backend() == "tpu")
@@ -1485,7 +1526,21 @@ def _target_forward_core(
 
         # Global Paged Attention (strictly read-only on 5D `g_kp_ro/g_vp_ro` + quantized `k_new_q/v_new_q`!)
         if is_prefill:
+            _accepts_n_valid = (
+                "n_valid_tokens" in inspect.signature(chunked_prefill_attention_v3).parameters
+            )
             if bsz == 1:
+                _nv_kw = (
+                    {
+                        "n_valid_tokens": (
+                            n_valid_tokens[0]
+                            if (n_valid_tokens is not None and getattr(n_valid_tokens, "ndim", 0) >= 1)
+                            else n_valid_tokens
+                        )
+                    }
+                    if _accepts_n_valid
+                    else {}
+                )
                 attn_out_1 = chunked_prefill_attention_v3(
                     q_for_far[0], r_h[0], sinks[0], glob_w.rel_bias[blk_idx],
                     k_new_q[0], v_new_q[0],
@@ -1501,6 +1556,7 @@ def _target_forward_core(
                     near_k_sc=(g_nks_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
                     near_v_sc=(g_nvs_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
                     near_ring_pos=(g_nrp_ro[slot_ids[0]] if has_hybrid_near else None),
+                    **_nv_kw,
                 )
                 attn_out = attn_out_1[None, ...]
             else:
@@ -1520,6 +1576,17 @@ def _target_forward_core(
                         near_k_sc=(g_nks_ro[blk_idx, slot_ids[_bi]] if has_hybrid_near else None),
                         near_v_sc=(g_nvs_ro[blk_idx, slot_ids[_bi]] if has_hybrid_near else None),
                         near_ring_pos=(g_nrp_ro[slot_ids[_bi]] if has_hybrid_near else None),
+                        **(
+                            {
+                                "n_valid_tokens": (
+                                    n_valid_tokens[_bi]
+                                    if (n_valid_tokens is not None and getattr(n_valid_tokens, "ndim", 0) >= 1)
+                                    else n_valid_tokens
+                                )
+                            }
+                            if _accepts_n_valid
+                            else {}
+                        ),
                     )
                     for _bi in range(bsz)
                 ]
@@ -1936,6 +2003,7 @@ def _make_sharded_forward_fn(
     compute_taps: bool = True,
     use_padded_prefill: bool = False,
     ici_wire_mode: str = "bf16",
+    has_vision: bool = False,
 ):
     """Build a compiled 4-chip `shard_map` forward pass for chunked prefill (`logits_mode`: 'all'|'last'|'none')."""
     if logits_mode not in ("all", "last", "none"):
@@ -1964,6 +2032,7 @@ def _make_sharded_forward_fn(
         write_page_offs,
         valid_tok_mask=None,
         n_valid_tokens=None,
+        vision_embd=None,
     ):
         v_loc = int(token_embd.shape[1])
         (
@@ -2013,6 +2082,7 @@ def _make_sharded_forward_fn(
             valid_tok_mask=valid_tok_mask,
             n_valid_tokens=n_valid_tokens,
             ici_wire_mode=ici_wire_mode,
+            vision_embd=vision_embd,
         )
         taps_ret = taps_out if compute_taps else jnp.zeros((1,), dtype=jnp.bfloat16)
         if logits_mode == "none":
@@ -2040,10 +2110,31 @@ def _make_sharded_forward_fn(
         rep_spec, rep_spec, rep_spec, rep_spec, rep_spec, rep_spec, rep_spec, rep_spec,
     )
     in_specs = base_in_specs + (rep_spec, rep_spec) if use_padded_prefill else base_in_specs
+    if has_vision:
+        in_specs = in_specs + (rep_spec,)
     if logits_mode == "none":
         out_specs = (sharded_spec, sharded_spec, rep_spec, rep_spec)
     else:
         out_specs = (sharded_spec, sharded_spec, rep_spec, rep_spec, rep_spec, rep_spec)
+
+    if use_padded_prefill and has_vision:
+        def _body_padded_vision(
+            token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
+            swa_w, glob_w, moe_w, gkv, slots,
+            tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys_pages, write_page_offs,
+            valid_tok_mask, n_valid_tokens, vision_embd,
+        ):
+            return _body_core(
+                token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
+                swa_w, glob_w, moe_w, gkv, slots,
+                tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys_pages, write_page_offs,
+                valid_tok_mask=valid_tok_mask, n_valid_tokens=n_valid_tokens, vision_embd=vision_embd,
+            )
+
+        return jax.jit(
+            jax.shard_map(_body_padded_vision, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+            donate_argnums=(9, 10),
+        )
 
     if use_padded_prefill:
         def _body_padded(
@@ -2061,6 +2152,25 @@ def _make_sharded_forward_fn(
 
         return jax.jit(
             jax.shard_map(_body_padded, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+            donate_argnums=(9, 10),
+        )
+
+    if has_vision:
+        def _body_vision(
+            token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
+            swa_w, glob_w, moe_w, gkv, slots,
+            tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys_pages, write_page_offs,
+            vision_embd,
+        ):
+            return _body_core(
+                token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,
+                swa_w, glob_w, moe_w, gkv, slots,
+                tok_ids, q_positions, slot_ids, valid_batch, block_tables, seq_lens, write_phys_pages, write_page_offs,
+                vision_embd=vision_embd,
+            )
+
+        return jax.jit(
+            jax.shard_map(_body_vision, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
             donate_argnums=(9, 10),
         )
 
@@ -3393,6 +3503,7 @@ class LiveSession:
     tool_grammar_drafter: ToolJumpForwardDrafterV3 | None = None
     last_grammar_valid_len: int = 0
     grammar_observed_count: int = 0
+    vision_spans: tuple[tuple[int, int, Any], ...] = ()
 
 
 def _serialize_engine_execution(method):
@@ -3445,10 +3556,13 @@ class LiveTPUv3Engine:
         async_turn_parking: bool = True,
         shard_post_conv: bool = False,
         draft_depth: int = 7,
+        batch_draft_depths: dict[int, int] | None = None,
         stop_token_ids: Sequence[int] = (),
         quest_top_k_pages: int | None = None,
+        vision_encoder: Any = None,
     ) -> None:
         self._exec_lock = RLock()
+        self.vision_encoder: Any = vision_encoder
         self._numerical_canary_nan_hook: Callable[..., Any] | None = None
         self._numerical_canary_probe_sid: str | None = None
         self.live_nan_events: int = 0
@@ -3462,6 +3576,7 @@ class LiveTPUv3Engine:
         self._verify_q = self.draft_depth + 1
         self._dspark_meta_c_base = 4 + 2 * self._verify_q
         self._dspark_meta_hdr = self._dspark_meta_c_base + 5
+        self._init_batch_draft_depths(batch_draft_depths)
         self.devices = list(jax.devices())
         self.num_chips = len(self.devices)
         self.mesh = mesh or Mesh(np.array(self.devices), axis_names=("tp",))
@@ -3816,6 +3931,11 @@ class LiveTPUv3Engine:
         _flags_sha = hashlib.sha256(
             os.environ.get("LIBTPU_INIT_ARGS", "").strip().encode("utf-8")
         ).hexdigest()
+        _bdd_spec = (
+            format_batch_draft_depths_spec(self._batch_draft_depths)
+            if dspark_weights is not None and self.draft_depth > 0
+            else ""
+        )
         self.abi_spec = ABIEnvironmentSpec(
             jax_version=str(getattr(jax, "__version__", "unknown")),
             num_chips=self.num_chips,
@@ -3825,8 +3945,15 @@ class LiveTPUv3Engine:
             draft_depth=(self.draft_depth if dspark_weights is not None else 0),
             max_pages_per_seq=self.max_pages_per_seq,
             libtpu_flags_sha256=_flags_sha,
+            batch_draft_depths_spec=_bdd_spec,
+            has_vision=(self.vision_encoder is not None),
         )
-        self.warmup_auditor = WarmupCoverageAuditorV3(self.abi_spec)
+        _exp_shapes = build_expected_serving_shape_matrix(
+            self.abi_spec,
+            prefill_chunks=self.PREFILL_CHUNKS,
+            batch_buckets=decode_batch_buckets(self.max_slots, self.BATCH_BUCKETS),
+        )
+        self.warmup_auditor = WarmupCoverageAuditorV3(self.abi_spec, expected_shapes=_exp_shapes)
         self.warmup_prioritizer = TrafficDrivenWarmupPrioritizerV3()
         self.dspark_speedup_guard = DSparkNetSpeedupGuardV3()
         self.kv_defrag_planner = IdleKVDefragPlannerV3()
@@ -3849,9 +3976,11 @@ class LiveTPUv3Engine:
         self.grammar_tokens_proposed = 0
         self.grammar_tokens_accepted = 0
 
-        m_stats = self.devices[0].memory_stats() or {}
+        m_stats = (self.devices[0].memory_stats() if self.devices else None) or {}
         m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
         m_lim = m_stats.get("bytes_limit", 0) / 1024**3
+        self._cached_chip0_hbm_gib: float = float(m_gib)
+        self._cached_chip0_hbm_ts: float = time.monotonic()
         print(
             f"[live_v3] Initialized {self.num_chips}-chip TPU engine ({self.num_layers}L, max_ctx={self.max_context:,}, "
             f"max_slots={self.max_slots}, global_pages={self.global_kv_pages}, kv_mode={self.global_kv_mode}, "
@@ -3860,6 +3989,118 @@ class LiveTPUv3Engine:
             f"chip0_HBM={m_gib:.2f}/{m_lim:.2f} GiB)",
             flush=True,
         )
+
+    def _init_batch_draft_depths(self, batch_draft_depths: dict[int, int] | None = None) -> None:
+        max_k = max(0, int(getattr(self, "draft_depth", 7) or 0))
+        self._batch_draft_depths: dict[int, int] = parse_batch_draft_depths(
+            batch_draft_depths, max_draft_depth=max_k
+        )
+        self._dspark_bucket_telemetry: dict[int, dict[str, float | int]] = {}
+        self._dspark_last_dispatch_ts: dict[int, float] = {}
+        if hasattr(self, "_fused_dspark_compiled"):
+            self._fused_dspark_compiled.clear()
+        if hasattr(self, "_fused_dspark_fns"):
+            self._fused_dspark_fns.clear()
+
+    def draft_k_for_batch(self, batch_size: int) -> int:
+        """Return speculative `draft_k` for padded batch bucket `batch_size` (`0` without DSpark)."""
+        if getattr(self, "dspark_weights", None) is None:
+            return 0
+        max_k = int(getattr(self, "draft_depth", 0) or 0)
+        if max_k <= 0:
+            return 0
+        table = getattr(self, "_batch_draft_depths", None)
+        return resolve_draft_k_for_batch(
+            batch_size, max_draft_depth=max_k, batch_draft_depths=table
+        )
+
+    def verify_q_for_batch(self, batch_size: int) -> int:
+        """Return target verify width `draft_k_for_batch(batch_size) + 1` (`1` without DSpark)."""
+        dk = self.draft_k_for_batch(batch_size)
+        return (dk + 1) if (getattr(self, "dspark_weights", None) is not None and dk > 0) else 1
+
+    def _record_dspark_bucket_step(
+        self,
+        b_pad: int,
+        draft_k: int,
+        emitted_tokens: Sequence[Sequence[int]],
+        *,
+        step_ms: float | None = None,
+    ) -> None:
+        telem = getattr(self, "_dspark_bucket_telemetry", None)
+        if telem is None:
+            telem = {}
+            self._dspark_bucket_telemetry = telem
+        last_ts = getattr(self, "_dspark_last_dispatch_ts", None)
+        if step_ms is None and isinstance(last_ts, dict) and b_pad in last_ts:
+            step_ms = max(0.0, (time.perf_counter() - last_ts.pop(b_pad)) * 1000.0)
+        live = [toks for toks in emitted_tokens if toks]
+        n_rows = max(1, len(live))
+        acc = sum(max(0, len(toks) - 1) for toks in live)
+        em = sum(len(toks) for toks in live)
+        rec = telem.get(int(b_pad))
+        if rec is None:
+            rec = {
+                "draft_k": int(draft_k),
+                "steps": 0,
+                "rows": 0,
+                "accepted_tokens": 0,
+                "emitted_tokens": 0,
+                "total_step_ms": 0.0,
+            }
+            telem[int(b_pad)] = rec
+        rec["draft_k"] = int(draft_k)
+        rec["steps"] = int(rec["steps"]) + 1
+        rec["rows"] = int(rec["rows"]) + n_rows
+        rec["accepted_tokens"] = int(rec["accepted_tokens"]) + int(acc)
+        rec["emitted_tokens"] = int(rec["emitted_tokens"]) + int(em)
+        if step_ms is not None:
+            rec["total_step_ms"] = float(rec["total_step_ms"]) + float(step_ms)
+
+    def dspark_bucket_stats(self) -> dict[str, dict[str, float | int]]:
+        """Expose per-batch-bucket DSpark acceptance, emitted tokens, and step latency."""
+        telem = getattr(self, "_dspark_bucket_telemetry", None) or {}
+        out: dict[str, dict[str, float | int]] = {}
+        for b_pad in sorted(telem):
+            rec = telem[b_pad]
+            steps = max(1, int(rec["steps"]))
+            rows = max(1, int(rec["rows"]))
+            acc = int(rec["accepted_tokens"])
+            em = int(rec["emitted_tokens"])
+            tot_ms = float(rec["total_step_ms"])
+            out[str(b_pad)] = {
+                "draft_k": int(rec["draft_k"]),
+                "steps": int(rec["steps"]),
+                "accepted_tokens": acc,
+                "emitted_tokens": em,
+                "mean_accepted": round(acc / rows, 4),
+                "mean_emitted": round(em / rows, 4),
+                "mean_step_ms": round(tot_ms / steps, 3),
+            }
+        return out
+
+    def cached_chip0_hbm_gib(self) -> float:
+        """Return lock-free cached chip-0 HBM GiB without calling `devices[0].memory_stats()`."""
+        return round(float(getattr(self, "_cached_chip0_hbm_gib", 0.0)), 4)
+
+    def maybe_refresh_cached_hbm(self, *, min_interval_s: float = 2.0) -> float:
+        """Refresh cached chip-0 HBM telemetry off the HTTP event loop at most every `min_interval_s`."""
+        now = time.monotonic()
+        last = float(getattr(self, "_cached_chip0_hbm_ts", 0.0))
+        if now - last < float(min_interval_s):
+            return self.cached_chip0_hbm_gib()
+        self._cached_chip0_hbm_ts = now
+        devs = getattr(self, "devices", None)
+        if devs:
+            m_fn = getattr(devs[0], "memory_stats", None)
+            if callable(m_fn):
+                try:
+                    st = m_fn() or {}
+                    if "bytes_in_use" in st:
+                        self._cached_chip0_hbm_gib = float(st["bytes_in_use"]) / (1024**3)
+                except Exception:
+                    pass
+        return self.cached_chip0_hbm_gib()
 
     def _build_reset_slot_fn(self):
         def _body(slots, slot_id):
@@ -4891,12 +5132,15 @@ class LiveTPUv3Engine:
         logits_mode: str = "all",
         *,
         use_padded_prefill: bool = False,
+        has_vision: bool = False,
     ) -> Callable:
         key: tuple[Any, ...] = (
             (is_prefill, batch_size, q_len, page_bucket, logits_mode)
             if use_padded_prefill
             else (is_prefill, batch_size, q_len, page_bucket, logits_mode, "unpadded")
         )
+        if has_vision:
+            key = key + ("vision",)
         if key in self._fwd_fns:
             return self._fwd_fns[key]
         with self._compile_lock:
@@ -4925,6 +5169,7 @@ class LiveTPUv3Engine:
                     compute_taps=(self.dspark_weights is not None),
                     use_padded_prefill=use_padded_prefill,
                     ici_wire_mode=self.ici_wire_mode,
+                    has_vision=has_vision,
                 )
         return self._fwd_fns[key]
 
@@ -4983,17 +5228,22 @@ class LiveTPUv3Engine:
         enable_adaptive_verify: bool = False,
         enable_shared_prefix: bool = False,
     ) -> Callable:
+        dk = max(1, self.draft_k_for_batch(batch_size))
+        vq = dk + 1
         key: tuple[Any, ...] = (
-            (batch_size, page_bucket, stochastic_mode, enable_adaptive_verify, enable_shared_prefix)
-            if (enable_adaptive_verify or enable_shared_prefix)
-            else (batch_size, page_bucket, stochastic_mode)
+            batch_size,
+            page_bucket,
+            stochastic_mode,
+            enable_adaptive_verify,
+            enable_shared_prefix,
+            dk,
         )
         if key in self._fused_dspark_fns:
             return self._fused_dspark_fns[key]
         with self._compile_lock:
             if key not in self._fused_dspark_fns:
                 assert self.dspark_weights is not None
-                n_tok = batch_size * self._verify_q
+                n_tok = batch_size * vq
                 max_tiles = choose_moe_max_tiles(n_tok, NUM_EXPERTS_PER_TOK, self.experts_per_chip)
                 self._fused_dspark_fns[key] = _make_fused_dspark_step_fn(
                     self.mesh,
@@ -5017,7 +5267,7 @@ class LiveTPUv3Engine:
                     enable_adaptive_verify=enable_adaptive_verify,
                     enable_shared_prefix=enable_shared_prefix,
                     ici_wire_mode=self.ici_wire_mode,
-                    draft_depth=self.draft_depth,
+                    draft_depth=dk,
                     stop_token_ids=self.stop_token_ids,
                     quest_top_k_pages=self.quest_top_k_pages,
                 )
@@ -5385,7 +5635,7 @@ class LiveTPUv3Engine:
         try:
             hashes = self.prefix_cache.compute_page_hashes(sess.token_ids)
             if self._async_snapshotter is not None:
-                self._async_snapshotter.wait_for_hashes(hashes)
+                self._async_snapshotter.wait_for_hashes(hashes, timeout_s=0.020)
             allow_extract = self._close_mirror_batch_size() > 0
             for idx, h in enumerate(hashes):
                 ent = self.prefix_cache.get_entry(h)
@@ -5456,7 +5706,7 @@ class LiveTPUv3Engine:
                     return
 
                 if self._async_snapshotter is not None:
-                    self._async_snapshotter.wait_for_hashes(sess.cached_page_hashes)
+                    self._async_snapshotter.wait_for_hashes(sess.cached_page_hashes, timeout_s=0.020)
                 end_snap = self._capture_slot_boundary(sess.slot_id, boundary_tokens=total)
                 tail_snap = (
                     self._capture_subpage_tail(sess.page_table[full_pages], sess.token_ids, end_snap)
@@ -5522,6 +5772,9 @@ class LiveTPUv3Engine:
         extra = need - len(sess.page_table)
         if extra <= 0:
             return
+        sync_budget = (
+            mirror_budget_ref if mirror_budget_ref is not None else [self._evict_mirror_budget()]
+        )
         if respect_prefill_reservations:
             reserved = self._reserved_prefill_pages(exclude_session_id=sess.session_id)
             if reserved > 0:
@@ -5542,12 +5795,46 @@ class LiveTPUv3Engine:
                 ):
                     self._async_turn_parker.flush()
                     self._drain_async_reclaims()
+                if (
+                    _avail_for_decode() < extra
+                    and isinstance(self.prefix_cache, TurnAwarePrefixCacheV3)
+                ):
+                    self.prefix_cache.expire_parked()
+                    z_rec = self.prefix_cache.drain_reclaimed_pages()
+                    if z_rec:
+                        self._free_pages.extend(z_rec)
+                    while (
+                        _avail_for_decode() < extra
+                        and self.prefix_cache.parked_turn_count() > 0
+                    ):
+                        unparked = None
+                        with self.prefix_cache._lock:
+                            if self.prefix_cache._parked:
+                                now_c = float(self.prefix_cache._clock())
+                                v_key = min(
+                                    self.prefix_cache._parked,
+                                    key=lambda k: self.prefix_cache._entry_utility(
+                                        self.prefix_cache._parked[k], now_c
+                                    ),
+                                )
+                                unparked = self.prefix_cache._unpark_entry_locked(v_key)
+                        if unparked is None:
+                            break
+                        z_rec = self.prefix_cache.drain_reclaimed_pages()
+                        if z_rec:
+                            self._free_pages.extend(z_rec)
                 if _avail_for_decode() < extra:
                     # The remaining pages are reserved for in-progress prefill.
                     raise KVPagePoolExhausted([sess.session_id])
-        sync_budget = (
-            mirror_budget_ref if mirror_budget_ref is not None else [self._evict_mirror_budget()]
-        )
+                if len(self._free_pages) < reserved + extra and self.prefix_cache is not None:
+                    reclaimed = self._evict_prefix_pages_with_tier2_mirror(
+                        (reserved + extra) - len(self._free_pages),
+                        mirror_budget_ref=sync_budget,
+                    )
+                    if reclaimed:
+                        self._free_pages.extend(reclaimed)
+                    if len(self._free_pages) < reserved + extra:
+                        raise KVPagePoolExhausted([sess.session_id])
         while len(sess.page_table) < need:
             if not self._free_pages:
                 self._drain_async_reclaims()
@@ -5784,8 +6071,11 @@ class LiveTPUv3Engine:
             compiled = self._prefill_compiled.get(key)
             if compiled is not None:
                 return compiled, False
+        has_vis = len(key) > 6 and key[6] == "vision"
 
         def get_fn():
+            if has_vis:
+                return self._get_fwd_fn(*key[:5], use_padded_prefill=key[5], has_vision=True)
             return self._get_fwd_fn(*key[:5], use_padded_prefill=key[5])
 
         if executor is None and jax.config.jax_disable_jit:
@@ -5797,6 +6087,7 @@ class LiveTPUv3Engine:
             page_bucket=max(0, int(key[3])),
             logits_mode=str(key[4]),
             use_padded_prefill=bool(key[5]),
+            has_vision=bool(has_vis),
         )
         return self._compile_once(
             self._prefill_compiled, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc,
@@ -5850,7 +6141,7 @@ class LiveTPUv3Engine:
             shape_desc = XLAShapeDescriptor(
                 program_kind="dspark_decode",
                 batch_bucket=max(1, int(batch)),
-                q_len=max(1, int(getattr(self, "_verify_q", int(getattr(self, "draft_depth", 0)) + 1))),
+                q_len=max(1, self.verify_q_for_batch(batch)),
                 page_bucket=max(0, int(pages)),
                 stochastic_mode=str(mode),
                 adaptive_verify=bool(adaptive),
@@ -5868,8 +6159,12 @@ class LiveTPUv3Engine:
 
     def _prefill_commit_program(self, batch, q_len, args, executor=None):
         ckey = (batch, q_len)
+        commit_cache = getattr(self, "_prefill_commit_compiled", None)
+        if commit_cache is None:
+            commit_cache = {}
+            self._prefill_commit_compiled = commit_cache
         if executor is None:
-            compiled = self._prefill_commit_compiled.get(ckey)
+            compiled = commit_cache.get(ckey)
             if compiled is not None:
                 return compiled, False
         if executor is None and jax.config.jax_disable_jit:
@@ -5882,7 +6177,7 @@ class LiveTPUv3Engine:
             logits_mode="none",
         )
         return self._compile_once(
-            self._prefill_commit_compiled, ckey,
+            commit_cache, ckey,
             lambda: self._dspark_commit_fn.lower(*args), executor, shape_desc=shape_desc,
         )
 
@@ -5913,10 +6208,14 @@ class LiveTPUv3Engine:
         logits_mode: str = "all",
         valid_tok_mask: np.ndarray | None = None,
         n_valid_tokens: np.ndarray | None = None,
+        vision_embd: Any = None,
     ):
         use_padded = (valid_tok_mask is not None) and (n_valid_tokens is not None)
-        key = (is_prefill, *tok_ids.shape, block_tables.shape[1], logits_mode, use_padded)
-        metadata = (
+        has_vis = vision_embd is not None
+        key: tuple[Any, ...] = (is_prefill, *tok_ids.shape, block_tables.shape[1], logits_mode, use_padded)
+        if has_vis:
+            key = key + ("vision",)
+        metadata: tuple[Any, ...] = (
             np.asarray(tok_ids, dtype=np.int32),
             np.asarray(q_positions, dtype=np.int32),
             np.asarray(slot_ids, dtype=np.int32),
@@ -5931,6 +6230,9 @@ class LiveTPUv3Engine:
                 np.asarray(valid_tok_mask, dtype=np.bool_),
                 np.asarray(n_valid_tokens, dtype=np.int32),
             )
+        if has_vis:
+            vis_arr = jnp.asarray(vision_embd, dtype=jnp.bfloat16)
+            metadata += (vis_arr,)
         args = (*self._w_common, self.gkv, self.slots, *self._put_replicated(*metadata))
         program, _ = self._prefill_program(key, args)
         fn = _compiled_result(program)
@@ -6100,6 +6402,7 @@ class LiveTPUv3Engine:
         *,
         tenant_id: str = "default",
         precomputed_hashes: Sequence[bytes] | None = None,
+        vision_spans: tuple[tuple[int, int, Any], ...] = (),
     ) -> LiveSession:
         """Open a session, reuse cached/parked/pinned/Host-offloaded prefixes + boundary snapshot, and allocate suffix pages."""
         if not prompt_tokens:
@@ -6110,6 +6413,7 @@ class LiveTPUv3Engine:
         eff_tenant = (tenant_id or "default").strip() or "default"
         sess.tenant_id = eff_tenant
         sess.grammar_observed_count = len(prompt_tokens)
+        sess.vision_spans = tuple(vision_spans)
         kv_router = getattr(self, "kv_precision_router", None)
         if kv_router is not None:
             try:
@@ -6122,26 +6426,45 @@ class LiveTPUv3Engine:
                 pass
         try:
             if self.prefix_cache is not None:
+                num_full_p = len(prompt_tokens) // BLOCKSPEC_PAGE_SIZE
+                if precomputed_hashes is not None and len(precomputed_hashes) >= num_full_p:
+                    cand_hashes: list[bytes] = list(precomputed_hashes[:num_full_p])
+                elif num_full_p > 0:
+                    cand_hashes = compute_page_hashes(prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE)
+                else:
+                    cand_hashes = []
+                # Await any in-flight boundary snapshots BEFORE host restore & replay planning so
+                # `plan.deepest_restorable_pages` and `plan.snapshot_target_pages` see fresh snapshots!
+                if (
+                    self._async_snapshotter is not None
+                    and cand_hashes
+                    and self._async_snapshotter.pending_count > 0
+                ):
+                    self._async_snapshotter.wait_for_hashes(cand_hashes, timeout_s=0.020)
                 if self.tiered_kv is not None:
                     self._restore_host_pages_if_needed(
-                        prompt_tokens, precomputed_hashes=precomputed_hashes
+                        prompt_tokens, precomputed_hashes=(cand_hashes or precomputed_hashes)
                     )
                 plan = plan_prefix_replay_and_snapshot_targets(
                     self.prefix_cache,
                     prompt_tokens,
                     page_size=BLOCKSPEC_PAGE_SIZE,
-                    precomputed_hashes=precomputed_hashes,
+                    precomputed_hashes=(cand_hashes or precomputed_hashes),
                 )
                 sess.snapshot_target_pages = plan.snapshot_target_pages
                 sess.precomputed_page_hashes = tuple(plan.page_hashes)
 
                 if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
-                    if self._async_snapshotter is not None and self._async_snapshotter.pending_count > 0:
-                        self._async_snapshotter.wait_for_hashes(plan.page_hashes)
                     if self._async_turn_parker is not None and self._async_turn_parker.pending_count > 0:
-                        if self._async_turn_parker.wait_if_matching(
-                            prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE
-                        ):
+                        try:
+                            matched_park = self._async_turn_parker.wait_if_matching(
+                                prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE, timeout_s=0.020
+                            )
+                        except TypeError:
+                            matched_park = self._async_turn_parker.wait_if_matching(
+                                prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE
+                            )
+                        if matched_park:
                             self._drain_async_reclaims()
                     pmatch = self.prefix_cache.match_prompt(
                         prompt_tokens, precomputed_hashes=plan.page_hashes
@@ -6169,7 +6492,7 @@ class LiveTPUv3Engine:
                             return sess
                 else:
                     match = (
-                        self._async_snapshotter.match_prefix(prompt_tokens)
+                        self._async_snapshotter.match_prefix(prompt_tokens, timeout=0.020)
                         if self._async_snapshotter is not None
                         else self.prefix_cache.match_prefix(prompt_tokens)
                     )
@@ -6190,6 +6513,52 @@ class LiveTPUv3Engine:
             raise
         sess.prefill_tokens = list(prompt_tokens)
         return sess
+
+    def _is_prefill_shape_warm(
+        self, batch: int, q_len: int, pb: int, *, has_vision: bool = False
+    ) -> bool:
+        has_commit = (
+            getattr(self, "dspark_weights", None) is not None
+            and getattr(self, "dkv", None) is not None
+            and getattr(self, "_dspark_commit_fn", None) is not None
+        )
+        pf_key: tuple[Any, ...] = (q_len > 1, batch, q_len, pb, PREFILL_LOGITS_MODE, True)
+        if has_vision:
+            pf_key = pf_key + ("vision",)
+        pf_compiled = getattr(self, "_prefill_compiled", ())
+        commit_compiled = getattr(self, "_prefill_commit_compiled", ())
+        return (
+            pf_key in pf_compiled
+            and (not has_commit or (batch, q_len) in commit_compiled)
+        )
+
+    @staticmethod
+    def _assemble_chunk_vision_embd(
+        vision_spans: Sequence[tuple[int, int, Any]],
+        c_start: int,
+        c_end: int,
+        padded_chunk: int,
+    ) -> np.ndarray | None:
+        if not vision_spans:
+            return None
+        overlapping = [sp for sp in vision_spans if int(sp[0]) < c_end and int(sp[1]) > c_start]
+        if not overlapping:
+            return None
+        first_arr = np.asarray(overlapping[0][2])
+        feat_dim = int(first_arr.shape[-1]) if first_arr.ndim >= 2 else HIDDEN_SIZE
+        vis_chunk = np.zeros((1, padded_chunk, feat_dim), dtype=jnp.bfloat16)
+        for s_beg_raw, s_end_raw, emb_raw in overlapping:
+            s_beg = int(s_beg_raw)
+            s_end = int(s_end_raw)
+            ov_beg = max(c_start, s_beg)
+            ov_end = min(c_end, s_end)
+            if ov_end <= ov_beg:
+                continue
+            emb_arr = np.asarray(emb_raw)
+            vis_chunk[0, ov_beg - c_start : ov_end - c_start] = emb_arr[
+                ov_beg - s_beg : ov_end - s_beg
+            ].astype(jnp.bfloat16)
+        return vis_chunk
 
     @_serialize_engine_execution
     def prefill_one_chunk(
@@ -6215,16 +6584,17 @@ class LiveTPUv3Engine:
         if max_chunk_tokens is not None and max_chunk_tokens > 0:
             capped = tuple(b for b in step_buckets if b <= int(max_chunk_tokens))
             step_buckets = capped if capped else (min(step_buckets),)
-        if (
-            self.prefix_cache is not None
-            and (pos % BLOCKSPEC_PAGE_SIZE == 0)
-            and (((pos // BLOCKSPEC_PAGE_SIZE) + 1) in sess.snapshot_target_pages)
-            and (pos + BLOCKSPEC_PAGE_SIZE < total)
-        ):
-            # Land directly on the intermediate branch-point page boundary so its snapshot is captured!
-            le_page = tuple(b for b in step_buckets if b <= BLOCKSPEC_PAGE_SIZE)
-            if le_page:
-                step_buckets = le_page
+        if self.prefix_cache is not None and sess.snapshot_target_pages:
+            next_targets = [
+                tp * BLOCKSPEC_PAGE_SIZE
+                for tp in sess.snapshot_target_pages
+                if pos < tp * BLOCKSPEC_PAGE_SIZE < total
+            ]
+            if next_targets:
+                dist_to_target = min(next_targets) - pos
+                le_target = tuple(b for b in step_buckets if b <= dist_to_target)
+                if le_target:
+                    step_buckets = le_target
 
         n_valid, padded_chunk = plan_next_prefill_chunk(
             pos,
@@ -6238,20 +6608,22 @@ class LiveTPUv3Engine:
         pb = self._choose_page_bucket([sess], override_pages=processed_pages)
         bt = self._build_bt_array([sess], pb, limit_pages=processed_pages)
         completes_prompt = pos + n_valid == total
+        vspans_sess = getattr(sess, "vision_spans", ())
+        has_vis_chunk = bool(
+            vspans_sess and any(int(sp[0]) < pos + n_valid and int(sp[1]) > pos for sp in vspans_sess)
+        )
         # While secondary background warmup is still compiling smaller buckets (e.g. Q=1024/512/256),
-        # pad up to the smallest already-compiled bucket >= n_valid (e.g. Q=2048 from essential)
-        # so live traffic never hits an on-request XLA compile stall. Only warmed keys qualify,
-        # and once every tier has compiled `padded_chunk` itself is warm, so this never runs.
+        # require BOTH `_prefill_compiled` (matching `has_vision`) AND `_prefill_commit_compiled`
+        # (when DSpark is active), otherwise pad up to the smallest fully warmed bucket >= n_valid!
         if (
-            self._prefill_compiled
-            and (padded_chunk > 1, 1, padded_chunk, pb, PREFILL_LOGITS_MODE, True) not in self._prefill_compiled
+            (getattr(self, "_prefill_compiled", ()) or getattr(self, "_prefill_commit_compiled", ()))
+            and not self._is_prefill_shape_warm(1, padded_chunk, pb, has_vision=has_vis_chunk)
         ):
             padded_chunk = min(
                 (
                     q
                     for q in self.PREFILL_CHUNKS
-                    if q >= n_valid
-                    and (q > 1, 1, q, pb, PREFILL_LOGITS_MODE, True) in self._prefill_compiled
+                    if q >= n_valid and self._is_prefill_shape_warm(1, q, pb, has_vision=has_vis_chunk)
                 ),
                 default=padded_chunk,
             )
@@ -6262,6 +6634,12 @@ class LiveTPUv3Engine:
             padded_chunk,
             sess.page_table,
             page_size=BLOCKSPEC_PAGE_SIZE,
+        )
+        vis_chunk = self._assemble_chunk_vision_embd(
+            vspans_sess,
+            pos,
+            pos + n_valid,
+            padded_chunk,
         )
 
         greedy, tv, ti, taps, _ = self._run_forward_raw(
@@ -6277,6 +6655,7 @@ class LiveTPUv3Engine:
             logits_mode=PREFILL_LOGITS_MODE,
             valid_tok_mask=batch.valid_tok_mask,
             n_valid_tokens=batch.n_valid_arr,
+            vision_embd=vis_chunk,
         )
         if completes_prompt:
             last_greedy = int(np.asarray(greedy)[0, -1])
@@ -6338,6 +6717,7 @@ class LiveTPUv3Engine:
                 page_size=BLOCKSPEC_PAGE_SIZE,
             )
             old_phys = sess.page_table[cur_p_idx]
+            pending = None
             if want_snap and self._async_snapshotter is not None:
                 pending = self._async_snapshotter.submit_boundary_snapshot(
                     page_hash,
@@ -6347,6 +6727,7 @@ class LiveTPUv3Engine:
                     end_pos,
                     parent_hash=parent_hash,
                     phys_page=old_phys,
+                    timeout_s=0.005,
                 )
                 canon_phys = pending.canonical_phys_page
                 deduped = pending.deduped
@@ -6362,9 +6743,57 @@ class LiveTPUv3Engine:
             if deduped and canon_phys is not None and canon_phys != old_phys:
                 self._free_pages.append(old_phys)
                 sess.page_table[cur_p_idx] = canon_phys
-            if want_snap:
+            if want_snap and (pending is None or not getattr(pending, "dropped", False)):
                 sess.last_snapshot_committed_page = cur_p_idx + 1
             sess.cached_page_hashes.append(page_hash)
+
+    def can_coalesce_prefill_sessions(self, session_ids: Sequence[str]) -> bool:
+        """Return True iff `session_ids` can execute as ONE warm `B=4` text coalesced prefill pass."""
+        if len(session_ids) < 2 or self.max_slots < COALESCED_BATCH_SIZE:
+            return False
+        eff_q_buckets = coalesced_q_buckets(self.max_context)
+        if not eff_q_buckets:
+            return False
+        max_short_q = min(max(eff_q_buckets), self.max_context)
+        slices = []
+        active_sess = []
+        for sid in session_ids:
+            sess = self.sessions.get(sid)
+            if sess is None or not sess.prefill_tokens or sess.prefill_pos >= len(sess.prefill_tokens):
+                return False
+            sl = plan_session_prefill_slice(
+                sid,
+                sess.slot_id,
+                sess.prefill_pos,
+                len(sess.prefill_tokens),
+                snapshot_target_pages=sess.snapshot_target_pages,
+                align_to_page_boundary=(self.prefix_cache is not None),
+                buckets=self.PREFILL_CHUNKS,
+                page_size=BLOCKSPEC_PAGE_SIZE,
+            )
+            if sl.n_valid > max_short_q:
+                return False
+            vspans = getattr(sess, "vision_spans", ())
+            c_s, c_e = sl.pos, sl.pos + sl.n_valid
+            if any(int(sp[0]) < c_e and int(sp[1]) > c_s for sp in vspans) or any(
+                int(t) < 0 for t in sess.prefill_tokens[c_s:c_e]
+            ):
+                return False
+            slices.append(sl)
+            active_sess.append(sess)
+        if len(slices) > COALESCED_BATCH_SIZE:
+            return False
+        if getattr(self, "_prefill_compiled", ()) or getattr(self, "_prefill_commit_compiled", ()):
+            max_pages_needed = max(
+                (sl.pos + sl.n_valid + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+                for sl in slices
+            )
+            pb = self._choose_page_bucket(active_sess, override_pages=max_pages_needed)
+            max_n_valid = max(sl.n_valid for sl in slices)
+            cand_q = min((q for q in eff_q_buckets if q >= max_n_valid), default=max(eff_q_buckets))
+            if not self._is_prefill_shape_warm(COALESCED_BATCH_SIZE, cand_q, pb, has_vision=False):
+                return False
+        return True
 
     @_serialize_engine_execution
     def prefill_batched_chunks(
@@ -6375,6 +6804,7 @@ class LiveTPUv3Engine:
         top_ps: Sequence[float] | None = None,
         top_p: float = 0.95,
         max_total_tokens: int = 2048,
+        max_fallback_forwards: int | None = None,
     ) -> list[tuple[int, int | None]]:
         """Coalesce multiple waiting session prefills into shared-weight `(B=4, Q in {256, 512})` passes.
 
@@ -6419,22 +6849,45 @@ class LiveTPUv3Engine:
 
         eff_q_buckets = coalesced_q_buckets(self.max_context)
         max_short_q = min(max(eff_q_buckets), self.max_context)
+        text_only_plans = []
+        vis_plans = []
+        for sl in plans:
+            s_obj = self.sessions[sl.session_id]
+            vspans = getattr(s_obj, "vision_spans", ())
+            c_s, c_e = sl.pos, sl.pos + sl.n_valid
+            has_vis_slice = any(int(sp[0]) < c_e and int(sp[1]) > c_s for sp in vspans) or any(
+                int(t) < 0 for t in s_obj.prefill_tokens[c_s:c_e]
+            )
+            if has_vis_slice:
+                vis_plans.append(sl)
+            else:
+                text_only_plans.append(sl)
         short_group, rest_group = select_coalesced_prefill_group(
-            plans,
+            text_only_plans,
             max_group_size=COALESCED_BATCH_SIZE,
             max_chunk_tokens=max_short_q,
         )
+        rest_group = list(vis_plans) + list(rest_group)
         results: list[tuple[int, int | None] | None] = [None] * n_req
 
+        can_run_coalesced = False
         if len(short_group) >= 2:
             active_sess = [self.sessions[sl.session_id] for sl in short_group]
-            for sl, s in zip(short_group, active_sess):
-                self._ensure_pages(s, sl.pos + sl.n_valid)
             max_pages_needed = max(
                 (sl.pos + sl.n_valid + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
                 for sl in short_group
             )
             pb = self._choose_page_bucket(active_sess, override_pages=max_pages_needed)
+            max_n_valid = max(sl.n_valid for sl in short_group)
+            cand_q = min((q for q in eff_q_buckets if q >= max_n_valid), default=max(eff_q_buckets))
+            can_run_coalesced = not (
+                (getattr(self, "_prefill_compiled", ()) or getattr(self, "_prefill_commit_compiled", ()))
+                and not self._is_prefill_shape_warm(COALESCED_BATCH_SIZE, cand_q, pb)
+            )
+
+        if len(short_group) >= 2 and can_run_coalesced:
+            for sl, s in zip(short_group, active_sess):
+                self._ensure_pages(s, sl.pos + sl.n_valid)
             mbatch = build_multi_session_padded_prefill_batch(
                 short_group,
                 {s.session_id: s.prefill_tokens for s in active_sess},
@@ -6510,7 +6963,11 @@ class LiveTPUv3Engine:
             rest_group = list(short_group) + list(rest_group)
             spent_tokens = 0
 
+        fallback_dispatched = 0
         for sl in rest_group:
+            if max_fallback_forwards is not None and fallback_dispatched >= int(max_fallback_forwards):
+                results[idx_by_sid[sl.session_id]] = (0, None)
+                continue
             if spent_tokens > 0 and spent_tokens >= int(max_total_tokens):
                 # Never stall decode with degenerate 16-token full-weight passes once token budget is spent.
                 results[idx_by_sid[sl.session_id]] = (0, None)
@@ -6522,6 +6979,7 @@ class LiveTPUv3Engine:
                 top_p=sl.top_p,
                 max_chunk_tokens=rem_budget if spent_tokens > 0 else min(int(max_total_tokens), 2048),
             )
+            fallback_dispatched += 1
             spent_tokens += cn
             results[idx_by_sid[sl.session_id]] = (cn, ftok)
 
@@ -6534,6 +6992,7 @@ class LiveTPUv3Engine:
         max_compile_workers: Optional[int] = None,
         run_dummy_exec: bool = True,
         on_wave_done: Optional[Callable[[], None]] = None,
+        include_vision: Optional[bool] = None,
     ) -> dict[str, Any]:
         """Compile every program dispatch can reach at this engine's capacity, by tier.
 
@@ -6543,11 +7002,17 @@ class LiveTPUv3Engine:
         arguments captured at engine init and can run while live decode donates buffers.
         """
         t0 = time.perf_counter()
+        eff_vision = (
+            bool(getattr(self, "vision_encoder", None) is not None)
+            if include_vision is None
+            else bool(include_vision)
+        )
         plan = build_tiered_warmup_plan(
             max_context=self.max_context,
             max_slots=self.max_slots,
             prefill_chunks=self.PREFILL_CHUNKS,
             decode_batches=decode_batch_buckets(self.max_slots, self.BATCH_BUCKETS),
+            include_vision=eff_vision,
         ).select(tier)
         if max_compile_workers is None:
             is_tpu = bool(self.devices and self.devices[0].platform == "tpu")
@@ -6572,14 +7037,18 @@ class LiveTPUv3Engine:
 
         def _submit_prefill(shape, executor):
             b, q = shape.batch_size, shape.q_len
+            has_vis = bool(getattr(shape, "has_vision", False))
             bq_i = spec(np.int32, b, q)
             b_i = spec(np.int32, b)
             bq_mask = spec(np.bool_, b, q)
+            vis_args = (spec(jnp.bfloat16, b, q, HIDDEN_SIZE),) if has_vis else ()
             args = (
                 *weights, gkv, slots, bq_i, bq_i, b_i, spec(np.bool_, b),
-                spec(np.int32, b, pb), b_i, bq_i, bq_i, bq_mask, b_i,
+                spec(np.int32, b, pb), b_i, bq_i, bq_i, bq_mask, b_i, *vis_args,
             )
-            key = (q > 1, b, q, pb, shape.logits_mode, True)
+            key: tuple[Any, ...] = (q > 1, b, q, pb, shape.logits_mode, True)
+            if has_vis:
+                key = key + ("vision",)
             request = self._prefill_program(key, args, executor)
             requests.append(request)
             prefill_runs.append((shape, request[0]))
@@ -6600,7 +7069,8 @@ class LiveTPUv3Engine:
         def _submit_decode(shape, executor):
             b = shape.batch_size
             plain = shape.plain or not fused_decode
-            width = (_PLAIN_META_HDR if plain else self._dspark_meta_hdr) + pb
+            vq_b = 1 if plain else self.verify_q_for_batch(b)
+            width = (_PLAIN_META_HDR if plain else dspark_meta_layout(vq_b)[1]) + pb
             state_args = (dw, dkv) if has_dspark else ()
             args = (*weights, gkv, slots, *state_args, spec(np.int32, b, width))
             request = self._decode_program(
@@ -6614,28 +7084,51 @@ class LiveTPUv3Engine:
         decode_shapes = [
             shape for shape in plan.decode if not (shape.plain and not fused_decode)
         ]
+        commit_set = (
+            set(dict.fromkeys((s.batch_size, s.q_len) for s in plan.prefill))
+            if (has_dspark and self._dspark_commit_fn is not None)
+            else set()
+        )
         commit_pairs = (
             list(dict.fromkeys((s.batch_size, s.q_len) for s in plan.prefill))
             if (has_dspark and self._dspark_commit_fn is not None)
             else []
         )
+        t_comp0 = time.perf_counter()
         with ThreadPoolExecutor(max_workers=max_compile_workers, thread_name_prefix="xla-warmup") as executor:
             if on_wave_done is not None and not run_dummy_exec:
-                # Compile in quiescent waves so cache sync runs ONLY with 0 compiles in flight
-                # (eliminates partial-file publish races while still persisting progress mid-warmup).
-                tasks: list[Callable[[], Any]] = [
-                    (lambda s=s: _submit_prefill(s, executor)) for s in plan.prefill
-                ] + [
-                    (lambda bq=bq: _submit_commit(bq[0], bq[1], executor)) for bq in commit_pairs
-                ] + [
-                    (lambda s=s: _submit_decode(s, executor)) for s in decode_shapes
-                ]
-                wave_size = max(4, int(max_compile_workers))
-                for w_start in range(0, len(tasks), wave_size):
-                    wave_reqs = [fn() for fn in tasks[w_start : w_start + wave_size]]
+                # Pair each `_submit_prefill(s)` with its `_submit_commit(s.batch_size, s.q_len)` in the SAME wave
+                # so live `prefill_one_chunk` / `prefill_batched_chunks` never sees prefill warm without its commit!
+                seen_commits: set[tuple[int, int]] = set()
+                paired_groups: list[tuple[Callable[[], Any], ...]] = []
+                for s in plan.prefill:
+                    bq = (s.batch_size, s.q_len)
+                    if bq in commit_set and bq not in seen_commits:
+                        seen_commits.add(bq)
+                        paired_groups.append(
+                            (
+                                lambda s=s: _submit_prefill(s, executor),
+                                lambda bq=bq: _submit_commit(bq[0], bq[1], executor),
+                            )
+                        )
+                    else:
+                        paired_groups.append((lambda s=s: _submit_prefill(s, executor),))
+                for s in decode_shapes:
+                    paired_groups.append((lambda s=s: _submit_decode(s, executor),))
+
+                wave_target = max(4, int(max_compile_workers))
+                idx_g = 0
+                while idx_g < len(paired_groups):
+                    wave_fns: list[Callable[[], Any]] = []
+                    while idx_g < len(paired_groups) and (
+                        not wave_fns or len(wave_fns) + len(paired_groups[idx_g]) <= wave_target
+                    ):
+                        wave_fns.extend(paired_groups[idx_g])
+                        idx_g += 1
+                    wave_reqs = [fn() for fn in wave_fns]
                     for program, _ in wave_reqs:
                         _compiled_result(program)
-                    if w_start + wave_size < len(tasks):
+                    if idx_g < len(paired_groups):
                         on_wave_done()
             else:
                 for shape in plan.prefill:
@@ -6648,19 +7141,25 @@ class LiveTPUv3Engine:
                     self._warmup_slot_page_helpers(has_dspark)
                 for program, _ in requests:
                     _compiled_result(program)
+        compile_elapsed_ms = (time.perf_counter() - t_comp0) * 1000.0
 
         if run_dummy_exec:
             for shape, program in prefill_runs:
                 b, q = shape.batch_size, shape.q_len
+                has_vis = bool(getattr(shape, "has_vision", False))
                 positions = np.broadcast_to(np.arange(q, dtype=np.int32), (b, q))
                 slot_ids = np.zeros((b,), dtype=np.int32)
                 valid_mask = np.zeros((b, q), dtype=np.bool_)
                 n_valid = np.ones((b,), dtype=np.int32)
+                vis_meta = (
+                    (jnp.zeros((b, q, HIDDEN_SIZE), dtype=jnp.bfloat16),) if has_vis else ()
+                )
                 metadata = self._put_replicated(
                     np.zeros((b, q), dtype=np.int32), positions, slot_ids,
                     np.zeros((b,), dtype=np.bool_), np.zeros((b, pb), dtype=np.int32),
                     np.full((b,), q if b == 1 else 1, dtype=np.int32),
                     np.zeros((b, q), dtype=np.int32), positions % BLOCKSPEC_PAGE_SIZE, valid_mask, n_valid,
+                    *vis_meta,
                 )
                 result = _compiled_result(program)(*self._w_common, self.gkv, self.slots, *metadata)
                 self.gkv, self.slots = result[:2]
@@ -6672,7 +7171,7 @@ class LiveTPUv3Engine:
                         result[-1],
                         metadata[1],
                         metadata[2],
-                        metadata[-2],
+                        metadata[8],
                         metadata[6],
                         metadata[7],
                     )
@@ -6683,7 +7182,8 @@ class LiveTPUv3Engine:
                     meta[:, 4] = 1  # seq_lens
                     c_base = 7
                 else:
-                    c_base = self._dspark_meta_c_base
+                    vq_b = self.verify_q_for_batch(b)
+                    c_base = dspark_meta_layout(vq_b)[0]
                     meta[0, c_base + 3] = np.float32(self.adaptive_min_survival).view(np.int32)
                 meta[:, c_base] = np.float32(1.0).view(np.int32)  # temps
                 meta[:, c_base + 1] = np.float32(0.95).view(np.int32)  # top_ps
@@ -6702,11 +7202,93 @@ class LiveTPUv3Engine:
             "compiled": compiled,
             "skipped_cached": len(requests) - compiled,
             "elapsed_s": time.perf_counter() - t0,
+            "compile_elapsed_ms": round(compile_elapsed_ms, 2),
             "workers": max_compile_workers,
             "ran_slot_page_helpers": warm_helpers,
         }
         print(f"[live_v3] Warmup {summary}", flush=True)
         return summary
+
+    def warmup_vision_prefill(
+        self,
+        q_lens: Sequence[int] | None = None,
+        *,
+        page_buckets: Sequence[int] | None = None,
+        max_compile_workers: Optional[int] = None,
+        run_dummy_exec: bool = False,
+    ) -> dict[str, Any]:
+        """Compile `B=1` vision-enabled prefill shapes (+ paired DSpark commits) off the live path."""
+        t0 = time.perf_counter()
+        eff_qs = (
+            tuple(int(q) for q in q_lens)
+            if q_lens is not None
+            else prefill_chunk_buckets(self.max_context, self.PREFILL_CHUNKS)
+        )
+        eff_pbs = (
+            tuple(int(p) for p in page_buckets)
+            if page_buckets is not None
+            else (min(self.PAGE_BUCKETS[0], self.max_pages_per_seq),)
+        )
+        if max_compile_workers is None:
+            is_tpu = bool(self.devices and self.devices[0].platform == "tpu")
+            default_workers = min(8, max(2, (os.cpu_count() or 4) // 8)) if is_tpu else 1
+            max_compile_workers = int(os.environ.get("TORAD_TPU_WARMUP_WORKERS", default_workers))
+        weights, gkv, slots, dw, dkv = self._compile_state
+        has_dspark = dw is not None and dkv is not None
+
+        def spec(dtype, *shape):
+            return jax.ShapeDtypeStruct(shape, dtype, sharding=self._sharding_rep)
+
+        requests = []
+        runs = []
+        commits = {}
+        with ThreadPoolExecutor(max_workers=max(1, max_compile_workers), thread_name_prefix="xla-vis-warmup") as executor:
+            for pb in eff_pbs:
+                for q in eff_qs:
+                    bq_i = spec(np.int32, 1, q)
+                    b_i = spec(np.int32, 1)
+                    bq_mask = spec(np.bool_, 1, q)
+                    args = (
+                        *weights, gkv, slots, bq_i, bq_i, b_i, spec(np.bool_, 1),
+                        spec(np.int32, 1, pb), b_i, bq_i, bq_i, bq_mask, b_i,
+                        spec(jnp.bfloat16, 1, q, HIDDEN_SIZE),
+                    )
+                    key = (q > 1, 1, q, pb, PREFILL_LOGITS_MODE, True, "vision")
+                    req = self._prefill_program(key, args, executor)
+                    requests.append(req)
+                    runs.append((pb, q, req[0]))
+                    if has_dspark and self._dspark_commit_fn is not None and (1, q) not in commits:
+                        c_args = (
+                            dw, dkv, spec(jnp.bfloat16, 1, q, 8, HIDDEN_SIZE),
+                            bq_i, spec(np.int32, 1), spec(np.bool_, 1, q), bq_i, bq_i,
+                        )
+                        c_req = self._prefill_commit_program(1, q, c_args, executor)
+                        requests.append(c_req)
+                        commits[(1, q)] = c_req[0]
+            for program, _ in requests:
+                _compiled_result(program)
+
+        if run_dummy_exec:
+            for pb, q, program in runs:
+                positions = np.arange(q, dtype=np.int32)[None, :]
+                metadata = self._put_replicated(
+                    np.zeros((1, q), dtype=np.int32), positions, np.zeros((1,), dtype=np.int32),
+                    np.zeros((1,), dtype=np.bool_), np.zeros((1, pb), dtype=np.int32),
+                    np.full((1,), q, dtype=np.int32),
+                    np.zeros((1, q), dtype=np.int32), positions % BLOCKSPEC_PAGE_SIZE,
+                    np.zeros((1, q), dtype=np.bool_), np.ones((1,), dtype=np.int32),
+                    jnp.zeros((1, q, HIDDEN_SIZE), dtype=jnp.bfloat16),
+                )
+                result = _compiled_result(program)(*self._w_common, self.gkv, self.slots, *metadata)
+                self.gkv, self.slots = result[:2]
+            jax.block_until_ready((self.gkv, self.slots))
+
+        compiled = sum(owned for _, owned in requests)
+        return {
+            "compiled": compiled,
+            "skipped_cached": len(requests) - compiled,
+            "elapsed_s": time.perf_counter() - t0,
+        }
 
     def _warmup_slot_page_helpers(self, has_dspark):
         # Warm the normal JIT dispatch path using reserved slot/page zero.
@@ -6720,7 +7302,16 @@ class LiveTPUv3Engine:
         if has_dspark and self._reset_dkv_slot_fn is not None:
             self.dkv = self._reset_dkv_slot_fn(self.dkv, z_sid)
         _b_dev = self._snap_extract_fn(self.slots, self.dkv, z_sid)
+        if (
+            getattr(self, "_fused_extract_boundary_fn", None) is not None
+            and self._fused_extract_boundary_fn is not self._snap_extract_fn
+        ):
+            _ = self._fused_extract_boundary_fn(self.slots, self.dkv, z_sid)
+        if getattr(self, "_extract_gkv_near_slot_fn", None) is not None:
+            _ = self._extract_gkv_near_slot_fn(self.gkv, z_sid)
         _swa_d = _b_dev[0][:5] if len(_b_dev[0]) == 10 else _b_dev[0]
+        if getattr(self, "_restore_slot_fn", None) is not None:
+            self.slots = self._restore_slot_fn(self.slots, z_sid, _swa_d, _b_dev[1])
         if (
             has_dspark
             and getattr(self, "_fused_restore_boundary_fn", None) is not None
@@ -6730,10 +7321,8 @@ class LiveTPUv3Engine:
             self.slots, self.dkv = self._fused_restore_boundary_fn(
                 self.slots, self.dkv, z_sid, _swa_d, _b_dev[1], _b_dev[2]
             )
-        else:
-            self.slots = self._restore_slot_fn(self.slots, z_sid, _swa_d, _b_dev[1])
-            if has_dspark and self._restore_dkv_slot_fn is not None and len(_b_dev) > 2 and _b_dev[2] is not None:
-                self.dkv = self._restore_dkv_slot_fn(self.dkv, z_sid, _b_dev[2])
+        elif has_dspark and self._restore_dkv_slot_fn is not None and len(_b_dev) > 2 and _b_dev[2] is not None:
+            self.dkv = self._restore_dkv_slot_fn(self.dkv, z_sid, _b_dev[2])
         if len(_b_dev[0]) == 10 and self._restore_gkv_near_slot_fn is not None:
             self.gkv = self._restore_gkv_near_slot_fn(self.gkv, z_sid, _b_dev[0][5:])
         _p_dev = self._extract_gkv_page_fn(self.gkv, z_pid)
@@ -6778,6 +7367,68 @@ class LiveTPUv3Engine:
             if first_tok is not None:
                 return first_tok
 
+    def _resolve_warm_decode_bucket(
+        self,
+        active_sess: list[LiveSession],
+        stochastic_mode: str,
+        *,
+        plain: bool,
+    ) -> int:
+        """Select nominal `b_pad`, or the smallest already-warm bucket `b_warm >= n_act` while secondary warmup runs."""
+        n_act = max(1, len(active_sess))
+        buckets = getattr(self, "BATCH_BUCKETS", DECODE_BATCH_BUCKETS)
+        b_nom = decode_batch_bucket(n_act, buckets)
+        cache = (
+            getattr(self, "_plain_decode_compiled", None)
+            if plain
+            else getattr(self, "_fused_dspark_compiled", None)
+        )
+        if not cache:
+            return b_nom
+        has_dspark = (
+            getattr(self, "dspark_weights", None) is not None
+            and getattr(self, "dkv", None) is not None
+            and getattr(self, "_dspark_arrs", None) is not None
+        )
+        use_adaptive = (not plain) and self._uses_adaptive_verify()
+
+        def _is_warm(b: int) -> bool:
+            step_q = 1 if plain else self.verify_q_for_batch(b)
+            max_p = max(
+                (
+                    max(
+                        len(s.page_table),
+                        (len(s.token_ids) + step_q + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE,
+                    )
+                    for s in active_sess
+                ),
+                default=1,
+            )
+            pb_b = self._choose_page_bucket(active_sess, override_pages=max_p)
+            shared_b = uses_shared_prefix_program(b)
+            key = (
+                (b, pb_b, stochastic_mode, shared_b, has_dspark)
+                if plain
+                else (b, pb_b, stochastic_mode, use_adaptive, shared_b)
+            )
+            return key in cache
+
+        if _is_warm(b_nom):
+            return b_nom
+        nom_shared = uses_shared_prefix_program(b_nom)
+        max_s = max(n_act, int(getattr(self, "max_slots", b_nom) or b_nom))
+        cand_buckets = decode_batch_buckets(max_s, buckets)
+        return min(
+            (
+                b
+                for b in cand_buckets
+                if b >= n_act
+                and uses_shared_prefix_program(b) == nom_shared
+                and _is_warm(b)
+            ),
+            default=b_nom,
+        )
+
     def _dispatch_plain_meta(
         self,
         b_pad: int,
@@ -6818,11 +7469,13 @@ class LiveTPUv3Engine:
     ) -> tuple[PipelineBatchSignature, jax.Array, jax.Array]:
         """Pack metadata and dispatch a Plain decode step asynchronously (returns device futures)."""
         n_act = len(session_ids)
-        b_pad = decode_batch_bucket(n_act, self.BATCH_BUCKETS)
         temps = list(temperatures) if temperatures is not None else [0.0] * n_act
         tps = list(top_ps) if top_ps is not None else [top_p] * n_act
+        # Greedy rows emit the target argmax in either sampling program.
+        stochastic_mode = decode_sampling_mode(temps, tps)
 
         active_sess = [self.sessions[sid] for sid in session_ids]
+        b_pad = self._resolve_warm_decode_bucket(active_sess, stochastic_mode, plain=True)
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
         # Pass 1: satisfy EVERY mandatory page across the entire batch BEFORE optional lookahead
         # so an earlier row's lookahead can never steal a later row's mandatory page!
@@ -6883,8 +7536,6 @@ class LiveTPUv3Engine:
                 meta[i, 1] = pad_pos
                 meta[i, 4] = pad_pos + 1
 
-        # Greedy rows emit the target argmax in either sampling program.
-        stochastic_mode = decode_sampling_mode(temps, tps)
         rng_seed = int(self._rng.integers(0, 2**31 - 1))
         meta[0, 9] = int(np.uint32(rng_seed).view(np.int32))
         meta[0, 10] = int(shared_p)
@@ -6990,18 +7641,30 @@ class LiveTPUv3Engine:
             if s.pld_index is None:
                 idx = PromptLookupIndexV3()
                 if s.token_ids:
-                    idx.build(s.token_ids)
+                    src_toks = (
+                        s.token_ids[-32768:]
+                        if (self.dspark_weights is not None and len(s.token_ids) > 32768)
+                        else s.token_ids
+                    )
+                    idx.build(src_toks)
                 s.pld_index = idx
             tail = (s.token_ids[-24:] if len(s.token_ids) >= 24 else list(s.token_ids)) + [int(anc)]
             min_ord = self._pld_arbiter.effective_min_order(sid)
-            prop, src = self.repo_span_corpus.propose_cascaded(
-                s.tenant_id or "default",
-                s.pld_index,
-                tail,
-                draft_k=dk,
-                local_min_order=min_ord,
-                repo_min_order=max(4, min_ord),
-            )
+            if not self.repo_span_corpus.has_tenants:
+                l_prop = s.pld_index.propose_continuation(tail, draft_k=dk)
+                if l_prop.matched_order >= min_ord and l_prop.valid_len > 0:
+                    prop, src = l_prop, "local_pld"
+                else:
+                    prop, src = PLDProposal((0,) * dk, 0, 0), "none"
+            else:
+                prop, src = self.repo_span_corpus.propose_cascaded(
+                    s.tenant_id or "default",
+                    s.pld_index,
+                    tail,
+                    draft_k=dk,
+                    local_min_order=min_ord,
+                    repo_min_order=max(4, min_ord),
+                )
             if prop.valid_len > 0:
                 s.last_pld_valid_len = int(prop.valid_len)
                 self.pld_proposals_total += 1
@@ -7150,6 +7813,9 @@ class LiveTPUv3Engine:
         meta_j: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Dispatch one compiled DSpark step asynchronously on TPU without blocking."""
+        ts_map = getattr(self, "_dspark_last_dispatch_ts", None)
+        if isinstance(ts_map, dict):
+            ts_map[int(b_pad)] = time.perf_counter()
         args = (*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j)
         program, _ = self._decode_program(
             plain=False, batch=b_pad, pages=pb, mode=stochastic_mode, has_dspark=True, args=args,
@@ -7169,15 +7835,16 @@ class LiveTPUv3Engine:
         preallocate_lookahead: bool = True,
     ) -> tuple[PipelineBatchSignature, jax.Array, jax.Array, jax.Array]:
         """Pack metadata and dispatch a DSpark step asynchronously (all sessions must have verify_q headroom)."""
-        verify_q = self._verify_q
-        c_base = self._dspark_meta_c_base
-        meta_hdr = self._dspark_meta_hdr
         n_act = len(session_ids)
         temps = list(temperatures) if temperatures is not None else [0.0] * n_act
         tps = list(top_ps) if top_ps is not None else [top_p] * n_act
+        # Greedy rows draft and verify by argmax in either sampling program.
+        stochastic_mode = decode_sampling_mode(temps, tps)
 
-        b_pad = decode_batch_bucket(n_act, self.BATCH_BUCKETS)
         active_sess = [self.sessions[sid] for sid in session_ids]
+        b_pad = self._resolve_warm_decode_bucket(active_sess, stochastic_mode, plain=False)
+        verify_q = self.verify_q_for_batch(b_pad)
+        c_base, meta_hdr = dspark_meta_layout(verify_q)
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
         # Pass 1: satisfy EVERY mandatory page across the entire batch BEFORE optional lookahead
         # so an earlier row's lookahead can never steal a later row's mandatory page!
@@ -7236,8 +7903,6 @@ class LiveTPUv3Engine:
                 ]
                 meta[i, 1] = pad_pos
 
-        # Greedy rows draft and verify by argmax in either sampling program.
-        stochastic_mode = decode_sampling_mode(temps, tps)
         rng_seed = int(self._rng.integers(0, 2**31 - 1))
         meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
         use_adaptive = self._uses_adaptive_verify()
@@ -7274,11 +7939,19 @@ class LiveTPUv3Engine:
         session_ids: tuple[str, ...] | list[str],
         anchor_tokens: tuple[int, ...] | list[int],
         emitted_tokens: tuple[tuple[int, ...], ...] | list[tuple[int, ...]],
+        *,
+        b_pad: int | None = None,
     ) -> None:
         """Commit host `token_ids` & counters for a materialized DSpark decode step."""
         obs_sids: list[str] = []
         obs_counts: list[int] = []
         obs_overrides: list[bool] = []
+        b_pad_stat = (
+            int(b_pad)
+            if b_pad is not None
+            else decode_batch_bucket(max(1, len(session_ids)), self.BATCH_BUCKETS)
+        )
+        dd_batch = max(1, self.draft_k_for_batch(b_pad_stat) or int(getattr(self, "draft_depth", 0) or 1))
         for i, sid in enumerate(session_ids):
             emitted = emitted_tokens[i]
             if not emitted:
@@ -7324,17 +7997,20 @@ class LiveTPUv3Engine:
                     s.last_pld_valid_len = 0
                     s.last_pld_source = "local_pld"
                 if not had_override and darb is not None and int(getattr(self, "draft_depth", 0) or 0) > 0:
-                    dd = int(self.draft_depth)
                     darb.record_outcome(
-                        "dspark_neural", proposed_count=dd, accepted_count=max(0, min(dd, n_acc - 1))
+                        "dspark_neural",
+                        proposed_count=dd_batch,
+                        accepted_count=max(0, min(dd_batch, n_acc - 1)),
                     )
                 s.dspark_pos = len(s.token_ids)
             obs_sids.append(sid)
             obs_counts.append(n_acc)
             obs_overrides.append(had_override)
-            self.dspark_steps += 1
-            self.dspark_accepted_total += n_acc
-            self.total_decode_tokens += n_acc
+            self.dspark_steps = int(getattr(self, "dspark_steps", 0)) + 1
+            self.dspark_accepted_total = int(getattr(self, "dspark_accepted_total", 0)) + n_acc
+            self.total_decode_tokens = int(getattr(self, "total_decode_tokens", 0)) + n_acc
+        if obs_sids:
+            self._record_dspark_bucket_step(b_pad_stat, dd_batch, emitted_tokens)
         ds_guard = getattr(self, "dspark_speedup_guard", None)
         if ds_guard is not None and obs_sids:
             ds_guard.observe_dspark_step(
@@ -7352,16 +8028,7 @@ class LiveTPUv3Engine:
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
     ) -> list[list[int]]:
-        """Fused single-call Tuned DSpark Speculative Decode (`draft 7 -> verify 8 -> accept -> scatter -> commit`).
-
-        Returns for each session `i` a list of `1..8` newly emitted tokens (`[accepted_drafts..., bonus_token]`),
-        where the last token in the list becomes the next step's `anchor_token`!
-        - When every stochastic row has `top_p >= 1.0 - 1e-6` (including all-greedy batches), runs the
-          zero-`top_k` full-vocab distributed Gumbel-max Leviathan path (`stochastic_mode="full_vocab"`).
-        - Otherwise runs exact on-device top-256 nucleus (`top_p`) Leviathan verification (`stochastic_mode="top_p"`).
-        - Greedy rows (`temperature <= 1e-5`) draft by argmax and emit the target argmax in both programs.
-        Sessions within 7 tokens of `max_context` automatically fall back to `decode_step_plain`.
-        """
+        """Fused single-call Tuned DSpark Speculative Decode (`draft K(B) -> verify K(B)+1 -> accept -> scatter -> commit`)."""
         n_total = len(session_ids)
         temps = list(temperatures) if temperatures is not None else [0.0] * n_total
         tps = list(top_ps) if top_ps is not None else [top_p] * n_total
@@ -7379,17 +8046,28 @@ class LiveTPUv3Engine:
                 )
             ]
 
-        verify_q = self._verify_q
-
-        # Guard against context-limit overrun: any session with `< verify_q` tokens of headroom falls back to plain Q=1!
-        spec_indices: list[int] = []
-        plain_indices: list[int] = []
-        for idx, sid in enumerate(session_ids):
-            s = self.sessions[sid]
-            if len(s.token_ids) + verify_q <= self.max_context:
-                spec_indices.append(idx)
-            else:
-                plain_indices.append(idx)
+        # Fixed-point filter so shrinking `spec_indices` into a smaller `b_pad` with larger `verify_q` never overruns `max_context`!
+        cand_indices = list(range(n_total))
+        plain_set: set[int] = set()
+        while cand_indices:
+            cand_sess = [self.sessions[session_ids[i]] for i in cand_indices]
+            cand_mode = decode_sampling_mode(
+                [temps[i] for i in cand_indices],
+                [tps[i] for i in cand_indices],
+            )
+            b_cand = self._resolve_warm_decode_bucket(cand_sess, cand_mode, plain=False)
+            vq_cand = self.verify_q_for_batch(b_cand)
+            next_cands: list[int] = []
+            for idx in cand_indices:
+                if len(self.sessions[session_ids[idx]].token_ids) + vq_cand <= self.max_context:
+                    next_cands.append(idx)
+                else:
+                    plain_set.add(idx)
+            if len(next_cands) == len(cand_indices):
+                break
+            cand_indices = next_cands
+        spec_indices = cand_indices
+        plain_indices = [i for i in range(n_total) if i in plain_set]
 
         results: list[list[int]] = [[] for _ in session_ids]
         if plain_indices:
@@ -7407,7 +8085,7 @@ class LiveTPUv3Engine:
         spec_ancs = [anchor_tokens[i] for i in spec_indices]
         spec_temps = [temps[i] for i in spec_indices]
         spec_tps = [tps[i] for i in spec_indices]
-        _, emitted8, n_accepts, _ = self.submit_dspark_step(
+        sig, emitted8, n_accepts, _ = self.submit_dspark_step(
             spec_sids,
             spec_ancs,
             temperatures=spec_temps,
@@ -7416,7 +8094,7 @@ class LiveTPUv3Engine:
             preallocate_lookahead=False,
         )
 
-        # Single tiny host transfer: (b_pad, verify_q) + (b_pad,) int32 (36 bytes/request!)
+        # Single tiny host transfer: (b_pad, verify_q) + (b_pad,) int32
         emitted8_np = np.asarray(emitted8)
         n_acc_np = np.asarray(n_accepts)
 
@@ -7427,5 +8105,8 @@ class LiveTPUv3Engine:
             emitted_tuples.append(tuple(emitted))
             results[orig_idx] = emitted
 
-        self.commit_dspark_materialized(spec_sids, spec_ancs, emitted_tuples)
+        self.commit_dspark_materialized(spec_sids, spec_ancs, emitted_tuples, b_pad=sig.b_pad)
         return results
+
+
+V3PagedEngine = LiveTPUv3Engine

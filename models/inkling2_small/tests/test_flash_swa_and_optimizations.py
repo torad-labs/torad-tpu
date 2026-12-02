@@ -1279,3 +1279,199 @@ def test_wave_d4_swa_fused_q8_jit_scan_traced_layer_indices():
     np.testing.assert_array_equal(np.asarray(vs_all[2]), np.asarray(vs_ref))
     err_l2 = float(jnp.max(jnp.abs(gated_all[2].astype(jnp.float32) - gated_ref.astype(jnp.float32))))
     assert err_l2 < 1.5e-2, f"jit+scan layer 2 err={err_l2:.3e}"
+
+
+@pytest.mark.parametrize("q_len", [3, 4])
+def test_p1d_sub8_verify_q3_q4_pallas_interpret_parity(q_len: int):
+    """CPU-interpret numerical parity for `q_len in (3, 4)` (`K=2, 3` at `B=8..32`) across all 3 fused Pallas kernels."""
+    from jax.experimental.pallas import tpu as pltpu
+    from models.inkling2_small.kernels.flash_swa_prefill import (
+        build_swa_q8_ring_mask_v3,
+        swa_fused_q8_pallas_v3,
+        swa_ring_verify_flash_pallas_v3,
+    )
+    from models.inkling2_small.kernels.fused_ops import post_conv_res_q8_pallas_v3
+    from models.inkling2_small.serving.engine import _short_conv_1d
+
+    rng = np.random.default_rng(3100 + q_len)
+    bsz = 2
+    fx8 = _build_wave_d4_swa_fixture(rng, bsz, [1022, 45], [5, 2])
+    qk_clip = 22.627416997969522
+    rel_clip_thr = 8.0
+    rms_norm_eps = 1e-6
+
+    # Reference at full Q=8: by strict causality, rows `0..q_len-1` of Q=8 reference equal exact Q=q_len reference!
+    gated_ref8, dense_ref8, kq_ref8, vq_ref8, ks_ref8, vs_ref8, _, _ = _unfused_engine_swa_q8_ref(
+        fx8, qk_clip=qk_clip, rel_clip_thr=rel_clip_thr, rms_norm_eps=rms_norm_eps
+    )
+
+    qkvgrs_sub = fx8["qkvgrs"][:, :q_len, :]
+    qp_sub = fx8["q_positions"][:, :q_len]
+    valid_8_bf16, qp0_mod_w = build_swa_q8_ring_mask_v3(
+        fx8["ring_pos_all"], qp_sub, slot_ids=fx8["slot_ids"]
+    )
+    valid_full8_bf16, qp0_full_mod_w = build_swa_q8_ring_mask_v3(
+        fx8["ring_pos_all"], fx8["q_positions"], slot_ids=fx8["slot_ids"]
+    )
+    assert valid_8_bf16.shape == (bsz, 8, 1024)
+
+    params = pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")
+    try:
+        with pltpu.force_tpu_interpret_mode(params):
+            gated_fused8, _, _, _, _ = swa_fused_q8_pallas_v3(
+                fx8["qkvgrs"],
+                fx8["past_k_8"],
+                fx8["past_v_8"],
+                fx8["kc_8"],
+                fx8["vc_8"],
+                fx8["q_clip_8"],
+                fx8["rel_clip_8"],
+                fx8["rel_bias_rev_t_all"],
+                fx8["swa_kr_ro"],
+                fx8["swa_vr_ro"],
+                fx8["swa_ks_5d"],
+                fx8["swa_vs_5d"],
+                valid_full8_bf16,
+                fx8["slot_ids"],
+                qp0_full_mod_w,
+                swa_idx=fx8["swa_idx"],
+                layer_idx=fx8["layer_idx"],
+                qk_clip=qk_clip,
+                rel_clip_thr=rel_clip_thr,
+                rms_norm_eps=rms_norm_eps,
+                ks_indexed_by_slot=True,
+                interpret=True,
+            )
+            # 1. `swa_fused_q8_pallas_v3` at `q_len in (3, 4)`
+            gated_got, kq_got, vq_got, ks_got, vs_got = swa_fused_q8_pallas_v3(
+                qkvgrs_sub,
+                fx8["past_k_8"],
+                fx8["past_v_8"],
+                fx8["kc_8"],
+                fx8["vc_8"],
+                fx8["q_clip_8"],
+                fx8["rel_clip_8"],
+                fx8["rel_bias_rev_t_all"],
+                fx8["swa_kr_ro"],
+                fx8["swa_vr_ro"],
+                fx8["swa_ks_5d"],
+                fx8["swa_vs_5d"],
+                valid_8_bf16,
+                fx8["slot_ids"],
+                qp0_mod_w,
+                swa_idx=fx8["swa_idx"],
+                layer_idx=fx8["layer_idx"],
+                qk_clip=qk_clip,
+                rel_clip_thr=rel_clip_thr,
+                rms_norm_eps=rms_norm_eps,
+                ks_indexed_by_slot=True,
+                interpret=True,
+            )
+
+            # 2. `swa_ring_verify_flash_pallas_v3` & `swa_ring_attention_v3` dispatch at `q_len in (3, 4)`
+            h_q, h_kv, hd, d_rel = 12, 2, 128, 16
+            q_a = jnp.asarray(rng.normal(0, 0.3, (bsz, q_len, h_q, hd)), dtype=jnp.bfloat16)
+            r_a = jnp.asarray(rng.normal(0, 0.2, (bsz, q_len, h_q, d_rel)), dtype=jnp.bfloat16)
+            sk_a = jnp.asarray(rng.normal(0, 0.3, (bsz, q_len, h_q)), dtype=jnp.bfloat16)
+            gt_a = jnp.asarray(rng.normal(0, 0.6, (bsz, q_len, h_q * hd)), dtype=jnp.bfloat16)
+            kn_a = jnp.asarray(rng.normal(0, 0.3, (bsz, q_len, h_kv, hd)), dtype=jnp.bfloat16)
+            vn_a = jnp.asarray(rng.normal(0, 0.3, (bsz, q_len, h_kv, hd)), dtype=jnp.bfloat16)
+            swa_i = fx8["swa_idx"]
+            sids = fx8["slot_ids"]
+            kr_cur = fx8["swa_kr_ro"][swa_i, sids]
+            vr_cur = fx8["swa_vr_ro"][swa_i, sids]
+            ks_cur = fx8["swa_ks_4d"][swa_i, sids]
+            vs_cur = fx8["swa_vs_4d"][swa_i, sids]
+            rp_cur = fx8["ring_pos_all"][sids]
+            rw_cur = fx8["rel_bias_all"][swa_i]
+
+            out_flash_direct = swa_ring_verify_flash_pallas_v3(
+                q_a, r_a, sk_a, rw_cur, kr_cur, vr_cur, ks_cur, vs_cur, rp_cur, qp_sub,
+                k_new=kn_a, v_new=vn_a, gate=gt_a, interpret=True,
+            )
+            out_via_wrapper = swa_ring_attention_v3(
+                q_a, r_a, sk_a, rw_cur, kr_cur, vr_cur, ks_cur, vs_cur, rp_cur, qp_sub,
+                k_new=kn_a, v_new=vn_a, ring_is_modulo=True, gate=gt_a, interpret=True,
+            )
+
+            # 3. `post_conv_res_q8_pallas_v3` at `q_len in (3, 4)` (`add_residual=True` & `False`)
+            d_dim = 1152
+            res_8_pc = jnp.asarray(rng.normal(0, 0.5, (bsz, 8, d_dim)), dtype=jnp.bfloat16)
+            x_8_pc = jnp.asarray(rng.normal(0, 0.5, (bsz, 8, d_dim)), dtype=jnp.bfloat16)
+            res_sub = res_8_pc[:, :q_len, :]
+            x_sub = x_8_pc[:, :q_len, :]
+            past_3_pc = jnp.asarray(rng.normal(0, 0.5, (4, bsz, 3, d_dim)), dtype=jnp.bfloat16)
+            past_8_pc = jnp.pad(past_3_pc, ((0, 0), (0, 0), (0, 5), (0, 0)))
+            w_4_pc = jnp.asarray(rng.normal(0, 0.2, (3, 4, d_dim)), dtype=jnp.float32)
+            w_8_pc = jnp.pad(w_4_pc, ((0, 0), (0, 4), (0, 0)))
+            pc_add_8 = post_conv_res_q8_pallas_v3(
+                res_8_pc, x_8_pc, past_8_pc, w_8_pc,
+                layer_idx=2, w_idx=1, add_residual=True, return_past_out=False, interpret=True,
+            )
+            pc_set_8 = post_conv_res_q8_pallas_v3(
+                res_8_pc, x_8_pc, past_8_pc, w_8_pc,
+                layer_idx=2, w_idx=1, add_residual=False, return_past_out=False, interpret=True,
+            )
+            pc_add_got = post_conv_res_q8_pallas_v3(
+                res_sub, x_sub, past_8_pc, w_8_pc,
+                layer_idx=2, w_idx=1, add_residual=True, return_past_out=False, interpret=True,
+            )
+            pc_set_got = post_conv_res_q8_pallas_v3(
+                res_sub, x_sub, past_8_pc, w_8_pc,
+                layer_idx=2, w_idx=1, add_residual=False, return_past_out=False, interpret=True,
+            )
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()
+
+    # Check 1: `swa_fused_q8_pallas_v3` shapes & numerical parity
+    assert gated_got.shape == (bsz, q_len, 1536)
+    assert kq_got.shape == (bsz, 2, q_len, 128)
+    assert vq_got.shape == (bsz, 2, q_len, 128)
+    assert ks_got.shape == (bsz, 2, q_len)
+    assert vs_got.shape == (bsz, 2, q_len)
+    np.testing.assert_array_equal(np.asarray(kq_got), np.asarray(kq_ref8[:, :, :q_len, :]))
+    np.testing.assert_array_equal(np.asarray(vq_got), np.asarray(vq_ref8[:, :, :q_len, :]))
+    np.testing.assert_array_equal(np.asarray(ks_got), np.asarray(ks_ref8[:, :, :q_len]))
+    np.testing.assert_array_equal(np.asarray(vs_got), np.asarray(vs_ref8[:, :, :q_len]))
+    err_fused = float(jnp.max(jnp.abs(gated_got.astype(jnp.float32) - dense_ref8[:, :q_len, :].astype(jnp.float32))))
+    err_vs_engine = float(jnp.max(jnp.abs(gated_got.astype(jnp.float32) - gated_ref8[:, :q_len, :].astype(jnp.float32))))
+    assert err_fused < 1.5e-2, f"q_len={q_len} swa_fused_q8 err={err_fused:.3e}"
+    assert err_vs_engine < 1.5e-2, f"q_len={q_len} swa_fused_q8 err_vs_engine={err_vs_engine:.3e}"
+    np.testing.assert_array_equal(np.asarray(gated_got), np.asarray(gated_fused8[:, :q_len, :]))
+
+    # Check 2: `swa_ring_verify_flash_pallas_v3` & `swa_ring_attention_v3` parity vs FP32 dense reference
+    assert out_flash_direct.shape == (bsz, q_len, h_q, hd)
+    np.testing.assert_array_equal(np.asarray(out_flash_direct), np.asarray(out_via_wrapper))
+    k_pr_f32 = (kr_cur.astype(jnp.bfloat16) * ks_cur[..., None]).transpose(0, 2, 1, 3).astype(jnp.float32)
+    v_pr_f32 = (vr_cur.astype(jnp.bfloat16) * vs_cur[..., None]).transpose(0, 2, 1, 3).astype(jnp.float32)
+    ref_flash_sub = _dense_attn_ref(
+        q_a, r_a, sk_a, rw_cur,
+        jnp.concatenate([k_pr_f32, kn_a.astype(jnp.float32)], axis=1),
+        jnp.concatenate([v_pr_f32, vn_a.astype(jnp.float32)], axis=1),
+        qp_sub,
+        jnp.concatenate([rp_cur, qp_sub], axis=1),
+        sliding_window=1024,
+        gate=gt_a,
+    )
+    err_flash = float(jnp.max(jnp.abs(out_flash_direct.astype(jnp.float32) - ref_flash_sub.astype(jnp.float32))))
+    assert err_flash < 2e-2, f"q_len={q_len} swa_ring_verify_flash err={err_flash:.3e}"
+
+    # Check 3: `post_conv_res_q8_pallas_v3` bit-exact causal invariance vs Q=8 + tight parity vs `_short_conv_1d`
+    conv_ref, _ = _short_conv_1d(x_sub, past_3_pc[2], w_8_pc[1], None)
+    res_add_ref = (res_sub.astype(jnp.float32) + conv_ref.astype(jnp.float32)).astype(jnp.bfloat16)
+    assert pc_add_got.shape == (bsz, q_len, d_dim)
+    assert pc_set_got.shape == (bsz, q_len, d_dim)
+    np.testing.assert_array_equal(np.asarray(pc_set_got), np.asarray(pc_set_8[:, :q_len, :]))
+    np.testing.assert_array_equal(np.asarray(pc_add_got), np.asarray(pc_add_8[:, :q_len, :]))
+    np.testing.assert_allclose(
+        np.asarray(pc_set_got, dtype=np.float32),
+        np.asarray(conv_ref, dtype=np.float32),
+        rtol=1e-2,
+        atol=1e-3,
+    )
+    np.testing.assert_allclose(
+        np.asarray(pc_add_got, dtype=np.float32),
+        np.asarray(res_add_ref, dtype=np.float32),
+        rtol=1e-2,
+        atol=1e-3,
+    )

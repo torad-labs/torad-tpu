@@ -198,6 +198,21 @@ class RollingSLORecorderV3:
         ttfts = [r["ttft_ms"] for r in window]
         cached_ttfts = [r["ttft_ms"] for r in window if r["cached_tokens"] > 0]
         cold_ttfts = [r["ttft_ms"] for r in window if r["cached_tokens"] == 0]
+        warm_uncached_ttfts = [
+            r["ttft_ms"]
+            for r in window
+            if max(0, r["prompt_tokens"] - r["cached_tokens"]) < 4096
+        ]
+        heavy_cold_ttfts = [
+            r["ttft_ms"]
+            for r in window
+            if max(0, r["prompt_tokens"] - r["cached_tokens"]) >= 65536
+        ]
+        cold_100k_ttfts = [
+            r["ttft_ms"]
+            for r in window
+            if max(0, r["prompt_tokens"] - r["cached_tokens"]) >= 100_000
+        ]
         tpots = [r["tpot_ms"] for r in window]
         itls = [r["max_itl_ms"] for r in window]
 
@@ -256,6 +271,9 @@ class RollingSLORecorderV3:
             "ttft_ms": _summary(ttfts),
             "cached_ttft_ms": _summary(cached_ttfts),
             "cold_ttft_ms": _summary(cold_ttfts),
+            "warm_ttft_ms": _summary(warm_uncached_ttfts),
+            "heavy_cold_ttft_ms": _summary(heavy_cold_ttfts),
+            "cold_100k_ttft_ms": _summary(cold_100k_ttfts),
             "tpot_ms": _summary(tpots),
             "max_itl_ms": _summary(itls),
             "goodput": {
@@ -308,6 +326,9 @@ class RollingSLORecorderV3:
             ("inkling_ttft_ms", "ttft_ms", "Time to first token (ms)"),
             ("inkling_cached_ttft_ms", "cached_ttft_ms", "Time to first token with cache hits (ms)"),
             ("inkling_cold_ttft_ms", "cold_ttft_ms", "Time to first token on cold prefill (ms)"),
+            ("inkling_warm_ttft_ms", "warm_ttft_ms", "Time to first token on <4K uncached tokens (ms)"),
+            ("inkling_heavy_cold_ttft_ms", "heavy_cold_ttft_ms", "Time to first token on >=64K uncached tokens (ms)"),
+            ("inkling_cold_100k_ttft_ms", "cold_100k_ttft_ms", "Time to first token on >=100K uncached tokens (ms)"),
             ("inkling_tpot_ms", "tpot_ms", "Time per output token (ms)"),
             ("inkling_max_itl_ms", "max_itl_ms", "Worst inter-token latency per stream (ms)"),
         ):
@@ -615,7 +636,9 @@ class MultiAgentTraceLoadgenV3:
                                 ctype = obj.get("type")
                                 if ctype == "message_start":
                                     usage = (obj.get("message") or {}).get("usage") or {}
-                                    input_tokens = int(usage.get("input_tokens") or 0)
+                                    cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
+                                    created_tokens = int(usage.get("cache_creation_input_tokens") or 0)
+                                    input_tokens = int(usage.get("input_tokens") or 0) + created_tokens + cached_tokens
                                 elif ctype == "content_block_delta":
                                     chunks += 1
                                 elif ctype == "message_delta":

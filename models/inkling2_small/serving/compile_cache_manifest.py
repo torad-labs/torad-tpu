@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .prefill_ici import DEFAULT_PAGE_SIZE, PADDED_PREFILL_BUCKETS
-from .warmup_planner import ESSENTIAL_DECODE_BUCKETS, WARMUP_DECODE_BUCKETS, build_tiered_warmup_plan
+from .warmup_planner import (
+    ESSENTIAL_DECODE_BUCKETS,
+    WARMUP_DECODE_BUCKETS,
+    build_tiered_warmup_plan,
+    parse_batch_draft_depths,
+    resolve_draft_k_for_batch,
+)
 
 
 _MANIFEST_VERSION = 1
@@ -49,6 +55,8 @@ class ABIEnvironmentSpec:
     draft_depth: int
     max_pages_per_seq: int
     libtpu_flags_sha256: str
+    batch_draft_depths_spec: str = ""
+    has_vision: bool = False
 
     def abi_digest(self) -> str:
         return _sha256(asdict(self))
@@ -66,12 +74,14 @@ class XLAShapeDescriptor:
     adaptive_verify: bool = False
     shared_prefix: bool = False
     tier: _Tier = "essential"
+    has_vision: bool = False
 
     def _mode_key(self) -> tuple:
-        return (
+        base = (
             self.program_kind, self.logits_mode, self.use_padded_prefill,
             self.stochastic_mode, self.adaptive_verify, self.shared_prefix,
         )
+        return base + ("vision",) if self.has_vision else base
 
     def _size_key(self) -> tuple[int, int, int]:
         return self.batch_bucket, self.q_len, self.page_bucket
@@ -89,7 +99,7 @@ def build_expected_serving_shape_matrix(
     *,
     prefill_chunks: Sequence[int] = PADDED_PREFILL_BUCKETS,
     batch_buckets: Sequence[int] = WARMUP_DECODE_BUCKETS,
-    essential_batches: Sequence[int] = ESSENTIAL_DECODE_BUCKETS,
+    essential_batches: Sequence[int] | None = None,
 ) -> tuple[XLAShapeDescriptor, ...]:
     """Describe the two planned warmup tiers, not every runtime mode combination.
 
@@ -99,9 +109,20 @@ def build_expected_serving_shape_matrix(
     """
     pages = abi.max_pages_per_seq
     has_draft = abi.draft_depth > 0
+    adaptive_table = (
+        parse_batch_draft_depths(abi.batch_draft_depths_spec, max_draft_depth=abi.draft_depth)
+        if (has_draft and abi.batch_draft_depths_spec)
+        else None
+    )
+    eff_essential_batches = (
+        tuple(essential_batches) if essential_batches is not None else ESSENTIAL_DECODE_BUCKETS
+    )
     plan = build_tiered_warmup_plan(
-        prefill_chunks=tuple(prefill_chunks), decode_batches=tuple(batch_buckets),
-        essential_decode_batches=tuple(essential_batches), max_context=pages * DEFAULT_PAGE_SIZE,
+        prefill_chunks=tuple(prefill_chunks),
+        decode_batches=tuple(batch_buckets),
+        essential_decode_batches=(tuple(essential_batches) if essential_batches is not None else None),
+        max_context=pages * DEFAULT_PAGE_SIZE,
+        include_vision=abi.has_vision,
     )
     shapes: list[XLAShapeDescriptor] = []
     commits: set[tuple[int, int]] = set()
@@ -110,9 +131,10 @@ def build_expected_serving_shape_matrix(
             b, q = prefill.batch_size, prefill.q_len
             if b not in batch_buckets or q not in prefill_chunks:
                 continue
-            prefill_tier = tier if b in essential_batches else "background"
+            prefill_tier = tier if b in eff_essential_batches else "background"
             shapes.append(XLAShapeDescriptor(
-                "prefill", b, q, pages, logits_mode=prefill.logits_mode, tier=prefill_tier,
+                "prefill", b, q, pages, logits_mode=prefill.logits_mode,
+                tier=prefill_tier, has_vision=prefill.has_vision,
             ))
             if has_draft and (b, q) not in commits:
                 commits.add((b, q))
@@ -123,9 +145,22 @@ def build_expected_serving_shape_matrix(
             if decode.plain and not has_draft:
                 continue  # The full-vocab B=1 executable is already plain.
             fused = has_draft and not decode.plain
+            if fused:
+                dk_b = (
+                    resolve_draft_k_for_batch(
+                        decode.batch_size,
+                        max_draft_depth=abi.draft_depth,
+                        batch_draft_depths=adaptive_table,
+                    )
+                    if adaptive_table is not None
+                    else abi.draft_depth
+                )
+                q_dec = dk_b + 1
+            else:
+                q_dec = 1
             shapes.append(XLAShapeDescriptor(
                 "dspark_decode" if fused else "plain_decode", decode.batch_size,
-                abi.draft_depth + 1 if fused else 1, pages,
+                q_dec, pages,
                 stochastic_mode=decode.stochastic_mode, adaptive_verify=False,
                 shared_prefix=decode.shared_prefix, tier=tier,
             ))

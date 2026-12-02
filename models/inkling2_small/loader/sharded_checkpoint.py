@@ -75,6 +75,9 @@ MANIFEST_FILENAME = "manifest.json"
 TOKENIZER_FILENAME = "tokenizer.json"
 COMPILE_CACHE_ARCHIVE_NAME = "jax_compile_cache.tar.gz"
 COMPILE_CACHE_META_NAME = "jax_compile_cache.json"
+ABLITERATED_MMPROJ_GGUF_URL = (
+    "https://packs.torad.ai/packs/06e2b478ca029ab3aea9ed041032079401e168274c248d6eba39081c375ff031.gguf"
+)
 
 # Tensors whose per-chip packed size exceeds this threshold are stored as axis-0 slice objects
 # (e.g. per-layer MoE `w_gu_i4` / `w_dn_i4`) and streamed in-place into pre-allocated HBM3.
@@ -1371,8 +1374,24 @@ class _ShmParallelFetcher:
         self._procs.clear()
         gc.collect()
         for shm in self._shms:
+            buf = getattr(shm, "_buf", None)
+            if buf is not None:
+                try:
+                    buf.release()
+                except Exception:
+                    pass
+                try:
+                    shm._buf = None
+                except Exception:
+                    pass
             try:
                 shm.close()
+            except BufferError:
+                gc.collect()
+                try:
+                    shm.close()
+                except Exception:
+                    pass
             except Exception:
                 pass
             try:
@@ -1908,7 +1927,14 @@ def _load_sharded_weights(
             kind = tag[0]
             if kind == "bundle":
                 _, c_idx, _rel = tag
-                bundle_raws[c_idx] = bytearray(raw[:nbytes])
+                if len(raw) == nbytes:
+                    bundle_raws[c_idx] = bytearray(raw)
+                else:
+                    sub = memoryview(raw)[:nbytes]
+                    try:
+                        bundle_raws[c_idx] = bytearray(sub)
+                    finally:
+                        sub.release()
                 bundle_chip_bytes[c_idx] += nbytes
                 return
             _, t_idx, c_idx, lo_idx, sl_shape, _rel = tag
@@ -2658,6 +2684,7 @@ def verify_weights_exact_parity(
 
 
 __all__ = [
+    "ABLITERATED_MMPROJ_GGUF_URL",
     "CHECKPOINT_FORMAT_VERSION",
     "COMPILE_CACHE_ARCHIVE_NAME",
     "COMPILE_CACHE_META_NAME",

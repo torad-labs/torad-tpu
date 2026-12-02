@@ -1,5 +1,5 @@
 # cython: annotation_typing=False
-"""Normalize protocol message text for the Inkling prompt renderer."""
+"""Normalize protocol message text and multimodal parts for the Inkling prompt renderer."""
 
 from __future__ import annotations
 
@@ -12,6 +12,15 @@ from typing import Any
 
 _ROLES = ("system", "developer", "user", "assistant", "tool")
 _TEXT_PARTS = ("text", "input_text", "output_text")
+_MULTIMODAL_PARTS = (
+    "image_url",
+    "input_image",
+    "image",
+    "image_bytes",
+    "file",
+    "input_file",
+    "document",
+)
 
 
 class UnsupportedModalityError(ValueError):
@@ -36,6 +45,21 @@ def _is_array(value: Any) -> bool:
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, memoryview))
 
 
+def _clone_containers(value: Any) -> Any:
+    """Fast container-only clone avoiding `copy.deepcopy` memo/id overhead on large strings & bytes."""
+    if isinstance(value, (str, int, float, bool, bytes)) or value is None:
+        return value
+    if isinstance(value, dict):
+        return {k: _clone_containers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_containers(x) for x in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_containers(x) for x in value)
+    if isinstance(value, Mapping):
+        return {k: _clone_containers(v) for k, v in value.items()}
+    return deepcopy(value)
+
+
 def _normalize_content(
     message: Mapping[str, Any],
     role: str,
@@ -43,7 +67,8 @@ def _normalize_content(
     separator: str,
     reject: bool,
     non_text_placeholder: str | None = None,
-) -> tuple[str | None, bool]:
+    preserve_multimodal_parts: bool = False,
+) -> tuple[str | list[dict[str, Any]] | None, bool]:
     content = message.get("content")
     if content is None:
         return (None if role == "assistant" and message.get("tool_calls") else ""), False
@@ -51,6 +76,50 @@ def _normalize_content(
         return content, False
     if not _is_array(content):
         raise ValueError(f"message {message_index} content must be text, a part array, or null")
+
+    if preserve_multimodal_parts and role in ("user", "tool"):
+        has_mm = any(
+            isinstance(p, Mapping) and p.get("type", "text") in _MULTIMODAL_PARTS
+            for p in content
+        )
+        if has_mm:
+            mm_parts: list[dict[str, Any]] = []
+            text_acc: list[str] = []
+
+            def _flush_texts() -> None:
+                if text_acc:
+                    mm_parts.append({"type": "text", "text": separator.join(text_acc)})
+                    text_acc.clear()
+
+            for part in content:
+                if isinstance(part, str):
+                    text_acc.append(part)
+                    continue
+                if not isinstance(part, Mapping):
+                    raise ValueError(f"message {message_index} content parts must be objects or text")
+                kind = part.get("type", "text")
+                if kind == "encoded_image":
+                    raise ValueError("encoded_image is an internal representation and is not accepted in requests")
+                if kind in _TEXT_PARTS:
+                    val = part.get("text")
+                    if not isinstance(val, str):
+                        raise ValueError(f"message {message_index} {kind!r} part requires a string 'text'")
+                    text_acc.append(val)
+                elif kind == "refusal":
+                    val = part.get("refusal")
+                    if not isinstance(val, str):
+                        raise ValueError(f"message {message_index} 'refusal' part requires a string 'refusal'")
+                    text_acc.append(val)
+                elif kind in _MULTIMODAL_PARTS:
+                    _flush_texts()
+                    mm_parts.append(_clone_containers(dict(part)))
+                else:
+                    if reject:
+                        raise UnsupportedModalityError(str(kind), role, message_index)
+                    if non_text_placeholder is not None:
+                        text_acc.append(non_text_placeholder.format(kind=str(kind)))
+            _flush_texts()
+            return mm_parts, False
 
     pieces = []
     for part in content:
@@ -60,6 +129,8 @@ def _normalize_content(
         if not isinstance(part, Mapping):
             raise ValueError(f"message {message_index} content parts must be objects or text")
         kind = part.get("type", "text")
+        if kind == "encoded_image":
+            raise ValueError("encoded_image is an internal representation and is not accepted in requests")
         if kind in _TEXT_PARTS:
             key = "text"
         elif kind == "refusal":
@@ -79,7 +150,11 @@ def _normalize_content(
 
 def _merge_system_preamble(messages: list[dict[str, Any]]) -> tuple[tuple[dict[str, Any], ...], int]:
     count = 0
-    while count < len(messages) and messages[count]["role"] == "system":
+    while (
+        count < len(messages)
+        and messages[count]["role"] == "system"
+        and isinstance(messages[count].get("content"), str)
+    ):
         count += 1
     if count < 2:
         return tuple(messages), 0
@@ -90,7 +165,6 @@ def _merge_system_preamble(messages: list[dict[str, Any]]) -> tuple[tuple[dict[s
     for message in messages[:count]:
         fields = {key: value for key, value in message.items() if key not in ("role", "content")}
         if texts and fields != metadata:
-            # Combining different names or other metadata would lose a field value.
             leading.append({"role": "system", "content": "\n\n".join(texts), **metadata})
             texts = []
         metadata = fields
@@ -117,12 +191,9 @@ class ProtocolMessageCanonicalizerV3:
         reject_non_text_modalities: bool = True,
         non_text_placeholder: str | None = None,
         part_separator: str = "\n",
+        preserve_multimodal_parts: bool = False,
     ) -> CanonicalizedTranscriptV3:
-        """Keep whitespace, flatten text parts, and merge compatible leading systems.
-
-        If non-text parts are allowed, omit them (or insert `non_text_placeholder`
-        when provided). Only leading system messages with the same metadata merge.
-        """
+        """Keep whitespace, flatten text parts (unless preserving multimodal), and merge compatible leading systems."""
         developers = flattened = 0
         normalized = []
         try:
@@ -143,8 +214,16 @@ class ProtocolMessageCanonicalizerV3:
                     part_separator,
                     reject_non_text_modalities,
                     non_text_placeholder=non_text_placeholder,
+                    preserve_multimodal_parts=preserve_multimodal_parts,
                 )
-                extras = deepcopy({key: value for key, value in message.items() if key not in ("role", "content")})
+                if len(message) <= 2 and "role" in message and ("content" in message or len(message) == 1):
+                    extras = {}
+                else:
+                    extras = {
+                        key: _clone_containers(value)
+                        for key, value in message.items()
+                        if key not in ("role", "content")
+                    }
                 canonical_role = "system" if role == "developer" else role
                 normalized.append({"role": canonical_role, "content": content, **extras})
                 developers += role == "developer"

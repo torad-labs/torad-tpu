@@ -23,18 +23,20 @@ from dataclasses import dataclass
 from typing import Sequence
 
 DEFAULT_MAX_PREFILL_TIME_SHARE: float = 0.25
-DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.72
+DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.78
 DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 2048
-DEFAULT_FAST_COLD_TOKENS_THRESHOLD: int = 16384
-DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 1
+DEFAULT_FAST_COLD_TOKENS_THRESHOLD: int = 49152
+DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
 DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 16
-DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 2
-DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 5
+DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 1
+DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 2
 DEFAULT_MAX_TIME_CREDIT_S: float = 0.50
 DEFAULT_MAX_TIME_DEBT_S: float = 1.50
-DEFAULT_HEAVY_AGING_TAU_S: float = 20.0
-DEFAULT_HEAVY_MAX_WAIT_S: float = 45.0
+DEFAULT_HEAVY_AGING_TAU_S: float = 6.0
+DEFAULT_HEAVY_MAX_WAIT_S: float = 8.0
+DEFAULT_MAX_HOL_SKIPS: int = 4
+DEFAULT_MAX_JOB_CHUNK_WAIT_S: float = 1.5
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -171,17 +173,26 @@ class PrefillStormGuard:
         has_warm_prefill: bool = False,
         has_heavy_backlog: bool = False,
         extra_decode_steps: int = 0,
+        active_decode_count: int | None = None,
+        backlog_jobs: int = 0,
     ) -> bool:
-        """Return True iff prefill is allowed to take ONE slice now without starving decode."""
+        """Return True iff prefill is allowed to take a slice now without starving decode."""
         if not has_active_decode:
             return True
         steps = self._decode_steps_since_prefill + max(0, int(extra_decode_steps))
-        max_without = (
-            self.backlog_max_decode_steps_without_prefill
-            if has_heavy_backlog
-            else self.max_decode_steps_without_prefill
-        )
-        # Starvation floor: guarantee prefill always makes steady progress even under fast decode.
+        if has_heavy_backlog:
+            max_without = self.backlog_max_decode_steps_without_prefill
+            if (
+                active_decode_count is not None
+                and int(active_decode_count) <= 16
+                and self.backlog_min_decode_steps_per_prefill <= 1
+            ):
+                max_without = 1
+        elif int(backlog_jobs) >= 1:
+            max_without = 1 if (active_decode_count is not None and int(active_decode_count) <= 16) else 2
+        else:
+            max_without = self.max_decode_steps_without_prefill
+        # Starvation floor: guarantee prefill always makes steady progress even under negative credit debt.
         if steps >= max_without:
             return True
         # Warm interactive turns (`<= 512` cold tokens) or restart-storm backlogs interleave earlier.
@@ -305,20 +316,24 @@ def choose_prefill_pass_indices(
     coalesced_max_chunk: int = 512,
     coalesced_batch_size: int = 4,
     head_hol_skips: int = 0,
-    max_hol_skips: int = 6,
+    max_hol_skips: int = DEFAULT_MAX_HOL_SKIPS,
     head_wait_s: float = 0.0,
     max_head_wait_s: float = 5.0,
+    job_hol_skips: Sequence[int] | None = None,
+    job_wait_s: Sequence[float] | None = None,
+    max_job_chunk_wait_s: float | None = None,
 ) -> PrefillPassSelection:
-    """Select strictly ONE bounded TPU prefill forward pass for the current interleave.
+    """Select ONE bounded TPU prefill forward pass for the current interleave.
 
     Priority:
-      1. Anti-starvation floor FIRST: if the head job has been bypassed `>= max_hol_skips`
-         times (including by coalesced warm batches) OR has waited `>= max_head_wait_s`
-         without a slice, immediately grant the head job (`indices=(0,)`) a slice so
-         continuous warm bursts can never starve a waiting cold prompt.
+      1. Per-job anti-starvation floor FIRST across ALL `0..n-1`: if ANY waiting job in
+         `self._prefilling` has been bypassed `>= max_hol_skips` times OR waited
+         `>= max_job_chunk_wait_s` without a slice, immediately grant the most-starved job
+         a slice so neither `index 0` nor `self._prefilling[1..k]` (including `513..2048`
+         warm turns and fast-cold prompts) can ever starve behind arriving `<= 512` turns.
       2. If `>= 2` waiting jobs have `remaining <= coalesced_max_chunk` (`512` tokens — warm
          cached turns!), coalesce up to `coalesced_batch_size` (`4`) of them in ONE shared-weight
-         pass and yield immediately back to decode without touching heavy cold prefills.
+         pass.
       3. Otherwise select ONE single job via Shortest-Remaining-Tokens-First (SRTF), using
          `backlog_token_budget` (`2048`) during a queued heavy-prefill storm,
          `active_token_budget` (`512`) in steady-state active decode, or `idle_token_budget`
@@ -330,18 +345,49 @@ def choose_prefill_pass_indices(
 
     max_q = max(1, int(coalesced_max_chunk))
     b_cap = max(2, int(coalesced_batch_size))
-
-    # Anti-starvation floor checked BEFORE warm coalescing so continuous warm bursts
-    # can never starve a waiting cold head job indefinitely.
-    head_starved = (head_hol_skips >= max_hol_skips) or (
-        max_head_wait_s > 0.0 and float(head_wait_s) >= float(max_head_wait_s)
+    skip_limit = max(1, int(max_hol_skips))
+    wait_limit = (
+        float(max_job_chunk_wait_s)
+        if max_job_chunk_wait_s is not None
+        else float(max_head_wait_s)
     )
-    if head_starved:
-        best_idx = 0
+
+    starved_candidates: list[tuple[float, int, int]] = []
+    if job_hol_skips is not None or job_wait_s is not None:
+        for i in range(n):
+            sk_i = (
+                int(job_hol_skips[i])
+                if (job_hol_skips is not None and i < len(job_hol_skips))
+                else (int(head_hol_skips) if i == 0 else 0)
+            )
+            wt_i = (
+                float(job_wait_s[i])
+                if (job_wait_s is not None and i < len(job_wait_s))
+                else (float(head_wait_s) if i == 0 else 0.0)
+            )
+            is_starved = (sk_i >= skip_limit) or (wait_limit > 0.0 and wt_i >= wait_limit)
+            if is_starved:
+                wt_ratio = (wt_i / max(1e-3, wait_limit)) if wait_limit > 0.0 else 0.0
+                sk_ratio = float(sk_i) / float(skip_limit)
+                starved_candidates.append((max(wt_ratio, sk_ratio), sk_i, -i))
+    else:
+        head_starved = (int(head_hol_skips) >= skip_limit) or (
+            wait_limit > 0.0 and float(head_wait_s) >= wait_limit
+        )
+        if head_starved:
+            starved_candidates.append((1.0, int(head_hol_skips), 0))
+
+    if starved_candidates:
+        starved_candidates.sort(reverse=True)
+        best_idx = -starved_candidates[0][2]
+        rem_best = int(remaining_tokens[best_idx])
         if not has_active_decode:
             budget = max(1, int(idle_token_budget))
-        elif has_heavy_backlog and int(remaining_tokens[0]) > max_q:
+        elif has_heavy_backlog and rem_best > max_q:
             budget = max(1, int(backlog_token_budget))
+        elif rem_best > max_q and rem_best <= DEFAULT_WARM_COLD_TOKENS_THRESHOLD:
+            # Complete a starved 513..2048 warm turn in one chunk instead of 512-tok fragments.
+            budget = max(int(active_token_budget), min(rem_best, int(backlog_token_budget)))
         else:
             budget = max(1, int(active_token_budget))
         return PrefillPassSelection(mode="single_srtf", indices=(best_idx,), token_budget=budget)
@@ -379,6 +425,8 @@ __all__ = [
     "DEFAULT_HEAVY_MAX_WAIT_S",
     "DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS",
     "DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL",
+    "DEFAULT_MAX_HOL_SKIPS",
+    "DEFAULT_MAX_JOB_CHUNK_WAIT_S",
     "DEFAULT_MAX_PREFILL_TIME_SHARE",
     "DEFAULT_MAX_TIME_CREDIT_S",
     "DEFAULT_MAX_TIME_DEBT_S",

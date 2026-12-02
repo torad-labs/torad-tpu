@@ -14,6 +14,8 @@ Endpoints:
 """
 
 import asyncio
+import base64
+import binascii
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -33,7 +35,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, AsyncIterator, Callable, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence, Tuple
 import urllib.error
 import urllib.request
 import uuid
@@ -41,12 +43,19 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import ClientDisconnect
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.adaptive_sse_frame_coalescer import AdaptiveSSECoalescerPolicyV3
 from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
-from models.inkling2_small.serving.anthropic_count_tokens_endpoint import AnthropicCountTokensPlannerV3
-from models.inkling2_small.serving.anthropic_document_citations_bridge import AnthropicDocumentAndCitationsBridgeV3
+from models.inkling2_small.serving.anthropic_count_tokens_endpoint import (
+    AnthropicCountTokensPlannerV3,
+    collapse_multimodal_parts,
+)
+from models.inkling2_small.serving.anthropic_document_citations_bridge import (
+    AnthropicDocumentAndCitationsBridgeV3,
+    extract_pdf_parts_compat,
+)
 from models.inkling2_small.serving.anthropic_message_batches_bridge import AnthropicMessageBatchesAdapterV3
 from models.inkling2_small.serving.anthropic_prompt_cache_breakpoints import AnthropicCacheBreakpointPlannerV3
 from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
@@ -56,6 +65,7 @@ from models.inkling2_small.serving.chat_format import (
     END_SAMPLING,
     ENDOFTEXT,
     Inkling2StreamParser,
+    fetch_safe_remote_media_bytes,
     render_inkling2_prompt,
 )
 from models.inkling2_small.serving.compact_snapshot_and_autopin import AutoSystemPrefixDetectorV3
@@ -94,6 +104,7 @@ from models.inkling2_small.serving.parallel_fork_beam_planner import (
     CandidateBranchOutcome,
     ParallelSampleForkCoordinatorV3,
 )
+from models.inkling2_small.serving.prefix_cache import compute_page_hashes
 from models.inkling2_small.serving.proactive_compaction_cache import ProactiveCompactionCoordinatorV3
 from models.inkling2_small.serving.prometheus_fleet_exporter import (
     StatefulFleetAlertEvaluatorV3,
@@ -149,7 +160,11 @@ from models.inkling2_small.serving.tool_choice_and_parallel_calls_governor impor
     ToolChoiceAndParallelGovernorV3,
     ToolChoiceConstraintError,
 )
-from models.inkling2_small.serving.turn_continuity import TurnTranscriptTokenCache
+from models.inkling2_small.serving.turn_continuity import (
+    TurnEncodingPlan,
+    TurnTranscriptTokenCache,
+    _render_multimodal_messages_segment,
+)
 from models.inkling2_small.serving.utf8_byte_piece_and_surrogate_healer import sanitize_utf8_text_strict
 from models.inkling2_small.serving.w3c_traceparent_and_genai_spans import GenAITracePropagatorAndRecorderV3
 
@@ -164,10 +179,171 @@ LiveTPUv3Scheduler = AsyncLiveTPUv3Scheduler
 
 
 # ---------------------------------------------------------------------------
-# Anthropic <-> Inkling 2 Message Conversion Helpers
+# Multimodal Normalization & Anthropic <-> Inkling 2 Message Conversion
 # ---------------------------------------------------------------------------
+_MAX_REMOTE_IMAGE_BYTES: int = 20 * 1024 * 1024
+
+
+def _decode_data_uri_payload(uri: str) -> Tuple[str, bytes]:
+    comma = uri.find(",")
+    if comma < 0:
+        raise ValueError("Malformed data URI: missing comma delimiter")
+    header = uri[5:comma]
+    payload = uri[comma + 1 :]
+    parts = [p.strip() for p in header.split(";") if p.strip()]
+    media_type = parts[0].lower() if parts and "/" in parts[0] else "application/octet-stream"
+    is_b64 = any(p.lower() == "base64" for p in parts)
+    if is_b64:
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"Invalid base64 in data URI: {exc}") from exc
+    else:
+        raw = urllib.request.unquote_to_bytes(payload)
+    return media_type, raw
+
+
+def _normalize_single_media_part(
+    part: dict[str, Any],
+    *,
+    vision_encoder: Optional[Any],
+    non_text_placeholder: str = "[{kind} omitted: TPU vision encoder not loaded yet]",
+) -> list[dict[str, Any]]:
+    ptype = str(part.get("type", "text"))
+    if ptype in ("text", "input_text", "output_text"):
+        return [{"type": "text", "text": str(part.get("text", ""))}]
+    if ptype == "encoded_image":
+        raise ValueError("encoded_image is an internal representation and is not accepted in HTTP requests")
+    if ptype == "image_bytes":
+        raw_b = part.get("bytes")
+        if not isinstance(raw_b, (bytes, bytearray, memoryview)):
+            raise ValueError("image_bytes block requires bytes")
+        b_val = bytes(raw_b)
+        if vision_encoder is None:
+            return []
+        sha = part.get("sha256") or hashlib.sha256(b_val).hexdigest()
+        return [{"type": "image_bytes", "bytes": b_val, "media_type": str(part.get("media_type") or "image/png"), "sha256": sha}]
+
+    if ptype in ("image", "input_image", "image_url"):
+        if vision_encoder is None:
+            return [{"type": "text", "text": non_text_placeholder.format(kind=ptype)}]
+        # Extract URL or source
+        url_val: Optional[str] = None
+        img_u = part.get("image_url")
+        if isinstance(img_u, dict) and isinstance(img_u.get("url"), str):
+            url_val = img_u["url"].strip()
+        elif isinstance(img_u, str):
+            url_val = img_u.strip()
+        elif isinstance(part.get("url"), str):
+            url_val = part["url"].strip()
+
+        if url_val is not None:
+            url_low = url_val.lower()
+            if url_low.startswith("data:"):
+                mtype, raw = _decode_data_uri_payload(url_val)
+                return [{"type": "image_bytes", "bytes": raw, "media_type": mtype, "sha256": hashlib.sha256(raw).hexdigest()}]
+            if url_low.startswith(("http://", "https://")):
+                mtype, raw = fetch_safe_remote_media_bytes(
+                    url_val, timeout_s=10.0, max_bytes=_MAX_REMOTE_IMAGE_BYTES
+                )
+                return [{"type": "image_bytes", "bytes": raw, "media_type": mtype, "sha256": hashlib.sha256(raw).hexdigest()}]
+            raise ValueError(f"Unsupported {ptype} URL scheme")
+
+        src = part.get("source")
+        if isinstance(src, dict):
+            stype = src.get("type")
+            if stype == "base64":
+                b64_d = src.get("data")
+                if not isinstance(b64_d, str) or not b64_d.strip():
+                    raise ValueError("image.source.data must be a non-empty base64 string")
+                try:
+                    raw = base64.b64decode(b64_d, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError(f"Invalid base64 image data: {exc}") from exc
+                mtype = str(src.get("media_type") or "image/png").lower()
+                return [{"type": "image_bytes", "bytes": raw, "media_type": mtype, "sha256": hashlib.sha256(raw).hexdigest()}]
+            if stype == "url" and isinstance(src.get("url"), str):
+                u_s = src["url"].strip()
+                u_s_low = u_s.lower()
+                if u_s_low.startswith("data:"):
+                    mtype, raw = _decode_data_uri_payload(u_s)
+                    return [{"type": "image_bytes", "bytes": raw, "media_type": mtype, "sha256": hashlib.sha256(raw).hexdigest()}]
+                if u_s_low.startswith(("http://", "https://")):
+                    mtype, raw = fetch_safe_remote_media_bytes(
+                        u_s, timeout_s=10.0, max_bytes=_MAX_REMOTE_IMAGE_BYTES
+                    )
+                    return [{"type": "image_bytes", "bytes": raw, "media_type": mtype, "sha256": hashlib.sha256(raw).hexdigest()}]
+                raise ValueError(f"Unsupported {ptype} source URL scheme")
+        if isinstance(part.get("data"), str) and part["data"].strip():
+            raw = base64.b64decode(part["data"], validate=True)
+            return [{"type": "image_bytes", "bytes": raw, "media_type": "image/png", "sha256": hashlib.sha256(raw).hexdigest()}]
+        raise ValueError(f"Malformed {ptype} content block")
+
+    if ptype in ("file", "input_file", "document"):
+        f_obj = part.get("file") if isinstance(part.get("file"), dict) else part
+        filename = str(f_obj.get("filename") or part.get("title") or "").strip()
+        fdata = f_obj.get("file_data")
+        if fdata is None and isinstance(part.get("source"), dict):
+            src_d = part["source"]
+            if src_d.get("type") == "base64" and isinstance(src_d.get("data"), str):
+                m_hint = str(src_d.get("media_type") or "application/pdf")
+                fdata = f"data:{m_hint};base64,{src_d['data']}"
+            elif src_d.get("type") == "text" and isinstance(src_d.get("data"), str):
+                return [{"type": "text", "text": src_d["data"]}]
+        if not isinstance(fdata, str) or not fdata.strip():
+            if vision_encoder is None:
+                return []
+            raise ValueError(f"{ptype} block requires file_data")
+        s_fd = fdata.strip()
+        if s_fd.startswith("data:"):
+            mtype, raw = _decode_data_uri_payload(s_fd)
+        else:
+            try:
+                raw = base64.b64decode(s_fd, validate=True)
+                mtype = "application/pdf" if raw.startswith(b"%PDF-") else "text/plain"
+            except (binascii.Error, ValueError):
+                raw = s_fd.encode("utf-8")
+                mtype = "text/plain"
+        if mtype == "application/pdf" or filename.lower().endswith(".pdf") or raw.startswith(b"%PDF-"):
+            pdf_parts = extract_pdf_parts_compat(raw)
+            if vision_encoder is None:
+                return [p for p in pdf_parts if p.get("type") == "text"]
+            return pdf_parts
+        return [{"type": "text", "text": raw.decode("utf-8", errors="replace")}]
+
+    return []
+
+
+_collapse_or_keep_parts = collapse_multimodal_parts
+
+
+def _expand_multimodal_messages(
+    messages: list[dict[str, Any]],
+    *,
+    vision_encoder: Optional[Any],
+) -> list[dict[str, Any]]:
+    if not any(isinstance(m.get("content"), list) for m in messages):
+        return messages
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        c = m.get("content")
+        if not isinstance(c, list):
+            out.append(m)
+            continue
+        expanded: list[dict[str, Any]] = []
+        for item in c:
+            if isinstance(item, str):
+                expanded.append({"type": "text", "text": item})
+            elif isinstance(item, dict):
+                expanded.extend(_normalize_single_media_part(item, vision_encoder=vision_encoder))
+        out.append({**m, "content": _collapse_or_keep_parts(expanded)})
+    return out
+
+
 def _anthropic_to_openai_messages(
     body: dict[str, Any],
+    *,
+    vision_encoder: Optional[Any] = None,
 ) -> Tuple[list[dict[str, Any]], Optional[list[dict[str, Any]]], Optional[str]]:
     """Convert an Anthropic `/v1/messages` request body into OpenAI-style messages, tools & effort."""
     out_msgs: list[dict[str, Any]] = []
@@ -191,7 +367,7 @@ def _anthropic_to_openai_messages(
             out_msgs.append({"role": role, "content": ""})
             continue
 
-        text_parts: list[str] = []
+        user_or_asst_parts: list[dict[str, Any]] = []
         reasoning_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         tool_results: list[dict[str, Any]] = []
@@ -199,8 +375,14 @@ def _anthropic_to_openai_messages(
             if not isinstance(blk, dict):
                 continue
             btype = blk.get("type")
+            if btype == "encoded_image":
+                raise ValueError("encoded_image is an internal representation and is not accepted in HTTP requests")
             if btype == "text":
-                text_parts.append(str(blk.get("text", "")))
+                user_or_asst_parts.append({"type": "text", "text": str(blk.get("text", ""))})
+            elif role == "user" and btype in ("image", "image_bytes", "encoded_image", "document"):
+                user_or_asst_parts.extend(
+                    _normalize_single_media_part(blk, vision_encoder=vision_encoder)
+                )
             elif btype == "thinking":
                 reasoning_parts.append(str(blk.get("thinking", "")))
             elif btype == "tool_use":
@@ -217,22 +399,33 @@ def _anthropic_to_openai_messages(
             elif btype == "tool_result":
                 res_c = blk.get("content", "")
                 if isinstance(res_c, list):
-                    res_c = "\n".join(
-                        str(x.get("text", "")) for x in res_c if isinstance(x, dict) and x.get("type") == "text"
-                    )
+                    tr_parts: list[dict[str, Any]] = []
+                    for x in res_c:
+                        if not isinstance(x, dict):
+                            continue
+                        xt = x.get("type")
+                        if xt == "text":
+                            tr_parts.append({"type": "text", "text": str(x.get("text", ""))})
+                        elif xt in ("image", "image_bytes", "encoded_image", "document"):
+                            tr_parts.extend(
+                                _normalize_single_media_part(x, vision_encoder=vision_encoder)
+                            )
+                    norm_tr_content: Any = _collapse_or_keep_parts(tr_parts)
+                else:
+                    norm_tr_content = str(res_c)
                 tool_results.append(
                     {
                         "role": "tool",
                         "tool_call_id": str(blk.get("tool_use_id", "")),
-                        "content": str(res_c),
+                        "content": norm_tr_content,
                     }
                 )
         if tool_results and role == "user":
             out_msgs.extend(tool_results)
-            if text_parts:
-                out_msgs.append({"role": "user", "content": "\n".join(text_parts)})
+            if user_or_asst_parts:
+                out_msgs.append({"role": "user", "content": _collapse_or_keep_parts(user_or_asst_parts)})
         else:
-            msg_d: dict[str, Any] = {"role": role, "content": "\n".join(text_parts)}
+            msg_d: dict[str, Any] = {"role": role, "content": _collapse_or_keep_parts(user_or_asst_parts)}
             if reasoning_parts:
                 msg_d["reasoning_content"] = "\n".join(reasoning_parts)
             if tool_calls:
@@ -363,7 +556,12 @@ class _GenerationStream(StreamingResponse):
     """Own request resources even if ASGI fails while sending response start/frames."""
 
     def __init__(self, iterator: AsyncIterator[bytes], call: Any) -> None:
-        StreamingResponse.__init__(self, iterator, media_type="text/event-stream", headers=call.response_headers)
+        sse_headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            **call.response_headers,
+        }
+        StreamingResponse.__init__(self, iterator, media_type="text/event-stream", headers=sse_headers)
         self.call = call
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -816,9 +1014,18 @@ def build_v3_app(
     hang_watchdog: Optional[SchedulerHangWatchdogV3] = None,
     numerical_canary: Optional[NumericalCanaryV3] = None,
     canary_gate: Optional[CanaryShadowGateV3] = None,
+    vision_encoder: Optional[Any] = None,
+    sse_heartbeat_s: Optional[float] = None,
 ) -> FastAPI:
     if not 0 < batch_poll_interval_s < float("inf"):
         raise ValueError("batch_poll_interval_s must be finite and positive")
+    eff_sse_heartbeat_s = (
+        float(os.environ.get("TORAD_TPU_SSE_HEARTBEAT_S", "5.0"))
+        if sse_heartbeat_s is None
+        else float(sse_heartbeat_s)
+    )
+    if not 0 < eff_sse_heartbeat_s < float("inf"):
+        raise ValueError("sse_heartbeat_s must be finite and positive")
     if callable(getattr(tokenizer, "encode_batch", None)):
         tokenizer = _ReleasesGILOnEncode(tokenizer)
     if admin_api_key is None:
@@ -879,12 +1086,65 @@ def build_v3_app(
             raise
 
     batch_work_ready = asyncio.Event()
+    hbm_seeded_box: list[bool] = [False]
+    seeded_hbm_gib_box: list[float] = [0.0]
+    _last_token_monotonic: list[Optional[float]] = [None]
+
+    def _read_or_seed_chip0_hbm_gib(*, stalled: bool = False) -> float:
+        eng = getattr(scheduler, "engine", None)
+        if eng is None:
+            return 0.0
+        cached_hbm_fn = getattr(eng, "cached_chip0_hbm_gib", None)
+        refresh_hbm_fn = getattr(eng, "maybe_refresh_cached_hbm", None)
+        if callable(cached_hbm_fn):
+            try:
+                val = float(cached_hbm_fn())
+            except Exception:
+                val = 0.0
+            if val > 0.0 or not callable(refresh_hbm_fn):
+                hbm_seeded_box[0] = True
+                seeded_hbm_gib_box[0] = val
+                return val
+        if hbm_seeded_box[0] or stalled:
+            if callable(cached_hbm_fn):
+                try:
+                    c_val = float(cached_hbm_fn())
+                    if c_val > 0.0:
+                        seeded_hbm_gib_box[0] = c_val
+                except Exception:
+                    pass
+            return seeded_hbm_gib_box[0]
+        hbm_seeded_box[0] = True
+        if callable(refresh_hbm_fn):
+            try:
+                seeded_hbm_gib_box[0] = float(refresh_hbm_fn(min_interval_s=0.0))
+                return seeded_hbm_gib_box[0]
+            except Exception:
+                pass
+        devs = getattr(eng, "devices", None)
+        if devs:
+            m_fn = getattr(devs[0], "memory_stats", None)
+            if callable(m_fn):
+                try:
+                    st = m_fn() or {}
+                    if "bytes_in_use" in st:
+                        gib = float(st["bytes_in_use"]) / (1024**3)
+                        seeded_hbm_gib_box[0] = gib
+                        try:
+                            eng._cached_chip0_hbm_gib = gib
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        return seeded_hbm_gib_box[0]
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         batch_executor: Optional[asyncio.Task[Any]] = None
         try:
             hang_watchdog.start()
+            if not bool(hang_watchdog.status()["stalled"]):
+                _read_or_seed_chip0_hbm_gib(stalled=False)
             if callable(getattr(scheduler, "submit", None)):
                 batch_work_ready.set()  # Also process persisted jobs on startup.
                 batch_executor = asyncio.create_task(
@@ -1106,6 +1366,13 @@ def build_v3_app(
     _allow_early_pretoken_400 = _tok_vocab_n >= 200_000
     sse_coalesce_Counter = [0]
 
+    def _active_vision_encoder() -> Optional[Any]:
+        if vision_encoder is not None:
+            return vision_encoder
+        return getattr(getattr(scheduler, "engine", None), "vision_encoder", None)
+
+    app.state.vision_encoder = _active_vision_encoder()
+
     @app.get("/health")
     async def health():
         eng = scheduler.engine
@@ -1113,14 +1380,15 @@ def build_v3_app(
         wd_status = hang_watchdog.status()
         watchdog_stalled = bool(wd_status["stalled"])
         watchdog_healthy = bool(wd_status["healthy"]) and scheduler_alive
-        m_gib = 0.0
-        # A readiness failure should not depend on a call into a hung TPU runtime.
-        if scheduler_alive and not watchdog_stalled:
-            try:
-                m_stats = eng.devices[0].memory_stats() or {}
-                m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
-            except Exception:
-                pass
+        # Lock-free cached HBM telemetry (seeded once on startup or first unstalled /health read;
+        # NEVER calls devices[0].memory_stats() on steady-state or stalled /health polls).
+        m_gib = _read_or_seed_chip0_hbm_gib(stalled=watchdog_stalled)
+        last_tok_ts = _last_token_monotonic[0]
+        last_token_age_s: Optional[float] = (
+            round(max(0.0, float(clock_fn()) - last_tok_ts), 3)
+            if last_tok_ts is not None
+            else None
+        )
         n_active = len(scheduler._active)
         n_prefill = len(scheduler._prefilling)
         n_pending = len(scheduler._pending)
@@ -1155,6 +1423,7 @@ def build_v3_app(
             "pending_requests": n_pending,
             "inflight_requests": inflight,
             "idle_seconds": idle_s,
+            "last_token_age_s": last_token_age_s,
             "draining": draining,
             "preempted": preempted,
             "scheduler_alive": scheduler_alive,
@@ -1193,26 +1462,23 @@ def build_v3_app(
         except Exception:
             _end_sampling_tid = None
 
-    async def _prefix_cache_stats(engine: Any, default: Any = None) -> Any:
+    def _prefix_cache_stats_sync(engine: Any, default: Any = None) -> Any:
         stats = getattr(engine, "prefix_cache_stats", None)
         if not callable(stats):
             return default
         if _supports_keyword(stats, "flush"):
             return stats(flush=False)
-        return await asyncio.to_thread(stats)
+        return stats()
 
-    # Metrics name every tenant (taken from clients' `user` fields) with its usage,
-    # so they take the same key as inference.
-    @app.get("/metrics")
-    async def metrics(request: Request):
-        auth_err = _check_api_key(request, api_key)
-        if auth_err is not None:
-            return auth_err
+    async def _prefix_cache_stats(engine: Any, default: Any = None) -> Any:
+        return await asyncio.to_thread(_prefix_cache_stats_sync, engine, default)
+
+    def _collect_metrics_snapshot() -> dict[str, Any]:
         eng = scheduler.engine
         ds_steps = int(getattr(eng, "dspark_steps", 0))
         ds_acc = int(getattr(eng, "dspark_accepted_total", 0))
         avg_acc = (ds_acc / ds_steps) if ds_steps > 0 else 0.0
-        pc_stats = await _prefix_cache_stats(eng, {"enabled": False})
+        pc_stats = _prefix_cache_stats_sync(eng, {"enabled": False})
         n_active = len(scheduler._active)
         n_prefill = len(scheduler._prefilling)
         n_pending = len(scheduler._pending)
@@ -1241,6 +1507,9 @@ def build_v3_app(
             "preempted": preempt_watcher.preempted,
             "boot_benchmark": boot_bench or {},
         }
+        ds_bucket = getattr(eng, "dspark_bucket_stats", None)
+        if ds_bucket is not None:
+            out_metrics["dspark_by_batch"] = ds_bucket() if callable(ds_bucket) else ds_bucket
         out_metrics["hang_watchdog"] = hang_watchdog.status()
         if background_warmer is not None:
             out_metrics["warmup"] = background_warmer.status()
@@ -1270,7 +1539,7 @@ def build_v3_app(
         out_metrics["pretokenization_guard"] = pretokenization_guard.stats()
         out_metrics["tool_loop_breaker"] = tool_loop_breaker.stats()
         out_metrics["think_time_predictor"] = think_time_predictor.stats()
-        out_metrics["offline_batches"] = await asyncio.to_thread(offline_batch_spooler.stats)
+        out_metrics["offline_batches"] = offline_batch_spooler.stats()
         out_metrics["responses_bridge"] = responses_bridge.stats()
         out_metrics["kv_page_directory"] = kv_page_directory.stats()
         out_metrics["count_tokens_planner"] = count_tokens_planner.stats()
@@ -1330,6 +1599,15 @@ def build_v3_app(
             out_metrics["kv_handoff"] = kv_handoff.stats()
         out_metrics["slo"] = slo_recorder.snapshot()
         return out_metrics
+
+    # Metrics name every tenant (taken from clients' `user` fields) with its usage,
+    # so they take the same key as inference.
+    @app.get("/metrics")
+    async def metrics(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        return await asyncio.to_thread(_collect_metrics_snapshot)
 
     @app.get("/internal/canary/status")
     async def canary_status(request: Request):
@@ -1790,13 +2068,18 @@ def build_v3_app(
             ],
         }
 
-    sse_heartbeat_s = float(os.environ.get("TORAD_TPU_SSE_HEARTBEAT_S", "15.0"))
+    sse_heartbeat_s = eff_sse_heartbeat_s
+    app.state.sse_heartbeat_s = sse_heartbeat_s
 
     async def _parse_json_body(
         request: Request, *, anthropic: bool = False
     ) -> Tuple[Optional[dict[str, Any]], Optional[JSONResponse]]:
         try:
-            body = await request.json()
+            raw_bytes = await request.body()
+            if len(raw_bytes) >= 32768:
+                body = await asyncio.to_thread(json.loads, raw_bytes)
+            else:
+                body = json.loads(raw_bytes)
         except Exception as exc:
             return None, _invalid_request(f"Invalid JSON body: {exc}", anthropic=anthropic)
         if not isinstance(body, dict):
@@ -1870,27 +2153,53 @@ def build_v3_app(
         except Exception:
             pass
 
+    def _render_and_encode_plan(
+        messages: list[dict[str, Any]],
+        tools: Any,
+        reasoning_effort: Any,
+        *,
+        venc: Optional[Any] = None,
+    ) -> TurnEncodingPlan:
+        eff_venc = _active_vision_encoder() if venc is None else venc
+        if _end_sampling_tid is not None:
+            return turn_token_cache.encode_with_continuity(
+                tokenizer,
+                messages,
+                tools=tools,
+                reasoning_effort=reasoning_effort,
+                vision_encoder=eff_venc,
+            )
+        has_mm = any(isinstance(m.get("content"), list) for m in messages)
+        if has_mm:
+            toks_mm, spans_mm = _render_multimodal_messages_segment(
+                messages,
+                0,
+                tools=tools,
+                reasoning_effort=reasoning_effort,
+                encode_text_fn=lambda s: list(tokenizer.encode(s, add_special_tokens=False).ids),
+                vision_encoder=eff_venc,
+            )
+            eff_mm = toks_mm if toks_mm else [0]
+            return TurnEncodingPlan(eff_mm, vision_spans=spans_mm, plain_tokens=eff_mm)
+        prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
+        raw_ids = tokenizer.encode(prompt_str, add_special_tokens=False).ids
+        plain_ids = raw_ids if type(raw_ids) is list else list(raw_ids)
+        eff_ids = plain_ids if plain_ids else [0]
+        return TurnEncodingPlan(eff_ids, plain_tokens=eff_ids)
+
     def _render_and_encode(
         messages: list[dict[str, Any]],
         tools: Any,
         reasoning_effort: Any,
-    ) -> list[int]:
-        if _end_sampling_tid is not None:
-            out_toks = turn_token_cache.encode_with_continuity(
-                tokenizer, messages, tools=tools, reasoning_effort=reasoning_effort
-            )
-        else:
-            prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
-            toks = tokenizer.encode(prompt_str, add_special_tokens=False).ids
-            out_toks = list(toks) if toks else [0]
-        return out_toks
+    ) -> TurnEncodingPlan:
+        return _render_and_encode_plan(messages, tools, reasoning_effort)
 
     def _render_and_encode_guarded(
         messages: list[dict[str, Any]],
         tools: Any,
         reasoning_effort: Any,
-    ) -> Tuple[list[dict[str, Any]], list[int]]:
-        """Encode prompt; accelerate /compact with prewarmed checkpoints and self-heal overruns."""
+    ) -> Tuple[list[dict[str, Any]], list[int], TurnEncodingPlan, Optional[Tuple[bytes, ...]]]:
+        """Encode prompt off-loop; materialize plain `list[int]` & KV page hashes in worker thread."""
         eff_messages = messages
         is_compact = is_compaction_request(messages)
         if is_compact:
@@ -1903,7 +2212,7 @@ def build_v3_app(
                     eff_messages = accel.messages
             except Exception:
                 eff_messages = messages
-        elif len(messages) >= 4:
+        elif len(messages) >= 4 and bool(getattr(block_deduplicator, "_enabled", False)):
             try:
                 dedup = block_deduplicator.deduplicate_messages(messages)
                 if dedup.deduped:
@@ -1912,9 +2221,15 @@ def build_v3_app(
                 eff_messages = messages
         fit = fit_compaction_messages_to_budget(
             eff_messages,
-            encode_fn=lambda ms: _render_and_encode(list(ms), tools, reasoning_effort),
+            encode_fn=lambda ms: _render_and_encode_plan(list(ms), tools, reasoning_effort),
             max_context=max_context,
         )
+        final_plan = (
+            fit.prompt_tokens
+            if isinstance(fit.prompt_tokens, TurnEncodingPlan)
+            else TurnEncodingPlan(fit.prompt_tokens)
+        )
+        plain_tokens = final_plan.as_plain_list()
         if fit.trimmed_messages > 0:
             compaction_self_heals_box[0] += 1
             try:
@@ -1922,7 +2237,7 @@ def build_v3_app(
                     "compaction_guard",
                     overrun_trim=True,
                     trimmed_messages=int(fit.trimmed_messages),
-                    trimmed_tokens=max(0, int(fit.original_tokens) - len(fit.prompt_tokens)),
+                    trimmed_tokens=max(0, int(fit.original_tokens) - len(plain_tokens)),
                     action="overrun_trim",
                     reason="overrun",
                 )
@@ -1930,19 +2245,60 @@ def build_v3_app(
                 pass
             print(
                 f"[torad-tpu-serve] Self-healed compaction overflow: trimmed {fit.trimmed_messages} "
-                f"oldest messages ({fit.original_tokens:,} -> {len(fit.prompt_tokens):,} tokens, "
+                f"oldest messages ({fit.original_tokens:,} -> {len(plain_tokens):,} tokens, "
                 f"max_context={max_context:,})",
                 file=sys.stderr,
                 flush=True,
             )
-        elif not is_compact and proactive_compactor.prewarm_worker_active:
+        elif (
+            not is_compact
+            and proactive_compactor.prewarm_worker_active
+            and len(plain_tokens) >= int(proactive_compactor.advertised_context * proactive_compactor.soft_watermark_ratio)
+        ):
             try:
                 proactive_compactor.maybe_plan_prewarm(
-                    fit.messages, prompt_tokens=len(fit.prompt_tokens)
+                    fit.messages, prompt_tokens=len(plain_tokens)
                 )
             except Exception:
                 pass
-        return fit.messages, fit.prompt_tokens
+        hash_source: Any = (
+            final_plan.token_array
+            if (
+                final_plan.token_array is not None
+                and int(final_plan.token_array.shape[0]) == len(plain_tokens)
+            )
+            else plain_tokens
+        )
+        page_hashes: Optional[Tuple[bytes, ...]] = (
+            tuple(compute_page_hashes(hash_source))
+            if len(plain_tokens) >= BLOCKSPEC_PAGE_SIZE
+            else None
+        )
+        return fit.messages, plain_tokens, final_plan, page_hashes
+
+    def _strip_internal_tool_keys(tc: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in tc.items() if k != "index" and not k.startswith("_")}
+
+    def _tool_calls_valid_for_continuity(tool_calls: Sequence[dict[str, Any]]) -> bool:
+        for tc in tool_calls:
+            if not isinstance(tc, dict) or bool(tc.get("_invalid_tool_json")):
+                return False
+            fn = tc.get("function")
+            if not isinstance(fn, dict) or not str(fn.get("name") or "").strip():
+                return False
+            raw_args = fn.get("arguments")
+            if raw_args is None or raw_args == "":
+                continue
+            if isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args)
+                except (TypeError, ValueError):
+                    return False
+                if not isinstance(parsed, dict):
+                    return False
+            elif not isinstance(raw_args, dict):
+                return False
+        return True
 
     def _maybe_record_turn_tokens(
         messages: list[dict[str, Any]],
@@ -1955,6 +2311,9 @@ def build_v3_app(
         finish_reason: str,
         gen_before_eos: Any,
         stopped_tid: Any = None,
+        *,
+        precomputed_input_digest: Optional[bytes] = None,
+        vision_spans: Sequence[Any] = (),
     ) -> None:
         if (
             _end_sampling_tid is None
@@ -1962,6 +2321,8 @@ def build_v3_app(
             or finish_reason not in ("stop", "tool_calls")
             or (stopped_tid is not None and int(stopped_tid) != _end_sampling_tid)
         ):
+            return
+        if tool_calls and not _tool_calls_valid_for_continuity(tool_calls):
             return
         assistant_msg: dict[str, Any] = {
             "role": "assistant",
@@ -1971,7 +2332,7 @@ def build_v3_app(
             assistant_msg["reasoning_content"] = "".join(reason_parts)
         if tool_calls:
             assistant_msg["tool_calls"] = [
-                {k: v for k, v in tc.items() if k != "index"} for tc in tool_calls
+                _strip_internal_tool_keys(tc) for tc in tool_calls
             ]
         turn_token_cache.record_completed_turn(
             messages,
@@ -1981,6 +2342,8 @@ def build_v3_app(
             _end_sampling_tid,
             tools=tools,
             reasoning_effort=reasoning_effort,
+            precomputed_input_digest=precomputed_input_digest,
+            vision_spans=vision_spans,
         )
 
     try:
@@ -2165,10 +2528,12 @@ def build_v3_app(
 
     def _pop_chat_admission() -> None:
         decision = qos_admission_queue.pop_next()
-        if decision is not None:
+        if decision is not None and not decision.ticket.payload.done():
             decision.ticket.payload.set_result(None)
 
-    async def _wait_chat_admission(loop: Any, tenant_id: str, qos_tier: str, prompt_size: int) -> None:
+    async def _wait_chat_admission(
+        loop: Any, tenant_id: str, qos_tier: str, prompt_size: int, *, deadline: Any = None
+    ) -> None:
         ticket_id = uuid.uuid4().hex
         ready = loop.create_future()
         qos_admission_queue.enqueue(
@@ -2176,7 +2541,15 @@ def build_v3_app(
         )
         loop.call_soon(_pop_chat_admission)
         try:
-            await asyncio.shield(ready)
+            if deadline is not None:
+                wait_s = deadline_propagator.remaining_seconds(deadline)
+                if getattr(deadline, "source", "") not in ("torad_budget_ms", "default"):
+                    wait_s = max(0.0, wait_s - float(getattr(deadline, "network_margin_s", 0.0)))
+                if wait_s <= 0.0:
+                    raise TimeoutError("deadline_already_expired")
+                await asyncio.wait_for(asyncio.shield(ready), timeout=wait_s)
+            else:
+                await asyncio.shield(ready)
         finally:
             if not ready.done():
                 qos_admission_queue.cancel(ticket_id)
@@ -2293,10 +2666,23 @@ def build_v3_app(
             if self.span is not None:
                 self.span.bind_request(request_id, prompt_len)
 
-        def submit(self, prompt_tokens: list[int], **kwargs: Any) -> Tuple[str, Any]:
+        def submit(
+            self,
+            prompt_tokens: list[int],
+            *,
+            vision_spans: Sequence[Any] = (),
+            precomputed_page_hashes: Optional[Tuple[bytes, ...]] = None,
+            **kwargs: Any,
+        ) -> Tuple[str, Any]:
             self.begin_execution()
             if submit_accepts_kwargs or "background" in submit_keywords:
                 kwargs["background"] = self.qos_tier == "background"
+            if vision_spans and (submit_accepts_kwargs or "vision_spans" in submit_keywords):
+                kwargs["vision_spans"] = tuple(vision_spans)
+            if precomputed_page_hashes is not None and (
+                submit_accepts_kwargs or "precomputed_page_hashes" in submit_keywords
+            ):
+                kwargs["precomputed_page_hashes"] = precomputed_page_hashes
             request_id, out_q = scheduler.submit(
                 prompt_tokens, tenant_id=self.tenant_id, cancelled=self.cancelled, **kwargs,
             )
@@ -2309,6 +2695,7 @@ def build_v3_app(
             return buf
 
         def on_chunk(self) -> None:
+            _last_token_monotonic[0] = float(clock_fn())
             if self.span is not None:
                 self.span.on_chunk()
 
@@ -2321,6 +2708,8 @@ def build_v3_app(
             finish_reason: str,
         ) -> None:
             self.output_tokens = int(completion_tokens)
+            if self.output_tokens > 0 and _last_token_monotonic[0] is None:
+                _last_token_monotonic[0] = float(clock_fn())
             if self.span is not None:
                 self.span.finish(
                     prompt_tokens=prompt_tokens,
@@ -2420,13 +2809,23 @@ def build_v3_app(
             except ValueError as exc:
                 return _invalid_request(str(exc), anthropic=anthropic)
             if key is not None:
-                acquisition = idempotency_registry.begin(
-                    tenant,
-                    key,
-                    endpoint=request.url.path,
-                    body=body,
-                    is_stream=bool(body.get("stream")),
-                )
+                if call.large_body:
+                    acquisition = await asyncio.to_thread(
+                        idempotency_registry.begin,
+                        tenant,
+                        key,
+                        endpoint=request.url.path,
+                        body=body,
+                        is_stream=bool(body.get("stream")),
+                    )
+                else:
+                    acquisition = idempotency_registry.begin(
+                        tenant,
+                        key,
+                        endpoint=request.url.path,
+                        body=body,
+                        is_stream=bool(body.get("stream")),
+                    )
                 if acquisition.action == "conflict_payload_mismatch":
                     return idem_error(422, "Idempotency-Key reused with different request payload")
                 if acquisition.action == "conflict_stream_in_flight":
@@ -2559,21 +2958,28 @@ def build_v3_app(
                 rf_plan_c = response_format_coordinator.resolve_openai_chat(body.get("response_format"))
             except (ResponseFormatValidationError, ValueError) as exc:
                 return _invalid_request(str(exc))
-        try:
+        venc_c = _active_vision_encoder()
+
+        def _prep_chat_messages() -> list[dict[str, Any]]:
             canon_c = message_canonicalizer.canonicalize_openai_messages(
                 raw_messages_c,
                 reject_non_text_modalities=False,
                 non_text_placeholder="[{kind} omitted: TPU vision encoder not loaded yet]",
+                preserve_multimodal_parts=True,
             )
+            msgs_norm = _expand_multimodal_messages(list(canon_c.messages), vision_encoder=venc_c)
+            verdict = tool_loop_breaker.evaluate_messages(msgs_norm)
+            if verdict.action == "reject_runaway_loop":
+                raise ValueError("Repeated tool calls are not making progress.")
+            msgs_norm = tool_loop_breaker.apply_warning_if_needed(msgs_norm, verdict)
+            if rf_plan_c is not None:
+                msgs_norm = _prepend_instruction(msgs_norm, rf_plan_c.system_instruction_hint)
+            return msgs_norm
+
+        try:
+            messages = await asyncio.to_thread(_prep_chat_messages)
         except (UnsupportedModalityError, ValueError) as exc:
             return _invalid_request(str(exc))
-        messages = list(canon_c.messages)
-        loop_verdict = tool_loop_breaker.evaluate_messages(messages)
-        if loop_verdict.action == "reject_runaway_loop":
-            return _invalid_request("Repeated tool calls are not making progress.")
-        messages = tool_loop_breaker.apply_warning_if_needed(messages, loop_verdict)
-        if rf_plan_c is not None:
-            messages = _prepend_instruction(messages, rf_plan_c.system_instruction_hint)
         tools = body.get("tools")
         if tools is not None and (not isinstance(tools, list) or any(not isinstance(tool, dict) for tool in tools)):
             return _invalid_request("tools must be a list of objects")
@@ -2631,9 +3037,11 @@ def build_v3_app(
                 },
             )
 
-        messages, prompt_tokens = await asyncio.to_thread(
+        messages, prompt_tokens, prompt_plan_c, page_hashes_c = await asyncio.to_thread(
             _render_and_encode_guarded, messages, tools, reasoning_effort
         )
+        vision_spans_c = prompt_plan_c.vision_spans
+        input_digest_c = prompt_plan_c.last_message_digest
         if not pre_est.is_compaction:
             pretokenization_guard.observe_actual_encoding(pre_est, len(prompt_tokens))
         if len(prompt_tokens) >= max_context:
@@ -2708,10 +3116,16 @@ def build_v3_app(
         deadline_args_c, admitted_fut_c = _make_deadline_gate(deadline, loop, wait_on_stream=stream)
 
         async def submit_chat_branch(branch: int) -> Tuple[str, Any]:
-            await _wait_chat_admission(loop, call.tenant_id, call.qos_tier, len(prompt_tokens))
+            await _wait_chat_admission(
+                loop, call.tenant_id, call.qos_tier, len(prompt_tokens), deadline=deadline
+            )
             opts = {**sampling_args, **(deadline_args_c if branch == 0 else _make_deadline_gate(deadline, loop)[0])}
             if fork_plan is not None and ("seed" in submit_keywords or submit_accepts_kwargs):
                 opts["seed"] = fork_plan.branch_seeds[branch]
+            if vision_spans_c and ("vision_spans" in submit_keywords or submit_accepts_kwargs):
+                opts["vision_spans"] = vision_spans_c
+            if page_hashes_c is not None and ("precomputed_page_hashes" in submit_keywords or submit_accepts_kwargs):
+                opts["precomputed_page_hashes"] = page_hashes_c
             return scheduler.submit(
                 prompt_tokens,
                 max_tokens=max_tokens,
@@ -2728,6 +3142,19 @@ def build_v3_app(
             req_id, out_q = await submit_chat_branch(0)
         except BufferError:
             return JSONResponse(status_code=503, content={"error": {"message": "Admission queue is full."}})
+        except TimeoutError:
+            call.record_error("deadline_exceeded")
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "error": {
+                        "type": "timeout_error",
+                        "code": "deadline_already_expired",
+                        "message": "Request deadline expired while waiting for admission.",
+                    }
+                },
+                headers=dict(call.response_headers),
+            )
         call.bind_request(req_id, len(prompt_tokens))
         await asyncio.to_thread(_maybe_observe_autopin, messages, tools, reasoning_effort, prompt_tokens)
         created = int(time.time())
@@ -2808,17 +3235,22 @@ def build_v3_app(
                             if frame is not None:
                                 yield encode_flush(frame)
                             record_turn_completion(s_tcs, item["finish_reason"])
-                            _maybe_record_turn_tokens(
-                                messages,
-                                tools,
-                                reasoning_effort,
-                                prompt_tokens,
-                                s_reason,
-                                s_content,
-                                s_tcs,
-                                item["finish_reason"],
-                                item.get("generated_tokens_before_eos"),
-                                item.get("stopped_token_id"),
+                            await asyncio.to_thread(
+                                partial(
+                                    _maybe_record_turn_tokens,
+                                    messages,
+                                    tools,
+                                    reasoning_effort,
+                                    prompt_tokens,
+                                    s_reason,
+                                    s_content,
+                                    s_tcs,
+                                    item["finish_reason"],
+                                    item.get("generated_tokens_before_eos"),
+                                    item.get("stopped_token_id"),
+                                    precomputed_input_digest=input_digest_c,
+                                    vision_spans=vision_spans_c,
+                                )
                             )
                             cached_n = int(item.get("cached_tokens", 0))
                             call.finish(
@@ -2867,6 +3299,14 @@ def build_v3_app(
                                 yield encode_flush(frame)
                             yield encode_delta({"tool_calls": stream_tcs})
                     yield b"data: [DONE]\n\n"
+                except (asyncio.CancelledError, GeneratorExit, OSError, ClientDisconnect):
+                    raise
+                except Exception as exc:
+                    frame = sse_buf.flush_immediate("error")
+                    if frame is not None:
+                        yield encode_flush(frame)
+                    call.record_error("scheduler_error")
+                    yield f"data: {json.dumps({'error': {'message': str(exc) or type(exc).__name__}})}\n\n".encode("utf-8")
                 finally:
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
@@ -2886,6 +3326,19 @@ def build_v3_app(
                     _, out_q = await submit_chat_branch(branch)
                 except BufferError:
                     return JSONResponse(status_code=503, content={"error": {"message": "Admission queue is full."}})
+                except TimeoutError:
+                    call.record_error("deadline_exceeded")
+                    return JSONResponse(
+                        status_code=504,
+                        content={
+                            "error": {
+                                "type": "timeout_error",
+                                "code": "deadline_already_expired",
+                                "message": "Request deadline expired while waiting for admission.",
+                            }
+                        },
+                        headers=dict(call.response_headers),
+                    )
             reason_parts: list[str] = []
             content_parts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
@@ -2922,17 +3375,22 @@ def build_v3_app(
                 first_finish = finish_reason
                 prompt_n = done_item["prompt_tokens"]
                 cached_n = int(done_item.get("cached_tokens", 0))
-                _maybe_record_turn_tokens(
-                    messages,
-                    tools,
-                    reasoning_effort,
-                    prompt_tokens,
-                    reason_parts,
-                    content_parts,
-                    tool_calls,
-                    finish_reason,
-                    done_item.get("generated_tokens_before_eos"),
-                    done_item.get("stopped_token_id"),
+                await asyncio.to_thread(
+                    partial(
+                        _maybe_record_turn_tokens,
+                        messages,
+                        tools,
+                        reasoning_effort,
+                        prompt_tokens,
+                        reason_parts,
+                        content_parts,
+                        tool_calls,
+                        finish_reason,
+                        done_item.get("generated_tokens_before_eos"),
+                        done_item.get("stopped_token_id"),
+                        precomputed_input_digest=input_digest_c,
+                        vision_spans=vision_spans_c,
+                    )
                 )
             content = sanitize_utf8_text_strict("".join(content_parts))
             reasoning = sanitize_utf8_text_strict("".join(reason_parts))
@@ -2954,7 +3412,12 @@ def build_v3_app(
             if fork_plan is not None:
                 outcomes.append(
                     CandidateBranchOutcome(
-                        branch, content, reasoning, tuple(tool_calls), finish_reason, branch_tokens
+                        branch,
+                        content,
+                        reasoning,
+                        tuple(_strip_internal_tool_keys(tc) for tc in tool_calls),
+                        finish_reason,
+                        branch_tokens,
                     )
                 )
             else:
@@ -2962,7 +3425,7 @@ def build_v3_app(
                 if reasoning:
                     msg["reasoning_content"] = reasoning
                 if tool_calls:
-                    msg["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
+                    msg["tool_calls"] = [_strip_internal_tool_keys(tc) for tc in tool_calls]
                 choices.append({"index": 0, "message": msg, "finish_reason": finish_reason})
 
         if fork_plan is not None:
@@ -3050,7 +3513,12 @@ def build_v3_app(
             return _invalid_request(str(exc))
 
         if resolved_l.pretokenized_ids is not None:
-            prompt_tokens_l = list(resolved_l.pretokenized_ids)
+            if type(resolved_l.pretokenized_ids) is list:
+                prompt_tokens_l = resolved_l.pretokenized_ids
+            elif len(resolved_l.pretokenized_ids) >= 8192:
+                prompt_tokens_l = await asyncio.to_thread(list, resolved_l.pretokenized_ids)
+            else:
+                prompt_tokens_l = list(resolved_l.pretokenized_ids)
         else:
             prompt_tokens_l = await asyncio.to_thread(
                 lambda: list(tokenizer.encode(resolved_l.rendered_prompt_text or "", add_special_tokens=False).ids)
@@ -3313,42 +3781,58 @@ def build_v3_app(
 
     async def _generate_responses(body: dict[str, Any], call: _GenerationCall) -> Any:
         stream_r = bool(body.get("stream", False))
-        rf_plan_r = None
-        try:
-            deadline_r = deadline_propagator.extract_budget(call.headers)
-            if body.get("text") is not None:
-                rf_plan_r = response_format_coordinator.resolve_openai_responses(body.get("text"))
+        venc_r = _active_vision_encoder()
+
+        def _prep_responses() -> Tuple[Any, Any, Any, Any, float, float, dict[str, Any]]:
+            deadline_loc = deadline_propagator.extract_budget(call.headers)
+            rf_loc = (
+                response_format_coordinator.resolve_openai_responses(body.get("text"))
+                if body.get("text") is not None
+                else None
+            )
             r_scope = _responses_scope_kw(responses_bridge.resolve_request, call.tenant_id)
             w_scope = _responses_scope_kw(responses_bridge.build_and_store_response, call.tenant_id)
             if r_scope is not None and w_scope is not None:
-                resolved = responses_bridge.resolve_request(body, **r_scope)
+                res_loc = responses_bridge.resolve_request(body, **r_scope)
             elif call.tenant_id == "default":
-                resolved = responses_bridge.resolve_request(body)
+                res_loc = responses_bridge.resolve_request(body)
             else:
                 if body.get("previous_response_id"):
                     raise KeyError(body["previous_response_id"])
-                resolved = responses_bridge.resolve_request({**body, "store": False})
-            tc_plan_r = tool_choice_governor.resolve_openai_responses(
-                resolved.tools,
+                res_loc = responses_bridge.resolve_request({**body, "store": False})
+            tc_loc = tool_choice_governor.resolve_openai_responses(
+                res_loc.tools,
                 body.get("tool_choice"),
                 parallel_tool_calls=(
                     True if body.get("parallel_tool_calls") is None else body.get("parallel_tool_calls")
                 ),
             )
-            logit_bias_r = (
+            lb_loc = (
                 logit_bias_compiler.compile(body["logit_bias"])
                 if body.get("logit_bias") is not None
                 else None
             )
-            temp_r = resolved.temperature if resolved.temperature is not None else default_temperature
-            top_p_r = resolved.top_p if resolved.top_p is not None else default_top_p
-            parsed_sampling_r = parse_request_sampling_params(
+            t_loc = res_loc.temperature if res_loc.temperature is not None else default_temperature
+            tp_loc = res_loc.top_p if res_loc.top_p is not None else default_top_p
+            ps_loc = parse_request_sampling_params(
                 body,
-                default_temperature=temp_r,
-                default_top_p=top_p_r,
+                default_temperature=t_loc,
+                default_top_p=tp_loc,
                 vocab_size=max(_tok_vocab_n, 201_088),
             )
-            sampling_args_r = _sampling_submission_args(parsed_sampling_r, logit_bias_r)
+            s_args_loc = _sampling_submission_args(ps_loc, lb_loc)
+            return deadline_loc, rf_loc, res_loc, tc_loc, t_loc, tp_loc, s_args_loc
+
+        try:
+            (
+                deadline_r,
+                rf_plan_r,
+                resolved,
+                tc_plan_r,
+                temp_r,
+                top_p_r,
+                sampling_args_r,
+            ) = await asyncio.to_thread(_prep_responses)
         except KeyError as exc:
             return JSONResponse(
                 status_code=404,
@@ -3358,13 +3842,23 @@ def build_v3_app(
             return _invalid_request(str(exc))
 
         tools_r = list(tc_plan_r.effective_tools) if tc_plan_r.effective_tools else None
-        render_messages_r = _prepend_instruction(
-            list(resolved.messages),
-            rf_plan_r.system_instruction_hint if rf_plan_r is not None else None,
-        )
-        messages_r, prompt_tokens_r = await asyncio.to_thread(
-            _render_and_encode_guarded, render_messages_r, tools_r, resolved.reasoning_effort
-        )
+
+        def _prep_and_encode_responses():
+            expanded_msgs = _expand_multimodal_messages(list(resolved.messages), vision_encoder=venc_r)
+            render_msgs = _prepend_instruction(
+                expanded_msgs,
+                rf_plan_r.system_instruction_hint if rf_plan_r is not None else None,
+            )
+            return _render_and_encode_guarded(render_msgs, tools_r, resolved.reasoning_effort)
+
+        try:
+            messages_r, prompt_tokens_r, prompt_plan_r, page_hashes_r = await asyncio.to_thread(
+                _prep_and_encode_responses
+            )
+        except ValueError as exc:
+            return _invalid_request(str(exc))
+        vision_spans_r = prompt_plan_r.vision_spans
+        input_digest_r = prompt_plan_r.last_message_digest
         if len(prompt_tokens_r) >= max_context:
             max_prompt = max(1, max_context - 1)
             return JSONResponse(
@@ -3396,6 +3890,8 @@ def build_v3_app(
             temperature=temp_r,
             top_p=top_p_r,
             loop=loop_r,
+            vision_spans=vision_spans_r,
+            precomputed_page_hashes=page_hashes_r,
             **sampling_args_r,
             **deadline_args_r,
         )
@@ -3472,32 +3968,45 @@ def build_v3_app(
                                 completion_tokens=r_comp,
                                 finish_reason=r_fin,
                             )
-                            _maybe_record_turn_tokens(
-                                messages_r,
-                                resolved.tools,
-                                resolved.reasoning_effort,
-                                prompt_tokens_r,
-                                sr_reason,
-                                sr_content,
-                                sr_tools,
-                                r_fin,
-                                r_gen,
-                                r_stop_tid,
-                            )
-                            comm_ids: Optional[Tuple[int, ...]] = None
-                            if r_gen is not None and _end_sampling_tid is not None and r_stop_tid == _end_sampling_tid:
-                                comm_ids = (
-                                    tuple(int(t) for t in prompt_tokens_r)
-                                    + tuple(int(t) for t in r_gen)
-                                    + (int(_end_sampling_tid),)
+                            def _post_stream_responses_sync() -> Tuple[Any, ...]:
+                                _maybe_record_turn_tokens(
+                                    messages_r,
+                                    resolved.tools,
+                                    resolved.reasoning_effort,
+                                    prompt_tokens_r,
+                                    sr_reason,
+                                    sr_content,
+                                    sr_tools,
+                                    r_fin,
+                                    r_gen,
+                                    r_stop_tid,
+                                    precomputed_input_digest=input_digest_r,
+                                    vision_spans=vision_spans_r,
                                 )
-                            for frame in assembler_r.finalize(
-                                finish_reason=r_fin,
-                                prompt_tokens=r_pn,
-                                cached_tokens=r_cn,
-                                completion_tokens=r_comp,
-                                committed_token_ids=comm_ids,
-                            ):
+                                comm_ids: Optional[Tuple[int, ...]] = None
+                                if (
+                                    not vision_spans_r
+                                    and r_gen is not None
+                                    and _end_sampling_tid is not None
+                                    and r_stop_tid == _end_sampling_tid
+                                ):
+                                    comm_ids = (
+                                        tuple(prompt_tokens_r)
+                                        + tuple(int(t) for t in r_gen)
+                                        + (int(_end_sampling_tid),)
+                                    )
+                                return tuple(
+                                    assembler_r.finalize(
+                                        finish_reason=r_fin,
+                                        prompt_tokens=r_pn,
+                                        cached_tokens=r_cn,
+                                        completion_tokens=r_comp,
+                                        committed_token_ids=comm_ids,
+                                    )
+                                )
+
+                            fin_frames = await asyncio.to_thread(_post_stream_responses_sync)
+                            for frame in fin_frames:
                                 yield frame.encode_sse()
                             return
                         call.on_chunk()
@@ -3525,6 +4034,12 @@ def build_v3_app(
                                     arguments_delta=str(fn.get("arguments") or ""),
                                 ):
                                     yield frame.encode_sse()
+                except (asyncio.CancelledError, GeneratorExit, OSError, ClientDisconnect):
+                    raise
+                except Exception as exc:
+                    call.record_error("scheduler_error")
+                    for frame in assembler_r.fail("server_error", str(exc) or type(exc).__name__):
+                        yield frame.encode_sse()
                 finally:
                     if pending_get_r is not None and not pending_get_r.done():
                         pending_get_r.cancel()
@@ -3573,49 +4088,58 @@ def build_v3_app(
         if incomplete is not None:
             return incomplete
 
-        _maybe_record_turn_tokens(
-            messages_r,
-            resolved.tools,
-            resolved.reasoning_effort,
-            prompt_tokens_r,
-            r_reason,
-            r_content,
-            r_tools,
-            r_finish,
-            r_gen_before_eos,
-            r_stopped_tid,
-        )
-        committed_ids: Optional[Tuple[int, ...]] = None
-        if r_gen_before_eos is not None and _end_sampling_tid is not None and r_stopped_tid == _end_sampling_tid:
-            committed_ids = (
-                tuple(int(t) for t in prompt_tokens_r)
-                + tuple(int(t) for t in r_gen_before_eos)
-                + (int(_end_sampling_tid),)
+        def _post_responses_sync() -> dict[str, Any]:
+            _maybe_record_turn_tokens(
+                messages_r,
+                resolved.tools,
+                resolved.reasoning_effort,
+                prompt_tokens_r,
+                r_reason,
+                r_content,
+                r_tools,
+                r_finish,
+                r_gen_before_eos,
+                r_stopped_tid,
+                precomputed_input_digest=input_digest_r,
+                vision_spans=vision_spans_r,
+            )
+            committed_ids: Optional[Tuple[int, ...]] = None
+            if (
+                not vision_spans_r
+                and r_gen_before_eos is not None
+                and _end_sampling_tid is not None
+                and r_stopped_tid == _end_sampling_tid
+            ):
+                committed_ids = (
+                    tuple(prompt_tokens_r)
+                    + tuple(int(t) for t in r_gen_before_eos)
+                    + (int(_end_sampling_tid),)
+                )
+
+            post_r = tool_choice_governor.postprocess_assistant_output(
+                tc_plan_r, text="".join(r_content), tool_calls=r_tools, strict=False,
+            )
+            content_out_r, eff_tools_r = post_r.text, list(post_r.tool_calls)
+            eff_finish_r = "stop" if (not eff_tools_r and r_finish == "tool_calls") else r_finish
+            if rf_plan_r is not None and rf_plan_r.mode != "text":
+                rf_val_r = response_format_coordinator.validate_and_extract_output(rf_plan_r, content_out_r)
+                if rf_val_r.stripped_markdown_fence and rf_val_r.clean_json_text is not None:
+                    content_out_r = rf_val_r.clean_json_text
+
+            return _ResponsesWriter(call.tenant_id).build_and_store_response(
+                model=str(body.get("model") or model_id),
+                resolved=resolved,
+                content=content_out_r,
+                reasoning_content="".join(r_reason),
+                tool_calls=eff_tools_r,
+                finish_reason=eff_finish_r,
+                prompt_tokens=r_prompt_n,
+                cached_tokens=r_cached_n,
+                completion_tokens=r_comp_n,
+                committed_token_ids=committed_ids,
             )
 
-        post_r = tool_choice_governor.postprocess_assistant_output(
-            tc_plan_r, text="".join(r_content), tool_calls=r_tools, strict=False,
-        )
-        content_out_r, r_tools = post_r.text, list(post_r.tool_calls)
-        if not r_tools and r_finish == "tool_calls":
-            r_finish = "stop"
-        if rf_plan_r is not None and rf_plan_r.mode != "text":
-            rf_val_r = response_format_coordinator.validate_and_extract_output(rf_plan_r, content_out_r)
-            if rf_val_r.stripped_markdown_fence and rf_val_r.clean_json_text is not None:
-                content_out_r = rf_val_r.clean_json_text
-
-        return _ResponsesWriter(call.tenant_id).build_and_store_response(
-            model=str(body.get("model") or model_id),
-            resolved=resolved,
-            content=content_out_r,
-            reasoning_content="".join(r_reason),
-            tool_calls=r_tools,
-            finish_reason=r_finish,
-            prompt_tokens=r_prompt_n,
-            cached_tokens=r_cached_n,
-            completion_tokens=r_comp_n,
-            committed_token_ids=committed_ids,
-        )
+        return await asyncio.to_thread(_post_responses_sync)
 
     @app.get("/v1/responses/{response_id}")
     async def get_openai_response(response_id: str, request: Request):
@@ -3659,7 +4183,9 @@ def build_v3_app(
             )
         return {"id": response_id, "object": "response.deleted", "deleted": True}
 
-    def _preprocess_anthropic_body(body: dict[str, Any]) -> Tuple[dict[str, Any], Any, Optional[str]]:
+    def _preprocess_anthropic_body(
+        body: dict[str, Any], *, include_pdf_images: bool = True
+    ) -> Tuple[dict[str, Any], Any, Optional[str]]:
         messages = body.get("messages")
         if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
             raise ValueError("messages must be a list of objects")
@@ -3669,7 +4195,9 @@ def build_v3_app(
         raw_tools = body.get("tools")
         if raw_tools is not None and (not isinstance(raw_tools, list) or any(not isinstance(t, dict) for t in raw_tools)):
             raise ValueError("tools must be a list of objects")
-        rewritten, documents, hint = anthropic_doc_bridge.preprocess_messages(messages)
+        rewritten, documents, hint = anthropic_doc_bridge.preprocess_messages(
+            messages, include_pdf_images=include_pdf_images
+        )
         return {**body, "messages": rewritten}, documents, hint
 
     @app.post("/v1/messages/count_tokens")
@@ -3681,23 +4209,66 @@ def build_v3_app(
         if body_err is not None or body is None:
             return body_err
 
-        def _encode_count(
-            msgs_c: list[dict[str, Any]],
-            tools_c: Optional[list[dict[str, Any]]],
-            effort_c: Optional[str],
-        ) -> int:
-            rendered_c = render_inkling2_prompt(msgs_c, tools=tools_c, reasoning_effort=effort_c)
-            return len(tokenizer.encode(rendered_c, add_special_tokens=False).ids)
+        venc_ct = _active_vision_encoder()
 
-        try:
-            body, _, _ = _preprocess_anthropic_body(body)
-            res_c = await asyncio.to_thread(
-                count_tokens_planner.count_tokens,
-                body,
+        def _run_count_sync() -> Any:
+            norm_body, _, doc_hint = _preprocess_anthropic_body(
+                body, include_pdf_images=(venc_ct is not None)
+            )
+            if doc_hint:
+                sys_cur = norm_body.get("system")
+                if isinstance(sys_cur, str) and sys_cur:
+                    norm_body = {**norm_body, "system": f"{sys_cur}\n\n{doc_hint}"}
+                elif isinstance(sys_cur, list):
+                    sys_txt = "\n".join(
+                        str(b.get("text", ""))
+                        for b in sys_cur
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    )
+                    # Validate non-text system blocks identically to count_tokens_planner
+                    if any(not isinstance(b, dict) or b.get("type") != "text" or not isinstance(b.get("text"), str) for b in sys_cur):
+                        raise ValueError("system must contain only text blocks")
+                    norm_body = {
+                        **norm_body,
+                        "system": f"{sys_txt}\n\n{doc_hint}".strip() if sys_txt else doc_hint,
+                    }
+                elif sys_cur is None or sys_cur == "":
+                    norm_body = {**norm_body, "system": doc_hint}
+
+            def _encode_count(
+                msgs_c: list[dict[str, Any]],
+                tools_c: Optional[list[dict[str, Any]]],
+                effort_c: Optional[str],
+            ) -> int:
+                eff_tools_c = tools_c
+                if norm_body.get("tool_choice") is not None:
+                    tc_plan_ct = tool_choice_governor.resolve_anthropic_messages(
+                        tools_c, norm_body.get("tool_choice")
+                    )
+                    eff_tools_c = list(tc_plan_ct.effective_tools) if tc_plan_ct.effective_tools else None
+                if any(isinstance(m.get("content"), list) for m in msgs_c):
+                    toks_mm, _ = _render_multimodal_messages_segment(
+                        msgs_c,
+                        0,
+                        tools=eff_tools_c,
+                        reasoning_effort=effort_c,
+                        encode_text_fn=lambda s: list(tokenizer.encode(s, add_special_tokens=False).ids),
+                        vision_encoder=venc_ct,
+                    )
+                    return len(toks_mm)
+                rendered_c = render_inkling2_prompt(msgs_c, tools=eff_tools_c, reasoning_effort=effort_c)
+                return len(tokenizer.encode(rendered_c, add_special_tokens=False).ids)
+
+            return count_tokens_planner.count_tokens(
+                norm_body,
                 encode_fn=_encode_count,
                 max_context=max_context,
                 advertised_context=eff_advertised_context,
+                vision_enabled=(venc_ct is not None),
             )
+
+        try:
+            res_c = await asyncio.to_thread(_run_count_sync)
         except (ValueError, TypeError, OverflowError) as exc:
             return _invalid_request(str(exc), anthropic=True)
         return JSONResponse(
@@ -3739,35 +4310,56 @@ def build_v3_app(
         return await _dispatch_generation(request, body, _generate_anthropic, anthropic=True)
 
     async def _generate_anthropic(body: dict[str, Any], call: _GenerationCall) -> Any:
-        try:
-            deadline = deadline_propagator.extract_budget(call.headers)
-            body, documents, citation_hint = _preprocess_anthropic_body(body)
-            anth_breakpoints = anthropic_cache_planner.extract_breakpoints(body)
-            messages, tools, reasoning_effort = _anthropic_to_openai_messages(body)
-            raw_max_a = body.get("max_tokens")
+        venc_a = _active_vision_encoder()
+
+        def _prep_anthropic_sync():
+            dl_a = deadline_propagator.extract_budget(call.headers)
+            b_a, docs_a, hint_a = _preprocess_anthropic_body(
+                body, include_pdf_images=(venc_a is not None)
+            )
+            bps_a = anthropic_cache_planner.extract_breakpoints(b_a)
+            msgs_a, tls_a, eff_a = _anthropic_to_openai_messages(b_a, vision_encoder=venc_a)
+            raw_max_a = b_a.get("max_tokens")
             if isinstance(raw_max_a, bool):
                 raise ValueError("max_tokens must be an integer")
-            max_tokens = int(raw_max_a if raw_max_a is not None else 4096)
-            if max_tokens < 1:
+            max_tok_a = int(raw_max_a if raw_max_a is not None else 4096)
+            if max_tok_a < 1:
                 raise ValueError("max_tokens must be positive")
-            sampling = parse_request_sampling_params(
-                body,
+            samp_a = parse_request_sampling_params(
+                b_a,
                 default_temperature=default_temperature,
                 default_top_p=default_top_p,
                 vocab_size=max(_tok_vocab_n, 201_088),
             )
-            logit_bias_plan = (
-                logit_bias_compiler.compile(body["logit_bias"])
-                if body.get("logit_bias") is not None
+            lb_a = (
+                logit_bias_compiler.compile(b_a["logit_bias"])
+                if b_a.get("logit_bias") is not None
                 else None
             )
-            sampling_args = _sampling_submission_args(sampling, logit_bias_plan)
-            raw_stop = body.get("stop_sequences")
+            s_args_a = _sampling_submission_args(samp_a, lb_a)
+            raw_stop = b_a.get("stop_sequences")
             if raw_stop is not None and (
                 not isinstance(raw_stop, list) or any(not isinstance(s, str) for s in raw_stop)
             ):
                 raise ValueError("stop_sequences must be a list of strings")
-            stop_strings = tuple(s for s in (raw_stop or ()) if s)
+            stops_a = tuple(s for s in (raw_stop or ()) if s)
+            return dl_a, b_a, docs_a, hint_a, bps_a, msgs_a, tls_a, eff_a, max_tok_a, samp_a, s_args_a, stops_a
+
+        try:
+            (
+                deadline,
+                body,
+                documents,
+                citation_hint,
+                anth_breakpoints,
+                messages,
+                tools,
+                reasoning_effort,
+                max_tokens,
+                sampling,
+                sampling_args,
+                stop_strings,
+            ) = await asyncio.to_thread(_prep_anthropic_sync)
         except (ValueError, TypeError, OverflowError) as exc:
             return _invalid_request(str(exc), anthropic=True)
 
@@ -3791,9 +4383,11 @@ def build_v3_app(
                 anthropic=True,
             )
 
-        messages, prompt_tokens = await asyncio.to_thread(
+        messages, prompt_tokens, prompt_plan_c, page_hashes_c = await asyncio.to_thread(
             _render_and_encode_guarded, messages, tools, reasoning_effort
         )
+        vision_spans_c = prompt_plan_c.vision_spans
+        input_digest_c = prompt_plan_c.last_message_digest
         if not pre_est_a.is_compaction:
             pretokenization_guard.observe_actual_encoding(pre_est_a, len(prompt_tokens))
         if len(prompt_tokens) >= max_context:
@@ -3829,6 +4423,8 @@ def build_v3_app(
             top_p=top_p,
             stop_strings=stop_strings,
             loop=loop,
+            vision_spans=vision_spans_c,
+            precomputed_page_hashes=page_hashes_c,
             **sampling_args,
             **deadline_args_a,
         )
@@ -3964,126 +4560,180 @@ def build_v3_app(
                                 },
                             )
 
-                    while True:
-                        if pending_get is None:
-                            pending_get = asyncio.ensure_future(aget_stream_item(out_q, loop))
-                        done_set, _ = await asyncio.wait({pending_get}, timeout=sse_heartbeat_s)
-                        if not done_set:
-                            if not _scheduler_is_alive():
-                                call.record_error("scheduler_stopped")
+                    def _close_open_on_error() -> bytes:
+                        nonlocal cur_type
+                        frames_err: list[bytes] = []
+                        if cur_type == "citation_text":
+                            # No content_block_start was emitted while buffering citation_text
+                            citation_text.clear()
+                            cur_type = None
+                        elif cur_type is not None:
+                            closed_blk = blk_idx
+                            c_ev = _close_open()
+                            if c_ev:
+                                frames_err.append(c_ev)
+                            for k_ti, v_bi in list(open_tool_indices.items()):
+                                if v_bi == closed_blk:
+                                    open_tool_indices.pop(k_ti, None)
+                        for _, rem_bi in sorted(open_tool_indices.items(), key=lambda kv: kv[1]):
+                            frames_err.append(
+                                _sse_event("content_block_stop", {"type": "content_block_stop", "index": rem_bi})
+                            )
+                        open_tool_indices.clear()
+                        return b"".join(frames_err)
+
+                    try:
+                        while True:
+                            if pending_get is None:
+                                pending_get = asyncio.ensure_future(aget_stream_item(out_q, loop))
+                            done_set, _ = await asyncio.wait({pending_get}, timeout=sse_heartbeat_s)
+                            if not done_set:
+                                if not _scheduler_is_alive():
+                                    call.record_error("scheduler_stopped")
+                                    c_err = _close_open_on_error()
+                                    if c_err:
+                                        yield c_err
+                                    yield _sse_event(
+                                        "error",
+                                        {"type": "error", "error": {"type": "api_error", "message": "Scheduler thread stopped unexpectedly"}},
+                                    )
+                                    return
+                                yield b": keepalive\n\n"
+                                continue
+                            item = pending_get.result()
+                            pending_get = None
+                            if item is None or "error" in item:
+                                call.record_error("generation_incomplete" if item is None else "scheduler_error")
+                                err_a = "Generation ended without a terminal result." if item is None else item["error"]
+                                err_code_l = str((item or {}).get("error_code") or "").lower()
+                                http_st_a = (item or {}).get("http_status")
+                                anth_err_type = (
+                                    "overloaded_error"
+                                    if (
+                                        http_st_a in (429, 503, 504)
+                                        or any(k in err_code_l for k in ("kv", "overload", "deadline", "budget", "capacity"))
+                                    )
+                                    else "api_error"
+                                )
+                                c_err = _close_open_on_error()
+                                if c_err:
+                                    yield c_err
                                 yield _sse_event(
-                                    "error",
-                                    {"type": "error", "error": {"type": "api_error", "message": "Scheduler thread stopped unexpectedly"}},
+                                    "error", {"type": "error", "error": {"type": anth_err_type, "message": err_a}}
                                 )
                                 return
-                            yield b": keepalive\n\n"
-                            continue
-                        item = pending_get.result()
-                        pending_get = None
-                        if item is None or "error" in item:
-                            call.record_error("generation_incomplete" if item is None else "scheduler_error")
-                            err_a = "Generation ended without a terminal result." if item is None else item["error"]
-                            yield _sse_event(
-                                "error", {"type": "error", "error": {"type": "api_error", "message": err_a}}
-                            )
-                            return
-                        if item.get("done"):
-                            terminal = item
-                            break
-                        call.on_chunk()
-                        if item.get("reasoning"):
-                            s_reason_a.append(item["reasoning"])
-                            if cur_type != "thinking":
-                                c = _close_open()
-                                if c:
-                                    yield c
-                                blk_idx += 1
-                                cur_type = "thinking"
-                                yield _sse_event(
-                                    "content_block_start",
-                                    {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "thinking", "thinking": ""}},
-                                )
-                            cur_thinking_buf_a.append(item["reasoning"])
-                            yield _sse_event(
-                                "content_block_delta",
-                                {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": item["reasoning"]}},
-                            )
-                        if item.get("content"):
-                            for frame in _append_text(item["content"]):
-                                yield frame
-                        # Stream tool_use blocks incrementally token-by-token (fixes 15-25s silent pause on large tool calls!)
-                        for tcd in item.get("tool_call_deltas") or []:
-                            t_idx = int(tcd.get("index", 0))
-                            fn_d = tcd.get("function") or {}
-                            if t_idx not in open_tool_indices:
-                                c = _close_open()
-                                if c:
-                                    yield c
-                                blk_idx += 1
-                                cur_type = "tool_use"
-                                open_tool_indices[t_idx] = blk_idx
-                                yield _sse_event(
-                                    "content_block_start",
-                                    {
-                                        "type": "content_block_start",
-                                        "index": blk_idx,
-                                        "content_block": {
-                                            "type": "tool_use",
-                                            "id": tcd.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
-                                            "name": fn_d.get("name", ""),
-                                            "input": {},
-                                        },
-                                    },
-                                )
-                            arg_piece = fn_d.get("arguments", "")
-                            if arg_piece:
+                            if item.get("done"):
+                                terminal = item
+                                break
+                            call.on_chunk()
+                            if item.get("reasoning"):
+                                s_reason_a.append(item["reasoning"])
+                                if cur_type != "thinking":
+                                    c = _close_open()
+                                    if c:
+                                        yield c
+                                    blk_idx += 1
+                                    cur_type = "thinking"
+                                    yield _sse_event(
+                                        "content_block_start",
+                                        {"type": "content_block_start", "index": blk_idx, "content_block": {"type": "thinking", "thinking": ""}},
+                                    )
+                                cur_thinking_buf_a.append(item["reasoning"])
                                 yield _sse_event(
                                     "content_block_delta",
-                                    {
-                                        "type": "content_block_delta",
-                                        "index": open_tool_indices[t_idx],
-                                        "delta": {"type": "input_json_delta", "partial_json": arg_piece},
-                                    },
+                                    {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": item["reasoning"]}},
                                 )
-                        for tc in item.get("tool_calls") or []:
-                            s_tcs_a.append(tc)
-                            t_idx = int(tc.get("index", -1))
-                            if t_idx in open_tool_indices:
-                                open_tool_indices.pop(t_idx, None)
-                                c = _close_open()
-                                if c:
-                                    yield c
-                            else:
-                                c = _close_open()
-                                if c:
-                                    yield c
-                                blk_idx += 1
-                                fn = tc.get("function") or {}
-                                yield _sse_event(
-                                    "content_block_start",
-                                    {
-                                        "type": "content_block_start",
-                                        "index": blk_idx,
-                                        "content_block": {
-                                            "type": "tool_use",
-                                            "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
-                                            "name": fn.get("name", ""),
-                                            "input": {},
+                            if item.get("content"):
+                                for frame in _append_text(item["content"]):
+                                    yield frame
+                            # Stream tool_use blocks incrementally token-by-token (fixes 15-25s silent pause on large tool calls!)
+                            for tcd in item.get("tool_call_deltas") or []:
+                                t_idx = int(tcd.get("index", 0))
+                                fn_d = tcd.get("function") or {}
+                                if t_idx not in open_tool_indices:
+                                    c = _close_open()
+                                    if c:
+                                        yield c
+                                    blk_idx += 1
+                                    cur_type = "tool_use"
+                                    open_tool_indices[t_idx] = blk_idx
+                                    yield _sse_event(
+                                        "content_block_start",
+                                        {
+                                            "type": "content_block_start",
+                                            "index": blk_idx,
+                                            "content_block": {
+                                                "type": "tool_use",
+                                                "id": tcd.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                                                "name": fn_d.get("name", ""),
+                                                "input": {},
+                                            },
                                         },
-                                    },
-                                )
-                                yield _sse_event(
-                                    "content_block_delta",
-                                    {
-                                        "type": "content_block_delta",
-                                        "index": blk_idx,
-                                        "delta": {"type": "input_json_delta", "partial_json": fn.get("arguments", "{}")},
-                                    },
-                                )
-                                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                                    )
+                                arg_piece = fn_d.get("arguments", "")
+                                if arg_piece:
+                                    yield _sse_event(
+                                        "content_block_delta",
+                                        {
+                                            "type": "content_block_delta",
+                                            "index": open_tool_indices[t_idx],
+                                            "delta": {"type": "input_json_delta", "partial_json": arg_piece},
+                                        },
+                                    )
+                            for tc in item.get("tool_calls") or []:
+                                s_tcs_a.append(tc)
+                                t_idx = int(tc.get("index", -1))
+                                if t_idx in open_tool_indices:
+                                    open_tool_indices.pop(t_idx, None)
+                                    c = _close_open()
+                                    if c:
+                                        yield c
+                                else:
+                                    c = _close_open()
+                                    if c:
+                                        yield c
+                                    blk_idx += 1
+                                    fn = tc.get("function") or {}
+                                    yield _sse_event(
+                                        "content_block_start",
+                                        {
+                                            "type": "content_block_start",
+                                            "index": blk_idx,
+                                            "content_block": {
+                                                "type": "tool_use",
+                                                "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                                                "name": fn.get("name", ""),
+                                                "input": {},
+                                            },
+                                        },
+                                    )
+                                    yield _sse_event(
+                                        "content_block_delta",
+                                        {
+                                            "type": "content_block_delta",
+                                            "index": blk_idx,
+                                            "delta": {"type": "input_json_delta", "partial_json": fn.get("arguments", "{}")},
+                                        },
+                                    )
+                                    yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                    except (asyncio.CancelledError, GeneratorExit, OSError, ClientDisconnect):
+                        raise
+                    except Exception as exc:
+                        call.record_error("scheduler_error")
+                        c_err = _close_open_on_error()
+                        if c_err:
+                            yield c_err
+                        yield _sse_event(
+                            "error",
+                            {"type": "error", "error": {"type": "api_error", "message": str(exc) or type(exc).__name__}},
+                        )
+                        return
 
                     if terminal is None:
                         call.record_error("generation_incomplete")
+                        c_err = _close_open_on_error()
+                        if c_err:
+                            yield c_err
                         yield _sse_event(
                             "error",
                             {"type": "error", "error": {"type": "api_error", "message": "Generation ended without a result"}},
@@ -4102,17 +4752,22 @@ def build_v3_app(
                         completion_tokens=comp_n,
                         finish_reason=fr,
                     )
-                    _maybe_record_turn_tokens(
-                        messages,
-                        tools,
-                        reasoning_effort,
-                        prompt_tokens,
-                        s_reason_a,
-                        s_content_a,
-                        s_tcs_a,
-                        fr,
-                        terminal.get("generated_tokens_before_eos"),
-                        terminal.get("stopped_token_id"),
+                    await asyncio.to_thread(
+                        partial(
+                            _maybe_record_turn_tokens,
+                            messages,
+                            tools,
+                            reasoning_effort,
+                            prompt_tokens,
+                            s_reason_a,
+                            s_content_a,
+                            s_tcs_a,
+                            fr,
+                            terminal.get("generated_tokens_before_eos"),
+                            terminal.get("stopped_token_id"),
+                            precomputed_input_digest=input_digest_c,
+                            vision_spans=vision_spans_c,
+                        )
                     )
                     c = _close_open()
                     if c:
@@ -4179,17 +4834,22 @@ def build_v3_app(
         if incomplete is not None:
             return incomplete
 
-        _maybe_record_turn_tokens(
-            messages,
-            tools,
-            reasoning_effort,
-            prompt_tokens,
-            reason_parts,
-            content_parts,
-            tool_calls,
-            finish_reason,
-            gen_before_eos_a,
-            stopped_tid_a,
+        await asyncio.to_thread(
+            partial(
+                _maybe_record_turn_tokens,
+                messages,
+                tools,
+                reasoning_effort,
+                prompt_tokens,
+                reason_parts,
+                content_parts,
+                tool_calls,
+                finish_reason,
+                gen_before_eos_a,
+                stopped_tid_a,
+                precomputed_input_digest=input_digest_c,
+                vision_spans=vision_spans_c,
+            )
         )
 
         if tc_plan_a is not None:
@@ -4250,6 +4910,11 @@ def build_v3_app(
             def _enc_bp_len(pref_msgs: Sequence[dict[str, Any]], inc_tools: bool) -> int:
                 spec_cur = next(bp_iter)
                 sub_tools = (raw_tools_a[:spec_cur.tool_prefix_count] if raw_tools_a and inc_tools else None)
+                if any(isinstance(m.get("content"), list) for m in pref_msgs):
+                    bp_toks = _render_and_encode_plan(
+                        list(pref_msgs), sub_tools, reasoning_effort, venc=venc_a
+                    )
+                    return len(bp_toks)
                 rendered_bp = render_inkling2_prompt(
                     list(pref_msgs), tools=sub_tools, reasoning_effort=reasoning_effort
                 )
@@ -4280,103 +4945,103 @@ def build_v3_app(
         }
 
     async def _execute_offline_batches() -> None:
+        pending_result: Optional[Tuple[str, Any, dict[str, Any]]] = None
         while True:
-            await batch_work_ready.wait()
-            batch_work_ready.clear()
-            pending_result: Optional[Tuple[str, Any, dict[str, Any]]] = None
-            while True:
-                try:
-                    if pending_result is not None:
-                        batch_id, item, outcome = pending_result
-                        record_dispatched = getattr(offline_batch_spooler, "record_dispatched_item_result", None)
-                        if callable(record_dispatched):
-                            await _batch_transaction(
-                                record_dispatched,
-                                batch_id,
-                                item.custom_id,
-                                dispatch_generation=item.dispatch_generation,
-                                **outcome,
-                            )
-                        else:
-                            # Only older test doubles lack the generation-fenced API.
-                            await _batch_transaction(
-                                offline_batch_spooler.record_item_result,
-                                batch_id,
-                                item.custom_id,
-                                **outcome,
-                            )
-                        pending_result = None
-                    if not (await _batch_transaction(offline_batch_spooler.stats))["queued_items"]:
-                        break
-                    n_active = len(getattr(scheduler, "_active", ())) + len(getattr(scheduler, "_prefilling", ()))
-                    n_pending = len(getattr(scheduler, "_pending", ()))
-                    inbox = getattr(scheduler, "_inbox", None)
-                    if inbox is not None and not inbox.empty():
-                        n_pending += 1
-                    inflight, idle_s = activity.snapshot(scheduler_busy=bool(n_active or n_pending))
-                    if (
-                        _scheduler_is_alive()
-                        and not preempt_watcher.draining
-                        and (numerical_canary is None or numerical_canary.healthy)
-                    ):
-                        eng_cur = getattr(scheduler, "engine", _eng_init)
-                        pages = int(getattr(eng_cur, "global_kv_pages", 0) or 0)
-                        # free_page_count drains device reclaims and is scheduler-thread-only.
-                        free = getattr(eng_cur, "_free_pages", None)
-                        cache = getattr(eng_cur, "prefix_cache", None)
-                        free_pages = (
-                            pages
-                            if free is None
-                            else len(free) + int(getattr(cache, "evictable_page_count", 0) or 0)
+            try:
+                if pending_result is not None:
+                    batch_id, item, outcome = pending_result
+                    record_dispatched = getattr(offline_batch_spooler, "record_dispatched_item_result", None)
+                    if callable(record_dispatched):
+                        await _batch_transaction(
+                            record_dispatched,
+                            batch_id,
+                            item.custom_id,
+                            dispatch_generation=item.dispatch_generation,
+                            **outcome,
                         )
-                        free_slots_cap, _, _ = _available_inference_capacity(fallback_slots=1)
-                        leased = await _batch_transaction(
-                            offline_batch_spooler.pop_dispatchable_items,
-                            active_interactive_count=max(n_active, inflight),
-                            pending_interactive_count=n_pending,
-                            last_interactive_completed_age_s=idle_s,
-                            free_slots=min(1, free_slots_cap),
-                            free_hbm_ratio=(free_pages / pages if pages else 1.0),
+                    else:
+                        # Only older test doubles lack the generation-fenced API.
+                        await _batch_transaction(
+                            offline_batch_spooler.record_item_result,
+                            batch_id,
+                            item.custom_id,
+                            **outcome,
                         )
-                        if leased:
-                            batch_id, item = leased[0]
-                            # Its own tenant: batch decode must not raise the fair-share
-                            # counter of unlabeled interactive clients ("default").
-                            call = _GenerationCall(
-                                "offline-batch",
-                                "background",
-                                large_body=item.estimated_prompt_tokens > 8 * 1024,
-                                track_activity=False,
-                                enforce_rate_limits=False,
-                            )
-                            try:
-                                result = await _generate_chat({**item.body, "stream": False}, call)
-                                if isinstance(result, Response):
-                                    parsed_body = json.loads(result.body)
-                                    if result.status_code >= 400:
-                                        err_obj = parsed_body.get("error", {})
-                                        err_msg = (
-                                            err_obj.get("message")
-                                            if isinstance(err_obj, dict)
-                                            else str(err_obj)
-                                        )
-                                        outcome = {"error": str(err_msg or f"HTTP {result.status_code}")}
-                                    else:
-                                        outcome = {"response_body": parsed_body}
+                    pending_result = None
+                batch_work_ready.clear()
+                if not (await _batch_transaction(offline_batch_spooler.stats))["queued_items"]:
+                    if not batch_work_ready.is_set():
+                        await batch_work_ready.wait()
+                    continue
+                n_active = len(getattr(scheduler, "_active", ())) + len(getattr(scheduler, "_prefilling", ()))
+                n_pending = len(getattr(scheduler, "_pending", ()))
+                inbox = getattr(scheduler, "_inbox", None)
+                if inbox is not None and not inbox.empty():
+                    n_pending += 1
+                inflight, idle_s = activity.snapshot(scheduler_busy=bool(n_active or n_pending))
+                if (
+                    _scheduler_is_alive()
+                    and not preempt_watcher.draining
+                    and (numerical_canary is None or numerical_canary.healthy)
+                ):
+                    eng_cur = getattr(scheduler, "engine", _eng_init)
+                    pages = int(getattr(eng_cur, "global_kv_pages", 0) or 0)
+                    # free_page_count drains device reclaims and is scheduler-thread-only.
+                    free = getattr(eng_cur, "_free_pages", None)
+                    cache = getattr(eng_cur, "prefix_cache", None)
+                    free_pages = (
+                        pages
+                        if free is None
+                        else len(free) + int(getattr(cache, "evictable_page_count", 0) or 0)
+                    )
+                    free_slots_cap, _, _ = _available_inference_capacity(fallback_slots=1)
+                    leased = await _batch_transaction(
+                        offline_batch_spooler.pop_dispatchable_items,
+                        active_interactive_count=max(n_active, inflight),
+                        pending_interactive_count=n_pending,
+                        last_interactive_completed_age_s=idle_s,
+                        free_slots=min(1, free_slots_cap),
+                        free_hbm_ratio=(free_pages / pages if pages else 1.0),
+                    )
+                    if leased:
+                        batch_id, item = leased[0]
+                        # Its own tenant: batch decode must not raise the fair-share
+                        # counter of unlabeled interactive clients ("default").
+                        call = _GenerationCall(
+                            "offline-batch",
+                            "background",
+                            large_body=item.estimated_prompt_tokens > 8 * 1024,
+                            track_activity=False,
+                            enforce_rate_limits=False,
+                        )
+                        try:
+                            result = await _generate_chat({**item.body, "stream": False}, call)
+                            if isinstance(result, Response):
+                                parsed_body = await asyncio.to_thread(json.loads, result.body)
+                                if result.status_code >= 400:
+                                    err_obj = parsed_body.get("error", {})
+                                    err_msg = (
+                                        err_obj.get("message")
+                                        if isinstance(err_obj, dict)
+                                        else str(err_obj)
+                                    )
+                                    outcome = {"error": str(err_msg or f"HTTP {result.status_code}")}
                                 else:
-                                    outcome = {"response_body": result}
-                            except Exception as exc:
-                                outcome = {"error": str(exc).strip() or type(exc).__name__}
-                            finally:
-                                call.close()
-                            # Preserve the completed result across transient database failures.
-                            pending_result = (batch_id, item, outcome)
-                            continue
-                    # Queued work waits for interactive traffic to settle and then checks idle headroom.
-                    await asyncio.sleep(batch_poll_interval_s)
-                except Exception:
-                    logging.getLogger(__name__).exception("Offline batch executor failed; retrying")
-                    await asyncio.sleep(batch_poll_interval_s)
+                                    outcome = {"response_body": parsed_body}
+                            else:
+                                outcome = {"response_body": result}
+                        except Exception as exc:
+                            outcome = {"error": str(exc).strip() or type(exc).__name__}
+                        finally:
+                            call.close()
+                        # Preserve the completed result across transient database failures.
+                        pending_result = (batch_id, item, outcome)
+                        continue
+                # Queued work waits for interactive traffic to settle and then checks idle headroom.
+                await asyncio.sleep(batch_poll_interval_s)
+            except Exception:
+                logging.getLogger(__name__).exception("Offline batch executor failed; retrying")
+                await asyncio.sleep(batch_poll_interval_s)
 
     return app
 
@@ -4405,6 +5070,71 @@ def _build_compile_cache_tag(
     return "-".join(parts)
 
 
+def _parse_batch_draft_depths(raw: Any) -> Optional[dict[int, int]]:
+    """Parse `batch_draft_depths` from `None`, a `{batch: depth}` mapping, or `'1:7,2:7,8:3'` string."""
+    if raw is None:
+        env_raw = os.environ.get("TORAD_BATCH_DRAFT_DEPTHS", "").strip()
+        if not env_raw:
+            return None
+        raw = env_raw
+    if isinstance(raw, Mapping):
+        out_map: dict[int, int] = {}
+        for k, v in raw.items():
+            b_val = int(k)
+            d_val = int(v)
+            if b_val <= 0 or d_val < 0 or d_val > 15:
+                raise ValueError(f"Invalid batch_draft_depths entry {k!r}:{v!r}")
+            out_map[b_val] = d_val
+        return out_map or None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        out_str: dict[int, int] = {}
+        for item in s.split(","):
+            piece = item.strip()
+            if not piece:
+                continue
+            if ":" not in piece:
+                raise ValueError(f"Invalid --batch-draft-depths entry {piece!r}; expected 'batch:depth'")
+            b_s, d_s = piece.split(":", 1)
+            b_val = int(b_s.strip())
+            d_val = int(d_s.strip())
+            if b_val <= 0 or d_val < 0 or d_val > 15:
+                raise ValueError(f"Out-of-range --batch-draft-depths entry {piece!r}")
+            out_str[b_val] = d_val
+        return out_str or None
+    raise ValueError(f"Unsupported batch_draft_depths value: {raw!r}")
+
+
+def _supports_callable_kw(fn: Any, kw_name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kw_name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _load_startup_vision_encoder(
+    mmproj_source: Optional[str],
+    *,
+    cache_dir: Path,
+    mesh: Optional[Any] = None,
+) -> Optional[Any]:
+    """Load `Inkling2vWeights` + `Inkling2vEncoder` onto `mesh` ahead of HBM KV budget sizing."""
+    from models.inkling2_small.loader.mmproj_loader import (
+        load_inkling2v_weights,
+        resolve_or_download_mmproj_gguf,
+    )
+    from models.inkling2_small.vision.inkling2v import Inkling2vEncoder
+
+    mmproj_path = resolve_or_download_mmproj_gguf(mmproj_source, cache_dir=cache_dir)
+    v_weights = load_inkling2v_weights(mmproj_path, mesh=mesh)
+    return Inkling2vEncoder(v_weights, mesh=mesh)
+
+
 def run_v3_gguf_server(
     *,
     model_source: str,
@@ -4428,6 +5158,9 @@ def run_v3_gguf_server(
     system_prefix_file: Optional[str] = None,
     quest_topk_pages: int = 0,
     export_checkpoint: Optional[str] = None,
+    mmproj_source: Optional[str] = None,
+    disable_mmproj: bool = False,
+    batch_draft_depths: Optional[Any] = None,
 ) -> int:
     """Boot the direct-GGUF 4-chip TPU v5p-8 v3 engine directly from a local `.gguf` or HTTPS URL."""
     if kv_mode not in V3_DIRECT_GGUF_KV_MODES:
@@ -4437,6 +5170,7 @@ def run_v3_gguf_server(
         )
     if draft_depth < 0 or draft_depth > 15:
         raise ValueError(f"--draft-depth must be in [0, 15], got {draft_depth}")
+    parsed_batch_draft_depths = _parse_batch_draft_depths(batch_draft_depths)
 
     if (
         model_source
@@ -4569,6 +5303,21 @@ def run_v3_gguf_server(
                 source_dspark=dspark_source,
             )
 
+    mmproj_disabled = bool(disable_mmproj) or os.environ.get(
+        "TORAD_DISABLE_MMPROJ", "0"
+    ).strip().lower() in ("1", "true", "yes")
+    vision_encoder = None
+    if not mmproj_disabled and (
+        mmproj_source is not None
+        or bool(os.environ.get("TORAD_MMPROJ_PATH", "").strip())
+        or weights is not None
+    ):
+        vision_encoder = _load_startup_vision_encoder(
+            mmproj_source,
+            cache_dir=cache_dir,
+            mesh=getattr(weights, "mesh", None),
+        )
+
     kv_dt = jnp.int4 if kv_mode in ("int4", "hybrid_int4") else jnp.int8
     if global_kv_pages <= 0 or global_kv_pages == 1280:
         global_kv_pages = recommend_global_kv_pages(
@@ -4579,22 +5328,31 @@ def run_v3_gguf_server(
             fallback_pages=max(1280, int(global_kv_pages)),
             include_hybrid_near_ring=(kv_mode == "hybrid_int4"),
         )
-    engine = LiveTPUv3Engine(
-        weights,
-        dspark_weights=dspark_w,
-        max_context=max_context,
-        max_slots=max_batch_size,
-        global_kv_pages=global_kv_pages,
-        global_kv_dtype=kv_dt,
-        global_kv_mode=kv_mode,
-        draft_depth=draft_depth,
-        idle_offload_ttl_s=(idle_offload_ttl_s if idle_offload_ttl_s > 0 else None),
-        host_kv_budget_bytes=max(0, int(float(host_kv_gb) * (1024**3))),
-        kv_disk_cache_dir=kv_disk_cache_dir,
-        kv_disk_budget_bytes=max(1, int(float(kv_disk_gb) * (1024**3))),
-        stop_token_ids=tuple(sorted(resolve_stop_token_ids(tokenizer))),
-        quest_top_k_pages=(quest_topk_pages if quest_topk_pages > 0 else None),
-    )
+    engine_kw: dict[str, Any] = {
+        "dspark_weights": dspark_w,
+        "max_context": max_context,
+        "max_slots": max_batch_size,
+        "global_kv_pages": global_kv_pages,
+        "global_kv_dtype": kv_dt,
+        "global_kv_mode": kv_mode,
+        "draft_depth": draft_depth,
+        "idle_offload_ttl_s": (idle_offload_ttl_s if idle_offload_ttl_s > 0 else None),
+        "host_kv_budget_bytes": max(0, int(float(host_kv_gb) * (1024**3))),
+        "kv_disk_cache_dir": kv_disk_cache_dir,
+        "kv_disk_budget_bytes": max(1, int(float(kv_disk_gb) * (1024**3))),
+        "stop_token_ids": tuple(sorted(resolve_stop_token_ids(tokenizer))),
+        "quest_top_k_pages": (quest_topk_pages if quest_topk_pages > 0 else None),
+    }
+    if parsed_batch_draft_depths is not None and _supports_callable_kw(LiveTPUv3Engine, "batch_draft_depths"):
+        engine_kw["batch_draft_depths"] = parsed_batch_draft_depths
+    if vision_encoder is not None and _supports_callable_kw(LiveTPUv3Engine, "vision_encoder"):
+        engine_kw["vision_encoder"] = vision_encoder
+    engine = LiveTPUv3Engine(weights, **engine_kw)
+    if vision_encoder is not None and getattr(engine, "vision_encoder", None) is None:
+        try:
+            engine.vision_encoder = vision_encoder
+        except Exception:
+            pass
     # The engine derives every reachable shape from its own capacity.
     warmup = engine.warmup_shapes
     try:
@@ -4612,9 +5370,16 @@ def run_v3_gguf_server(
         os.environ.get("TORAD_TPU_STAGED_WARMUP", "1").strip() != "0"
         and {"tier", "run_dummy_exec"} <= keyword_params
     )
-    foreground = partial(warmup, tier="essential" if staged else "all") if "tier" in keyword_params else warmup
+    foreground_engine = partial(warmup, tier="essential" if staged else "all") if "tier" in keyword_params else warmup
     if "run_dummy_exec" in keyword_params:
-        foreground = partial(foreground, run_dummy_exec=True)
+        foreground_engine = partial(foreground_engine, run_dummy_exec=True)
+
+    def foreground() -> Any:
+        res_fg = foreground_engine()
+        warmup_vis = getattr(vision_encoder, "warmup_buckets", None)
+        if callable(warmup_vis):
+            warmup_vis((256, 1024, 4096))
+        return res_fg
 
     raw_mirrors = os.environ.get("TORAD_TPU_COMPILE_CACHE_MIRRORS", "")
     mirror_prefixes = [
@@ -4660,7 +5425,13 @@ def run_v3_gguf_server(
             warmer_ref[0].sync_completed_cache()
 
     if staged:
-        sec_kw: dict[str, Any] = {"tier": "secondary", "run_dummy_exec": False}
+        bg_workers_env = os.environ.get("TORAD_TPU_BG_WARMUP_WORKERS", "").strip()
+        bg_workers = max(1, int(bg_workers_env)) if bg_workers_env.isdigit() else 2
+        sec_kw: dict[str, Any] = {
+            "tier": "secondary",
+            "run_dummy_exec": False,
+            "max_compile_workers": bg_workers,
+        }
         if "on_wave_done" in keyword_params:
             sec_kw["on_wave_done"] = _on_secondary_wave_done
         secondary = partial(warmup, **sec_kw)
@@ -4719,6 +5490,7 @@ def run_v3_gguf_server(
         background_warmer=background_warmer,
         hang_watchdog=hang_watchdog,
         numerical_canary=numerical_canary,
+        vision_encoder=vision_encoder,
     )
     print(
         f"[torad-tpu-serve] Direct-GGUF v3 listening on http://{host}:{port} "

@@ -18,9 +18,19 @@ for OpenAI `/v1/chat/completions` (used by Splice `dialect = "openai-chat"`) and
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import base64
+import hashlib
+import http.client
+import ipaddress
 import json
+import os
+import socket
+import ssl
+import urllib.error
+from urllib.parse import urljoin, urlparse
+import urllib.request
 import uuid
-from typing import Any, Sequence
+from typing import Any, Callable, Optional, Sequence, Tuple
 
 INKLING2_EFFORT_MAP: dict[str, float] = {
     "none": 0.0,
@@ -42,11 +52,17 @@ INKLING2_ROLE_TOKEN: dict[str, str] = {
 
 MSG_MODEL = "<|message_model|>"
 CONTENT_TEXT = "<|content_text|>"
+CONTENT_IMAGE = "<|content_image|>"
 CONTENT_THINKING = "<|content_thinking|>"
 CONTENT_TOOL_JSON = "<|content_invoke_tool_json|>"
 END_MESSAGE = "<|end_message|>"
 END_SAMPLING = "<|content_model_end_sampling|>"
 ENDOFTEXT = "<|endoftext|>"
+
+_IMAGE_PART_TYPES: frozenset[str] = frozenset(
+    {"image", "input_image", "image_url", "image_bytes", "encoded_image"}
+)
+_MAX_REMOTE_IMAGE_BYTES: int = 32 * 1024 * 1024
 
 STOP_CONTROL_STRINGS: tuple[str, ...] = (END_SAMPLING, ENDOFTEXT)
 # Longest Inkling 2 control token is `<|content_model_end_sampling|>` (30 chars, no whitespace).
@@ -70,35 +86,38 @@ def _format_thinking_effort(reasoning_effort: Any) -> str:
     return f"<|message_system|><|content_text|>Thinking effort level: {val_str}<|end_message|>"
 
 
-def render_inkling2_prompt(
-    messages: Sequence[dict[str, Any]],
-    *,
-    tools: Sequence[dict[str, Any]] | None = None,
-    reasoning_effort: Any = None,
-) -> str:
-    """Render OpenAI/Splice chat messages into exact Inkling 2 Small prompt format."""
-    out: list[str] = []
+def _resolve_reasoning_effort(reasoning_effort: Any = None, enable_thinking: Any = None) -> Any:
+    if reasoning_effort is not None:
+        return reasoning_effort
+    if isinstance(enable_thinking, bool):
+        return 0.9 if enable_thinking else 0.0
+    if enable_thinking is not None:
+        return enable_thinking
+    return None
 
-    if tools:
-        specs = []
-        for tool in tools:
-            if not isinstance(tool, dict):
-                continue
-            fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-            specs.append(
-                {
-                    "description": fn.get("description") or "",
-                    "name": fn.get("name", ""),
-                    "parameters": fn.get("parameters") or fn.get("input_schema") or {},
-                    "type": tool.get("type") or "function",
-                }
-            )
-        if specs:
-            out.append("<|message_system|>tool_declare<|content_xml|>")
-            out.append(_tojson_compact(specs, sort_keys=True))
-            out.append("<|end_message|>")
 
-    # Index tool_call_id -> tool name for tool messages
+def _render_tool_declarations(tools: Sequence[dict[str, Any]] | None) -> str:
+    if not tools:
+        return ""
+    specs = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        specs.append(
+            {
+                "description": fn.get("description") or "",
+                "name": fn.get("name", ""),
+                "parameters": fn.get("parameters") or fn.get("input_schema") or {},
+                "type": tool.get("type") or "function",
+            }
+        )
+    if not specs:
+        return ""
+    return f"<|message_system|>tool_declare<|content_xml|>{_tojson_compact(specs, sort_keys=True)}<|end_message|>"
+
+
+def _build_tool_call_id_to_name(messages: Sequence[dict[str, Any]]) -> dict[str, str]:
     tc_id_to_name: dict[str, str] = {}
     for msg in messages:
         if msg.get("role") == "assistant" and msg.get("tool_calls"):
@@ -107,6 +126,55 @@ def render_inkling2_prompt(
                     fn = tc.get("function") or {}
                     if fn.get("name"):
                         tc_id_to_name[str(tc["id"])] = str(fn["name"])
+    return tc_id_to_name
+
+
+def _render_assistant_tool_calls(tool_calls: Sequence[Any]) -> list[str]:
+    rendered: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        fname = str(fn.get("name", ""))
+        raw_args = fn.get("arguments", fn.get("input", {}))
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                args = {"raw": raw_args}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+        if not isinstance(args, dict):
+            args = {"value": args}
+        args_inner = ",".join(
+            f"{json.dumps(k, ensure_ascii=False)}:{_tojson_compact(v, sort_keys=False)}"
+            for k, v in args.items()
+        )
+        rendered.append(
+            f"<|message_model|>{fname}<|content_invoke_tool_json|>"
+            f'{{"name":{json.dumps(fname, ensure_ascii=False)},"args":{{{args_inner}}}}}<|end_message|>'
+        )
+    return rendered
+
+
+def render_inkling2_prompt(
+    messages: Sequence[dict[str, Any]],
+    *,
+    tools: Sequence[dict[str, Any]] | None = None,
+    reasoning_effort: Any = None,
+    enable_thinking: Any = None,
+) -> str:
+    """Render OpenAI/Splice chat messages into exact Inkling 2 Small prompt format."""
+    eff = _resolve_reasoning_effort(reasoning_effort, enable_thinking)
+    out: list[str] = []
+
+    tool_decl = _render_tool_declarations(tools)
+    if tool_decl:
+        out.append(tool_decl)
+
+    tc_id_to_name = _build_tool_call_id_to_name(messages)
 
     effort_emitted = False
     for msg in messages:
@@ -116,7 +184,7 @@ def render_inkling2_prompt(
             role = "user"
 
         if not effort_emitted and role != "system":
-            out.append(_format_thinking_effort(reasoning_effort))
+            out.append(_format_thinking_effort(eff))
             effort_emitted = True
 
         rtok = INKLING2_ROLE_TOKEN[role]
@@ -144,43 +212,455 @@ def render_inkling2_prompt(
                     ptype = part.get("type", "text")
                     if ptype in ("text", "input_text"):
                         out.append(f"{rtok}<|content_text|>{part.get('text', '')}<|end_message|>")
-                    elif ptype in ("image", "input_image", "image_url"):
+                    elif ptype in _IMAGE_PART_TYPES:
                         out.append(f"{rtok}<|content_image|><|unused_200054|><|end_message|>")
 
         if role == "assistant" and tool_calls:
-            for tc in tool_calls:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-                fname = str(fn.get("name", ""))
-                raw_args = fn.get("arguments", fn.get("input", {}))
-                if isinstance(raw_args, str):
-                    try:
-                        args = json.loads(raw_args) if raw_args.strip() else {}
-                    except json.JSONDecodeError:
-                        args = {"raw": raw_args}
-                elif isinstance(raw_args, dict):
-                    args = raw_args
-                else:
-                    args = {}
-                if not isinstance(args, dict):
-                    args = {"value": args}
-                args_inner = ",".join(
-                    f"{json.dumps(k, ensure_ascii=False)}:{_tojson_compact(v, sort_keys=False)}"
-                    for k, v in args.items()
-                )
-                out.append(
-                    f"<|message_model|>{fname}<|content_invoke_tool_json|>"
-                    f'{{"name":{json.dumps(fname, ensure_ascii=False)},"args":{{{args_inner}}}}}<|end_message|>'
-                )
+            out.extend(_render_assistant_tool_calls(tool_calls))
 
         if role == "assistant":
             out.append(END_SAMPLING)
 
     if not effort_emitted:
-        out.append(_format_thinking_effort(reasoning_effort))
+        out.append(_format_thinking_effort(eff))
 
     return "".join(out)
+
+
+def render_inkling_chat(
+    messages: Sequence[dict[str, Any]],
+    tools: Sequence[dict[str, Any]] | None = None,
+    enable_thinking: Any = None,
+    *,
+    reasoning_effort: Any = None,
+) -> str:
+    """Backwards-compatible alias for `render_inkling2_prompt`."""
+    return render_inkling2_prompt(
+        messages,
+        tools=tools,
+        reasoning_effort=reasoning_effort,
+        enable_thinking=enable_thinking,
+    )
+
+
+def _is_disallowed_media_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None and _is_disallowed_media_ip(ip.ipv4_mapped):
+            return True
+        if ip.sixtofour is not None and _is_disallowed_media_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            if _is_disallowed_media_ip(server_ip) or _is_disallowed_media_ip(client_ip):
+                return True
+    return False
+
+
+def _allow_local_media_urls() -> bool:
+    return os.environ.get("TORAD_ALLOW_LOCAL_IMAGE_URLS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def validate_public_media_url(url: str) -> list[Tuple[int, int, int, Tuple[Any, ...]]]:
+    """Validate URL scheme/host and resolve DNS, rejecting non-public IPs unless opted in."""
+    parsed = urlparse((url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Blocked unsupported media URL scheme: {scheme!r}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("Invalid media URL: missing hostname")
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError(f"Invalid media URL port: {exc}") from exc
+
+    allow_local = _allow_local_media_urls()
+    host_lower = host.lower().rstrip(".")
+    if not allow_local and host_lower in (
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "metadata",
+        "169.254.169.254",
+    ):
+        raise ValueError(f"Blocked non-public image URL host: {host!r}")
+
+    # Direct IP literal check prior to DNS lookup
+    ip_lit: Optional[ipaddress.IPv4Address | ipaddress.IPv6Address] = None
+    try:
+        ip_lit = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        ip_lit = None
+    if ip_lit is not None and not allow_local and _is_disallowed_media_ip(ip_lit):
+        raise ValueError(f"Blocked private IP image URL: {host!r}")
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve media URL host {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"Media URL host {host!r} resolved to zero addresses")
+
+    validated_targets: list[Tuple[int, int, int, Tuple[Any, ...]]] = []
+    for family, socktype, proto, _canon, sockaddr in infos:
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if not allow_local and _is_disallowed_media_ip(ip_obj):
+            raise ValueError(f"Blocked non-public resolved IP {raw_ip} for media URL host {host!r}")
+        validated_targets.append((family, socktype, proto, sockaddr))
+    return validated_targets
+
+
+def _connect_validated_targets(
+    host: str,
+    port: int,
+    scheme: str,
+    timeout: Any,
+    source_address: Any = None,
+) -> socket.socket:
+    bracket_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    targets = validate_public_media_url(f"{scheme}://{bracket_host}:{port}/")
+    eff_timeout = None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
+    last_err: Optional[OSError] = None
+    for family, socktype, proto, sockaddr in targets:
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if eff_timeout is not None:
+                sock.settimeout(eff_timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as err:
+            last_err = err
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"Failed to connect to {host}:{port}")
+
+
+class _SafeHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = _connect_validated_targets(
+            self.host, self.port, "http", self.timeout, self.source_address
+        )
+
+
+class _SafeHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        raw_sock = _connect_validated_targets(
+            self.host, self.port, "https", self.timeout, self.source_address
+        )
+        server_hostname = self.host.rstrip(".")
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+
+class _SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_SafeHTTPConnection, req)
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self) -> None:
+        super().__init__(context=ssl.create_default_context())
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_SafeHTTPSConnection, req, context=self._context)
+
+
+class _SafeMediaRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        try:
+            resolved = urljoin(req.full_url, newurl)
+            validate_public_media_url(resolved)
+        except Exception:
+            if fp is not None and hasattr(fp, "close"):
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _build_safe_media_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        _SafeHTTPHandler(),
+        _SafeHTTPSHandler(),
+        _SafeMediaRedirectHandler(),
+    )
+
+
+def fetch_safe_remote_media_bytes(
+    url: str,
+    *,
+    timeout_s: float = 15.0,
+    max_bytes: int = _MAX_REMOTE_IMAGE_BYTES,
+) -> Tuple[str, bytes]:
+    """Fetch remote HTTP(S) media bytes enforcing public-IP destination & redirect SSRF checks."""
+    clean_url = (url or "").strip()
+    validate_public_media_url(clean_url)
+    req = urllib.request.Request(clean_url, headers={"User-Agent": "curl/8.5.0"})
+    opener = _build_safe_media_opener()
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            final_url = getattr(resp, "geturl", lambda: clean_url)()
+            if final_url and final_url != clean_url:
+                validate_public_media_url(final_url)
+            hdrs = getattr(resp, "headers", None)
+            raw_ctype = hdrs.get("Content-Type") if hdrs is not None and hasattr(hdrs, "get") else None
+            ctype = (raw_ctype or "image/png").split(";", 1)[0].strip().lower() or "image/png"
+            data = resp.read(max_bytes + 1)
+    except urllib.error.URLError as exc:
+        raise ValueError(f"Failed to fetch remote media URL {clean_url!r}: {exc}") from exc
+    except OSError as exc:
+        raise ValueError(f"Network error fetching remote media URL {clean_url!r}: {exc}") from exc
+    if len(data) > max_bytes:
+        raise ValueError(f"Remote media exceeds {max_bytes} byte limit")
+    return ctype, data
+
+
+def _decode_data_uri_or_b64(val: str) -> bytes:
+    s = val.strip()
+    s_low = s.lower()
+    if s_low.startswith("data:"):
+        header, sep, payload = s.partition(",")
+        if not sep:
+            raise ValueError("Invalid data URI: missing ',' delimiter")
+        if ";base64" in header.lower():
+            return base64.b64decode(payload)
+        return payload.encode("utf-8")
+    if s_low.startswith("http://") or s_low.startswith("https://"):
+        _, data = fetch_safe_remote_media_bytes(s, timeout_s=15.0, max_bytes=_MAX_REMOTE_IMAGE_BYTES)
+        return data
+    return base64.b64decode(s)
+
+
+def _extract_raw_image_bytes(part: dict[str, Any]) -> bytes:
+    raw = part.get("bytes")
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw)
+    data = part.get("data")
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    if isinstance(data, str) and data.strip():
+        return _decode_data_uri_or_b64(data)
+
+    img_url = part.get("image_url")
+    if isinstance(img_url, dict):
+        u = img_url.get("url") or img_url.get("data") or ""
+        if isinstance(u, (bytes, bytearray, memoryview)):
+            return bytes(u)
+        if isinstance(u, str) and u.strip():
+            return _decode_data_uri_or_b64(u)
+    elif isinstance(img_url, str) and img_url.strip():
+        return _decode_data_uri_or_b64(img_url)
+
+    src = part.get("source")
+    if isinstance(src, dict):
+        st = src.get("type")
+        if st == "base64" and isinstance(src.get("data"), str):
+            return base64.b64decode(src["data"])
+        if st == "url" and isinstance(src.get("url"), str):
+            return _decode_data_uri_or_b64(src["url"])
+        if isinstance(src.get("bytes"), (bytes, bytearray, memoryview)):
+            return bytes(src["bytes"])
+
+    url_direct = part.get("url")
+    if isinstance(url_direct, str) and url_direct.strip():
+        return _decode_data_uri_or_b64(url_direct)
+
+    raise ValueError(f"Unsupported or empty image content part: {list(part.keys())}")
+
+
+def _messages_contain_multimodal_parts(messages: Sequence[dict[str, Any]]) -> bool:
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in (
+                "image",
+                "input_image",
+                "image_url",
+                "image_bytes",
+                "encoded_image",
+                "pdf_bytes",
+            ):
+                return True
+    return False
+
+
+def _encode_image_part_for_prompt(
+    part: dict[str, Any],
+    vision_encoder: Optional[Any],
+) -> tuple[list[int], Any]:
+    ptype = part.get("type")
+    if ptype == "encoded_image":
+        toks = [int(t) for t in part["token_ids"]]
+        return toks, part["embeddings"]
+
+    raw_bytes = _extract_raw_image_bytes(part)
+    if vision_encoder is not None:
+        encoded = vision_encoder.encode_image_bytes(raw_bytes)
+        return [int(t) for t in encoded.token_ids], encoded.embeddings
+
+    # Geometry-exact token sizing fallback when `vision_encoder is None` (e.g. count_tokens / unit mocks)
+    import ml_dtypes
+    import numpy as np
+    from models.inkling2_small.vision.inkling2v import (
+        allocate_image_token_span,
+        preprocess_inkling2v_image,
+    )
+
+    prep = preprocess_inkling2v_image(raw_bytes)
+    toks = allocate_image_token_span(prep.sha256_hex, prep.n_vis)
+    zero_emb = np.zeros((prep.n_vis, 4608), dtype=ml_dtypes.bfloat16)
+    zero_emb.flags.writeable = False
+    return toks, zero_emb
+
+
+def render_inkling_multimodal_tokens(
+    messages: Sequence[dict[str, Any]],
+    tools: Sequence[dict[str, Any]] | None = None,
+    enable_thinking: Any = None,
+    encode_text_fn: Callable[[str], list[int]] | None = None,
+    vision_encoder: Optional[Any] = None,
+    *,
+    reasoning_effort: Any = None,
+) -> Tuple[list[int], Tuple[Tuple[int, int, Any], ...]]:
+    """Render Inkling 2 chat + multimodal vision parts into `(prompt_tokens, vision_spans)`.
+
+    When no message contains image/PDF parts, delegates directly to
+    `encode_text_fn(render_inkling2_prompt(...))` and returns `(tokens, ())`.
+    """
+    if callable(tools) and encode_text_fn is None:
+        encode_text_fn = tools  # type: ignore[assignment]
+        tools = None
+    if encode_text_fn is None:
+        raise ValueError("encode_text_fn is required for render_inkling_multimodal_tokens")
+
+    eff = _resolve_reasoning_effort(reasoning_effort, enable_thinking)
+    if not _messages_contain_multimodal_parts(messages):
+        rendered = render_inkling2_prompt(messages, tools=tools, reasoning_effort=eff)
+        return list(encode_text_fn(rendered)), ()
+
+    text_buf: list[str] = []
+    prompt_tokens: list[int] = []
+    vision_spans: list[Tuple[int, int, Any]] = []
+
+    def _flush_text() -> None:
+        if text_buf:
+            chunk_str = "".join(text_buf)
+            text_buf.clear()
+            if chunk_str:
+                prompt_tokens.extend(encode_text_fn(chunk_str))
+
+    tool_decl = _render_tool_declarations(tools)
+    if tool_decl:
+        text_buf.append(tool_decl)
+
+    tc_id_to_name = _build_tool_call_id_to_name(messages)
+    effort_emitted = False
+
+    for msg in messages:
+        raw_role = str(msg.get("role", "user"))
+        role = "system" if raw_role == "developer" else raw_role
+        if role not in INKLING2_ROLE_TOKEN:
+            role = "user"
+
+        if not effort_emitted and role != "system":
+            text_buf.append(_format_thinking_effort(eff))
+            effort_emitted = True
+
+        rtok = INKLING2_ROLE_TOKEN[role]
+        if role == "tool":
+            tname = msg.get("name") or tc_id_to_name.get(str(msg.get("tool_call_id", "")), "")
+            if tname:
+                rtok = rtok + str(tname)
+        elif role == "assistant" and msg.get("name"):
+            rtok = rtok + str(msg["name"])
+
+        rc = msg.get("reasoning_content")
+        if role == "assistant" and rc:
+            text_buf.append(f"{rtok}<|content_thinking|>{rc}<|end_message|>")
+
+        content = msg.get("content")
+        tool_calls = msg.get("tool_calls") or []
+        if isinstance(content, str):
+            if content or not (role == "assistant" and (tool_calls or rc)):
+                text_buf.append(f"{rtok}<|content_text|>{content}<|end_message|>")
+        elif isinstance(content, list):
+            expanded_parts: list[Any] = []
+            for p in content:
+                if isinstance(p, dict) and p.get("type") == "pdf_bytes":
+                    from models.inkling2_small.vision.inkling2v import extract_pdf_multimodal_parts
+
+                    expanded_parts.extend(extract_pdf_multimodal_parts(bytes(p["bytes"])))
+                else:
+                    expanded_parts.append(p)
+
+            for part in expanded_parts:
+                if isinstance(part, str):
+                    text_buf.append(f"{rtok}<|content_text|>{part}<|end_message|>")
+                elif isinstance(part, dict):
+                    ptype = part.get("type", "text")
+                    if ptype in ("text", "input_text"):
+                        text_buf.append(f"{rtok}<|content_text|>{part.get('text', '')}<|end_message|>")
+                    elif ptype in _IMAGE_PART_TYPES:
+                        if role not in ("user", "tool"):
+                            raise ValueError(
+                                f"Image content is only supported for 'user' and 'tool' roles, got {role!r}"
+                            )
+                        text_buf.append(f"{rtok}{CONTENT_IMAGE}")
+                        _flush_text()
+                        img_toks, img_emb = _encode_image_part_for_prompt(part, vision_encoder)
+                        start_idx = len(prompt_tokens)
+                        prompt_tokens.extend(img_toks)
+                        end_idx = len(prompt_tokens)
+                        vision_spans.append((start_idx, end_idx, img_emb))
+                        text_buf.append(END_MESSAGE)
+
+        if role == "assistant" and tool_calls:
+            text_buf.extend(_render_assistant_tool_calls(tool_calls))
+
+        if role == "assistant":
+            text_buf.append(END_SAMPLING)
+
+    if not effort_emitted:
+        text_buf.append(_format_thinking_effort(eff))
+
+    _flush_text()
+    return prompt_tokens, tuple(vision_spans)
 
 
 @dataclass
@@ -210,6 +690,7 @@ class Inkling2StreamParser:
         self._cur_tool_args_esc: bool = False
         self._cur_tool_args_done: bool = False
         self.stopped: bool = False
+        self.had_invalid_tool_json: bool = False
         self.full_reasoning: list[str] = []
         self.full_content: list[str] = []
         self.all_tool_calls: list[dict[str, Any]] = []
@@ -403,13 +884,37 @@ class Inkling2StreamParser:
                 }
             )
 
-    def _emit_tool(self, raw_json: str, delta: ParsedDelta) -> None:
+    def _emit_tool(
+        self, raw_json: str, delta: ParsedDelta, *, unterminated: bool = False
+    ) -> None:
         raw_s = raw_json.strip()
         name = self._tool_name_hint.strip()
         args: Any = {}
+        parse_ok = False
         try:
             obj = json.loads(raw_s)
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and not unterminated:
+                parse_ok = True
+                if obj.get("name"):
+                    name = str(obj["name"])
+                if "args" in obj:
+                    args = obj["args"]
+                elif "arguments" in obj:
+                    args = obj["arguments"]
+                elif "input" in obj:
+                    args = obj["input"]
+                if isinstance(args, str):
+                    try:
+                        parsed_inner = json.loads(args)
+                        if not isinstance(parsed_inner, dict):
+                            parse_ok = False
+                    except json.JSONDecodeError:
+                        parse_ok = False
+                elif not isinstance(args, dict):
+                    parse_ok = False
+                if not name:
+                    parse_ok = False
+            elif isinstance(obj, dict):
                 if obj.get("name"):
                     name = str(obj["name"])
                 if "args" in obj:
@@ -420,21 +925,27 @@ class Inkling2StreamParser:
                     args = obj["input"]
         except json.JSONDecodeError:
             args = {"raw": raw_s}
+            parse_ok = False
+        if not parse_ok:
+            self.had_invalid_tool_json = True
         args_str = args if isinstance(args, str) else _tojson_compact(args, sort_keys=False)
         cid = self._cur_tool_id or f"call_{uuid.uuid4().hex[:12]}"
-        tc = {
+        public_tc: dict[str, Any] = {
             "index": self._tool_index,
             "id": cid,
             "type": "function",
             "function": {"name": name, "arguments": args_str},
         }
+        tc: dict[str, Any] = dict(public_tc)
+        if not parse_ok:
+            tc["_invalid_tool_json"] = True
         was_streamed = self._cur_tool_started
         self._tool_index += 1
         self._reset_cur_tool()
         self.all_tool_calls.append(tc)
         delta.tool_calls.append(tc)
         if not was_streamed:
-            delta.tool_call_deltas.append(tc)
+            delta.tool_call_deltas.append(public_tc)
 
     def feed(self, piece: str) -> ParsedDelta:
         delta = ParsedDelta()
@@ -459,6 +970,10 @@ class Inkling2StreamParser:
                     delta.content_delta += sub.content_delta
                     delta.tool_calls.extend(sub.tool_calls)
                     delta.tool_call_deltas.extend(sub.tool_call_deltas)
+                if self._mode == "tool" and self._tool_buf.strip():
+                    self._emit_tool(self._tool_buf, delta, unterminated=True)
+                    self._tool_buf = ""
+                    self._mode = "idle"
                 self.stopped = True
                 delta.stopped = True
                 return delta
@@ -573,7 +1088,7 @@ class Inkling2StreamParser:
             delta.tool_calls.extend(sub.tool_calls)
             delta.tool_call_deltas.extend(sub.tool_call_deltas)
         if self._mode == "tool" and self._tool_buf.strip():
-            self._emit_tool(self._tool_buf, delta)
+            self._emit_tool(self._tool_buf, delta, unterminated=True)
             self._tool_buf = ""
             self._mode = "idle"
         return delta

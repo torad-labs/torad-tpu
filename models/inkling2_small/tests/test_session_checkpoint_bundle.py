@@ -200,7 +200,7 @@ def test_token_ids_round_trip_over_full_31_bit_range():
         target = TurnTranscriptTokenCache()
         summary = Bundle.import_bytes(raw, turn_token_cache=target)
         assert summary.total_tokens_restored == sum(map(len, samples))
-        assert [tokens for tokens, _ in target._entries.values()] == samples
+        assert [tuple(tokens.tolist()) for tokens, _ in target._entries.values()] == samples
         assert raw == Bundle.export_bytes(turn_token_cache=target, compress=compress)
 
 

@@ -148,10 +148,10 @@ def test_tool_argument_whitespace_cannot_weaken_future_admission():
 def test_custom_essential_batches_select_essential_and_secondary_top_p_shapes():
     plan = build_tiered_warmup_plan(decode_batches=(2, 4, 8), essential_decode_batches=(2,))
     assert [s.batch_size for s in plan.essential.decode if s.stochastic_mode == "full_vocab"] == [2]
-    assert [s.batch_size for s in plan.essential.decode if s.stochastic_mode == "top_p"] == []
-    # Every reachable batch still warms top_p, in the background, the essential batch first.
+    assert [s.batch_size for s in plan.essential.decode if s.stochastic_mode == "top_p"] == [2]
+    # Non-essential reachable batches warm top_p in the background.
     assert [s.batch_size for s in plan.secondary.decode
-            if s.stochastic_mode == "top_p" and not s.plain] == [2, 4, 8]
+            if s.stochastic_mode == "top_p" and not s.plain] == [4, 8]
 
 
 def test_empty_tenant_keeps_label_on_every_per_tenant_summary():

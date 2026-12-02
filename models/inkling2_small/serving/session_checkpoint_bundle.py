@@ -20,6 +20,8 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 import zlib
 
+import numpy as np
+
 
 MAGIC_WARM_STATE = b"TWSTB3\x00\x01"
 _FRAME = struct.Struct(">8sBQI")  # magic, flags, uncompressed body length, CRC32
@@ -99,11 +101,15 @@ def _snapshot_turns(cache: Any, limit: int) -> list[PortableTurnContinuityRecord
         return []
     with cache._lock:
         cache._evict_expired_and_over_budget_locked(float(cache._clock()))
-        return [
-            # The native cache stores a digest, not the number of messages.
-            PortableTurnContinuityRecord(digest.hex(), cache._entries[digest][0], 0)
-            for digest in _recent(cache._entries, limit)
-        ]
+        out: list[PortableTurnContinuityRecord] = []
+        for digest in _recent(cache._entries, limit):
+            entry = cache._entries[digest]
+            if bool(getattr(entry, "vision_spans", ())):
+                continue
+            raw_toks = entry[0]
+            tok_tuple = tuple(raw_toks.tolist()) if isinstance(raw_toks, np.ndarray) else tuple(raw_toks)
+            out.append(PortableTurnContinuityRecord(digest.hex(), tok_tuple, 0))
+        return out
 
 
 def _snapshot_spans(corpus: Any, limit: int) -> list[PortableTenantSpanRecord]:
@@ -132,7 +138,15 @@ def _digest_hex(value: Any, size: int) -> str:
     return value
 
 
-def _pack_tokens(ids: tuple[int, ...]) -> bytes:
+def _pack_tokens(ids: Any) -> bytes:
+    if isinstance(ids, np.ndarray):
+        if ids.ndim != 1 or ids.dtype.kind not in ("i", "u"):
+            raise ValueError("token ID must be a non-negative 31-bit integer")
+        if ids.size == 0:
+            return b""
+        if int(ids.min()) < 0 or int(ids.max()) > _MAX_TOKEN_ID:
+            raise ValueError("token ID must be a non-negative 31-bit integer")
+        return np.ascontiguousarray(ids, dtype=">u4").tobytes()
     for token in ids:
         if ((type(token) is not int and (not isinstance(token, Integral) or isinstance(token, bool)))
                 or not 0 <= token <= _MAX_TOKEN_ID):
@@ -247,6 +261,14 @@ def _restore_pins(detector: Any, pins: list[PortablePinRecord]) -> list[Portable
     return restored
 
 
+def _tokens_equal(cached_tokens: Any, expected: tuple[int, ...]) -> bool:
+    if isinstance(cached_tokens, np.ndarray):
+        if int(cached_tokens.shape[0]) != len(expected):
+            return False
+        return bool(np.array_equal(cached_tokens, np.asarray(expected, dtype=cached_tokens.dtype)))
+    return tuple(cached_tokens) == expected
+
+
 def _restore_turns(cache: Any, turns: list[PortableTurnContinuityRecord]) -> list[PortableTurnContinuityRecord]:
     if cache is None:
         return []
@@ -256,7 +278,7 @@ def _restore_turns(cache: Any, turns: list[PortableTurnContinuityRecord]) -> lis
     with cache._lock:
         return [
             turn for digest, turn in keyed
-            if digest in cache._entries and cache._entries[digest][0] == turn.token_ids
+            if digest in cache._entries and _tokens_equal(cache._entries[digest][0], turn.token_ids)
         ]
 
 

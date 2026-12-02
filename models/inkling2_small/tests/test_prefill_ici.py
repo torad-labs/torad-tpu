@@ -271,12 +271,17 @@ def test_all_gather_f32_i32_and_mixed_bit_exact_parity():
 
 def test_all_gather_mixed_emits_single_collective_in_4chip_v5p_hlo():
     """Verify virtual 4-chip `v5p:2x2x1` `shard_map` lowers `(3 f32 + 2 i32)` to ONE `all_gather`."""
-    topo = topologies.get_topology_desc(
-        platform="tpu",
-        topology_name="v5p:2x2x1",
-        chips_per_host_bounds=(2, 2, 1),
-        num_slices=1,
-    )
+    try:
+        topo = topologies.get_topology_desc(
+            platform="tpu",
+            topology_name="v5p:2x2x1",
+            chips_per_host_bounds=(2, 2, 1),
+            num_slices=1,
+        )
+    except RuntimeError as exc:
+        if "TPU" in str(exc) or "not installed" in str(exc):
+            pytest.skip(str(exc))
+        raise
     mesh = Mesh(np.asarray(topo.devices[:4]), ("tp",))
 
     def _per_chip(f_a, f_b, f_c, i_a, i_b):

@@ -1,8 +1,10 @@
 # cython: annotation_typing=False
-"""Render text documents for the model and verify returned citation offsets."""
+"""Render text and PDF documents for the model and verify returned citation offsets."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from html import escape
@@ -20,6 +22,48 @@ _CITATION_OPEN = re.compile(r"""<cite\s+doc\s*=\s*(["'])([^"'<>]*)\1\s*>""")
 _CITATION_CLOSE = "</cite>"
 
 
+def extract_pdf_parts_compat(
+    pdf_bytes: bytes,
+    *,
+    max_rendered_pages: int = 8,
+    dpi: int = 150,
+    max_text_chars_per_page: int = 16000,
+) -> list[dict[str, Any]]:
+    """Extract PDF text + rendered page PNGs solely via the thread-locked `inkling2v` PDFium owner."""
+    if (
+        not isinstance(pdf_bytes, (bytes, bytearray, memoryview))
+        or len(pdf_bytes) < 32
+        or not bytes(pdf_bytes).startswith(b"%PDF-")
+    ):
+        raise ValueError("not a valid PDF byte stream")
+    raw_pdf = bytes(pdf_bytes)
+    if b"%%EOF" not in raw_pdf[-4096:]:
+        raise ValueError("truncated PDF missing %%EOF trailer")
+
+    try:
+        from models.inkling2_small.vision.inkling2v import extract_pdf_multimodal_parts
+    except ImportError as exc:
+        raise ValueError(f"PDF processing runtime is unavailable: {exc}") from exc
+
+    try:
+        parts = list(
+            extract_pdf_multimodal_parts(
+                raw_pdf,
+                max_rendered_pages=max_rendered_pages,
+                dpi=dpi,
+                max_text_chars_per_page=max_text_chars_per_page,
+            )
+        )
+    except ImportError as exc:
+        raise ValueError(f"PDF processing dependencies (pypdfium2/Pillow) are unavailable: {exc}") from exc
+    except Exception as exc:
+        raise ValueError(f"failed to parse or render PDF document: {exc}") from exc
+
+    if not parts:
+        raise ValueError("PDF contains zero pages")
+    return parts
+
+
 @dataclass(frozen=True)
 class NormalizedDocumentSourceV3:
     document_index: int
@@ -31,7 +75,9 @@ class NormalizedDocumentSourceV3:
     citations_enabled: bool
 
 
-def _source_chunks(source: Any, index: int) -> tuple[str, ...]:
+def _source_chunks_and_images(
+    source: Any, index: int, *, include_pdf_images: bool = True
+) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
     field = f"document {index} source"
     if isinstance(source, Mapping):
         kind = source.get("type")
@@ -39,24 +85,44 @@ def _source_chunks(source: Any, index: int) -> tuple[str, ...]:
             data = source.get("data")
             if not isinstance(data, str):
                 raise ValueError(f"{field} text/plain data must be a string")
-            return (data,)
+            return (data,), []
         if kind == "content":
             content = source.get("content")
             if isinstance(content, str):
-                return (content,)
+                return (content,), []
             if isinstance(content, list):
                 chunks = []
                 for i, part in enumerate(content):
                     if not isinstance(part, Mapping) or part.get("type") != "text" or not isinstance(part.get("text"), str):
                         raise ValueError(f"{field} content item {i} must be a text block with string text")
                     chunks.append(part["text"])
-                return tuple(chunks)
+                return tuple(chunks), []
             raise ValueError(f"{field} content must be a string or a list of text blocks")
-    raise ValueError(f"{field} must be text/plain or custom text content; binary, PDF, and URL sources are unsupported")
+        if kind == "base64" and source.get("media_type") == "application/pdf":
+            b64_data = source.get("data")
+            if not isinstance(b64_data, str) or not b64_data.strip():
+                raise ValueError(f"{field} application/pdf base64 data must be a non-empty string")
+            try:
+                pdf_bytes = base64.b64decode(b64_data, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(f"{field} invalid base64 PDF data: {exc}") from exc
+            try:
+                mm_parts = extract_pdf_parts_compat(pdf_bytes)
+            except Exception as exc:
+                raise ValueError(f"{field} invalid PDF document: {exc}") from exc
+            text_chunks = [str(p.get("text", "")) for p in mm_parts if p.get("type") == "text"]
+            img_blocks = [p for p in mm_parts if p.get("type") == "image_bytes"] if include_pdf_images else []
+            joined_chunks = tuple(c + ("\n" if idx + 1 < len(text_chunks) else "") for idx, c in enumerate(text_chunks))
+            return (joined_chunks if joined_chunks else ("",)), img_blocks
+    raise ValueError(f"{field} must be text/plain, custom text content, or valid base64 application/pdf")
 
 
-def _normalize_document(block: Mapping[str, Any], index: int) -> NormalizedDocumentSourceV3:
-    chunks = _source_chunks(block.get("source"), index)
+def _normalize_document(
+    block: Mapping[str, Any], index: int, *, include_pdf_images: bool = True
+) -> tuple[NormalizedDocumentSourceV3, list[dict[str, Any]]]:
+    chunks, img_blocks = _source_chunks_and_images(
+        block.get("source"), index, include_pdf_images=include_pdf_images
+    )
     title = block.get("title")
     context = block.get("context")
     if title is not None and not isinstance(title, str):
@@ -73,13 +139,13 @@ def _normalize_document(block: Mapping[str, Any], index: int) -> NormalizedDocum
 
     citations = block.get("citations")
     enabled = isinstance(citations, Mapping) and citations.get("enabled") is True
-    return NormalizedDocumentSourceV3(
+    doc = NormalizedDocumentSourceV3(
         index, title or "", context, "".join(chunks), chunks, tuple(spans), enabled,
     )
+    return doc, img_blocks
 
 
 def _xml_text(value: str) -> str:
-    # Encode carriage returns so XML line-ending normalization does not change them.
     return escape(value, quote=False).replace("\r", "&#13;")
 
 
@@ -89,7 +155,9 @@ def _document_text(doc: NormalizedDocumentSourceV3) -> str:
     return f'<document index="{doc.document_index}" title="{title}">{context}{_xml_text(doc.full_text)}</document>'
 
 
-def _rewrite_blocks(blocks: list, documents: list[NormalizedDocumentSourceV3]) -> list:
+def _rewrite_blocks(
+    blocks: list, documents: list[NormalizedDocumentSourceV3], *, include_pdf_images: bool = True
+) -> list:
     rewritten = []
     for block in blocks:
         if not isinstance(block, Mapping):
@@ -97,16 +165,23 @@ def _rewrite_blocks(blocks: list, documents: list[NormalizedDocumentSourceV3]) -
             continue
         kind = block.get("type")
         if kind == "document":
-            doc = _normalize_document(block, len(documents))
+            doc, pdf_imgs = _normalize_document(
+                block, len(documents), include_pdf_images=include_pdf_images
+            )
             documents.append(doc)
-            replacement = {"type": "text", "text": _document_text(doc)}
+            replacement: dict[str, Any] = {"type": "text", "text": _document_text(doc)}
             if "cache_control" in block:
                 replacement["cache_control"] = block["cache_control"]
+            rewritten.append(replacement)
+            if pdf_imgs:
+                rewritten.extend(pdf_imgs)
         else:
             replacement = dict(block)
             if kind == "tool_result" and isinstance(block.get("content"), list):
-                replacement["content"] = _rewrite_blocks(block["content"], documents)
-        rewritten.append(replacement)
+                replacement["content"] = _rewrite_blocks(
+                    block["content"], documents, include_pdf_images=include_pdf_images
+                )
+            rewritten.append(replacement)
     return rewritten
 
 
@@ -121,16 +196,21 @@ class AnthropicDocumentAndCitationsBridgeV3:
         ), 0)
 
     def preprocess_messages(
-        self, messages: Sequence[Mapping[str, Any]],
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        include_pdf_images: bool = True,
     ) -> tuple[list[dict[str, Any]], tuple[NormalizedDocumentSourceV3, ...], str | None]:
-        """Rewrite document blocks into text while preserving request order."""
+        """Rewrite document blocks into text (+ rendered PDF page image blocks) while preserving order."""
         documents: list[NormalizedDocumentSourceV3] = []
         rewritten = []
         for message in messages:
             replacement = dict(message)
             content = message.get("content")
             if isinstance(content, list):
-                replacement["content"] = _rewrite_blocks(content, documents)
+                replacement["content"] = _rewrite_blocks(
+                    content, documents, include_pdf_images=include_pdf_images
+                )
             rewritten.append(replacement)
 
         enabled = [str(doc.document_index) for doc in documents if doc.citations_enabled]

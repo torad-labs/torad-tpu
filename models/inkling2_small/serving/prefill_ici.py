@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 LIBTPU_INIT_ARGS_ENV_VAR: str = "LIBTPU_INIT_ARGS"
 XLA_PRESET_ENV_VAR: str = "TORAD_TPU_XLA_PRESET"
+DISABLE_DEFAULT_XLA_FLAGS_ENV_VAR: str = "TORAD_TPU_DISABLE_DEFAULT_XLA_FLAGS"
 DEFAULT_V5P_XLA_PRESET: str = "lhs_async_v5p"
 
 V5P_LHS_ASYNC_COLLECTIVE_FLAGS: str = (
@@ -91,6 +92,13 @@ V5P_LIBTPU_PRESETS: dict[str, str] = {
 }
 
 
+def _is_truthy_env_value(val: str | None) -> bool:
+    if val is None:
+        return False
+    s = val.strip().lower()
+    return bool(s) and s not in ("0", "false", "no", "off")
+
+
 def ensure_v5p_libtpu_flags(
     environ: MutableMapping[str, str] | None = None,
     preset: str | None = None,
@@ -100,8 +108,10 @@ def ensure_v5p_libtpu_flags(
     """Configure `LIBTPU_INIT_ARGS` for 4-chip TPU `v5p-8` serving prior to `jax` backend init.
 
     - Respects any existing non-empty `LIBTPU_INIT_ARGS` unless `overwrite=True`.
+    - Honors `TORAD_TPU_DISABLE_DEFAULT_XLA_FLAGS` (`1`/`true`/`yes`/`on`) when neither `preset`
+      nor `TORAD_TPU_XLA_PRESET` is explicitly set (matching the native C launcher).
     - Resolves preset from `preset`, else `environ["TORAD_TPU_XLA_PRESET"]`, else
-      `"megacore_vmem60m"` (`V5P_PRODUCTION_LIBTPU_FLAGS`).
+      `"lhs_async_v5p"` (`V5P_PRODUCTION_LIBTPU_FLAGS`).
     - Pure Python stdlib: safe to import and call at the top of CLI entrypoints before `jax`.
 
     Returns:
@@ -115,11 +125,15 @@ def ensure_v5p_libtpu_flags(
     if not overwrite and existing.strip() and not _jax_auto_only:
         return existing
 
-    resolved_preset = (
-        preset.strip()
-        if preset is not None
-        else (env.get(XLA_PRESET_ENV_VAR, "").strip() or DEFAULT_V5P_XLA_PRESET)
-    )
+    env_preset = env.get(XLA_PRESET_ENV_VAR, "").strip()
+    if preset is not None:
+        resolved_preset = preset.strip()
+    elif env_preset:
+        resolved_preset = env_preset
+    elif _is_truthy_env_value(env.get(DISABLE_DEFAULT_XLA_FLAGS_ENV_VAR)):
+        resolved_preset = "baseline"
+    else:
+        resolved_preset = DEFAULT_V5P_XLA_PRESET
     if resolved_preset not in V5P_LIBTPU_PRESETS:
         valid = ", ".join(sorted(V5P_LIBTPU_PRESETS))
         raise ValueError(
@@ -704,6 +718,7 @@ __all__ = [
     "DEFAULT_PAGE_SIZE",
     "DEFAULT_SWA_RING_SIZE",
     "DEFAULT_V5P_XLA_PRESET",
+    "DISABLE_DEFAULT_XLA_FLAGS_ENV_VAR",
     "LIBTPU_INIT_ARGS_ENV_VAR",
     "PADDED_PREFILL_BUCKETS",
     "PaddedPrefillBatch",

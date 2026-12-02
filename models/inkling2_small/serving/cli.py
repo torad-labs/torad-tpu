@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import math
 import os
 import shutil
 from typing import Callable, Mapping, Optional, Sequence, Tuple
@@ -57,6 +58,9 @@ class ServerConfig:
     kv_disk_gb: float = DEFAULT_KV_DISK_GB
     quest_topk_pages: int = 0
     export_checkpoint: Optional[str] = None
+    mmproj: Optional[str] = None
+    disable_mmproj: bool = False
+    batch_draft_depths: Optional[str] = None
 
 
 def _env_int(env: Mapping[str, str], name: str, default: int) -> int:
@@ -232,6 +236,31 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         ),
     )
     parser.add_argument(
+        "--mmproj",
+        dest="mmproj",
+        default=env.get("TORAD_MMPROJ_PATH") or env.get("TORAD_TPU_MMPROJ") or None,
+        help=(
+            "Optional path, HTTPS URL, or gs:// URI to Inkling2v mmproj .gguf vision weights "
+            "(env TORAD_MMPROJ_PATH; auto-resolves default R2 mmproj unless --no-mmproj is set)."
+        ),
+    )
+    parser.add_argument(
+        "--no-mmproj",
+        dest="disable_mmproj",
+        action="store_true",
+        default=(env.get("TORAD_DISABLE_MMPROJ", "").strip().lower() in ("1", "true", "yes", "on")),
+        help="Disable loading Inkling2v vision projector weights (env TORAD_DISABLE_MMPROJ=1).",
+    )
+    parser.add_argument(
+        "--batch-draft-depths",
+        dest="batch_draft_depths",
+        default=env.get("TORAD_TPU_BATCH_DRAFT_DEPTHS") or None,
+        help=(
+            "Optional comma-separated batch_bucket:draft_k overrides, e.g. "
+            "'1:7,2:7,4:7,8:3,16:3,32:2' (env TORAD_TPU_BATCH_DRAFT_DEPTHS)."
+        ),
+    )
+    parser.add_argument(
         "--api-key",
         dest="api_key",
         default=env.get("TORAD_TPU_API_KEY") or None,
@@ -280,6 +309,22 @@ def parse_server_args(
             f"Unsupported --kv-mode={ns.kv_mode!r}; supported modes are {KV_MODES}."
         )
 
+    idle_ttl = float(ns.idle_offload_ttl_s)
+    if not math.isfinite(idle_ttl):
+        raise ValueError(
+            f"--idle-offload-ttl-seconds must be finite, got {ns.idle_offload_ttl_s!r}"
+        )
+    host_kv_gb = float(ns.host_kv_gb)
+    if not math.isfinite(host_kv_gb) or host_kv_gb < 0.0:
+        raise ValueError(
+            f"--host-kv-gb must be a finite number >= 0, got {ns.host_kv_gb!r}"
+        )
+    kv_disk_gb = float(ns.kv_disk_gb)
+    if not math.isfinite(kv_disk_gb) or kv_disk_gb <= 0.0:
+        raise ValueError(
+            f"--kv-disk-gb must be a finite positive number, got {ns.kv_disk_gb!r}"
+        )
+
     return ServerConfig(
         host=str(ns.host),
         port=int(ns.port),
@@ -296,12 +341,15 @@ def parse_server_args(
         api_key=ns.api_key if ns.api_key else None,
         model_id=str(ns.model_id),
         log_level=str(ns.log_level),
-        idle_offload_ttl_s=float(ns.idle_offload_ttl_s),
-        host_kv_gb=float(ns.host_kv_gb),
+        idle_offload_ttl_s=idle_ttl,
+        host_kv_gb=host_kv_gb,
         kv_disk_cache_dir=ns.kv_disk_cache_dir if ns.kv_disk_cache_dir else None,
-        kv_disk_gb=max(0.1, float(ns.kv_disk_gb)),
+        kv_disk_gb=max(0.1, kv_disk_gb),
         quest_topk_pages=max(0, int(ns.quest_topk_pages)),
         export_checkpoint=ns.export_checkpoint if ns.export_checkpoint else None,
+        mmproj=ns.mmproj if ns.mmproj else None,
+        disable_mmproj=bool(ns.disable_mmproj),
+        batch_draft_depths=ns.batch_draft_depths if ns.batch_draft_depths else None,
     )
 
 
@@ -393,7 +441,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not config.model:
         raise ValueError("--model (or TORAD_TPU_MODEL) is required to start torad-tpu-serve.")
 
+    import inspect
     from models.inkling2_small.serving.http_app import run_v3_gguf_server
+
+    extra_kw = {}
+    sig_params = inspect.signature(run_v3_gguf_server).parameters
+    if "mmproj_source" in sig_params:
+        extra_kw["mmproj_source"] = config.mmproj
+    if "disable_mmproj" in sig_params:
+        extra_kw["disable_mmproj"] = config.disable_mmproj
+    if "batch_draft_depths" in sig_params:
+        extra_kw["batch_draft_depths"] = config.batch_draft_depths
 
     return run_v3_gguf_server(
         model_source=config.model,
@@ -417,6 +475,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         system_prefix_file=config.system_prefix_file,
         quest_topk_pages=config.quest_topk_pages,
         export_checkpoint=config.export_checkpoint,
+        **extra_kw,
     )
 
 

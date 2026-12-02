@@ -370,7 +370,9 @@ def _traffic_warmup_shield_and_draft_arbitration(seed: int) -> dict[str, Any]:
         and tuple(item["hit_count"] for item in traffic["top_hot_shapes"][:2]) == (40, 20),
         "profile reload lost decayed traffic or treated a saved executable as resident",
     )
-    base = build_tiered_warmup_plan(max_slots=16, max_context=2048)
+    base = build_tiered_warmup_plan(
+        max_slots=16, max_context=2048, essential_decode_batches=(1, 8)
+    )
     warmup = restored.reprioritize_warmup_plan(base, essential_budget_ms=25_000)
     _require(
         hot_prefill in base.secondary.prefill and hot_decode in base.secondary.decode
