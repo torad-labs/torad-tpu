@@ -32,16 +32,12 @@ def test_first_traffic_waits_only_for_essential_shapes():
     plan = build_tiered_warmup_plan()
     assert plan.essential.slot_page_helpers
     assert not plan.secondary.slot_page_helpers
-    # Boot waits for one prefill width (B=1 prefill pads up to it), essential (1, 8, 16, 32)
-    # DSpark decode programs, and (1, 32) plain fallback programs so live decode never compiles.
+    # Boot waits for one prefill width (B=1 prefill pads up to it), essential (1, 32)
+    # DSpark decode programs, and (1, 32) plain fallback programs so live decode & canary never compile.
     assert _prefill(plan.essential) == {(1, 2048, "last")}
     assert _decode(plan.essential) == {
         (1, "full_vocab", False, False),
         (1, "top_p", False, False),
-        (8, "full_vocab", True, False),
-        (8, "top_p", True, False),
-        (16, "full_vocab", True, False),
-        (16, "top_p", True, False),
         (32, "full_vocab", True, False),
         (32, "top_p", True, False),
         (1, "full_vocab", False, True),

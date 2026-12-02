@@ -39,10 +39,10 @@ DEFAULT_MAX_SLOTS = 32
 # B=1 prefill pads each chunk up to the widest one, which every chunk fits
 # (`LiveTPUv3Engine.prefill_one_chunk`).
 ESSENTIAL_PREFILL_CHUNKS = (2048,)
-ESSENTIAL_DECODE_BUCKETS = (1, 8, 16, 32)
+ESSENTIAL_DECODE_BUCKETS = (1, 32)
 # Background compile order: the widths and batches live traffic reaches most come first.
 _SECONDARY_PREFILL_PRIORITY = (1024, 512, 256, 64, 16)
-_SECONDARY_DECODE_PRIORITY = (4, 12, 2, 24)
+_SECONDARY_DECODE_PRIORITY = (4, 12, 2, 8, 16, 24)
 DEFAULT_BATCH_DRAFT_DEPTHS: dict[int, int] = {
     1: 7,
     2: 7,

@@ -23,14 +23,14 @@ from dataclasses import dataclass
 from typing import Sequence
 
 DEFAULT_MAX_PREFILL_TIME_SHARE: float = 0.25
-DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.78
+DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.45
 DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 2048
 DEFAULT_FAST_COLD_TOKENS_THRESHOLD: int = 49152
 DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
 DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 16
-DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 1
-DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 2
+DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 2
+DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 10
 DEFAULT_MAX_TIME_CREDIT_S: float = 0.50
 DEFAULT_MAX_TIME_DEBT_S: float = 1.50
 DEFAULT_HEAVY_AGING_TAU_S: float = 6.0
@@ -182,14 +182,8 @@ class PrefillStormGuard:
         steps = self._decode_steps_since_prefill + max(0, int(extra_decode_steps))
         if has_heavy_backlog:
             max_without = self.backlog_max_decode_steps_without_prefill
-            if (
-                active_decode_count is not None
-                and int(active_decode_count) <= 16
-                and self.backlog_min_decode_steps_per_prefill <= 1
-            ):
-                max_without = 1
         elif int(backlog_jobs) >= 1:
-            max_without = 1 if (active_decode_count is not None and int(active_decode_count) <= 16) else 2
+            max_without = min(self.max_decode_steps_without_prefill, 6)
         else:
             max_without = self.max_decode_steps_without_prefill
         # Starvation floor: guarantee prefill always makes steady progress even under negative credit debt.
@@ -204,7 +198,7 @@ class PrefillStormGuard:
         min_steps = max(1, base_min // 2) if has_warm_prefill else base_min
         if steps < min_steps:
             return False
-        if self._credit_s >= -1e-9:
+        if self._credit_s >= -1e-9 or (has_warm_prefill and self._credit_s > -self.max_debt_s):
             return True
         self.prefill_deferrals += 1
         return False

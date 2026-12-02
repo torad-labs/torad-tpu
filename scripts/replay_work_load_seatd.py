@@ -1793,7 +1793,10 @@ def _evaluate_workload_fidelity(
         elif lr.role == "compaction":
             if lr.compact_boundaries < 1:
                 issues.append(f"{lr.name}: compact_boundaries={lr.compact_boundaries} < 1 (no real /compact ran)")
-            min_prompt = int(0.85 * lr.target_total_tokens) if lr.target_total_tokens > 0 else 0
+            if not lr.warmup_turns and lr.max_prompt_tokens == 0 and lr.seeded_tokens_est > 0:
+                min_prompt = int(0.85 * lr.seeded_tokens_est)
+            else:
+                min_prompt = int(0.85 * lr.target_total_tokens) if lr.target_total_tokens > 0 else 0
             obs_ctx = max(lr.max_prompt_tokens, lr.compact_pre_tokens)
             if min_prompt > 0 and obs_ctx < min_prompt:
                 issues.append(f"{lr.name}: compact_ctx={obs_ctx:,} < {min_prompt:,}")
@@ -2679,9 +2682,9 @@ def build_real_cold_fork_session_jsonl(
     sources, git_context = collect_real_torad_tpu_sources(repo_root)
     transcript_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Note: numbered Python code tokenizes at ~3.05 chars/token on BPE tokenizers (denser than prose's 3.7).
-    # Use 3.05 as initial char budget, then bracket/trim with exact `counter` when available!
-    chars_per_tok = 3.05
+    # Note: numbered Python code + tool JSON tokenizes at ~2.55 chars/token on Inkling 2 BPE.
+    # Use 2.55 as initial char budget, then bracket/trim with exact `counter` when available!
+    chars_per_tok = 2.55
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
     rot = (lane_index * 3 + rotation_index * 5) % len(sources)
@@ -3386,7 +3389,7 @@ def build_soak16_lane_specs(
                 role="soak_cold_fork",
                 target_total_tokens=cold_hist + CLAUDE_CODE_OVERHEAD_TOKENS,
                 seeded_history_tokens=cold_hist,
-                start_delay_s=4.0 + c_idx * 1.5,
+                start_delay_s=12.0 + c_idx * 45.0,
                 turns=3,  # Turn 1 cold 115K-200K prefill + Turns 2..3 warm follow-ups per rotation
                 inter_turn_pause_s=0.5,
                 warmup_needed=False,
@@ -4591,17 +4594,20 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                 nonce = f"soak16-{run_tag}-lane{idx}-rot{rot_idx}-{uuid.uuid4().hex[:10]}"
                 tpath = proj_dir / f"{sid}.jsonl"
                 rot_start_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                # Subtract the ~52K uncached post-`<env>` Claude Code protocol/skills tail so
+                # Turn-1 `uncached_tokens` (`52K` + conversation body) lands cleanly in `[115K, 200K]`!
                 fork_meta = build_real_cold_fork_session_jsonl(
                     tpath,
                     session_id=sid,
                     cwd=clone_dir,
                     repo_root=repo_root,
                     model_id=args.model,
-                    target_cold_tokens=spec.seeded_history_tokens,
+                    target_cold_tokens=max(68_000, spec.seeded_history_tokens - 52_000),
                     run_nonce=nonce,
                     lane_index=idx,
                     rotation_index=rot_idx,
                     count_tokens_fn=token_counter,
+                    server_url=args.server_url,
                 )
                 with state_lock:
                     created_transcripts.add(tpath)

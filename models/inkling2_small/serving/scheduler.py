@@ -2085,14 +2085,7 @@ class AsyncLiveTPUv3Scheduler:
                 break
 
             rem_list = [self._remaining_prefill_tokens(j) for j in self._prefilling]
-            max_passes_when_active = (
-                2
-                if (
-                    self.prefill_token_budget >= 2048
-                    and (sum(rem_list) >= 4096 or len(self._prefilling) >= 2)
-                )
-                else 1
-            )
+            max_passes_when_active = 1
             now_pf = time.perf_counter()
             job_skips = [j.hol_skips for j in self._prefilling]
             job_waits = [

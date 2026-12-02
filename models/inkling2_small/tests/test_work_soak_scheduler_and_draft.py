@@ -166,7 +166,7 @@ def test_fix1_heavy_defaults_age_ordering_and_2x2048_interleave_budget():
     assert kept == [0, 1]
     assert deferred == 1
 
-    # Negative credit debt NEVER pushes heavy backlog beyond <= 2 decode steps (<= 1 when active_decode <= 16)
+    # Negative credit debt paces heavy backlog via leaky-bucket share and bounds worst-case starvation to <= 10 decode steps
     guard = storm_mod.PrefillStormGuard()
     guard.record_prefill_slice(1.5, while_decode_active=True)
     guard.record_decode_step(0.030, has_waiting_prefill=True, has_heavy_backlog=True)
@@ -174,9 +174,16 @@ def test_fix1_heavy_defaults_age_ordering_and_2x2048_interleave_budget():
         has_active_decode=True,
         has_heavy_backlog=True,
         active_decode_count=12,
+    ) is False
+    # Warm interactive turns (`has_warm_prefill=True`) still bypass heavy credit debt after 1 step!
+    assert guard.should_interleave_prefill(
+        has_active_decode=True,
+        has_warm_prefill=True,
+        has_heavy_backlog=True,
+        active_decode_count=12,
     ) is True
 
-    # Scheduler dispatches 2 back-to-back Q=2048 chunks (4096 tokens) in ONE interleave when total_remaining >= 4096!
+    # Scheduler dispatches strictly ONE bounded Q=2048 chunk per active-decode interleave so ITL stays smooth!
     chunks_run: list[int] = []
     decode_gate = threading.Event()
     first_decode_entered = threading.Event()
@@ -246,17 +253,17 @@ def test_fix1_heavy_defaults_age_ordering_and_2x2048_interleave_budget():
             pass
         while q_dec.get(timeout=5.0) is not None:
             pass
-        # Verify a genuine active-decode interleave bracketed by dec:* on BOTH sides ran two 2048 chunks!
+        # Verify a genuine active-decode interleave bracketed by dec:* on BOTH sides ran strictly ONE bounded 2048 chunk!
         dec_positions = [idx for idx, ev in enumerate(eng.events) if ev.startswith("dec:")]
         assert len(dec_positions) >= 2, f"Expected competing decode steps around interleave, got {eng.events}"
-        found_active_two_chunk_window = False
+        found_active_one_chunk_window = False
         for d0, d1 in zip(dec_positions[:-1], dec_positions[1:]):
             window = eng.events[d0 + 1 : d1]
-            if window == ["pf:2048", "pf:2048", "wait_idle"]:
-                found_active_two_chunk_window = True
+            if window == ["pf:2048", "wait_idle"]:
+                found_active_one_chunk_window = True
                 break
-        assert found_active_two_chunk_window, (
-            f"Expected ['pf:2048', 'pf:2048', 'wait_idle'] strictly between two active decode steps, got {eng.events}"
+        assert found_active_one_chunk_window, (
+            f"Expected ['pf:2048', 'wait_idle'] strictly between two active decode steps, got {eng.events}"
         )
     finally:
         decode_gate.set()
