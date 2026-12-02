@@ -23,14 +23,14 @@ from dataclasses import dataclass
 from typing import Sequence
 
 DEFAULT_MAX_PREFILL_TIME_SHARE: float = 0.25
-DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.45
+DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.72
 DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 2048
 DEFAULT_FAST_COLD_TOKENS_THRESHOLD: int = 16384
-DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
+DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 1
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
 DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 16
-DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 4
-DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 8
+DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 2
+DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 5
 DEFAULT_MAX_TIME_CREDIT_S: float = 0.50
 DEFAULT_MAX_TIME_DEBT_S: float = 1.50
 DEFAULT_HEAVY_AGING_TAU_S: float = 20.0
@@ -300,7 +300,7 @@ def choose_prefill_pass_indices(
     has_active_decode: bool,
     has_heavy_backlog: bool = False,
     active_token_budget: int = 512,
-    backlog_token_budget: int = 1024,
+    backlog_token_budget: int = 2048,
     idle_token_budget: int = 2048,
     coalesced_max_chunk: int = 512,
     coalesced_batch_size: int = 4,

@@ -511,7 +511,7 @@ class AsyncLiveTPUv3Scheduler:
             else max(self.active_prefill_token_budget, 2048)
         )
         self.backlog_prefill_token_budget = min(
-            self.idle_prefill_token_budget, max(self.active_prefill_token_budget, 1024)
+            self.idle_prefill_token_budget, max(self.active_prefill_token_budget, 2048)
         )
         self.active_decode_steps_per_prefill = max(1, int(active_decode_steps_per_prefill))
         self._decode_steps_since_prefill: int = 0
@@ -547,6 +547,7 @@ class AsyncLiveTPUv3Scheduler:
         self._detok_queue: "queue.SimpleQueue[Optional[PackedDetokBatch]]" = queue.SimpleQueue()
         self._pending: "deque[_PendingRequest]" = deque()
         self._pending_admission_paused: bool = False
+        self._paused_admission_sig: Optional[Tuple[int, int, int, int]] = None
         self._prefilling: "deque[_PrefillJob]" = deque()
         self._active: list[_ActiveDecode] = []
         self._stop_ev = threading.Event()
@@ -763,10 +764,14 @@ class AsyncLiveTPUv3Scheduler:
         return self._closed_loop_governor.stats()
 
     def _drain_autopin_queue(self) -> None:
-        """Execute at most one queued system-prefix pin per idle scheduler tick on the TPU thread."""
-        if self._autopin_queue.empty() or self._pipeline.has_in_flight:
-            return
-        if (len(self._active) + len(self._prefilling)) >= self.max_batch_size:
+        """Execute at most one queued system-prefix pin ONLY when the replica is completely idle."""
+        if (
+            self._autopin_queue.empty()
+            or self._pipeline.has_in_flight
+            or self._active
+            or self._prefilling
+            or self._pending
+        ):
             return
         pin_fn = getattr(self.engine, "pin_system_prompt_tokens", None)
         if not callable(pin_fn):
@@ -1086,6 +1091,7 @@ class AsyncLiveTPUv3Scheduler:
             try:
                 self._beat_watchdog("offload")
                 self._preemptor.suspend_active_decode(self.engine, act, vtc=self._vtc)
+                self._pending_admission_paused = False
             except Exception as exc:
                 self._abort_engine_session(act.session_id)
                 detok_entries.append(
@@ -1207,7 +1213,6 @@ class AsyncLiveTPUv3Scheduler:
         """
         ps = BLOCKSPEC_PAGE_SIZE
         sessions_map = getattr(self.engine, "sessions", {})
-        d_ctx = int(getattr(self.engine, "dspark_ctx_len", 4096) or 4096)
         min_shared_uncached_pages = 2
 
         # Active heavy prefilling jobs that have not yet reached their end.
@@ -1249,7 +1254,7 @@ class AsyncLiveTPUv3Scheduler:
                     if l_sess is None or (isinstance(cur_snaps, frozenset) and shared_p in cur_snaps):
                         is_follower = True
                         break
-                    if isinstance(cur_snaps, frozenset) and (l_pos + d_ctx <= shared_p * ps):
+                    if isinstance(cur_snaps, frozenset):
                         l_sess.snapshot_target_pages = cur_snaps | frozenset((shared_p,))
                         is_follower = True
                         break
@@ -1336,9 +1341,9 @@ class AsyncLiveTPUv3Scheduler:
         thresh = self._storm_guard.warm_cold_tokens_threshold
         if any(self._estimate_pending_cold_tokens(r) > thresh for r in self._pending):
             return True
-        now = time.perf_counter()
         return any(
-            now - job.req.created_at >= 3.0 and self._is_heavy_prefill_job(job, thresh)
+            self._remaining_prefill_tokens(job) > thresh
+            and self._is_heavy_prefill_job(job, thresh)
             for job in self._prefilling
         )
 
@@ -1438,17 +1443,31 @@ class AsyncLiveTPUv3Scheduler:
                     len(self._active) + len(self._prefilling)
                 )
 
+        def _admission_readiness_sig() -> Tuple[int, int, int, int]:
+            w_th = self._storm_guard.warm_cold_tokens_threshold
+            act_h = sum(1 for j in self._prefilling if self._is_heavy_prefill_job(j, w_th))
+            free_p = int(getattr(self.engine, "free_page_count", 0) or 0) if engine_tracks_kv_pages_v3(self.engine) else 0
+            snapper = getattr(self.engine, "_async_snapshotter", None)
+            snap_done = int(snapper.stats().get("completed", 0)) if snapper is not None else 0
+            return (slots_avail, act_h, free_p, snap_done)
+
+        def _pause_admission() -> None:
+            self._pending_admission_paused = True
+            self._paused_admission_sig = _admission_readiness_sig()
+
         if not self._pending or slots_avail <= 0:
             if self._pending:
-                self._pending_admission_paused = True
+                _pause_admission()
             return
         if self._pending_admission_paused:
-            # Retry a plan that failed for lack of pages once the turn parker or cache
-            # has handed some back; nothing else may wake admission before then.
+            # Wake whenever async reclaim frees pages OR capacity/lane/snapshot publication advances.
             drain = getattr(self.engine, "_drain_async_reclaims", None)
-            if not (callable(drain) and drain()):
+            reclaimed_any = bool(callable(drain) and drain())
+            cur_sig = _admission_readiness_sig()
+            if not reclaimed_any and cur_sig == self._paused_admission_sig:
                 return
             self._pending_admission_paused = False
+            self._paused_admission_sig = None
 
         now = time.perf_counter()
         tier2 = getattr(self.engine, "tiered_kv", None)
@@ -1489,11 +1508,11 @@ class AsyncLiveTPUv3Scheduler:
             admitted_set = set(admitted_idx)
             self._record_heavy_deferrals(pending_list, admitted_set, warm_thresh, cold_by_idx)
             if not admitted_idx:
-                self._pending_admission_paused = True
+                _pause_admission()
                 return
             self._pending = deque(r for i, r in enumerate(pending_list) if i not in admitted_set)
             if self._pending:
-                self._pending_admission_paused = True
+                _pause_admission()
             waiting_peers = list(self._pending)
             for idx in admitted_idx:
                 req = pending_list[idx]
@@ -1597,6 +1616,23 @@ class AsyncLiveTPUv3Scheduler:
             )
             sf_held = set(range(len(pending_list))) - set(kept_vs_active)
         eligible_indices = [i for i in range(len(pending_list)) if i not in sf_held]
+        # Rank single-tenant candidates by lane (warm -> starved heavy -> fast-cold -> aged deep)
+        # BEFORE `plan_from_requests` so `slots_avail` never hides a 9K fast-cold victim or warm
+        # turn behind queued 200K cold prompts.
+        if len(eligible_indices) > 1 and len(distinct_tenants) <= 1 and not any(r.background for r in pending_raw):
+            def _lane_rank(orig_i: int) -> Tuple[int, float, int]:
+                req_i = pending_list[orig_i]
+                cold_i = self._estimate_pending_cold_tokens(req_i)
+                if cold_i <= warm_thresh:
+                    return (0, float(orig_i), orig_i)
+                wait_i = max(0.0, now - req_i.created_at)
+                if wait_i >= 45.0:
+                    return (1, -wait_i, orig_i)
+                if cold_i <= DEFAULT_FAST_COLD_TOKENS_THRESHOLD:
+                    return (2, float(cold_i) / (1.0 + wait_i / 20.0), orig_i)
+                return (3, float(cold_i) / (1.0 + wait_i / 20.0), orig_i)
+
+            eligible_indices.sort(key=_lane_rank)
         eligible_reqs = [pending_list[i] for i in eligible_indices]
 
         plan = self._admission_ctrl.plan_from_requests(
@@ -1627,7 +1663,7 @@ class AsyncLiveTPUv3Scheduler:
 
         if not admitted_idx:
             self._record_heavy_deferrals(pending_list, set(), warm_thresh, cold_by_idx)
-            self._pending_admission_paused = True
+            _pause_admission()
             return
 
         # Two-lane + aged heavy + fast-cold bypass + singleflight shared-prefix admission.
@@ -1648,14 +1684,14 @@ class AsyncLiveTPUv3Scheduler:
             )
             if not admitted_idx:
                 self._record_heavy_deferrals(pending_list, set(), warm_thresh, cold_by_idx)
-                self._pending_admission_paused = True
+                _pause_admission()
                 return
 
         admitted_set = set(admitted_idx)
         self._record_heavy_deferrals(pending_list, admitted_set, warm_thresh, cold_by_idx)
         self._pending = deque(r for i, r in enumerate(pending_list) if i not in admitted_set)
         if self._pending:
-            self._pending_admission_paused = True
+            _pause_admission()
         waiting_peers = list(self._pending)
         for idx in admitted_idx:
             req = pending_list[idx]
@@ -2456,6 +2492,9 @@ class AsyncLiveTPUv3Scheduler:
                             )
                     else:
                         self._admit_pending()
+                        # Measure decode wall time strictly AFTER admission/Tier-2 restore so
+                        # restore/begin_prefill latency never falsely credits prefill budget.
+                        t_dec_iter0 = time.perf_counter()
 
                         # 1. Run ONE batched decode step across all active streams with < 50 us host post-step
                         if self._active:
@@ -2860,34 +2899,35 @@ def compute_v3_hbm_kv_budget(
         )
         slot_state_bytes += hybrid_near_bytes
 
-    # 2. Exact per-chip DSparkSlotKVStateV3 bytes (when has_dspark=True):
+    # 2. Exact per-chip per-slot DSparkSlotKVStateV3 bytes (when has_dspark=True):
     #    - k_ctx_swa + v_ctx_swa: 2 * (4, slot_table_size, h_kv, dspark_swa_len, head_dim) bf16 (2B)
     #    - ctx_pos_swa:           (slot_table_size, dspark_swa_len) int32 (4B)
-    #    - k_ctx_glob + v_ctx_glob: 2 * (slot_table_size, h_kv, dspark_ctx_len, head_dim) bf16 (2B)
-    #    - ctx_pos_glob:          (slot_table_size, dspark_ctx_len) int32 (4B)
     #    - last_f_rnn:            (slot_table_size, hidden_size) bf16 (2B)
+    #    (Global Layer 2 lives in the paged INT8 pool below, aligned 1:1 with GlobalKVPoolV3!)
     if has_dspark:
         d_ctx = max(1, int(dspark_ctx_len))
         d_swa = min(DSPARK_SWA_RING_SIZE_DEFAULT, d_ctx)
         dkv_swa_bytes = 2 * 4 * slot_table_size * int(h_kv) * d_swa * int(head_dim) * 2
         dkv_swa_pos_bytes = slot_table_size * d_swa * 4
-        dkv_glob_bytes = 2 * slot_table_size * int(h_kv) * d_ctx * int(head_dim) * 2
-        dkv_glob_pos_bytes = slot_table_size * d_ctx * 4
         dkv_rnn_bytes = slot_table_size * int(hidden_size) * 2
-        dspark_state_bytes = (
-            dkv_swa_bytes + dkv_swa_pos_bytes + dkv_glob_bytes + dkv_glob_pos_bytes + dkv_rnn_bytes
-        )
+        dspark_state_bytes = dkv_swa_bytes + dkv_swa_pos_bytes + dkv_rnn_bytes
     else:
         dspark_state_bytes = 0
 
-    # 3. Exact per-page GlobalKVPoolV3 bytes per chip:
-    #    - k_pages  + v_pages:  2 * num_global_layers * h_kv * page_size * head_dim * kv_dtype_bytes
-    #    - k_scales + v_scales: 2 * num_global_layers * h_kv * 8 * page_size * 2 (bf16)
+    # 3. Exact per-page paged KV bytes per chip (GlobalKVPoolV3 + optional DSpark Layer-2 INT8):
+    #    - main k_pages  + v_pages:  2 * num_global_layers * h_kv * page_size * head_dim * kv_dtype_bytes
+    #    - main k_scales + v_scales: 2 * num_global_layers * h_kv * 8 * page_size * 2 (bf16)
+    #    - dspark L2 k/v + scales:   2 * h_kv * page_size * head_dim * 1 + 2 * h_kv * 8 * page_size * 2
     kv_data_per_page = int(
         round(2 * int(num_global_layers) * int(h_kv) * int(page_size) * int(head_dim) * float(kv_dtype_bytes))
     )
     kv_scales_per_page = 2 * int(num_global_layers) * int(h_kv) * 8 * int(page_size) * 2
-    bytes_per_page = kv_data_per_page + kv_scales_per_page
+    dspark_kv_per_page = (
+        (2 * int(h_kv) * int(page_size) * int(head_dim) + 2 * int(h_kv) * 8 * int(page_size) * 2)
+        if has_dspark
+        else 0
+    )
+    bytes_per_page = kv_data_per_page + kv_scales_per_page + dspark_kv_per_page
     reserve_bytes = int(round(float(reserve_xla_gib) * (1024**3)))
 
     stats: Optional[dict[str, Any]] = None

@@ -477,7 +477,7 @@ def test_hybrid_extract_fused_matches_manual_slices() -> None:
     swa, conv, dspark = extract(slots, dkv, slot_id, gkv=gkv)
     assert len(swa) == 10
     assert len(conv) == 4
-    assert len(dspark) == 7
+    assert len(dspark) == 4
 
     # Compare against direct slices
     near_k = gkv.near_k_ring[:, :, slot_id]
@@ -521,9 +521,10 @@ def _make_hybrid_inputs(mesh, num_chips: int):
         k_ctx_swa=jax.device_put(jnp.ones((num_chips, 2, n_slots, 2, 16, 8), dtype=jnp.int8), sh),
         v_ctx_swa=jax.device_put(jnp.ones((num_chips, 2, n_slots, 2, 16, 8), dtype=jnp.int8), sh),
         ctx_pos_swa=jax.device_put(jnp.full((num_chips, 2, n_slots, 16), 7, dtype=jnp.int32), sh),
-        k_ctx_glob=jax.device_put(jnp.ones((num_chips, n_slots, 2, 16, 8), dtype=jnp.int8), sh),
-        v_ctx_glob=jax.device_put(jnp.ones((num_chips, n_slots, 2, 16, 8), dtype=jnp.int8), sh),
-        ctx_pos_glob=jax.device_put(jnp.full((num_chips, n_slots, 16), 7, dtype=jnp.int32), sh),
+        k_pages_glob=jax.device_put(jnp.ones((num_chips, 1, 4, 2, 64, 8), dtype=jnp.int8), sh),
+        v_pages_glob=jax.device_put(jnp.ones((num_chips, 1, 4, 2, 64, 8), dtype=jnp.int8), sh),
+        k_scales_glob=jax.device_put(jnp.ones((num_chips, 1, 4, 2, 8, 64), dtype=jnp.bfloat16), sh),
+        v_scales_glob=jax.device_put(jnp.ones((num_chips, 1, 4, 2, 8, 64), dtype=jnp.bfloat16), sh),
         last_f_rnn=jax.device_put(jnp.ones((num_chips, n_slots, 16), dtype=jnp.bfloat16), sh),
     )
     gkv = GlobalKVPoolV3(

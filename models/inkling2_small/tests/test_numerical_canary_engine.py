@@ -313,7 +313,7 @@ def test_corrupt_decode_row_cannot_chain_or_commit_speculative_state(monkeypatch
 
     monkeypatch.setattr(runtime, "_target_forward_core", target)
 
-    def commit(dw, dkv, taps, qpos, slot_ids, accepted, **kw):
+    def commit(dw, dkv, taps, qpos, slot_ids, accepted, *extra, **kw):
         return dkv.at[slot_ids, :accepted.shape[1]].set(accepted)
 
     monkeypatch.setattr(runtime, "_dspark_commit_core", commit)

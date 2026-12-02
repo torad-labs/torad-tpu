@@ -931,7 +931,7 @@ def _slice_slot_states_core(slots: Any, slot_id: jax.Array) -> tuple[tuple[jax.A
 
 
 def _slice_dkv_states_core(dkv: Any, slot_id: jax.Array) -> tuple[jax.Array, ...] | None:
-    """Slice DSpark KV state for `slot_id` (supports both 7-field `DSparkSlotKVStateV3` & 4-field KV)."""
+    """Slice per-slot DSpark state for `slot_id` (4-field paged Layer-2 `DSparkSlotKVStateV3` or legacy 7/4-field)."""
     if dkv is None:
         return None
     sid = jnp.asarray(slot_id, dtype=jnp.int32)
@@ -940,13 +940,20 @@ def _slice_dkv_states_core(dkv: Any, slot_id: jax.Array) -> tuple[jax.Array, ...
     ax_flat = 1 if has_chip_axis else 0
 
     if hasattr(dkv, "k_ctx_swa"):
+        if hasattr(dkv, "k_ctx_glob"):
+            return (
+                jax.lax.dynamic_index_in_dim(dkv.k_ctx_swa, sid, axis=ax_layered, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.v_ctx_swa, sid, axis=ax_layered, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.ctx_pos_swa, sid, axis=ax_flat, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.k_ctx_glob, sid, axis=ax_flat, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.v_ctx_glob, sid, axis=ax_flat, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.ctx_pos_glob, sid, axis=ax_flat, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.last_f_rnn, sid, axis=ax_flat, keepdims=False),
+            )
         return (
             jax.lax.dynamic_index_in_dim(dkv.k_ctx_swa, sid, axis=ax_layered, keepdims=False),
             jax.lax.dynamic_index_in_dim(dkv.v_ctx_swa, sid, axis=ax_layered, keepdims=False),
             jax.lax.dynamic_index_in_dim(dkv.ctx_pos_swa, sid, axis=ax_flat, keepdims=False),
-            jax.lax.dynamic_index_in_dim(dkv.k_ctx_glob, sid, axis=ax_flat, keepdims=False),
-            jax.lax.dynamic_index_in_dim(dkv.v_ctx_glob, sid, axis=ax_flat, keepdims=False),
-            jax.lax.dynamic_index_in_dim(dkv.ctx_pos_glob, sid, axis=ax_flat, keepdims=False),
             jax.lax.dynamic_index_in_dim(dkv.last_f_rnn, sid, axis=ax_flat, keepdims=False),
         )
     if hasattr(dkv, "k_ctx"):

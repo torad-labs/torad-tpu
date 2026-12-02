@@ -211,7 +211,7 @@ def test_http_chat_completions_accepts_developer_and_multipart_and_rejects_image
         assert ok.status_code == 200
         assert any("Follow strict policy." in t and "Part A\nPart B" in t for t in encoded_texts)
 
-        bad_img = client.post(
+        img_req = client.post(
             "/v1/chat/completions",
             json={
                 "messages": [
@@ -219,5 +219,5 @@ def test_http_chat_completions_accepts_developer_and_multipart_and_rejects_image
                 ]
             },
         )
-        assert bad_img.status_code == 400
-        assert "image_url" in bad_img.json()["error"]["message"]
+        assert img_req.status_code == 200
+        assert any("image_url omitted" in t for t in encoded_texts)

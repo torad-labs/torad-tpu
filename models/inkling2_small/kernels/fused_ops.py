@@ -89,6 +89,7 @@ __all__ = [
     "attn_res_mix_norm_jax_v3",
     "attn_res_mix_norm_pallas_v3",
     "attn_res_mix_norm_v3",
+    "dspark_paged_two_way_attn_v3",
     "dspark_qk_rms_rope_v3",
     "dspark_rms_rope_jax_v3",
     "dspark_rms_rope_pallas_v3",
@@ -1651,6 +1652,219 @@ def dspark_two_way_attn_v3(
     a_out = (acc_ctx * w_ctx[..., None] + acc_blk * w_blk[..., None]) / jnp.maximum(
         l_all[..., None], 1e-12
     )
+    a_4d = (
+        a_out.reshape(bsz, h_kv, block, gqa, head_dim)
+        .transpose(0, 2, 1, 3, 4)
+        .reshape(bsz, block, h_q, head_dim)
+        .astype(jnp.bfloat16)
+    )
+    if flatten_heads:
+        return a_4d.reshape(bsz, block, h_q * head_dim)
+    return a_4d
+
+
+def dspark_paged_two_way_attn_v3(
+    q: jax.Array,
+    k_blk: jax.Array,
+    v_blk: jax.Array,
+    k_pages: jax.Array,
+    v_pages: jax.Array,
+    k_scales: jax.Array,
+    v_scales: jax.Array,
+    block_tables: jax.Array,
+    anchor_pos: jax.Array,
+    *,
+    num_splits: int = 1,
+    shared_prefix_pages: int | jax.Array = 0,
+    scale: float | None = None,
+    flatten_heads: bool = False,
+    use_pallas: bool | None = None,
+) -> jax.Array:
+    """Full-context (327K) 3-way online-softmax DSpark Global Layer 2 attention over paged INT8 KV.
+
+    Splits historical context `[0 .. anchor_pos - 1]` into:
+      1. **Full prior pages** (`[0 .. num_full_pages * P - 1]`): zero-mask BlockSpec Split-K Pallas
+         attention via `blockspec_far_splitk_pallas` (plus `blockspec_shared_prefix_splitk_pallas`
+         for `B >= 2` batches sharing prefix pages).
+      2. **Partial tail page** (`[num_full_pages * P .. anchor_pos - 1]`): zero-relayout Pallas DMA
+         gather of 1 page/row via `gather_global_kv_pages_pallas_v3` with exact `< tail_len`
+         NaN-safe masking on scales and logits.
+      3. **Bidirectional `block`-token draft block** (`k_blk, v_blk` in `bf16`).
+
+    Merges all three branches via exact FP32 online softmax. Accepts either 4D `(num_pages, H_kv, P, D)`
+    or 5D `(1, num_pages, H_kv, P, D)` paged INT8 pools (with matching `(..., H_kv, 8, P)` `bf16` scales).
+    """
+    from models.inkling2_small.kernels.attention import (
+        blockspec_far_splitk_pallas,
+        blockspec_shared_prefix_splitk_pallas,
+    )
+    from models.inkling2_small.kernels.flash_swa_prefill import gather_global_kv_pages_pallas_v3
+
+    if q.ndim != 4 or k_blk.ndim != 4 or v_blk.ndim != 4:
+        raise ValueError(f"Expected 4D q, k_blk, v_blk; got {q.shape}, {k_blk.shape}, {v_blk.shape}")
+    bsz, block, h_q, head_dim = q.shape
+    h_kv = int(k_blk.shape[2])
+    if k_blk.shape != (bsz, block, h_kv, head_dim) or v_blk.shape != (bsz, block, h_kv, head_dim):
+        raise ValueError(f"Mismatched k_blk/v_blk shapes: {k_blk.shape}, {v_blk.shape}")
+    if h_q % h_kv != 0:
+        raise ValueError(f"H_q={h_q} must be divisible by H_kv={h_kv}")
+    is_5d = k_pages.ndim == 5
+    if not is_5d and k_pages.ndim != 4:
+        raise ValueError(f"Expected 4D or 5D k_pages, got {k_pages.shape}")
+    if v_pages.shape != k_pages.shape:
+        raise ValueError(f"Mismatched k_pages/v_pages shapes: {k_pages.shape} vs {v_pages.shape}")
+    page_size = int(k_pages.shape[-2])
+    max_pages = int(block_tables.shape[1])
+    layer_idx = 0 if is_5d else None
+
+    gqa = h_q // h_kv
+    q_grp = block * gqa
+    q_pad = ((q_grp + 7) // 8) * 8
+    sm_scale = (1.0 / math.sqrt(float(head_dim))) if scale is None else float(scale)
+
+    q_h = (
+        q.reshape(bsz, block, h_kv, gqa, head_dim)
+        .transpose(0, 2, 1, 3, 4)
+        .reshape(bsz, h_kv, q_grp, head_dim)
+        .astype(jnp.bfloat16)
+    )
+    q_padded = jnp.pad(q_h, ((0, 0), (0, 0), (0, q_pad - q_grp), (0, 0))) if q_pad > q_grp else q_h
+
+    ctx_len = jnp.clip(anchor_pos.astype(jnp.int32), 0, max_pages * page_size)  # (B,)
+    num_full_pages = ctx_len // page_size                                       # (B,)
+    tail_len = ctx_len - num_full_pages * page_size                             # (B,)
+
+    def _empty_branch(_):
+        return (
+            jnp.zeros((bsz, h_kv, q_grp, head_dim), dtype=jnp.float32),
+            jnp.full((bsz, h_kv, q_grp), NEG_INF, dtype=jnp.float32),
+            jnp.zeros((bsz, h_kv, q_grp), dtype=jnp.float32),
+        )
+
+    def _run_per_seq_full(bt_in, nfull_in):
+        a_s, m_s_raw, l_s_raw = blockspec_far_splitk_pallas(
+            q_padded, k_pages, v_pages, k_scales, v_scales, bt_in, nfull_in,
+            layer_idx=layer_idx, num_splits=num_splits, scale=sm_scale, use_pallas=use_pallas,
+        )
+        a_s = a_s[:, :, :, :q_grp, :]
+        m_s_raw = m_s_raw[:, :, :, :q_grp]
+        l_s_raw = l_s_raw[:, :, :, :q_grp]
+        mf = jnp.max(m_s_raw, axis=1)
+        ws = jnp.exp2((m_s_raw - mf[:, None, :, :]) * LOG2E)
+        lf = jnp.sum(l_s_raw * ws, axis=1)
+        af = jnp.sum(a_s * ws[:, :, :, :, None], axis=1)
+        mf = jnp.where(lf > 0.0, mf, NEG_INF)
+        return af, mf, lf
+
+    # 1. Full prior pages `[0 .. num_full_pages * page_size - 1]`
+    use_shared_prefix = (bsz >= 2) and not (
+        isinstance(shared_prefix_pages, int) and shared_prefix_pages <= 0
+    )
+    if use_shared_prefix:
+        sp_i32 = jnp.asarray(shared_prefix_pages, dtype=jnp.int32)
+        n_shared = jnp.clip(sp_i32, 0, jnp.min(num_full_pages))
+        acc_sh, m_sh, l_sh = jax.lax.cond(
+            n_shared > 0,
+            lambda _: blockspec_shared_prefix_splitk_pallas(
+                q_h, k_pages, v_pages, k_scales, v_scales,
+                block_tables[0], n_shared,
+                layer_idx=layer_idx, num_splits=num_splits, scale=sm_scale, use_pallas=use_pallas,
+            ),
+            _empty_branch,
+            None,
+        )
+        cols = jnp.minimum(jnp.arange(max_pages, dtype=jnp.int32) + n_shared, max_pages - 1)
+        priv_bt = block_tables[:, cols]
+        priv_nfull = jnp.maximum(num_full_pages - n_shared, 0)
+        acc_pr, m_pr, l_pr = jax.lax.cond(
+            jnp.any(priv_nfull > 0),
+            lambda _: _run_per_seq_full(priv_bt, priv_nfull),
+            _empty_branch,
+            None,
+        )
+        m_full = jnp.maximum(m_sh, m_pr)
+        w_sh = jnp.where(l_sh > 0.0, jnp.exp2((m_sh - m_full) * LOG2E), 0.0)
+        w_pr = jnp.where(l_pr > 0.0, jnp.exp2((m_pr - m_full) * LOG2E), 0.0)
+        l_full = l_sh * w_sh + l_pr * w_pr
+        acc_full = acc_sh * w_sh[..., None] + acc_pr * w_pr[..., None]
+        m_full = jnp.where(l_full > 0.0, m_full, NEG_INF)
+    else:
+        acc_full, m_full, l_full = jax.lax.cond(
+            jnp.any(num_full_pages > 0),
+            lambda _: _run_per_seq_full(block_tables, num_full_pages),
+            _empty_branch,
+            None,
+        )
+
+    # 2. Partial tail page `[num_full_pages * page_size .. anchor_pos - 1]` (zero-relayout 1-page DMA gather)
+    def _run_tail(_):
+        tail_page_idx = jnp.minimum(num_full_pages, max_pages - 1)
+        tail_phys = block_tables[jnp.arange(bsz, dtype=jnp.int32), tail_page_idx]
+        kt_bf16, vt_bf16, ks_bf16, vs_bf16 = gather_global_kv_pages_pallas_v3(
+            k_pages, v_pages, k_scales, v_scales,
+            tail_phys,
+            layer_idx=layer_idx,
+            use_pallas=use_pallas,
+        )  # kt/vt: (B, H_kv, P, D) bf16; ks/vs: (B, H_kv, P) bf16
+        tail_valid = jnp.arange(page_size, dtype=jnp.int32)[None, :] < tail_len[:, None]  # (B, P)
+        ks_ok = jnp.where(tail_valid[:, None, :], ks_bf16.astype(jnp.float32), 0.0)
+        vs_ok = jnp.where(tail_valid[:, None, :], vs_bf16.astype(jnp.float32), 0.0)
+        raw_logits_t = jnp.einsum(
+            "bhqd,bhkd->bhqk", q_h, kt_bf16, preferred_element_type=jnp.float32
+        )
+        logits_t = raw_logits_t * (ks_ok[:, :, None, :] * sm_scale)
+        valid_4d = tail_valid[:, None, None, :]
+        logits_t = jnp.where(valid_4d, logits_t, jnp.float32(NEG_INF))
+        m_t = jnp.max(logits_t, axis=-1)
+        p_t = jnp.where(valid_4d, jnp.exp2((logits_t - m_t[..., None]) * LOG2E), 0.0)
+        l_t = jnp.sum(p_t, axis=-1)
+        p_t_vs = (p_t * vs_ok[:, :, None, :]).astype(jnp.bfloat16)
+        acc_t = jnp.einsum("bhqk,bhkd->bhqd", p_t_vs, vt_bf16, preferred_element_type=jnp.float32)
+        m_t = jnp.where(l_t > 0.0, m_t, jnp.float32(NEG_INF))
+        return acc_t, m_t, l_t
+
+    acc_tail, m_tail, l_tail = jax.lax.cond(
+        jnp.any(tail_len > 0),
+        _run_tail,
+        _empty_branch,
+        None,
+    )
+
+    # 3. Bidirectional `block`-token draft block attention (all `block` tokens valid)
+    k_blk_t = k_blk.transpose(0, 2, 1, 3).astype(jnp.bfloat16)  # (B, H_kv, block, D)
+    v_blk_t = v_blk.transpose(0, 2, 1, 3).astype(jnp.bfloat16)
+    logits_blk = (
+        jnp.einsum("bhqd,bhkd->bhqk", q_h, k_blk_t, preferred_element_type=jnp.float32)
+        * sm_scale
+    )
+    m_blk = jnp.max(logits_blk, axis=-1)
+    p_blk = jnp.exp2((logits_blk - m_blk[..., None]) * LOG2E)
+    l_blk = jnp.sum(p_blk, axis=-1)
+    acc_blk = jnp.einsum(
+        "bhqk,bhkd->bhqd", p_blk.astype(jnp.bfloat16), v_blk_t, preferred_element_type=jnp.float32
+    )
+
+    # 4. Exact 3-way FP32 online-softmax merge: Full Pages + Partial Tail + Draft Block
+    # Guard against any non-finite scale/accumulator poisoning the merge (only finite branches merge).
+    full_ok = (l_full > 0.0) & jnp.isfinite(m_full) & jnp.isfinite(l_full) & jnp.all(jnp.isfinite(acc_full), axis=-1)
+    tail_ok = (l_tail > 0.0) & jnp.isfinite(m_tail) & jnp.isfinite(l_tail) & jnp.all(jnp.isfinite(acc_tail), axis=-1)
+    m_full_safe = jnp.where(full_ok, m_full, jnp.float32(-1e30))
+    m_tail_safe = jnp.where(tail_ok, m_tail, jnp.float32(-1e30))
+    l_full_safe = jnp.where(full_ok, l_full, jnp.float32(0.0))
+    l_tail_safe = jnp.where(tail_ok, l_tail, jnp.float32(0.0))
+    acc_full_safe = jnp.where(full_ok[..., None], acc_full, jnp.float32(0.0))
+    acc_tail_safe = jnp.where(tail_ok[..., None], acc_tail, jnp.float32(0.0))
+
+    m_all = jnp.maximum(jnp.maximum(m_full_safe, m_tail_safe), m_blk)
+    w_full = jnp.where(full_ok, jnp.exp2((m_full_safe - m_all) * LOG2E), 0.0)
+    w_tail = jnp.where(tail_ok, jnp.exp2((m_tail_safe - m_all) * LOG2E), 0.0)
+    w_blk = jnp.exp2((m_blk - m_all) * LOG2E)
+    l_all = l_full_safe * w_full + l_tail_safe * w_tail + l_blk * w_blk
+    a_out = (
+        acc_full_safe * w_full[..., None]
+        + acc_tail_safe * w_tail[..., None]
+        + acc_blk * w_blk[..., None]
+    ) / jnp.maximum(l_all[..., None], 1e-12)
     a_4d = (
         a_out.reshape(bsz, h_kv, block, gqa, head_dim)
         .transpose(0, 2, 1, 3, 4)

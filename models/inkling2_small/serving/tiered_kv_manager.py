@@ -174,6 +174,10 @@ class KVPage:
     v: Any
     k_scales: Any
     v_scales: Any
+    dspark_k: Any = None
+    dspark_v: Any = None
+    dspark_k_scales: Any = None
+    dspark_v_scales: Any = None
 
     def as_numpy(self) -> "KVPage":
         return KVPage(
@@ -181,6 +185,10 @@ class KVPage:
             v=np.ascontiguousarray(np.asarray(self.v)),
             k_scales=np.ascontiguousarray(np.asarray(self.k_scales)),
             v_scales=np.ascontiguousarray(np.asarray(self.v_scales)),
+            dspark_k=None if self.dspark_k is None else np.ascontiguousarray(np.asarray(self.dspark_k)),
+            dspark_v=None if self.dspark_v is None else np.ascontiguousarray(np.asarray(self.dspark_v)),
+            dspark_k_scales=None if self.dspark_k_scales is None else np.ascontiguousarray(np.asarray(self.dspark_k_scales)),
+            dspark_v_scales=None if self.dspark_v_scales is None else np.ascontiguousarray(np.asarray(self.dspark_v_scales)),
         )
 
 
@@ -191,12 +199,18 @@ def page_bytes_per_chip(
     num_kv_heads: int = NUM_KV_HEADS,
     page_size: int = BLOCKSPEC_PAGE_SIZE,
     head_dim: int = HEAD_DIM,
+    include_dspark_global: bool = False,
 ) -> int:
-    """Bytes one Tier-2 page occupies per chip (K+V plus 1x bf16 scales)."""
+    """Bytes one Tier-2 page occupies per chip (K+V plus 1x bf16 scales, plus optional DSpark Layer-2 INT8)."""
     elem = 1 if kv_dtype == "int8" else 0.5
     kv = 2 * num_layers * num_kv_heads * page_size * head_dim * elem
     scales = 2 * num_layers * num_kv_heads * page_size * 2  # bf16
-    return int(kv + scales)
+    extra = (
+        (2 * num_kv_heads * page_size * head_dim + 2 * num_kv_heads * page_size * 2)
+        if include_dspark_global
+        else 0
+    )
+    return int(kv + scales + extra)
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +240,7 @@ class HostPinnedKVPoolV3:
         max_host_bytes: int = DEFAULT_MAX_HOST_BYTES,
         use_pinned_host: bool | None = None,
         mesh: Any = None,
+        include_dspark_global: bool = False,
     ) -> None:
         if kv_dtype not in ("int8", "int4"):
             raise ValueError(f"kv_dtype must be 'int8' or 'int4', got {kv_dtype!r}")
@@ -237,12 +252,14 @@ class HostPinnedKVPoolV3:
         self.num_kv_heads = int(num_kv_heads)
         self.head_dim = int(head_dim)
         self.kv_dtype = kv_dtype
+        self.include_dspark_global = bool(include_dspark_global)
         self.bytes_per_page_per_chip = page_bytes_per_chip(
             kv_dtype,
             num_layers=num_layers,
             num_kv_heads=num_kv_heads,
             page_size=page_size,
             head_dim=head_dim,
+            include_dspark_global=self.include_dspark_global,
         )
         self.bytes_per_page = self.bytes_per_page_per_chip * self.num_chips
         if max_host_pages is None:
@@ -373,12 +390,29 @@ class HostPinnedKVPoolV3:
                 f"scales must be 1x (shape (..., num_layers, heads, page)); "
                 f"got {ks.shape} for k and {vs.shape} for v (k is {k.shape})"
             )
+        has_ds = (
+            page.dspark_k is not None
+            and page.dspark_v is not None
+            and page.dspark_k_scales is not None
+            and page.dspark_v_scales is not None
+        )
+        if has_ds:
+            dk = np.ascontiguousarray(np.asarray(page.dspark_k, dtype=np.int8))
+            dv = np.ascontiguousarray(np.asarray(page.dspark_v, dtype=np.int8))
+            dks = np.ascontiguousarray(np.asarray(page.dspark_k_scales))
+            dvs = np.ascontiguousarray(np.asarray(page.dspark_v_scales))
+        else:
+            dk = dv = dks = dvs = None
         if self._pinned and self._pinned_sharding is not None:
             stored = KVPage(
                 k=jax.device_put(k, self._pinned_sharding),
                 v=jax.device_put(v, self._pinned_sharding),
                 k_scales=jax.device_put(ks, self._pinned_sharding),
                 v_scales=jax.device_put(vs, self._pinned_sharding),
+                dspark_k=None if dk is None else jax.device_put(dk, self._pinned_sharding),
+                dspark_v=None if dv is None else jax.device_put(dv, self._pinned_sharding),
+                dspark_k_scales=None if dks is None else jax.device_put(dks, self._pinned_sharding),
+                dspark_v_scales=None if dvs is None else jax.device_put(dvs, self._pinned_sharding),
             )
         else:
             stored = KVPage(
@@ -386,6 +420,10 @@ class HostPinnedKVPoolV3:
                 v=np.array(v, copy=True),
                 k_scales=np.array(ks, copy=True),
                 v_scales=np.array(vs, copy=True),
+                dspark_k=None if dk is None else np.array(dk, copy=True),
+                dspark_v=None if dv is None else np.array(dv, copy=True),
+                dspark_k_scales=None if dks is None else np.array(dks, copy=True),
+                dspark_v_scales=None if dvs is None else np.array(dvs, copy=True),
             )
         with self._lock:
             self._slots[slot] = stored
@@ -398,6 +436,10 @@ class HostPinnedKVPoolV3:
             v=np.asarray(stored.v),
             k_scales=np.asarray(stored.k_scales),
             v_scales=np.asarray(stored.v_scales),
+            dspark_k=None if stored.dspark_k is None else np.asarray(stored.dspark_k),
+            dspark_v=None if stored.dspark_v is None else np.asarray(stored.dspark_v),
+            dspark_k_scales=None if stored.dspark_k_scales is None else np.asarray(stored.dspark_k_scales),
+            dspark_v_scales=None if stored.dspark_v_scales is None else np.asarray(stored.dspark_v_scales),
         )
 
     def read_layer(self, slot: int, layer_idx: int) -> KVPage:
@@ -508,6 +550,7 @@ class TieredKVManagerV3:
         nvme_cache_dir: str | None = None,
         max_nvme_bytes: int = 256 * 1024**3,
         ttl_cold_s: float | None = 86400.0,
+        include_dspark_global: bool = False,
     ) -> None:
         self.page_size = int(page_size)
         self.num_layers = int(num_layers)
@@ -555,6 +598,7 @@ class TieredKVManagerV3:
             max_host_bytes=max_host_bytes,
             use_pinned_host=use_pinned_host,
             mesh=mesh,
+            include_dspark_global=include_dspark_global,
         )
         self.max_host_bytes: int = self.host_pool.max_host_pages * self.host_pool.bytes_per_page
 
@@ -611,7 +655,33 @@ class TieredKVManagerV3:
             if sc.ndim == other.ndim:  # device 8x form (row 0 active) -> pack to 1x
                 sc = pack_kv_scales_1x(sc, verify=False)
             out[fname] = np.ascontiguousarray(sc)
-        return KVPage(k=k_arr, v=v_arr, k_scales=out["k_scales"], v_scales=out["v_scales"])
+        dk = dv = dks = dvs = None
+        if (
+            np_page.dspark_k is not None
+            and np_page.dspark_v is not None
+            and np_page.dspark_k_scales is not None
+            and np_page.dspark_v_scales is not None
+        ):
+            dk = np.ascontiguousarray(np.asarray(np_page.dspark_k, dtype=np.int8))
+            dv = np.ascontiguousarray(np.asarray(np_page.dspark_v, dtype=np.int8))
+            dks_raw = np.asarray(np_page.dspark_k_scales)
+            dvs_raw = np.asarray(np_page.dspark_v_scales)
+            if dks_raw.ndim == dk.ndim:
+                dks_raw = pack_kv_scales_1x(dks_raw, verify=False)
+            if dvs_raw.ndim == dv.ndim:
+                dvs_raw = pack_kv_scales_1x(dvs_raw, verify=False)
+            dks = np.ascontiguousarray(dks_raw)
+            dvs = np.ascontiguousarray(dvs_raw)
+        return KVPage(
+            k=k_arr,
+            v=v_arr,
+            k_scales=out["k_scales"],
+            v_scales=out["v_scales"],
+            dspark_k=dk,
+            dspark_v=dv,
+            dspark_k_scales=dks,
+            dspark_v_scales=dvs,
+        )
 
     def _empty_hbm_page(self, phys: int) -> KVPage:
         zeros_kv = np.zeros(

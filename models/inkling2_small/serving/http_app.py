@@ -2560,7 +2560,11 @@ def build_v3_app(
             except (ResponseFormatValidationError, ValueError) as exc:
                 return _invalid_request(str(exc))
         try:
-            canon_c = message_canonicalizer.canonicalize_openai_messages(raw_messages_c)
+            canon_c = message_canonicalizer.canonicalize_openai_messages(
+                raw_messages_c,
+                reject_non_text_modalities=False,
+                non_text_placeholder="[{kind} omitted: TPU vision encoder not loaded yet]",
+            )
         except (UnsupportedModalityError, ValueError) as exc:
             return _invalid_request(str(exc))
         messages = list(canon_c.messages)

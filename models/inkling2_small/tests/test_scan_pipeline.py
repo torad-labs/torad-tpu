@@ -920,20 +920,20 @@ def _make_sharded_engine_slot_buffers(
             jnp.asarray(rng.integers(0, 1024, size=(num_chips, max_slots, ring_size), dtype=np.int32)),
             sh,
         ),
-        k_ctx_glob=jax.device_put(
-            jnp.asarray(
-                rng.standard_normal((num_chips, max_slots, h_kv, ring_size * 2, head_dim), dtype=np.float32)
-            ).astype(jnp.bfloat16),
+        k_pages_glob=jax.device_put(
+            jnp.asarray(rng.integers(-127, 127, size=(num_chips, 1, 4, h_kv, ring_size, head_dim), dtype=np.int8)),
             sh,
         ),
-        v_ctx_glob=jax.device_put(
-            jnp.asarray(
-                rng.standard_normal((num_chips, max_slots, h_kv, ring_size * 2, head_dim), dtype=np.float32)
-            ).astype(jnp.bfloat16),
+        v_pages_glob=jax.device_put(
+            jnp.asarray(rng.integers(-127, 127, size=(num_chips, 1, 4, h_kv, ring_size, head_dim), dtype=np.int8)),
             sh,
         ),
-        ctx_pos_glob=jax.device_put(
-            jnp.asarray(rng.integers(0, 2048, size=(num_chips, max_slots, ring_size * 2), dtype=np.int32)),
+        k_scales_glob=jax.device_put(
+            jnp.ones((num_chips, 1, 4, h_kv, 8, ring_size), dtype=jnp.bfloat16),
+            sh,
+        ),
+        v_scales_glob=jax.device_put(
+            jnp.ones((num_chips, 1, 4, h_kv, 8, ring_size), dtype=jnp.bfloat16),
             sh,
         ),
         last_f_rnn=jax.device_put(
@@ -972,9 +972,6 @@ def _reference_sync_snapshot(
             dkv.k_ctx_swa[:, :, slot_id],
             dkv.v_ctx_swa[:, :, slot_id],
             dkv.ctx_pos_swa[:, slot_id],
-            dkv.k_ctx_glob[:, slot_id],
-            dkv.v_ctx_glob[:, slot_id],
-            dkv.ctx_pos_glob[:, slot_id],
             dkv.last_f_rnn[:, slot_id],
         )
     )
@@ -1003,13 +1000,10 @@ def _poison_slots_in_place(slots: SessionSlotStatesV3, slot_id: jax.Array) -> Se
 
 @jax.jit(donate_argnums=(0,))
 def _poison_dkv_in_place(dkv: DSparkSlotKVStateV3, slot_id: jax.Array) -> DSparkSlotKVStateV3:
-    return DSparkSlotKVStateV3(
+    return dkv._replace(
         k_ctx_swa=dkv.k_ctx_swa.at[:, :, slot_id].set(jnp.bfloat16(-888.0)),
         v_ctx_swa=dkv.v_ctx_swa.at[:, :, slot_id].set(jnp.bfloat16(888.0)),
         ctx_pos_swa=dkv.ctx_pos_swa.at[:, slot_id].set(jnp.int32(-99999)),
-        k_ctx_glob=dkv.k_ctx_glob.at[:, slot_id].set(jnp.bfloat16(-444.0)),
-        v_ctx_glob=dkv.v_ctx_glob.at[:, slot_id].set(jnp.bfloat16(444.0)),
-        ctx_pos_glob=dkv.ctx_pos_glob.at[:, slot_id].set(jnp.int32(-88888)),
         last_f_rnn=dkv.last_f_rnn.at[:, slot_id].set(jnp.bfloat16(-222.0)),
     )
 
@@ -1062,7 +1056,7 @@ class TestAsyncBoundarySnapshotter:
 
             # Prove live slot 2 is now completely overwritten with poison values
             assert int(np.asarray(slots.swa_ring_pos[0, slot_id, 0])) == -77777
-            assert int(np.asarray(dkv.ctx_pos_glob[0, slot_id, 0])) == -88888
+            assert int(np.asarray(dkv.ctx_pos_swa[0, slot_id, 0])) == -99999
 
             # Release background D2H worker and flush!
             allow_d2h.set()

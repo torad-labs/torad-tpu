@@ -618,26 +618,26 @@ def test_recommend_global_kv_pages_exact_hbm3_byte_accounting():
     budget_i8 = compute_v3_hbm_kv_budget([dev_v5p], kv_dtype_bytes=1.0)
     # Exact SessionSlotStatesV3 at max_slots=32 (slot_table_size=33): 795,463,680 bytes (~0.741 GiB)
     assert budget_i8["slot_state_bytes"] == 795_463_680
-    # Exact DSparkSlotKVStateV3 at max_slots=32, dspark_ctx_len=4096: 277,804,032 bytes (~0.259 GiB)
-    assert budget_i8["dspark_state_bytes"] == 277_804_032
-    # Exact GlobalKVPoolV3 INT8 per-page bytes: 4.0 MiB data + 0.5 MiB bf16 scales = 4,718,592 bytes
-    assert budget_i8["bytes_per_page"] == 4_718_592
+    # Exact per-slot DSpark SWA-only state at max_slots=32 (Layer 2 is paged!): 138,851,328 bytes (~0.129 GiB)
+    assert budget_i8["dspark_state_bytes"] == 138_851_328
+    # Exact paged KV per-page bytes: main 8L INT8 (4,718,592) + DSpark Layer-2 INT8 (589,824) = 5,308,416 bytes
+    assert budget_i8["bytes_per_page"] == 5_308_416
 
     pages_i8 = recommend_global_kv_pages([dev_v5p], kv_dtype_bytes=1.0)
     assert pages_i8 % 64 == 0
-    assert 3328 <= pages_i8 <= 3904, f"Unexpected INT8 page recommendation: {pages_i8}"
+    assert 3200 <= pages_i8 <= 3584, f"Unexpected INT8 page recommendation: {pages_i8}"
 
     pages_i4 = recommend_global_kv_pages([dev_v5p], kv_dtype_bytes=0.5)
     assert pages_i4 % 64 == 0
-    assert pages_i4 >= 6016, f"Unexpected INT4 page recommendation: {pages_i4}"
+    assert pages_i4 >= 5504, f"Unexpected INT4 page recommendation: {pages_i4}"
     assert pages_i4 > pages_i8
 
-    # Also check with main + DSpark weights (~75.50 GiB in use -> ~3,328 INT8 / ~6,016 INT4)
+    # Also check with main + DSpark weights (~75.50 GiB in use -> ~2,944 INT8 / ~4,928 INT4)
     dev_with_dspark_w = _MockDevice(
         {"bytes_limit": limit_bytes, "bytes_in_use": int(round(75.50 * gib))}
     )
-    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=1.0) == 3328
-    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=0.5) == 6016
+    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=1.0) == 2944
+    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=0.5) == 4928
 
     # Measured capacity is authoritative; tight telemetry never forces the fallback allocation.
     dev_tight = _MockDevice({"bytes_limit": limit_bytes, "bytes_in_use": int(round(92.0 * gib))})

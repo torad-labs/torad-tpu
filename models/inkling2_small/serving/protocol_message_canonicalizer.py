@@ -37,7 +37,12 @@ def _is_array(value: Any) -> bool:
 
 
 def _normalize_content(
-    message: Mapping[str, Any], role: str, message_index: int, separator: str, reject: bool,
+    message: Mapping[str, Any],
+    role: str,
+    message_index: int,
+    separator: str,
+    reject: bool,
+    non_text_placeholder: str | None = None,
 ) -> tuple[str | None, bool]:
     content = message.get("content")
     if content is None:
@@ -62,6 +67,8 @@ def _normalize_content(
         else:
             if reject:
                 raise UnsupportedModalityError(str(kind), role, message_index)
+            if non_text_placeholder is not None:
+                pieces.append(non_text_placeholder.format(kind=str(kind)))
             continue
         value = part.get(key)
         if not isinstance(value, str):
@@ -108,12 +115,13 @@ class ProtocolMessageCanonicalizerV3:
         *,
         merge_consecutive_system: bool = True,
         reject_non_text_modalities: bool = True,
+        non_text_placeholder: str | None = None,
         part_separator: str = "\n",
     ) -> CanonicalizedTranscriptV3:
         """Keep whitespace, flatten text parts, and merge compatible leading systems.
 
-        If non-text parts are allowed, omit them rather than inserting model
-        placeholders. Only leading system messages with the same metadata merge.
+        If non-text parts are allowed, omit them (or insert `non_text_placeholder`
+        when provided). Only leading system messages with the same metadata merge.
         """
         developers = flattened = 0
         normalized = []
@@ -129,7 +137,12 @@ class ProtocolMessageCanonicalizerV3:
                 if role not in _ROLES:
                     raise ValueError(f"message {i} has an unsupported role")
                 content, was_array = _normalize_content(
-                    message, role, i, part_separator, reject_non_text_modalities,
+                    message,
+                    role,
+                    i,
+                    part_separator,
+                    reject_non_text_modalities,
+                    non_text_placeholder=non_text_placeholder,
                 )
                 extras = deepcopy({key: value for key, value in message.items() if key not in ("role", "content")})
                 canonical_role = "system" if role == "developer" else role

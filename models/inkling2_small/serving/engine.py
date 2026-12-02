@@ -70,6 +70,7 @@ from models.inkling2_small.kernels.fused_ops import (
     GLOB_QGRS_PADDED_COLS,
     SWA_QKVGRS_PADDED_COLS,
     attn_res_mix_norm_v3,
+    dspark_paged_two_way_attn_v3,
     dspark_qk_rms_rope_v3,
     dspark_rms_rope_v3,
     dspark_two_way_attn_v3,
@@ -186,7 +187,9 @@ from models.inkling2_small.serving.prefix_cache import (
 from models.inkling2_small.serving.quest_and_h2d_bridge import (
     H2D_RESTORE_BATCH_PAGES,
     QuestPageBoundsV3,
+    build_batch_restore_dkv_pages_fn,
     build_batch_restore_gkv_pages_fn,
+    pack_dspark_pages_for_batch_restore,
     pack_host_pages_for_batch_restore,
     reset_quest_page_bounds_v3,
     restored_page_quest_bounds_v3,
@@ -436,16 +439,25 @@ class SessionSlotStatesV3(NamedTuple):
 
 
 class DSparkSlotKVStateV3(NamedTuple):
-    """Per-chip DSpark 5-layer split context KV cache + recurrent state for `slot_table_size` sessions (`axis 0 = C`)."""
+    """Per-chip DSpark 5-layer split context KV cache + recurrent state (`axis 0 = C`).
+
+    - 4 SWA draft layers (`0, 1, 3, 4`): `1024`-token per-slot ring (`bf16`), matching
+      `dflash.attention.sliding_window = 1024`.
+    - 1 Global draft layer (`2`): full-context `327K` paged `int8` pool (`page_size = 1024`)
+      aligned 1:1 with `GlobalKVPoolV3` physical pages and `block_tables` (5D with `L = 1`
+      and `(8, 1024)` sublane-aligned `bf16` scales so all TPU BlockSpec/DMA kernels reuse
+      their production 5D path natively).
+    """
     # 4 SWA draft layers (0, 1, 3, 4): 1024-token ring (clamped to `dspark_ctx` for tiny unit tests)
-    k_ctx_swa: jax.Array    # (C, 4, slot_table_size, H_kv=2, swa_ctx, 128) bf16
-    v_ctx_swa: jax.Array    # (C, 4, slot_table_size, H_kv=2, swa_ctx, 128) bf16
-    ctx_pos_swa: jax.Array  # (C, slot_table_size, swa_ctx) int32 (-1 if empty)
-    # 1 Global draft layer (2): 4096-token ring with 512-token pinned sink prefix
-    k_ctx_glob: jax.Array   # (C, slot_table_size, H_kv=2, dspark_ctx, 128) bf16
-    v_ctx_glob: jax.Array   # (C, slot_table_size, H_kv=2, dspark_ctx, 128) bf16
-    ctx_pos_glob: jax.Array # (C, slot_table_size, dspark_ctx) int32 (-1 if empty)
-    last_f_rnn: jax.Array   # (C, slot_table_size, HIDDEN_SIZE) bf16
+    k_ctx_swa: jax.Array      # (C, 4, slot_table_size, H_kv=2, swa_ctx, 128) bf16
+    v_ctx_swa: jax.Array      # (C, 4, slot_table_size, H_kv=2, swa_ctx, 128) bf16
+    ctx_pos_swa: jax.Array    # (C, slot_table_size, swa_ctx) int32 (-1 if empty)
+    # 1 Global draft layer (2): full-context paged INT8 pool sharing `block_tables` with `GlobalKVPoolV3`
+    k_pages_glob: jax.Array   # (C, 1, page_pool_size, H_kv=2, 1024, 128) int8
+    v_pages_glob: jax.Array   # (C, 1, page_pool_size, H_kv=2, 1024, 128) int8
+    k_scales_glob: jax.Array  # (C, 1, page_pool_size, H_kv=2, 8, 1024) bf16
+    v_scales_glob: jax.Array  # (C, 1, page_pool_size, H_kv=2, 8, 1024) bf16
+    last_f_rnn: jax.Array     # (C, slot_table_size, HIDDEN_SIZE) bf16
 
 
 # ---------------------------------------------------------------------------
@@ -2113,44 +2125,33 @@ def _dspark_commit_core(
     positions: jax.Array,
     slot_ids: jax.Array,
     valid_mask: jax.Array,
+    write_phys_pages: jax.Array,
+    write_page_offs: jax.Array,
     *,
     rope_freq_base: float,
 ) -> DSparkSlotKVStateV3:
-    """Per-chip DSpark split KV commit (1024 SWA ring + 4096 Global ring w/ 512 pinned sink) + `last_f_rnn`."""
+    """Per-chip DSpark split KV commit (1024 SWA ring + full-context paged INT8 Layer 2) + `last_f_rnn`."""
     bsz, n_t, _, _ = taps.shape
+    n_tok = int(bsz * n_t)
     swa_ctx = dkv.k_ctx_swa.shape[3]
-    glob_ctx = dkv.k_ctx_glob.shape[2]
     b_idx = jnp.arange(bsz, dtype=jnp.int32)
 
-    # Local layers (0, 1, 3, 4): 1024-slot ring; Global layer (2): 512 pinned sink prefix + circular tail
+    # Local layers (0, 1, 3, 4): 1024-slot ring
     slot_pos_swa = positions % swa_ctx  # (B, N_tok)
-    if glob_ctx > DSPARK_SINK_LEN:
-        tail_cap = glob_ctx - DSPARK_SINK_LEN
-        slot_pos_glob = jnp.where(
-            positions < DSPARK_SINK_LEN,
-            positions,
-            DSPARK_SINK_LEN + (jnp.maximum(positions - DSPARK_SINK_LEN, 0) % tail_cap),
-        )
-    else:
-        slot_pos_glob = positions % glob_ctx
-
     k_ctx_swa = dkv.k_ctx_swa
     v_ctx_swa = dkv.v_ctx_swa
     ctx_pos_swa = dkv.ctx_pos_swa
-    k_ctx_glob = dkv.k_ctx_glob
-    v_ctx_glob = dkv.v_ctx_glob
-    ctx_pos_glob = dkv.ctx_pos_glob
+    k_pages_glob = dkv.k_pages_glob
+    v_pages_glob = dkv.v_pages_glob
+    k_scales_glob = dkv.k_scales_glob
+    v_scales_glob = dkv.v_scales_glob
 
     s_2d = slot_ids[:, None]
     valid_swa = dspark_swa_ring_valid_mask(valid_mask, ring_size=swa_ctx)
-    valid_glob = dspark_swa_ring_valid_mask(valid_mask, ring_size=glob_ctx)
     pos_swa_safe = jnp.where(valid_swa, slot_pos_swa, jnp.int32(swa_ctx))
-    pos_glob_safe = jnp.where(valid_glob, slot_pos_glob, jnp.int32(glob_ctx))
-
     ctx_pos_swa = ctx_pos_swa.at[s_2d, pos_swa_safe].set(positions, mode="drop")
-    ctx_pos_glob = ctx_pos_glob.at[s_2d, pos_glob_safe].set(positions, mode="drop")
 
-    # Single MXU BF16->FP32 matmul over all 5 DSpark layers (replaces 301 MB taps.astype(f32) copy + 5 VPU einsums!)
+    # Single MXU BF16->FP32 matmul over all 5 DSpark layers
     taps_bf16 = taps if taps.dtype == jnp.bfloat16 else taps.astype(jnp.bfloat16)  # (B, N_tok, 8, D)
     all_mixed = jnp.einsum(
         "lt,bntd->lbnd",
@@ -2161,7 +2162,6 @@ def _dspark_commit_core(
     s_idx = slot_ids[:, None, None]                         # (B, 1, 1)
     h2_idx = jnp.arange(2, dtype=jnp.int32)[None, :, None]  # (1, 2, 1)
     p_idx_swa = pos_swa_safe[:, None, :]                    # (B, 1, N_tok)
-    p_idx_glob = pos_glob_safe[:, None, :]                  # (B, 1, N_tok)
     for il in range(5):
         ctx_h = _rms_norm(all_mixed[il], dw.dflare_norm[il], RMS_NORM_EPS)  # (B, N_tok, D)
         # Fused W8A8 KV context projection: [w_k_ctx(256), w_v_ctx(256)] -> 512
@@ -2169,15 +2169,48 @@ def _dspark_commit_core(
         k_c = kv_c[..., 0:256].reshape(bsz, n_t, 2, HEAD_DIM)
         v_c = kv_c[..., 256:512].reshape(bsz, n_t, 2, HEAD_DIM)
         k_c = dspark_rms_rope_v3(k_c, dw.k_ctx_norm[il], positions, freq_base=rope_freq_base, eps=RMS_NORM_EPS)
-        kc_t = k_c.transpose(0, 2, 1, 3)
-        vc_t = v_c.transpose(0, 2, 1, 3)
         if il in _DSPARK_LOCAL_IDX:
             swa_i = _DSPARK_LOCAL_IDX[il]
+            kc_t = k_c.transpose(0, 2, 1, 3)
+            vc_t = v_c.transpose(0, 2, 1, 3)
             k_ctx_swa = k_ctx_swa.at[swa_i, s_idx, h2_idx, p_idx_swa].set(kc_t, mode="drop")
             v_ctx_swa = v_ctx_swa.at[swa_i, s_idx, h2_idx, p_idx_swa].set(vc_t, mode="drop")
         else:
-            k_ctx_glob = k_ctx_glob.at[s_idx, h2_idx, p_idx_glob].set(kc_t, mode="drop")
-            v_ctx_glob = v_ctx_glob.at[s_idx, h2_idx, p_idx_glob].set(vc_t, mode="drop")
+            gkq, gksc, gvq, gvsc = quantize_kv_tokens(k_c, v_c, dtype=jnp.int8)
+            gksc = jnp.where(jnp.isfinite(gksc), gksc, jnp.zeros_like(gksc))
+            gvsc = jnp.where(jnp.isfinite(gvsc), gvsc, jnp.zeros_like(gvsc))
+            gkq_5 = gkq[None, ...]
+            gvq_5 = gvq[None, ...]
+            gksc_5 = gksc[None, ...]
+            gvsc_5 = gvsc[None, ...]
+            if n_tok <= 256:
+                k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = update_global_kv_pages_v3(
+                    k_pages_glob,
+                    v_pages_glob,
+                    k_scales_glob,
+                    v_scales_glob,
+                    gkq_5,
+                    gvq_5,
+                    write_phys_pages,
+                    write_page_offs,
+                    valid_mask,
+                    k_new_sc=gksc_5,
+                    v_new_sc=gvsc_5,
+                )
+            else:
+                k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = scatter_global_kv_masked(
+                    k_pages_glob,
+                    v_pages_glob,
+                    k_scales_glob,
+                    v_scales_glob,
+                    gkq_5,
+                    gvq_5,
+                    gksc_5,
+                    gvsc_5,
+                    write_phys_pages,
+                    write_page_offs,
+                    valid_mask,
+                )
 
     # Update per-slot `last_f_rnn` ONLY on the single last valid position (up to 2048x less work on prefill!)
     any_valid = jnp.any(valid_mask, axis=1)                        # (B,)
@@ -2200,28 +2233,37 @@ def _dspark_commit_core(
         k_ctx_swa=k_ctx_swa,
         v_ctx_swa=v_ctx_swa,
         ctx_pos_swa=ctx_pos_swa,
-        k_ctx_glob=k_ctx_glob,
-        v_ctx_glob=v_ctx_glob,
-        ctx_pos_glob=ctx_pos_glob,
+        k_pages_glob=k_pages_glob,
+        v_pages_glob=v_pages_glob,
+        k_scales_glob=k_scales_glob,
+        v_scales_glob=v_scales_glob,
         last_f_rnn=last_f_rnn,
     )
 
 
 def _make_dspark_commit_fn(mesh: Mesh, *, rope_freq_base: float):
-    """Commit target hidden-state taps `(B, N_tok, 8, D)` into DSpark's split 5-layer KV cache & `last_f_rnn`."""
+    """Commit target hidden-state taps `(B, N_tok, 8, D)` into DSpark's 5-layer KV cache & `last_f_rnn`."""
 
-    def _body(dw, dkv, taps, positions, slot_ids, valid_mask):
+    def _body(dw, dkv, taps, positions, slot_ids, valid_mask, write_phys_pages, write_page_offs):
         dw = jax.tree.map(lambda a: a[0], dw)
         dkv = jax.tree.map(lambda a: a[0], dkv)
         new_dkv = _dspark_commit_core(
-            dw, dkv, taps, positions, slot_ids, valid_mask, rope_freq_base=rope_freq_base
+            dw,
+            dkv,
+            taps,
+            positions,
+            slot_ids,
+            valid_mask,
+            write_phys_pages,
+            write_page_offs,
+            rope_freq_base=rope_freq_base,
         )
         return jax.tree.map(lambda a: a[None, ...], new_dkv)
 
     return jax.jit(
         jax.shard_map(
             _body, mesh=mesh,
-            in_specs=(P("tp"), P("tp"), P(), P(), P(), P()),
+            in_specs=(P("tp"), P("tp"), P(), P(), P(), P(), P(), P()),
             out_specs=P("tp"),
             check_vma=False,
         ),
@@ -2410,6 +2452,8 @@ def _make_plain_decode_step_fn(
                 q_positions,
                 slot_ids,
                 (valid_batch & (~row_nonfinite))[:, None],
+                write_phys_pages,
+                write_page_offs,
                 rope_freq_base=dspark_rope_freq_base,
             )
             return (
@@ -2472,10 +2516,13 @@ def _dspark_draft7_core(
     anchor_tokens: jax.Array,
     anchor_pos: jax.Array,
     slot_ids: jax.Array,
+    block_tables: jax.Array,
     *,
     rope_freq_base: float,
     final_logit_softcapping: float,
     unpadded_vocab_size: int,
+    global_num_splits: int = 1,
+    shared_prefix_pages: int | jax.Array = 0,
     stochastic_mode: str = "greedy",
     temps: jax.Array | None = None,
     top_ps: jax.Array | None = None,
@@ -2524,16 +2571,14 @@ def _dspark_draft7_core(
     blk_pos = anchor_pos[:, None] + jnp.arange(block, dtype=jnp.int32)[None, :]  # (B, 8)
 
     ctx_pos_swa = dkv.ctx_pos_swa[slot_ids]    # (B, swa_ctx)
-    ctx_pos_glob = dkv.ctx_pos_glob[slot_ids]  # (B, glob_ctx)
     ctx_valid_swa = (
         (ctx_pos_swa >= 0)
         & (ctx_pos_swa < anchor_pos[:, None])
-        & ((anchor_pos[:, None] - ctx_pos_swa) < SLIDING_WINDOW_SIZE)
+        & ((anchor_pos[:, None] - ctx_pos_swa) <= SLIDING_WINDOW_SIZE)
     )
-    ctx_valid_glob = (ctx_pos_glob >= 0) & (ctx_pos_glob < anchor_pos[:, None])
     f_rnn = dkv.last_f_rnn[slot_ids]  # (B, D) bf16 (resident on TPU!)
 
-    # 2. 5 Dense Transformer Layers with Pallas W8A8 Linears (fixes XLA M=8 cliff!) + VMEM RoPE + 2-Way Online Softmax
+    # 2. 5 Dense Transformer Layers with Pallas W8A8 Linears + VMEM RoPE + Full-Context Paged Layer 2
     for il in range(5):
         res = cur
         h = _rms_norm(cur, dw.attn_norm[il], RMS_NORM_EPS)
@@ -2550,16 +2595,26 @@ def _dspark_draft7_core(
             swa_i = _DSPARK_LOCAL_IDX[il]
             k_ctx_l = dkv.k_ctx_swa[swa_i, slot_ids]  # (B, 2, swa_ctx, 128) bf16
             v_ctx_l = dkv.v_ctx_swa[swa_i, slot_ids]
-            ctx_valid = ctx_valid_swa
+            a_out = dspark_two_way_attn_v3(
+                q, k_blk, v_blk, k_ctx_l, v_ctx_l, ctx_valid_swa,
+                scale=scale, flatten_heads=True,
+            )  # (B, block, 1536) bf16
         else:
-            k_ctx_l = dkv.k_ctx_glob[slot_ids]        # (B, 2, glob_ctx, 128) bf16
-            v_ctx_l = dkv.v_ctx_glob[slot_ids]
-            ctx_valid = ctx_valid_glob
-
-        a_out = dspark_two_way_attn_v3(
-            q, k_blk, v_blk, k_ctx_l, v_ctx_l, ctx_valid,
-            scale=scale, flatten_heads=True,
-        )  # (B, block, 1536) bf16
+            a_out = dspark_paged_two_way_attn_v3(
+                q,
+                k_blk,
+                v_blk,
+                dkv.k_pages_glob,
+                dkv.v_pages_glob,
+                dkv.k_scales_glob,
+                dkv.v_scales_glob,
+                block_tables,
+                anchor_pos,
+                num_splits=global_num_splits,
+                shared_prefix_pages=shared_prefix_pages,
+                scale=scale,
+                flatten_heads=True,
+            )  # (B, block, 1536) bf16
 
         o_loc = w8a8_dense_pallas_v3(a_out, dw.w_o_i8, dw.w_o_sc, layer_idx=il)
         o_sum = _ds_psum_tp(o_loc)
@@ -2921,9 +2976,12 @@ def _make_fused_dspark_step_fn(
             anchor_tokens,
             anchor_pos,
             slot_ids,
+            block_tables,
             rope_freq_base=dspark_rope_freq_base,
             final_logit_softcapping=dspark_final_logit_softcapping,
             unpadded_vocab_size=dspark_unpadded_vocab_size,
+            global_num_splits=global_num_splits,
+            shared_prefix_pages=(shared_prefix_pages if enable_shared_prefix else 0),
             stochastic_mode=stochastic_mode,
             temps=temps,
             top_ps=top_ps,
@@ -3272,7 +3330,15 @@ def _make_fused_dspark_step_fn(
 
         # 6. On-device DSpark KV commit + `last_f_rnn` update ONLY for accepted positions `[0..n_accepts)`!
         final_dkv = _dspark_commit_core(
-            dw, dkv, taps8, qpos8, slot_ids, accept_mask, rope_freq_base=dspark_rope_freq_base
+            dw,
+            dkv,
+            taps8,
+            qpos8,
+            slot_ids,
+            accept_mask,
+            write_phys8,
+            write_offs8,
+            rope_freq_base=dspark_rope_freq_base,
         )
 
         # 7. On-device next-step metadata advance (<2 us, masks any EOS row to valid_batch=0!)
@@ -3574,9 +3640,10 @@ class LiveTPUv3Engine:
                 k_ctx_swa=_alloc((4, self.slot_table_size, 2, self.dspark_swa_len, HEAD_DIM), jnp.bfloat16),
                 v_ctx_swa=_alloc((4, self.slot_table_size, 2, self.dspark_swa_len, HEAD_DIM), jnp.bfloat16),
                 ctx_pos_swa=_alloc((self.slot_table_size, self.dspark_swa_len), jnp.int32, fill_val=-1),
-                k_ctx_glob=_alloc((self.slot_table_size, 2, self.dspark_ctx_len, HEAD_DIM), jnp.bfloat16),
-                v_ctx_glob=_alloc((self.slot_table_size, 2, self.dspark_ctx_len, HEAD_DIM), jnp.bfloat16),
-                ctx_pos_glob=_alloc((self.slot_table_size, self.dspark_ctx_len), jnp.int32, fill_val=-1),
+                k_pages_glob=_alloc((1, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), jnp.int8),
+                v_pages_glob=_alloc((1, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), jnp.int8),
+                k_scales_glob=_alloc((1, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
+                v_scales_glob=_alloc((1, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
                 last_f_rnn=_alloc((self.slot_table_size, HIDDEN_SIZE), jnp.bfloat16),
             )
 
@@ -3635,6 +3702,7 @@ class LiveTPUv3Engine:
                 mesh=self.mesh,
                 nvme_cache_dir=self.kv_disk_cache_dir,
                 max_nvme_bytes=max(1, int(kv_disk_budget_bytes)),
+                include_dspark_global=(dspark_weights is not None),
             )
             if self.prefix_cache is not None:
                 self.prefix_cache.set_on_snapshot_attached(self.tiered_kv.attach_snapshot)
@@ -3694,10 +3762,15 @@ class LiveTPUv3Engine:
         )
         self._extract_gkv_page_fn = self._build_extract_gkv_page_fn()
         self._restore_gkv_page_fn = self._build_restore_gkv_page_fn()
+        self._extract_dkv_page_fn = self._build_extract_dkv_page_fn() if self.dkv is not None else None
+        self._restore_dkv_page_fn = self._build_restore_dkv_page_fn() if self.dkv is not None else None
         self._reset_quest_page_fn = (
             self._build_reset_quest_page_fn() if self.quest_top_k_pages is not None else None
         )
         self._batch_restore_gkv_pages_fn = build_batch_restore_gkv_pages_fn(self.mesh)
+        self._batch_restore_dkv_pages_fn = (
+            build_batch_restore_dkv_pages_fn(self.mesh) if self.dkv is not None else None
+        )
         self._fused_extract_boundary_fn = build_extract_slot_boundary_tuple_fn(self.mesh)
         self._hybrid_extract_boundary_fn = (
             build_hybrid_extract_slot_boundary_tuple_fn(self.mesh) if is_hyb else None
@@ -3812,13 +3885,8 @@ class LiveTPUv3Engine:
     def _build_reset_dkv_slot_fn(self):
         def _body(dkv, slot_id):
             dkv = jax.tree.map(lambda a: a[0], dkv)
-            dkv = DSparkSlotKVStateV3(
-                k_ctx_swa=dkv.k_ctx_swa,
-                v_ctx_swa=dkv.v_ctx_swa,
+            dkv = dkv._replace(
                 ctx_pos_swa=dkv.ctx_pos_swa.at[slot_id].set(jnp.int32(-1)),
-                k_ctx_glob=dkv.k_ctx_glob,
-                v_ctx_glob=dkv.v_ctx_glob,
-                ctx_pos_glob=dkv.ctx_pos_glob.at[slot_id].set(jnp.int32(-1)),
                 last_f_rnn=dkv.last_f_rnn.at[slot_id].set(jnp.bfloat16(0.0)),
             )
             return jax.tree.map(lambda a: a[None, ...], dkv)
@@ -3891,9 +3959,6 @@ class LiveTPUv3Engine:
                 d.k_ctx_swa[:, slot_id],
                 d.v_ctx_swa[:, slot_id],
                 d.ctx_pos_swa[slot_id],
-                d.k_ctx_glob[slot_id],
-                d.v_ctx_glob[slot_id],
-                d.ctx_pos_glob[slot_id],
                 d.last_f_rnn[slot_id],
             )
             return jax.tree.map(lambda a: a[None, ...], out)
@@ -3905,14 +3970,11 @@ class LiveTPUv3Engine:
     def _build_restore_dkv_slot_fn(self):
         def _body(dkv, slot_id, snap):
             d = jax.tree.map(lambda a: a[0], dkv)
-            k_swa, v_swa, p_swa, k_glob, v_glob, p_glob, f_rnn = jax.tree.map(lambda a: a[0], snap)
-            out = DSparkSlotKVStateV3(
+            k_swa, v_swa, p_swa, f_rnn = jax.tree.map(lambda a: a[0], snap)
+            out = d._replace(
                 k_ctx_swa=d.k_ctx_swa.at[:, slot_id].set(k_swa),
                 v_ctx_swa=d.v_ctx_swa.at[:, slot_id].set(v_swa),
                 ctx_pos_swa=d.ctx_pos_swa.at[slot_id].set(p_swa),
-                k_ctx_glob=d.k_ctx_glob.at[slot_id].set(k_glob),
-                v_ctx_glob=d.v_ctx_glob.at[slot_id].set(v_glob),
-                ctx_pos_glob=d.ctx_pos_glob.at[slot_id].set(p_glob),
                 last_f_rnn=d.last_f_rnn.at[slot_id].set(f_rnn),
             )
             return jax.tree.map(lambda a: a[None, ...], out)
@@ -3935,7 +3997,7 @@ class LiveTPUv3Engine:
             d = jax.tree.map(lambda a: a[0], dkv)
             swa_kr, swa_vr, swa_ks, swa_vs, swa_rp = jax.tree.map(lambda a: a[0], swa)
             ck, cv, cap, cfp = jax.tree.map(lambda a: a[0], conv)
-            k_swa, v_swa, p_swa, k_glob, v_glob, p_glob, f_rnn = jax.tree.map(lambda a: a[0], dsnap)
+            k_swa, v_swa, p_swa, f_rnn = jax.tree.map(lambda a: a[0], dsnap)
             out_s = SessionSlotStatesV3(
                 swa_k_ring=s.swa_k_ring.at[:, slot_id].set(swa_kr),
                 swa_v_ring=s.swa_v_ring.at[:, slot_id].set(swa_vr),
@@ -3947,13 +4009,10 @@ class LiveTPUv3Engine:
                 conv_attn_post=s.conv_attn_post.at[:, slot_id].set(cap),
                 conv_ffn_post=s.conv_ffn_post.at[:, slot_id].set(cfp),
             )
-            out_d = DSparkSlotKVStateV3(
+            out_d = d._replace(
                 k_ctx_swa=d.k_ctx_swa.at[:, slot_id].set(k_swa),
                 v_ctx_swa=d.v_ctx_swa.at[:, slot_id].set(v_swa),
                 ctx_pos_swa=d.ctx_pos_swa.at[slot_id].set(p_swa),
-                k_ctx_glob=d.k_ctx_glob.at[slot_id].set(k_glob),
-                v_ctx_glob=d.v_ctx_glob.at[slot_id].set(v_glob),
-                ctx_pos_glob=d.ctx_pos_glob.at[slot_id].set(p_glob),
                 last_f_rnn=d.last_f_rnn.at[slot_id].set(f_rnn),
             )
             return jax.tree.map(lambda a: a[None, ...], out_s), jax.tree.map(lambda a: a[None, ...], out_d)
@@ -4096,6 +4155,55 @@ class LiveTPUv3Engine:
             donate_argnums=(0,),
         )
 
+    def _build_extract_dkv_page_fn(self):
+        def _body(dkv, phys_page):
+            d = jax.tree.map(lambda a: a[0], dkv)
+            out = (
+                d.k_pages_glob[:, phys_page],
+                d.v_pages_glob[:, phys_page],
+                d.k_scales_glob[:, phys_page, :, 0, :],
+                d.v_scales_glob[:, phys_page, :, 0, :],
+            )
+            return jax.tree.map(lambda a: a[None, ...], out)
+
+        return jax.jit(
+            jax.shard_map(_body, mesh=self.mesh, in_specs=(P("tp"), P()), out_specs=P("tp"), check_vma=False)
+        )
+
+    def _build_restore_dkv_page_fn(self):
+        def _body(dkv, phys_page, page_tup):
+            d = jax.tree.map(lambda a: a[0], dkv)
+            kp, vp, ks_1x, vs_1x = jax.tree.map(lambda a: a[0], page_tup)
+            ks_8x = jnp.broadcast_to(ks_1x[:, :, None, :], d.k_scales_glob[:, 0].shape)
+            vs_8x = jnp.broadcast_to(vs_1x[:, :, None, :], d.v_scales_glob[:, 0].shape)
+            out = d._replace(
+                k_pages_glob=d.k_pages_glob.at[:, phys_page].set(kp.astype(d.k_pages_glob.dtype)),
+                v_pages_glob=d.v_pages_glob.at[:, phys_page].set(vp.astype(d.v_pages_glob.dtype)),
+                k_scales_glob=d.k_scales_glob.at[:, phys_page].set(ks_8x.astype(d.k_scales_glob.dtype)),
+                v_scales_glob=d.v_scales_glob.at[:, phys_page].set(vs_8x.astype(d.v_scales_glob.dtype)),
+            )
+            return jax.tree.map(lambda a: a[None, ...], out)
+
+        return jax.jit(
+            jax.shard_map(
+                _body,
+                mesh=self.mesh,
+                in_specs=(P("tp"), P(), P("tp")),
+                out_specs=P("tp"),
+                check_vma=False,
+            ),
+            donate_argnums=(0,),
+        )
+
+    def _extract_tier_page_dev(self, phys_page: int) -> Any:
+        pid = jnp.int32(phys_page)
+        gkv_p = self._extract_gkv_page_fn(self.gkv, pid)
+        extract_d = getattr(self, "_extract_dkv_page_fn", None)
+        if self.dkv is not None and extract_d is not None:
+            dkv_p = extract_d(self.dkv, pid)
+            return (*gkv_p, *dkv_p)
+        return gkv_p
+
     def _put_sharded_np_tree(self, tree: Any) -> Any:
         """Single batched PJRT pytree H2D transfer across `tp` (eliminates 64x serial `device_put` stalls!)."""
         return jax.device_put(tree, self.sharding_tp)
@@ -4110,9 +4218,18 @@ class LiveTPUv3Engine:
         tail_len = total % BLOCKSPEC_PAGE_SIZE
         if tail_len <= 0:
             raise ValueError(f"Expected non-zero tail_len for total={total}")
-        kp_d, vp_d, ks_d, vs_d = jax.device_get(
-            self._extract_gkv_page_fn(self.gkv, jnp.int32(tail_phys_page))
-        )
+        extracted = jax.device_get(self._extract_tier_page_dev(tail_phys_page))
+        kp_d, vp_d, ks_d, vs_d = extracted[:4]
+        if len(extracted) == 8:
+            dkp_d, dvp_d, dks_d, dvs_d = extracted[4:]
+            ds_kw: dict[str, Any] = {
+                "dspark_k_tail": dkp_d[..., :tail_len, :],
+                "dspark_v_tail": dvp_d[..., :tail_len, :],
+                "dspark_k_sc_tail": dks_d[..., :tail_len],
+                "dspark_v_sc_tail": dvs_d[..., :tail_len],
+            }
+        else:
+            ds_kw = {}
         return SubPageTailSnapshot.from_device(
             k_tail=kp_d[..., :tail_len, :],
             v_tail=vp_d[..., :tail_len, :],
@@ -4121,6 +4238,7 @@ class LiveTPUv3Engine:
             tail_tokens=token_ids[total - tail_len :],
             total_tokens=total,
             boundary_snapshot=boundary_snapshot,
+            **ds_kw,
         )
 
     def _restore_subpage_tail(self, tail_phys_page: int, tail_snapshot: SubPageTailSnapshot) -> None:
@@ -4140,6 +4258,29 @@ class LiveTPUv3Engine:
         vs_full[..., :tl] = vst
         dev_tup = self._put_sharded_np_tree((kp_full, vp_full, ks_full, vs_full))
         self.gkv = self._restore_gkv_page_fn(self.gkv, jnp.int32(tail_phys_page), dev_tup)
+        restore_d = getattr(self, "_restore_dkv_page_fn", None)
+        if (
+            self.dkv is not None
+            and restore_d is not None
+            and tail_snapshot.dspark_k_tail is not None
+            and tail_snapshot.dspark_v_tail is not None
+            and tail_snapshot.dspark_k_sc_tail is not None
+            and tail_snapshot.dspark_v_sc_tail is not None
+        ):
+            dkt = np.asarray(tail_snapshot.dspark_k_tail)
+            dvt = np.asarray(tail_snapshot.dspark_v_tail)
+            dkst = np.asarray(tail_snapshot.dspark_k_sc_tail)
+            dvst = np.asarray(tail_snapshot.dspark_v_sc_tail)
+            dkp_full = np.zeros(dkt.shape[:-2] + (ps, dkt.shape[-1]), dtype=dkt.dtype)
+            dvp_full = np.zeros(dvt.shape[:-2] + (ps, dvt.shape[-1]), dtype=dvt.dtype)
+            dks_full = np.zeros(dkst.shape[:-1] + (ps,), dtype=dkst.dtype)
+            dvs_full = np.zeros(dvst.shape[:-1] + (ps,), dtype=dvst.dtype)
+            dkp_full[..., :tl, :] = dkt
+            dvp_full[..., :tl, :] = dvt
+            dks_full[..., :tl] = dkst
+            dvs_full[..., :tl] = dvst
+            d_dev_tup = self._put_sharded_np_tree((dkp_full, dvp_full, dks_full, dvs_full))
+            self.dkv = restore_d(self.dkv, jnp.int32(tail_phys_page), d_dev_tup)
 
     def _mirror_page_to_host_tier(
         self,
@@ -4157,7 +4298,7 @@ class LiveTPUv3Engine:
         ) or not allow_extract:
             return
         self._store_host_mirror(
-            page_hash, jax.device_get(self._extract_gkv_page_fn(self.gkv, jnp.int32(phys_page))),
+            page_hash, jax.device_get(self._extract_tier_page_dev(phys_page)),
             snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned,
         )
 
@@ -4170,12 +4311,33 @@ class LiveTPUv3Engine:
             page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
         ) or host_page is None:
             return
-        kp, vp, ks, vs = host_page
-        page = tier.normalize_page(KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs))
+        if len(host_page) == 8:
+            kp, vp, ks, vs, dkp, dvp, dks, dvs = host_page
+            raw_page = KVPage(
+                k=kp, v=vp, k_scales=ks, v_scales=vs,
+                dspark_k=dkp, dspark_v=dvp, dspark_k_scales=dks, dspark_v_scales=dvs,
+            )
+        else:
+            kp, vp, ks, vs = host_page
+            raw_page = KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs)
+        page = tier.normalize_page(raw_page)
         scrubber = getattr(self, "kv_page_scrubber", None)
         if scrubber is not None:
             try:
                 scrubber.register_page(page_hash, page.k, page.v, page.k_scales, page.v_scales)
+                if (
+                    page.dspark_k is not None
+                    and page.dspark_v is not None
+                    and page.dspark_k_scales is not None
+                    and page.dspark_v_scales is not None
+                ):
+                    scrubber.register_page(
+                        b"dspark:" + page_hash,
+                        page.dspark_k,
+                        page.dspark_v,
+                        page.dspark_k_scales,
+                        page.dspark_v_scales,
+                    )
             except Exception as exc:
                 print(f"[kv mirror] checksum registration failed: {exc}", file=sys.stderr)
         tier.insert_page(
@@ -4303,16 +4465,68 @@ class LiveTPUv3Engine:
                 self.tiered_kv.sweep_ttls(now)
         return directive
 
+    def _uses_paged_dspark_kv(self) -> bool:
+        """True iff this engine holds a real paged DSpark Layer-2 KV pool."""
+        dkv = getattr(self, "dkv", None)
+        return dkv is not None and hasattr(dkv, "k_pages_glob")
+
+    def _boundary_dspark_compatible(
+        self,
+        snap: BoundarySnapshot | None,
+        tail: SubPageTailSnapshot | None = None,
+    ) -> bool:
+        """Verify cached boundary/tail snapshots match the active paged DSpark Layer-2 layout."""
+        if not self._uses_paged_dspark_kv():
+            return True
+        if snap is None or snap.dspark_state is None or len(snap.dspark_state) != 4:
+            return False
+        if tail is not None and (
+            tail.dspark_k_tail is None
+            or tail.dspark_v_tail is None
+            or tail.dspark_k_sc_tail is None
+            or tail.dspark_v_sc_tail is None
+        ):
+            return False
+        return True
+
     def _verified_tier_restore_page(self, page_hash: bytes) -> tuple[KVPage, BoundarySnapshot | None] | None:
         tier = self.tiered_kv
         restored = tier.get_restore_page(page_hash) if tier is not None else None
+        if restored is None:
+            return None
+        page, snap = restored
+        has_paged_dspark = self._uses_paged_dspark_kv()
+        if has_paged_dspark:
+            if (
+                page.dspark_k is None
+                or page.dspark_v is None
+                or page.dspark_k_scales is None
+                or page.dspark_v_scales is None
+            ):
+                return None
+            if (
+                not bool(np.all(np.isfinite(np.asarray(page.dspark_k_scales, dtype=np.float32))))
+                or not bool(np.all(np.isfinite(np.asarray(page.dspark_v_scales, dtype=np.float32))))
+            ):
+                return None
+            if snap is not None and not self._boundary_dspark_compatible(snap):
+                snap = None
         scrubber = getattr(self, "kv_page_scrubber", None)
-        if restored is not None and scrubber is not None:
-            page, _ = restored
+        if scrubber is not None:
             result = scrubber.verify_page(page_hash, page.k, page.v, page.k_scales, page.v_scales)
             if not result.ok and (getattr(result, "quarantined", False) or result.reason != "unregistered"):
                 return None
-        return restored
+            if has_paged_dspark and page.dspark_k is not None:
+                d_res = scrubber.verify_page(
+                    b"dspark:" + page_hash,
+                    page.dspark_k,
+                    page.dspark_v,
+                    page.dspark_k_scales,
+                    page.dspark_v_scales,
+                )
+                if not d_res.ok and (getattr(d_res, "quarantined", False) or d_res.reason != "unregistered"):
+                    return None
+        return page, snap
 
     def _restore_host_pages_if_needed(
         self,
@@ -4424,6 +4638,20 @@ class LiveTPUv3Engine:
                     jax.device_put(phys_arr, self._sharding_rep),
                     self._put_sharded_np_tree(batch_np),
                 )
+                batch_restore_d = getattr(self, "_batch_restore_dkv_pages_fn", None)
+                if getattr(self, "dkv", None) is not None and batch_restore_d is not None:
+                    ds_packed = pack_dspark_pages_for_batch_restore(
+                        [it[3] for it in chunk],
+                        [it[2] for it in chunk],
+                        batch_cap=cap,
+                    )
+                    if ds_packed is not None:
+                        ds_phys, ds_batch = ds_packed
+                        self.dkv = batch_restore_d(
+                            self.dkv,
+                            jax.device_put(ds_phys, self._sharding_rep),
+                            self._put_sharded_np_tree(ds_batch),
+                        )
                 for p_parent, p_h, p_phys, _kvp, p_snap in chunk:
                     canon, deduped = self.prefix_cache.insert_or_pin_page(
                         p_parent, p_h, p_phys, snapshot=p_snap
@@ -4515,6 +4743,18 @@ class LiveTPUv3Engine:
                     self.gkv, jax.device_put(phys_arr, self._sharding_rep),
                     self._put_sharded_np_tree(batch_np),
                 )
+                batch_restore_d = getattr(self, "_batch_restore_dkv_pages_fn", None)
+                if getattr(self, "dkv", None) is not None and batch_restore_d is not None:
+                    ds_packed = pack_dspark_pages_for_batch_restore(
+                        [it[3] for it in chunk], [it[2] for it in chunk], batch_cap=cap,
+                    )
+                    if ds_packed is not None:
+                        ds_phys, ds_batch = ds_packed
+                        self.dkv = batch_restore_d(
+                            self.dkv,
+                            jax.device_put(ds_phys, self._sharding_rep),
+                            self._put_sharded_np_tree(ds_batch),
+                        )
                 for idx, h, phys, _, snapshot in chunk:
                     canon = pin(idx, h, phys, snapshot=snapshot)
                     allocated.remove(phys)
@@ -4807,8 +5047,9 @@ class LiveTPUv3Engine:
         return returned
 
     def wait_until_idle(self) -> None:
-        """Block until every program already dispatched has finished on the device."""
-        jax.block_until_ready((self.gkv, self.slots))
+        """Block until every program already dispatched (including DSpark KV commits) has finished on device."""
+        targets = (self.gkv, self.slots, self.dkv) if self.dkv is not None else (self.gkv, self.slots)
+        jax.block_until_ready(targets)
 
     @property
     def free_slot_count(self) -> int:
@@ -4928,8 +5169,19 @@ class LiveTPUv3Engine:
 
         tail_snap: SubPageTailSnapshot | None = None
         if job.device_tail_tuple is not None:
-            kp_d, vp_d, ks_d, vs_d = jax.device_get(job.device_tail_tuple)
+            tail_host = jax.device_get(job.device_tail_tuple)
+            kp_d, vp_d, ks_d, vs_d = tail_host[:4]
             tail_len = total % BLOCKSPEC_PAGE_SIZE
+            if len(tail_host) == 8:
+                dkp_d, dvp_d, dks_d, dvs_d = tail_host[4:]
+                ds_kw: dict[str, Any] = {
+                    "dspark_k_tail": dkp_d[..., :tail_len, :],
+                    "dspark_v_tail": dvp_d[..., :tail_len, :],
+                    "dspark_k_sc_tail": dks_d[..., :tail_len],
+                    "dspark_v_sc_tail": dvs_d[..., :tail_len],
+                }
+            else:
+                ds_kw = {}
             tail_snap = SubPageTailSnapshot.from_device(
                 k_tail=kp_d[..., :tail_len, :],
                 v_tail=vp_d[..., :tail_len, :],
@@ -4938,6 +5190,7 @@ class LiveTPUv3Engine:
                 tail_tokens=job.token_ids[total - tail_len :],
                 total_tokens=total,
                 boundary_snapshot=end_snap,
+                **ds_kw,
             )
         if self._async_snapshotter is not None:
             self._async_snapshotter.wait_for_hashes(job.cached_page_hashes)
@@ -5065,7 +5318,7 @@ class LiveTPUv3Engine:
             if selected:
                 try:
                     dev_pages = [
-                        extract_fn(self.gkv, jnp.int32(phys))
+                        self._extract_tier_page_dev(phys)
                         for _h, phys, _s, _bt, _par in selected
                     ]
                     host_pages = jax.device_get(dev_pages)
@@ -5118,7 +5371,7 @@ class LiveTPUv3Engine:
             if tier.refresh_resident_page(h, snapshot=None, boundary_tokens=0):
                 mirrors.append((idx, None))
             elif batch_size:
-                batch.append((idx, self._extract_gkv_page_fn(self.gkv, jnp.int32(phys))))
+                batch.append((idx, self._extract_tier_page_dev(phys)))
                 if len(batch) == batch_size:
                     drain_batch()
         if batch:
@@ -5187,7 +5440,7 @@ class LiveTPUv3Engine:
                     dev_boundary = self._snap_extract_fn(self.slots, self.dkv, jnp.int32(sess.slot_id))
                     tail_phys = sess.page_table[full_pages] if total % BLOCKSPEC_PAGE_SIZE else None
                     tail_dev = (
-                        self._extract_gkv_page_fn(self.gkv, jnp.int32(tail_phys))
+                        self._extract_tier_page_dev(tail_phys)
                         if tail_phys is not None else None
                     )
                     self._async_turn_parker.submit(PendingTurnParkJob(
@@ -5633,11 +5886,13 @@ class LiveTPUv3Engine:
             lambda: self._dspark_commit_fn.lower(*args), executor, shape_desc=shape_desc,
         )
 
-    def _commit_prefill_taps(self, taps, positions, slot_ids, valid_mask):
+    def _commit_prefill_taps(self, taps, positions, slot_ids, valid_mask, write_phys, write_offs):
         metadata = self._put_replicated(
             np.asarray(positions, dtype=np.int32),
             np.asarray(slot_ids, dtype=np.int32),
             np.asarray(valid_mask, dtype=np.bool_),
+            np.asarray(write_phys, dtype=np.int32),
+            np.asarray(write_offs, dtype=np.int32),
         )
         args = (self._dspark_arrs, self.dkv, taps, *metadata)
         program, _ = self._prefill_commit_program(positions.shape[0], positions.shape[1], args)
@@ -5892,21 +6147,26 @@ class LiveTPUv3Engine:
                         prompt_tokens, precomputed_hashes=plan.page_hashes
                     )
                     if pmatch.matched_tokens > 0 and pmatch.boundary_snapshot is not None:
-                        sess.page_table = list(pmatch.phys_pages)
-                        sess.cached_page_hashes = list(pmatch.page_hashes)
-                        if self.tiered_kv is not None:
-                            self.tiered_kv.touch_pages(sess.cached_page_hashes)
-                        self._ensure_initial_prefill_pages(
-                            sess, len(prompt_tokens), start_pos=pmatch.matched_tokens
-                        )
-                        if pmatch.tail_snapshot is not None:
-                            tail_page_idx = pmatch.matched_pages
-                            self._restore_subpage_tail(sess.page_table[tail_page_idx], pmatch.tail_snapshot)
-                        self._restore_slot_boundary(sess.slot_id, pmatch.boundary_snapshot)
-                        sess.prefill_pos = pmatch.matched_tokens
-                        sess.dspark_pos = pmatch.matched_tokens
-                        sess.prefill_tokens = list(prompt_tokens)
-                        return sess
+                        if not self._boundary_dspark_compatible(
+                            pmatch.boundary_snapshot, pmatch.tail_snapshot
+                        ):
+                            self.prefix_cache.release_pages(pmatch.page_hashes)
+                        else:
+                            sess.page_table = list(pmatch.phys_pages)
+                            sess.cached_page_hashes = list(pmatch.page_hashes)
+                            if self.tiered_kv is not None:
+                                self.tiered_kv.touch_pages(sess.cached_page_hashes)
+                            self._ensure_initial_prefill_pages(
+                                sess, len(prompt_tokens), start_pos=pmatch.matched_tokens
+                            )
+                            if pmatch.tail_snapshot is not None:
+                                tail_page_idx = pmatch.matched_pages
+                                self._restore_subpage_tail(sess.page_table[tail_page_idx], pmatch.tail_snapshot)
+                            self._restore_slot_boundary(sess.slot_id, pmatch.boundary_snapshot)
+                            sess.prefill_pos = pmatch.matched_tokens
+                            sess.dspark_pos = pmatch.matched_tokens
+                            sess.prefill_tokens = list(prompt_tokens)
+                            return sess
                 else:
                     match = (
                         self._async_snapshotter.match_prefix(prompt_tokens)
@@ -5914,13 +6174,16 @@ class LiveTPUv3Engine:
                         else self.prefix_cache.match_prefix(prompt_tokens)
                     )
                     if match.matched_pages > 0 and match.snapshot is not None:
-                        sess.page_table = list(match.phys_pages)
-                        sess.cached_page_hashes = list(match.page_hashes)
-                        if self.tiered_kv is not None:
-                            self.tiered_kv.touch_pages(sess.cached_page_hashes)
-                        self._restore_slot_boundary(sess.slot_id, match.snapshot)
-                        sess.prefill_pos = match.matched_tokens
-                        sess.dspark_pos = match.matched_tokens
+                        if not self._boundary_dspark_compatible(match.snapshot):
+                            self.prefix_cache.release_pages(match.page_hashes)
+                        else:
+                            sess.page_table = list(match.phys_pages)
+                            sess.cached_page_hashes = list(match.page_hashes)
+                            if self.tiered_kv is not None:
+                                self.tiered_kv.touch_pages(sess.cached_page_hashes)
+                            self._restore_slot_boundary(sess.slot_id, match.snapshot)
+                            sess.prefill_pos = match.matched_tokens
+                            sess.dspark_pos = match.matched_tokens
             self._ensure_initial_prefill_pages(sess, len(prompt_tokens), start_pos=sess.prefill_pos)
         except Exception:
             self.close_session(session_id, commit_turn=False)
@@ -6020,31 +6283,22 @@ class LiveTPUv3Engine:
             last_tv = np.asarray(tv)[0, -1]
             self._check_live_prefill_logits(last_tv, last_greedy, source="prefill", session_id=session_id)
 
-        # Commit taps to DSpark KV cache ONLY where they can affect a snapshot boundary or decode:
-        #   1. The 512-token global sink prefix `[0, DSPARK_SINK_LEN)`
-        #   2. The trailing `dspark_ctx_len` (4096) tokens before prompt end `[total - dspark_ctx_len, total)`
-        #   3. The trailing `dspark_ctx_len` tokens before any upcoming snapshot target page `p * 1024`
-        # Eliminates ~90% of redundant 5-layer DSpark commits on 200K cold prefills while keeping
-        # DSpark KV + `last_f_rnn` bit-exact at every snapshot target and at decode entry!
+        # Commit taps to DSpark KV on EVERY prefill chunk so Layer 2's full-context paged INT8 pool
+        # and the 4 SWA rings are always bit-exact across all pages, snapshots, and parked turns.
         chunk_end = pos + n_valid
-        d_ctx = self.dspark_ctx_len
-        need_dspark_commit = (
-            (d_ctx > DSPARK_SINK_LEN and pos < DSPARK_SINK_LEN)
-            or (chunk_end > total - d_ctx)
-        )
-        if not need_dspark_commit and self.prefix_cache is not None and sess.snapshot_target_pages:
-            for snap_p in sess.snapshot_target_pages:
-                snap_end = int(snap_p) * BLOCKSPEC_PAGE_SIZE
-                if pos < snap_end and chunk_end > (snap_end - d_ctx):
-                    need_dspark_commit = True
-                    break
         if (
             self.dkv is not None
             and self._dspark_commit_fn is not None
             and self._dspark_arrs is not None
-            and need_dspark_commit
         ):
-            self._commit_prefill_taps(taps, batch.q_positions, [sess.slot_id], batch.valid_tok_mask)
+            self._commit_prefill_taps(
+                taps,
+                batch.q_positions,
+                [sess.slot_id],
+                batch.valid_tok_mask,
+                batch.write_phys,
+                batch.write_offs,
+            )
             sess.dspark_pos = chunk_end
 
         pos += n_valid
@@ -6220,7 +6474,14 @@ class LiveTPUv3Engine:
                 and self._dspark_arrs is not None
             ):
                 tok_mask_2d = mbatch.valid_batch[:, None] & mbatch.valid_tok_mask
-                self._commit_prefill_taps(taps, mbatch.q_positions, mbatch.slot_ids, tok_mask_2d)
+                self._commit_prefill_taps(
+                    taps,
+                    mbatch.q_positions,
+                    mbatch.slot_ids,
+                    tok_mask_2d,
+                    mbatch.write_phys,
+                    mbatch.write_offs,
+                )
 
             for row_i, sl in enumerate(short_group):
                 sess = self.sessions[sl.session_id]
@@ -6325,9 +6586,11 @@ class LiveTPUv3Engine:
             return request
 
         def _submit_commit(b, q, executor):
+            bq_i = spec(np.int32, b, q)
             args = (
                 dw, dkv, spec(jnp.bfloat16, b, q, 8, HIDDEN_SIZE),
-                spec(np.int32, b, q), spec(np.int32, b), spec(np.bool_, b, q),
+                bq_i, spec(np.int32, b), spec(np.bool_, b, q),
+                bq_i, bq_i,
             )
             request = self._prefill_commit_program(b, q, args, executor)
             requests.append(request)
@@ -6404,7 +6667,14 @@ class LiveTPUv3Engine:
                 commit = commits.pop((b, q), None)
                 if commit is not None:
                     self.dkv = _compiled_result(commit)(
-                        self._dspark_arrs, self.dkv, result[-1], metadata[1], metadata[2], metadata[-2],
+                        self._dspark_arrs,
+                        self.dkv,
+                        result[-1],
+                        metadata[1],
+                        metadata[2],
+                        metadata[-2],
+                        metadata[6],
+                        metadata[7],
                     )
 
             for b, plain, width, program in decode_runs:
@@ -6478,6 +6748,20 @@ class LiveTPUv3Engine:
             jax.device_put(np.zeros((_cap,), dtype=np.int32), self._sharding_rep),
             _p_batch_dev,
         )
+        if has_dspark and self.dkv is not None:
+            if getattr(self, "_extract_dkv_page_fn", None) is not None and getattr(self, "_restore_dkv_page_fn", None) is not None:
+                _dp_dev = self._extract_dkv_page_fn(self.dkv, z_pid)
+                self.dkv = self._restore_dkv_page_fn(self.dkv, z_pid, _dp_dev)
+                if getattr(self, "_batch_restore_dkv_pages_fn", None) is not None:
+                    _dp_batch_dev = tuple(
+                        jnp.broadcast_to(arr[:, :, None, ...], (arr.shape[0], arr.shape[1], _cap) + arr.shape[2:])
+                        for arr in _dp_dev
+                    )
+                    self.dkv = self._batch_restore_dkv_pages_fn(
+                        self.dkv,
+                        jax.device_put(np.zeros((_cap,), dtype=np.int32), self._sharding_rep),
+                        _dp_batch_dev,
+                    )
 
     def prefill(
         self,

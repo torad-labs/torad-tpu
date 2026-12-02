@@ -212,6 +212,10 @@ def _reconstruct_dataclass(cls_name: str, fields: dict) -> Any:
             tail_tokens=fields["tail_tokens"],
             total_tokens=int(fields["total_tokens"]),
             boundary_snapshot=boundary,
+            dspark_k_tail=fields.get("dspark_k_tail"),
+            dspark_v_tail=fields.get("dspark_v_tail"),
+            dspark_k_sc_tail=fields.get("dspark_k_sc_tail"),
+            dspark_v_sc_tail=fields.get("dspark_v_sc_tail"),
         )
     # Unknown dataclass: return the field dict (typed consumers will rebuild it).
     return fields
@@ -499,7 +503,31 @@ class NVMeKVTierV3:
         body = bytearray()
         tensor_meta = []
         offset = 0
-        for name, arr in (("k", k), ("v", v), ("k_scales", k_sc), ("v_scales", v_sc)):
+        tensor_pairs: list[tuple[str, np.ndarray]] = [
+            ("k", k),
+            ("v", v),
+            ("k_scales", k_sc),
+            ("v_scales", v_sc),
+        ]
+        if (
+            norm.dspark_k is not None
+            and norm.dspark_v is not None
+            and norm.dspark_k_scales is not None
+            and norm.dspark_v_scales is not None
+        ):
+            dk = _contiguous(np.asarray(norm.dspark_k, dtype=np.int8))
+            dv = _contiguous(np.asarray(norm.dspark_v, dtype=np.int8))
+            dks = store_scales("dspark_k_scales", norm.dspark_k_scales, dk.ndim)
+            dvs = store_scales("dspark_v_scales", norm.dspark_v_scales, dv.ndim)
+            tensor_pairs.extend(
+                [
+                    ("dspark_k", dk),
+                    ("dspark_v", dv),
+                    ("dspark_k_scales", dks),
+                    ("dspark_v_scales", dvs),
+                ]
+            )
+        for name, arr in tensor_pairs:
             data = arr.tobytes()
             tensor_meta.append(
                 {
@@ -737,7 +765,9 @@ class NVMeKVTierV3:
                 self._misses += 1
             return None
         tensors = {t["name"]: t for t in header.get("tensors", [])}
-        if set(tensors) != {"k", "v", "k_scales", "v_scales"}:
+        base_names = {"k", "v", "k_scales", "v_scales"}
+        dspark_names = {"dspark_k", "dspark_v", "dspark_k_scales", "dspark_v_scales"}
+        if set(tensors) not in (base_names, base_names | dspark_names):
             self._quarantine(path, h, observed=index_entry)
             with self._lock:
                 self._misses += 1
@@ -757,6 +787,11 @@ class NVMeKVTierV3:
                 v = unpack_int4_nibbles(v, out_dtype=_INT4)
             k_scales = _restore("k_scales")
             v_scales = _restore("v_scales")
+            has_ds = "dspark_k" in tensors
+            dspark_k = _restore("dspark_k") if has_ds else None
+            dspark_v = _restore("dspark_v") if has_ds else None
+            dspark_k_scales = _restore("dspark_k_scales") if has_ds else None
+            dspark_v_scales = _restore("dspark_v_scales") if has_ds else None
             snapshot = _parse_json_blob(snap_bytes) if snap_bytes else None
             snapshot = snapshot if isinstance(snapshot, BoundarySnapshot) else None
         except Exception:
@@ -768,7 +803,16 @@ class NVMeKVTierV3:
         with self._lock:
             self._touch(h)
             self._hits += 1
-        page = KVPage(k=k, v=v, k_scales=k_scales, v_scales=v_scales)
+        page = KVPage(
+            k=k,
+            v=v,
+            k_scales=k_scales,
+            v_scales=v_scales,
+            dspark_k=dspark_k,
+            dspark_v=dspark_v,
+            dspark_k_scales=dspark_k_scales,
+            dspark_v_scales=dspark_v_scales,
+        )
         return page, snapshot, int(header.get("boundary_tokens", 0))
 
     def has_page(self, page_hash: bytes) -> bool:

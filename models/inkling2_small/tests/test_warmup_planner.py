@@ -167,7 +167,7 @@ def tiny_engine():
         return prefill
 
     @jax.jit(donate_argnums=(1,), out_shardings=state_sharding)
-    def commit(dw, dkv, taps, positions, slots, mask):
+    def commit(dw, dkv, taps, positions, slots, mask, write_phys, write_offs):
         return dkv + jnp.sum(mask, dtype=jnp.int32)
 
     def get_decode(*args, plain=False, **kwargs):
@@ -230,7 +230,9 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
             n_valid_tokens=np.full(1, 16, dtype=np.int32),
         )
         np.testing.assert_array_equal(greedy, positions)
-        engine._commit_prefill_taps(taps, positions, slot_ids, valid_mask)
+        engine._commit_prefill_taps(
+            taps, positions, slot_ids, valid_mask, np.zeros_like(positions), positions
+        )
         assert int(engine.dkv[0]) == 16
 
         meta = np.zeros((1, 13), dtype=np.int32)

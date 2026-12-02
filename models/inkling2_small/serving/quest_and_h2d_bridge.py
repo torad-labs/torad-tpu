@@ -138,6 +138,91 @@ def pack_host_pages_for_batch_restore(
     )
 
 
+def build_batch_restore_dkv_pages_fn(mesh: Mesh) -> Callable:
+    """Build a donated `shard_map` `jax.jit` that restores up to `K` DSpark Layer-2 pages in ONE dispatch."""
+
+    def _body(dkv, phys_pages, page_batch):
+        d = jax.tree.map(lambda a: a[0], dkv)
+        kp, vp, ks_1x, vs_1x = jax.tree.map(lambda a: a[0], page_batch)
+        pool_sz = int(d.k_pages_glob.shape[1])
+        valid = (phys_pages > 0) & (phys_pages < pool_sz)
+        safe_phys = jnp.where(valid, phys_pages, jnp.int32(pool_sz))
+        l_idx = jnp.arange(d.k_pages_glob.shape[0], dtype=jnp.int32)[:, None]
+
+        ks_8x = jnp.broadcast_to(
+            ks_1x[:, :, :, None, :],
+            (ks_1x.shape[0], ks_1x.shape[1], ks_1x.shape[2], d.k_scales_glob.shape[3], ks_1x.shape[3]),
+        )
+        vs_8x = jnp.broadcast_to(
+            vs_1x[:, :, :, None, :],
+            (vs_1x.shape[0], vs_1x.shape[1], vs_1x.shape[2], d.v_scales_glob.shape[3], vs_1x.shape[3]),
+        )
+        out = d._replace(
+            k_pages_glob=d.k_pages_glob.at[l_idx, safe_phys].set(kp.astype(d.k_pages_glob.dtype), mode="drop"),
+            v_pages_glob=d.v_pages_glob.at[l_idx, safe_phys].set(vp.astype(d.v_pages_glob.dtype), mode="drop"),
+            k_scales_glob=d.k_scales_glob.at[l_idx, safe_phys].set(ks_8x.astype(d.k_scales_glob.dtype), mode="drop"),
+            v_scales_glob=d.v_scales_glob.at[l_idx, safe_phys].set(vs_8x.astype(d.v_scales_glob.dtype), mode="drop"),
+        )
+        return jax.tree.map(lambda a: a[None, ...], out)
+
+    return jax.jit(
+        jax.shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(P("tp"), P(), P("tp")),
+            out_specs=P("tp"),
+            check_vma=False,
+        ),
+        donate_argnums=(0,),
+    )
+
+
+def pack_dspark_pages_for_batch_restore(
+    kv_pages: Sequence[Any],
+    phys_pages: Sequence[int],
+    *,
+    batch_cap: int = H2D_RESTORE_BATCH_PAGES,
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None:
+    """Pack optional DSpark Layer-2 pages from `KVPage` objects into fixed-shape `(K,)` + `(tp, 1, K, H_kv, ...)`."""
+    n = len(kv_pages)
+    if n != len(phys_pages):
+        raise ValueError(f"kv_pages ({n}) and phys_pages ({len(phys_pages)}) length mismatch")
+    if n < 1 or n > batch_cap:
+        raise ValueError(f"Expected 1 <= n <= batch_cap ({batch_cap}), got {n}")
+    present = [
+        (kv_p, int(phys))
+        for kv_p, phys in zip(kv_pages, phys_pages)
+        if getattr(kv_p, "dspark_k", None) is not None
+        and getattr(kv_p, "dspark_v", None) is not None
+        and getattr(kv_p, "dspark_k_scales", None) is not None
+        and getattr(kv_p, "dspark_v_scales", None) is not None
+    ]
+    if not present:
+        return None
+    k_list = [np.asarray(p.dspark_k) for p, _ in present]
+    v_list = [np.asarray(p.dspark_v) for p, _ in present]
+    ks_list = [np.asarray(p.dspark_k_scales) for p, _ in present]
+    vs_list = [np.asarray(p.dspark_v_scales) for p, _ in present]
+    m = len(present)
+
+    def _stack_and_pad(arrs: list[np.ndarray]) -> np.ndarray:
+        stacked = np.stack(arrs, axis=2)
+        if m == batch_cap:
+            return stacked
+        pad_shape = list(stacked.shape)
+        pad_shape[2] = batch_cap - m
+        return np.concatenate([stacked, np.zeros(pad_shape, dtype=stacked.dtype)], axis=2)
+
+    phys_arr = np.zeros((batch_cap,), dtype=np.int32)
+    phys_arr[:m] = np.asarray([phys for _, phys in present], dtype=np.int32)
+    return phys_arr, (
+        _stack_and_pad(k_list),
+        _stack_and_pad(v_list),
+        _stack_and_pad(ks_list),
+        _stack_and_pad(vs_list),
+    )
+
+
 def reset_quest_page_bounds_v3(
     bounds: QuestPageBoundsV3,
     phys_pages: jax.Array | np.ndarray | Sequence[int],
@@ -222,7 +307,9 @@ __all__ = [
     "H2D_RESTORE_BATCH_PAGES",
     "QuestPageBoundsV3",
     "alloc_quest_page_bounds_v3",
+    "build_batch_restore_dkv_pages_fn",
     "build_batch_restore_gkv_pages_fn",
+    "pack_dspark_pages_for_batch_restore",
     "pack_host_pages_for_batch_restore",
     "reset_quest_page_bounds_v3",
     "restored_page_quest_bounds_v3",

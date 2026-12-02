@@ -100,6 +100,10 @@ class SubPageTailSnapshot:
     tail_tokens: tuple[int, ...]
     total_tokens: int
     boundary_snapshot: BoundarySnapshot | CompactBoundarySnapshotV3
+    dspark_k_tail: Any = None
+    dspark_v_tail: Any = None
+    dspark_k_sc_tail: Any = None
+    dspark_v_sc_tail: Any = None
 
     def __post_init__(self) -> None:
         tokens = tuple(int(t) for t in self.tail_tokens)
@@ -132,6 +136,10 @@ class SubPageTailSnapshot:
             tail_tokens=self.tail_tokens,
             total_tokens=self.total_tokens,
             boundary_snapshot=dec,
+            dspark_k_tail=self.dspark_k_tail,
+            dspark_v_tail=self.dspark_v_tail,
+            dspark_k_sc_tail=self.dspark_k_sc_tail,
+            dspark_v_sc_tail=self.dspark_v_sc_tail,
         )
 
     @property
@@ -146,6 +154,10 @@ class SubPageTailSnapshot:
             + estimate_payload_nbytes(self.v_tail)
             + estimate_payload_nbytes(self.k_sc_tail)
             + estimate_payload_nbytes(self.v_sc_tail)
+            + estimate_payload_nbytes(self.dspark_k_tail)
+            + estimate_payload_nbytes(self.dspark_v_tail)
+            + estimate_payload_nbytes(self.dspark_k_sc_tail)
+            + estimate_payload_nbytes(self.dspark_v_sc_tail)
             + 8 * self.tail_len
         )
 
@@ -164,6 +176,10 @@ class SubPageTailSnapshot:
         tail_tokens: Sequence[int],
         total_tokens: int,
         boundary_snapshot: BoundarySnapshot,
+        dspark_k_tail: Any = None,
+        dspark_v_tail: Any = None,
+        dspark_k_sc_tail: Any = None,
+        dspark_v_sc_tail: Any = None,
     ) -> "SubPageTailSnapshot":
         """Copy (possibly device-resident) arrays into detached host RAM and build the snapshot."""
         return cls(
@@ -174,6 +190,10 @@ class SubPageTailSnapshot:
             tail_tokens=tuple(int(t) for t in tail_tokens),
             total_tokens=total_tokens,
             boundary_snapshot=boundary_snapshot,
+            dspark_k_tail=None if dspark_k_tail is None else copy_payload_to_host(dspark_k_tail),
+            dspark_v_tail=None if dspark_v_tail is None else copy_payload_to_host(dspark_v_tail),
+            dspark_k_sc_tail=None if dspark_k_sc_tail is None else copy_payload_to_host(dspark_k_sc_tail),
+            dspark_v_sc_tail=None if dspark_v_sc_tail is None else copy_payload_to_host(dspark_v_sc_tail),
         )
 
 
@@ -395,6 +415,10 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             tail_tokens=tail.tail_tokens,
             total_tokens=tail.total_tokens,
             boundary_snapshot=comp_bs,
+            dspark_k_tail=tail.dspark_k_tail,
+            dspark_v_tail=tail.dspark_v_tail,
+            dspark_k_sc_tail=tail.dspark_k_sc_tail,
+            dspark_v_sc_tail=tail.dspark_v_sc_tail,
         )
 
     def _attach_snapshot_locked(

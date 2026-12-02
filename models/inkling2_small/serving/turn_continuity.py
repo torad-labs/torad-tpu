@@ -539,6 +539,13 @@ class AsyncTurnParker:
         for i in range(head_n):
             if int(prompt_tokens[i]) != int(j_toks[i]):
                 return False
+        # Verify the trailing turn tokens match too so unrelated sessions sharing a common
+        # system prompt do not falsely block on each other's async parker job.
+        if n_p >= n_j:
+            tail_start = max(0, n_j - 32)
+            for i in range(tail_start, n_j):
+                if int(prompt_tokens[i]) != int(j_toks[i]):
+                    return False
         if base < n_j:
             chk_n = min(16, n_p - base, n_j - base)
             for i in range(chk_n):

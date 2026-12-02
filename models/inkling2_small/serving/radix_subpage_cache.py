@@ -356,6 +356,10 @@ class RadixSubPagePrefixTreeV3:
             tail_tokens=tail_snapshot.tail_tokens,
             total_tokens=tail_snapshot.total_tokens,
             boundary_snapshot=tail_snapshot.boundary_snapshot,
+            dspark_k_tail=tail_snapshot.dspark_k_tail,
+            dspark_v_tail=tail_snapshot.dspark_v_tail,
+            dspark_k_sc_tail=tail_snapshot.dspark_k_sc_tail,
+            dspark_v_sc_tail=tail_snapshot.dspark_v_sc_tail,
         )
 
     # ------------------------------------------------------------------ #

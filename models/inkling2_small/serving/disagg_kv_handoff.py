@@ -59,6 +59,7 @@ _MAX_READY_TICKETS = 256
 _REASONS = frozenset(("spot_drain", "disagg_prefill", "rebalance"))
 _ARRAY_FIELDS = ("k", "v", "k_scales", "v_scales")
 _TAIL_FIELDS = ("k_tail", "v_tail", "k_sc_tail", "v_sc_tail")
+_DSPARK_TAIL_FIELDS = ("dspark_k_tail", "dspark_v_tail", "dspark_k_sc_tail", "dspark_v_sc_tail")
 _INT4 = np.dtype(ml_dtypes.int4)
 _BF16 = np.dtype(ml_dtypes.bfloat16)
 _KV_DTYPES = {"int8": np.dtype("i1"), "uint8": np.dtype("u1"), "int4": _INT4}
@@ -115,7 +116,29 @@ def encode_kv_page_wire(page_hash: bytes, page: KVPage, *, compress_level: int =
     else:
         dtype_name = k.dtype.name
 
-    tensors = (k, v, *scales)
+    tensors: list[np.ndarray] = [k, v, *scales]
+    dspark_shape: list[int] | None = None
+    if (
+        getattr(page, "dspark_k", None) is not None
+        and getattr(page, "dspark_v", None) is not None
+        and getattr(page, "dspark_k_scales", None) is not None
+        and getattr(page, "dspark_v_scales", None) is not None
+    ):
+        dk = np.ascontiguousarray(np.asarray(page.dspark_k, dtype=np.int8))
+        dv = np.ascontiguousarray(np.asarray(page.dspark_v, dtype=np.int8))
+        dks = np.asarray(page.dspark_k_scales)
+        dvs = np.asarray(page.dspark_v_scales)
+        if dks.ndim == dk.ndim:
+            dks = pack_kv_scales_1x(dks, verify=False)
+        if dvs.ndim == dv.ndim:
+            dvs = pack_kv_scales_1x(dvs, verify=False)
+        if dk.shape != dv.shape or dks.shape != dk.shape[:-1] or dvs.shape != dv.shape[:-1]:
+            raise ValueError("incompatible DSpark KV page tensors")
+        dks = dks.astype(_BF16.newbyteorder("<"), copy=False)
+        dvs = dvs.astype(_BF16.newbyteorder("<"), copy=False)
+        tensors.extend([dk, dv, dks, dvs])
+        dspark_shape = list(dk.shape)
+        flags |= 8
     if sum(arr.nbytes for arr in tensors) > _MAX_PAGE_BYTES:
         raise ValueError("KV page exceeds wire size limit")
     body = b"".join(arr.tobytes() for arr in tensors)
@@ -124,7 +147,7 @@ def encode_kv_page_wire(page_hash: bytes, page: KVPage, *, compress_level: int =
         if len(compressed) < len(body):
             body = compressed
             flags |= 1
-    header = _json_bytes([dtype_name, shape])
+    header = _json_bytes([dtype_name, shape, dspark_shape] if dspark_shape is not None else [dtype_name, shape])
     payload = b"".join((_PAGE_HEADER.pack(_MAGIC_PAGE, flags, len(page_hash), len(header)),
                         page_hash, header, body))
     return payload + _U32.pack(zlib.crc32(payload))
@@ -138,21 +161,35 @@ def decode_kv_page_wire(raw: bytes) -> tuple[bytes, KVPage]:
 def _decode_page(
     raw: memoryview, *, expected_shape: tuple[int, ...] | None = None,
     expected_dtype: str | None = None,
+    expected_dspark_shape: tuple[int, ...] | None = None,
 ) -> tuple[bytes, KVPage]:
     payload = _crc_payload(raw, minimum=_PAGE_HEADER.size)
     magic, flags, hash_len, header_len = _PAGE_HEADER.unpack_from(payload)
     hash_end = _PAGE_HEADER.size + hash_len
     header_end = hash_end + header_len
-    if magic != _MAGIC_PAGE or flags & ~7 or not hash_len or header_end > len(payload):
+    if magic != _MAGIC_PAGE or flags & ~15 or not hash_len or header_end > len(payload):
         raise ValueError("invalid KV page header")
     try:
-        dtype_name, dims = json.loads(bytes(payload[hash_end:header_end]))
+        parsed = json.loads(bytes(payload[hash_end:header_end]))
+        has_dspark = bool(flags & 8)
+        if has_dspark:
+            dtype_name, dims, ds_dims = parsed
+        else:
+            dtype_name, dims = parsed
+            ds_dims = None
         dtype = _KV_DTYPES[dtype_name]
         if not isinstance(dims, list) or not dims or len(dims) > 8:
             raise ValueError("invalid page dimensions")
         if any(type(n) is not int or n <= 0 for n in dims):
             raise ValueError("invalid page dimensions")
         shape = tuple(dims)
+        ds_shape = None
+        if has_dspark:
+            if not isinstance(ds_dims, list) or not ds_dims or len(ds_dims) > 8:
+                raise ValueError("invalid DSpark page dimensions")
+            if any(type(n) is not int or n <= 0 for n in ds_dims):
+                raise ValueError("invalid DSpark page dimensions")
+            ds_shape = tuple(ds_dims)
         if dtype == _INT4 and shape[-1] % 2:
             raise ValueError("invalid int4 page width")
         if flags & 6 and len(shape) < 3:
@@ -167,6 +204,8 @@ def _decode_page(
                 or (expected_dtype == "int4" and dtype_name not in ("int4", "uint8"))
             ):
                 raise ValueError("KV page is incompatible with the target tier")
+        if has_dspark and expected_dspark_shape is not None and ds_shape != expected_dspark_shape:
+            raise ValueError("DSpark KV page geometry is incompatible with the target tier")
     except (TypeError, KeyError, RecursionError) as exc:
         raise ValueError("invalid KV page metadata") from exc
 
@@ -174,7 +213,11 @@ def _decode_page(
     kv_bytes = n // 2 if dtype == _INT4 else n
     scale_shape = shape[:-1]
     scale_bytes = math.prod(scale_shape) * _BF16.itemsize
-    size = 2 * (kv_bytes + scale_bytes)
+    base_size = 2 * (kv_bytes + scale_bytes)
+    ds_kv_bytes = math.prod(ds_shape) if ds_shape is not None else 0
+    ds_scale_shape = ds_shape[:-1] if ds_shape is not None else ()
+    ds_scale_bytes = (math.prod(ds_scale_shape) * _BF16.itemsize) if ds_shape is not None else 0
+    size = base_size + (2 * (ds_kv_bytes + ds_scale_bytes) if ds_shape is not None else 0)
     if size > _MAX_PAGE_BYTES:
         raise ValueError("KV page exceeds wire size limit")
     body: bytes | memoryview = payload[header_end:]
@@ -203,9 +246,24 @@ def _decode_page(
             sc = np.broadcast_to(sc[..., None, :], scale_shape[:-1] + (8, scale_shape[-1]))
         return sc
 
+    dk = dv = dks = dvs = None
+    if ds_shape is not None:
+        dk = np.frombuffer(body[base_size : base_size + ds_kv_bytes], dtype=np.int8).reshape(ds_shape).copy()
+        dv = np.frombuffer(
+            body[base_size + ds_kv_bytes : base_size + 2 * ds_kv_bytes], dtype=np.int8
+        ).reshape(ds_shape).copy()
+        ds_sc_off = base_size + 2 * ds_kv_bytes
+        dks = np.frombuffer(
+            body[ds_sc_off : ds_sc_off + ds_scale_bytes], dtype=_BF16.newbyteorder("<")
+        ).reshape(ds_scale_shape).astype(_BF16, copy=True)
+        dvs = np.frombuffer(
+            body[ds_sc_off + ds_scale_bytes : ds_sc_off + 2 * ds_scale_bytes], dtype=_BF16.newbyteorder("<")
+        ).reshape(ds_scale_shape).astype(_BF16, copy=True)
+
     return bytes(payload[_PAGE_HEADER.size:hash_end]), KVPage(
         read_kv(0), read_kv(kv_bytes),
         read_scale(2 * kv_bytes, 2), read_scale(2 * kv_bytes + scale_bytes, 4),
+        dspark_k=dk, dspark_v=dv, dspark_k_scales=dks, dspark_v_scales=dvs,
     )
 
 
@@ -247,6 +305,8 @@ def _decode_boundary(node: dict) -> _Boundary:
     for state in (*(rings or ()), *((dspark,) if dspark is not None else ())):
         for field, shape in vars(state).items():
             if not field.endswith("_shape"):
+                continue
+            if shape is None and state is dspark and field in ("k_glob_shape", "v_glob_shape", "pos_glob_shape"):
                 continue
             if not isinstance(shape, tuple) or not shape or len(shape) > 8 or any(
                 type(n) is not int or not 0 < n <= _MAX_PAGE_BYTES for n in shape
@@ -314,6 +374,11 @@ def _metadata(turn: _Turn) -> bytes:
         "tail": None if tail is None else {
             "boundary": add(tail.boundary_snapshot),
             "arrays": [_encode_value(getattr(tail, name)) for name in _TAIL_FIELDS],
+            **(
+                {"dspark_arrays": [_encode_value(getattr(tail, name)) for name in _DSPARK_TAIL_FIELDS]}
+                if tail.dspark_k_tail is not None
+                else {}
+            ),
         },
         "snapshots": snapshots,
     })
@@ -353,8 +418,18 @@ def _turn_from_metadata(raw: memoryview, page_size: int) -> _Turn:
         tail = None
         if m["tail"] is not None:
             arrays = tuple(_decode_value(a) for a in m["tail"]["arrays"])
-            tail = SubPageTailSnapshot(*arrays, tokens[aligned_len:], len(tokens),
-                                       snapshot(m["tail"]["boundary"]))
+            ds_raw = m["tail"].get("dspark_arrays")
+            ds_arrays = tuple(_decode_value(a) for a in ds_raw) if ds_raw is not None else (None, None, None, None)
+            tail = SubPageTailSnapshot(
+                *arrays,
+                tokens[aligned_len:],
+                len(tokens),
+                snapshot(m["tail"]["boundary"]),
+                dspark_k_tail=ds_arrays[0],
+                dspark_v_tail=ds_arrays[1],
+                dspark_k_sc_tail=ds_arrays[2],
+                dspark_v_sc_tail=ds_arrays[3],
+            )
         turn = _Turn(d, boundary, aligned, tail)
         _validate_turn(turn, page_size)
         return turn
@@ -621,6 +696,7 @@ class DisaggKVHandoffEndpointV3:
         frames = {}
         tier = self.tiered_kv
         shape = (tier.num_chips, tier.num_layers, tier.num_kv_heads, tier.page_size, tier.head_dim)
+        dspark_shape = (tier.num_chips, 1, tier.num_kv_heads, tier.page_size, tier.head_dim)
         pos = meta_end
         while pos < len(payload):
             if len(payload) - pos < _U32.size:
@@ -628,8 +704,12 @@ class DisaggKVHandoffEndpointV3:
             end = pos + _U32.size + _U32.unpack_from(payload, pos)[0]
             if end > len(payload):
                 raise ValueError("truncated KV page frame")
-            h, page = _decode_page(payload[pos + _U32.size:end], expected_shape=shape,
-                                   expected_dtype=tier.kv_dtype)
+            h, page = _decode_page(
+                payload[pos + _U32.size:end],
+                expected_shape=shape,
+                expected_dtype=tier.kv_dtype,
+                expected_dspark_shape=dspark_shape,
+            )
             if h not in chain or h in frames:
                 raise ValueError("unexpected or duplicate KV page in handoff bundle")
             frames[h] = page
