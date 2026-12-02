@@ -41,6 +41,12 @@ class Tokenizer:
     def token_to_id(self, token):
         return None
 
+    def get_vocab(self):
+        return {}
+
+    def id_to_token(self, tid):
+        return chr(tid) if 0 <= tid < 0x110000 else ""
+
     def get_vocab_size(self):
         return 201_088
 
@@ -319,7 +325,8 @@ def test_responses_uses_schema_hint_honors_none_and_gets_original_response():
         assert generated.status_code == 200, generated.text
         output = generated.json()
         assert [item["type"] for item in output["output"]] == ["message"]
-        assert client.get(f"/v1/responses/{output['id']}").json() == output
+        meta = client.get(f"/v1/responses/{output['id']}").json()
+        assert meta["id"] == output["id"] and "output" not in meta
         assert "JSON" in Tokenizer().decode(scheduler.submissions[0][0])
         stream = client.post("/v1/responses", json={**body, "stream": True})
         assert '"type": "function_call"' not in stream.text
@@ -390,9 +397,201 @@ def test_responses_records_can_only_be_read_deleted_or_chained_by_owner(stream):
         assert client.get(path, headers=other).status_code == 404
         assert client.delete(path, headers=other).status_code == 404
         assert client.post("/v1/responses", json=followup, headers=other).status_code == 404
-        assert client.get(path, headers=owner).json() == saved
+        meta = client.get(path, headers=owner).json()
+        assert meta["id"] == response_id and "output" not in meta
         assert client.post("/v1/responses", json=followup, headers=owner).status_code == 200
         assert client.delete(path, headers=owner).status_code == 200
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_deadline_viability_checks_expired_at_ingress_and_prefill_cost_after_cache_lookup(stream):
+    from models.inkling2_small.serving.scheduler import AsyncLiveTPUv3Scheduler
+
+    closed_sessions = []
+
+    class PostLookupEngine:
+        devices = []
+        max_slots = 4
+        global_kv_pages = 1280
+        free_page_count = 1280
+        dspark_weights = None
+        num_chips = 4
+        prefix_cache = None  # Even before async parker publishes into prefix_cache!
+        warm_hit = False
+
+        def begin_prefill(self, session_id, prompt_tokens, tenant_id="default"):
+            cached = max(0, len(prompt_tokens) - 4) if self.warm_hit else 0
+            return SimpleNamespace(slot_id=0, prefill_pos=cached, prefill_tokens=list(prompt_tokens))
+
+        def prefill_one_chunk(self, session_id, max_chunk_tokens=None, **kwargs):
+            return True, ord("x")
+
+        def close_session(self, session_id, commit_turn=False):
+            closed_sessions.append((session_id, commit_turn))
+
+    eng = PostLookupEngine()
+    sched = AsyncLiveTPUv3Scheduler(eng, Tokenizer(), use_dspark=False)
+    long_prompt = "a" * 3_200
+    try:
+        with TestClient(make_app(sched)) as client:
+            # 1) Expired budget fails immediately at HTTP ingress before scheduler admission.
+            expired = client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "stream": stream},
+                headers={"X-Torad-Remaining-Budget-Ms": "0"},
+            )
+            assert expired.status_code == 504
+            assert closed_sessions == []
+
+            # 2) Cold miss after begin_prefill cache lookup -> HTTP 504 BEFORE SSE headers (both stream=False and True).
+            eng.warm_hit = False
+            cold = client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": long_prompt}], "max_tokens": 1, "stream": stream},
+                headers={"X-Torad-Remaining-Budget-Ms": "20"},
+            )
+            assert cold.status_code == 504
+            assert cold.json()["error"]["code"] == "insufficient_budget_for_prefill"
+            assert len(closed_sessions) == 1 and closed_sessions[0][1] is False
+
+            # 3) Matching turn resolved inside begin_prefill (e.g. after _async_turn_parker wait) -> 200 OK!
+            eng.warm_hit = True
+            warm = client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": long_prompt}], "max_tokens": 1, "stream": stream},
+                headers={"X-Torad-Remaining-Budget-Ms": "20"},
+            )
+            assert warm.status_code == 200, warm.text
+    finally:
+        sched.stop()
+
+
+@pytest.mark.anyio
+async def test_stream_admission_cancels_on_disconnect_and_tolerates_closed_loop(monkeypatch):
+    from models.inkling2_small.serving.scheduler import AsyncLiveTPUv3Scheduler
+
+    monkeypatch.setenv("TORAD_TPU_ENFORCE_RATE_LIMITS", "1")
+    block_first = threading.Event()
+    release_first = threading.Event()
+    started_sids = []
+
+    class BlockingSlotEngine:
+        devices = []
+        max_slots = 1
+        global_kv_pages = 1280
+        free_page_count = 1280
+        dspark_weights = None
+        num_chips = 4
+        prefix_cache = None
+
+        def begin_prefill(self, session_id, prompt_tokens, tenant_id="default"):
+            started_sids.append(session_id)
+            if len(started_sids) == 1:
+                block_first.set()
+            return SimpleNamespace(slot_id=0, prefill_pos=0, prefill_tokens=list(prompt_tokens))
+
+        def prefill_one_chunk(self, session_id, max_chunk_tokens=None, **kwargs):
+            release_first.wait(timeout=3.0)
+            return True, ord("x")
+
+        def close_session(self, session_id, commit_turn=False):
+            pass
+
+    sched = AsyncLiveTPUv3Scheduler(BlockingSlotEngine(), Tokenizer(), use_dspark=False, max_batch_size=1)
+    app = make_app(sched)
+    try:
+        # Occupy the single batch slot so the second request waits in scheduler._pending.
+        _, first_q = sched.submit([97], max_tokens=1, temperature=0.0, top_p=1.0)
+        assert await asyncio.to_thread(block_first.wait, 3.0)
+
+        payload = json.dumps({"messages": [{"role": "user", "content": "queued"}], "max_tokens": 1, "stream": True}).encode()
+        sent_body = False
+        disconnect_now = asyncio.Event()
+        responses = []
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await disconnect_now.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(msg):
+            responses.append(msg)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"x-torad-remaining-budget-ms", b"5000"),
+            ],
+        }
+        req_task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.sleep(0.05)
+        assert not req_task.done(), "Connected client waiting >10ms for admission must not fail early"
+        disconnect_now.set()
+        await asyncio.wait_for(req_task, timeout=2.0)
+        assert responses[0]["status"] == 499
+
+        # Now queue a connected streaming client that waits >30ms for the slot to free up -> HTTP 200.
+        sent_body_ok = False
+        done_ok = asyncio.Event()
+        responses_ok = []
+
+        async def receive_ok():
+            nonlocal sent_body_ok
+            if not sent_body_ok:
+                sent_body_ok = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await done_ok.wait()
+            return {"type": "http.disconnect"}
+
+        async def send_ok(msg):
+            responses_ok.append(msg)
+            if msg.get("type") == "http.response.body" and not msg.get("more_body", False):
+                done_ok.set()
+
+        scope_ok = {**scope, "state": {}}
+        ok_task = asyncio.create_task(app(scope_ok, receive_ok, send_ok))
+        await asyncio.sleep(0.035)
+        assert not ok_task.done()
+        # Release the first slot: the disconnected request must have been pruned, while ok_task succeeds (200).
+        release_first.set()
+        await asyncio.wait_for(ok_task, timeout=2.0)
+        assert responses_ok[0]["status"] == 200
+        assert len(started_sids) == 2
+        assert not app.state.rate_limiter._reservations
+    finally:
+        release_first.set()
+        sched.stop()
+
+    # Closed loop during scheduler shutdown drain must not raise RuntimeError.
+    closed_loop = asyncio.new_event_loop()
+    closed_fut = closed_loop.create_future()
+    closed_loop.close()
+    sched2 = AsyncLiveTPUv3Scheduler(BlockingSlotEngine(), Tokenizer(), use_dspark=False, max_batch_size=1)
+
+    def throwing_closed_loop_cb(_uncached):
+        closed_loop.call_soon_threadsafe(closed_fut.set_result, None)
+        return None
+
+    sched2._pending.append(
+        SimpleNamespace(
+            prefill_viability_check=throwing_closed_loop_cb,
+            out_queue=SimpleNamespace(put=lambda _v: None),
+        )
+    )
+    _, q2 = sched2.submit([2], max_tokens=1, temperature=0.0, top_p=1.0, loop=asyncio.get_running_loop())
+    sched2.stop()
+    assert q2.get(timeout=1.0) is None
 
 
 @pytest.mark.parametrize("stream", [False, True])

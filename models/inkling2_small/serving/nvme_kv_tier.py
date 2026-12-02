@@ -519,7 +519,7 @@ class NVMeKVTierV3:
         header["tensors"] = tensor_meta
         snap = _json_blob(snapshot) if snapshot is not None else None
         header["has_snapshot"] = snap is not None
-        header["wall_access_epoch_s"] = time.time()
+        header["wall_access_epoch_s"] = int(time.time())
         return header, bytes(body), snap
 
     def _store_prepared(

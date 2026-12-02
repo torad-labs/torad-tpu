@@ -382,6 +382,7 @@ class _PendingRequest:
     tenant_id: str = "default"
     created_at: float = field(default_factory=time.perf_counter)
     cancelled: threading.Event = field(default_factory=threading.Event)
+    prefill_viability_check: Optional[Callable[[int], Optional[str]]] = None
 
 
 @dataclass
@@ -680,6 +681,7 @@ class AsyncLiveTPUv3Scheduler:
         loop: Optional[asyncio.AbstractEventLoop] = None,
         cancelled: Optional[threading.Event] = None,
         tenant_id: str = "default",
+        prefill_viability_check: Optional[Callable[[int], Optional[str]]] = None,
     ) -> Tuple[str, _AsyncOutQueue]:
         if loop is None:
             try:
@@ -701,6 +703,7 @@ class AsyncLiveTPUv3Scheduler:
                 loop=loop,
                 tenant_id=str(tenant_id or "default"),
                 cancelled=cancelled or threading.Event(),
+                prefill_viability_check=prefill_viability_check,
             )
         )
         return req_id, q
@@ -989,7 +992,27 @@ class AsyncLiveTPUv3Scheduler:
         self._pending_admission_paused = False
         if session_id is not None:
             self._abort_engine_session(session_id)
+        if req.prefill_viability_check is not None:
+            try:
+                req.prefill_viability_check(-1)
+            except Exception:
+                pass
         req.out_queue.put({"error": str(exc)})
+        req.out_queue.put(None)
+
+    def _reject_prefill_deadline(
+        self, req: _PendingRequest, session_id: Optional[str], reason: str
+    ) -> None:
+        self._pending_admission_paused = False
+        if session_id is not None:
+            self._abort_engine_session(session_id)
+        req.out_queue.put(
+            {
+                "error": "Not enough time remains for prefill.",
+                "error_code": reason,
+                "http_status": 504,
+            }
+        )
         req.out_queue.put(None)
 
     def _can_admit_pages(self, prompt_len: int) -> bool:
@@ -1082,6 +1105,11 @@ class AsyncLiveTPUv3Scheduler:
             if cancelled:
                 self._pending_admission_paused = False
                 for cand in cancelled:
+                    if cand.prefill_viability_check is not None:
+                        try:
+                            cand.prefill_viability_check(-1)
+                        except Exception:
+                            pass
                     cand.out_queue.put(None)
 
         slots_avail = self.max_batch_size - (len(self._active) + len(self._prefilling))
@@ -1199,7 +1227,8 @@ class AsyncLiveTPUv3Scheduler:
                 sid = f"sess-{req.req_id}"
                 try:
                     cached_toks = 0
-                    if hasattr(self.engine, "begin_prefill"):
+                    has_bp = hasattr(self.engine, "begin_prefill")
+                    if has_bp:
                         if self._watchdog_beat_fn is not None:
                             self._beat_watchdog(
                                 "prefill", active_work=self._watchdog_active_work() + 1
@@ -1212,6 +1241,14 @@ class AsyncLiveTPUv3Scheduler:
                             else self.engine.begin_prefill(sid, req.prompt_tokens)
                         )
                         cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
+                    cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
+                    if req.prefill_viability_check is not None:
+                        reject_reason = req.prefill_viability_check(cold_toks)
+                        if reject_reason is not None:
+                            self._reject_prefill_deadline(
+                                req, sid if has_bp else None, reject_reason
+                            )
+                            continue
                     self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
                 except Exception as exc:
                     self._fail_unstarted_request(req, sid, exc)
@@ -1282,7 +1319,8 @@ class AsyncLiveTPUv3Scheduler:
             sid = f"sess-{req.req_id}"
             try:
                 cached_toks = 0
-                if hasattr(self.engine, "begin_prefill"):
+                has_bp = hasattr(self.engine, "begin_prefill")
+                if has_bp:
                     if self._watchdog_beat_fn is not None:
                         self._beat_watchdog(
                             "prefill", active_work=self._watchdog_active_work() + 1
@@ -1305,6 +1343,13 @@ class AsyncLiveTPUv3Scheduler:
                         if peer_p is not None and isinstance(cur_snaps, frozenset):
                             sess.snapshot_target_pages = cur_snaps | frozenset((peer_p,))
                 cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
+                if req.prefill_viability_check is not None:
+                    reject_reason = req.prefill_viability_check(cold_toks)
+                    if reject_reason is not None:
+                        self._reject_prefill_deadline(
+                            req, sid if has_bp else None, reject_reason
+                        )
+                        continue
                 self._vtc.charge_tokens(
                     req.tenant_id, hbm_cached=cached_toks, cold_prefill=cold_toks
                 )
@@ -1847,6 +1892,11 @@ class AsyncLiveTPUv3Scheduler:
         self._drain_inbox()
         while self._pending:
             req = self._pending.popleft()
+            if req.prefill_viability_check is not None:
+                try:
+                    req.prefill_viability_check(-1)
+                except Exception:
+                    pass
             req.out_queue.put(None)
 
         for paused in self._preemptor.paused_sessions:

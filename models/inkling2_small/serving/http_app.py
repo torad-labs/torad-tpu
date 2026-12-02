@@ -1954,15 +1954,14 @@ def build_v3_app(
                 raise ValueError("The active scheduler does not support logit_bias.")
         return options
 
-    def _prefill_budget_error(deadline: Any, prompt_size: int, *, anthropic: bool = False) -> Optional[JSONResponse]:
+    def _prefill_budget_error(deadline: Any, *, anthropic: bool = False) -> Optional[JSONResponse]:
         if deadline.source == "default":
             return None
-        pending = getattr(scheduler, "_pending", ())
-        # A copy of the scheduler's deque avoids iteration during a concurrent append.
-        pending = pending.copy() if isinstance(pending, (deque, list)) else pending
-        queued_tokens = sum(len(getattr(req, "prompt_tokens", ())) for req in pending)
+        # At HTTP ingress, reject only already-expired deadlines; actual cold prefill
+        # token cost is assessed inside the scheduler after engine.begin_prefill()
+        # completes async snapshot/turn-parker drains and prefix/tiered/radix lookup.
         viability = deadline_propagator.evaluate_prefill_viability(
-            deadline, uncached_tokens=prompt_size, queued_prefill_tokens_ahead=queued_tokens,
+            deadline, uncached_tokens=0, queued_prefill_tokens_ahead=0,
         )
         if viability.viable:
             return None
@@ -1975,6 +1974,124 @@ def build_v3_app(
             status_code=504,
             content={"type": "error", "error": error} if anthropic else {"error": error},
         )
+
+    def _make_deadline_gate(
+        deadline: Any, loop: asyncio.AbstractEventLoop, *, wait_on_stream: bool = False
+    ) -> Tuple[dict[str, Any], Optional[asyncio.Future[Optional[str]]]]:
+        if deadline.source == "default":
+            return {}, None
+        if not ("prefill_viability_check" in submit_keywords or submit_accepts_kwargs):
+            return {}, None
+        admitted_fut: Optional[asyncio.Future[Optional[str]]] = (
+            loop.create_future()
+            if (wait_on_stream and isinstance(scheduler, AsyncLiveTPUv3Scheduler) and _scheduler_is_alive())
+            else None
+        )
+
+        def _resolve_admitted(val: Optional[str]) -> None:
+            if admitted_fut is not None and not admitted_fut.done():
+                admitted_fut.set_result(val)
+
+        def _notify_admitted(val: Optional[str]) -> None:
+            if admitted_fut is None:
+                return
+            try:
+                loop.call_soon_threadsafe(_resolve_admitted, val)
+            except RuntimeError:
+                pass
+
+        def _check_viability(uncached_tokens: int) -> Optional[str]:
+            if uncached_tokens < 0:
+                _notify_admitted(None)
+                return None
+            verdict = deadline_propagator.evaluate_prefill_viability(
+                deadline, uncached_tokens=uncached_tokens, queued_prefill_tokens_ahead=0,
+            )
+            reason = None if verdict.viable else verdict.reason
+            _notify_admitted(reason)
+            return reason
+
+        return {"prefill_viability_check": _check_viability}, admitted_fut
+
+    async def _await_stream_admission(
+        call: Any,
+        deadline: Any,
+        admitted_fut: Optional[asyncio.Future[Optional[str]]],
+        *,
+        anthropic: bool = False,
+    ) -> Optional[Response]:
+        if admitted_fut is None:
+            return None
+        wait_s = deadline_propagator.remaining_seconds(deadline)
+        if deadline.source != "torad_budget_ms":
+            wait_s = max(0.0, wait_s - deadline.network_margin_s)
+        req_obj = getattr(call, "request", None)
+        recv_fn = getattr(req_obj, "receive", None)
+
+        async def _wait_asgi_disconnect() -> bool:
+            while True:
+                msg = await recv_fn()
+                if msg.get("type") == "http.disconnect":
+                    return True
+
+        admit_task = asyncio.ensure_future(asyncio.shield(admitted_fut))
+        disc_task = asyncio.create_task(_wait_asgi_disconnect()) if callable(recv_fn) else None
+        wait_set = {admit_task, disc_task} if disc_task is not None else {admit_task}
+        try:
+            done_set, _ = await asyncio.wait(
+                wait_set, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED
+            )
+            if disc_task is not None and disc_task in done_set and bool(disc_task.result()):
+                call.record_error("client_disconnected")
+                call.close()
+                return Response(status_code=499)
+            if admit_task in done_set:
+                reject_reason = admit_task.result()
+            else:
+                reject_reason = "deadline_already_expired"
+        finally:
+            if disc_task is not None and not disc_task.done():
+                disc_task.cancel()
+                await asyncio.gather(disc_task, return_exceptions=True)
+            if not admit_task.done():
+                admit_task.cancel()
+                await asyncio.gather(admit_task, return_exceptions=True)
+        if reject_reason is None:
+            return None
+        call.record_error("deadline_exceeded")
+        error = {
+            "type": "overloaded_error" if anthropic else "timeout_error",
+            "code": reject_reason,
+            "message": "Not enough time remains for prefill.",
+        }
+        return JSONResponse(
+            status_code=504,
+            content={"type": "error", "error": error} if anthropic else {"error": error},
+            headers=dict(call.response_headers),
+        )
+
+    def _scheduler_error_response(
+        call: Any, item: dict[str, Any], *, anthropic: bool = False
+    ) -> JSONResponse:
+        if item.get("http_status") == 504:
+            call.record_error("deadline_exceeded")
+            err = {
+                "type": "overloaded_error" if anthropic else "timeout_error",
+                "code": item.get("error_code") or "insufficient_budget_for_prefill",
+                "message": item["error"],
+            }
+            return JSONResponse(
+                status_code=504,
+                content={"type": "error", "error": err} if anthropic else {"error": err},
+                headers=dict(call.response_headers),
+            )
+        call.record_error("scheduler_error")
+        if anthropic:
+            return JSONResponse(
+                status_code=500,
+                content={"type": "error", "error": {"type": "api_error", "message": item["error"]}},
+            )
+        return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
 
     def _pop_chat_admission() -> None:
         decision = qos_admission_queue.pop_next()
@@ -2016,6 +2133,7 @@ def build_v3_app(
             qos_tier: str,
             *,
             headers: Any = None,
+            request: Optional[Request] = None,
             request_state: Any = None,
             large_body: bool = False,
             track_activity: bool = True,
@@ -2024,6 +2142,7 @@ def build_v3_app(
             self.tenant_id = tenant_id
             self.qos_tier = qos_tier
             self.headers = headers if headers is not None else {}
+            self.request = request
             self.request_state = request_state
             self.large_body = large_body
             self.track_activity = track_activity
@@ -2211,6 +2330,7 @@ def build_v3_app(
             tenant,
             qos,
             headers=request.headers,
+            request=request,
             request_state=getattr(request, "state", None),
             large_body=len(await request.body()) > 32 * 1024,
         )
@@ -2456,7 +2576,7 @@ def build_v3_app(
             messages, prompt_tokens=len(prompt_tokens), reserved_output_tokens=max_tokens,
         )
         call.response_headers.update(compaction_advisor.format_advisory_headers(advisory))
-        deadline_error = _prefill_budget_error(deadline, len(prompt_tokens))
+        deadline_error = _prefill_budget_error(deadline)
         if deadline_error is not None:
             return deadline_error
 
@@ -2501,11 +2621,13 @@ def build_v3_app(
 
         call.begin_execution()
 
+        deadline_args_c, admitted_fut_c = _make_deadline_gate(deadline, loop, wait_on_stream=stream)
+
         async def submit_chat_branch(branch: int) -> Tuple[str, Any]:
             await _wait_chat_admission(loop, call.tenant_id, call.qos_tier, len(prompt_tokens))
-            opts = sampling_args
+            opts = {**sampling_args, **(deadline_args_c if branch == 0 else _make_deadline_gate(deadline, loop)[0])}
             if fork_plan is not None and ("seed" in submit_keywords or submit_accepts_kwargs):
-                opts = {**sampling_args, "seed": fork_plan.branch_seeds[branch]}
+                opts["seed"] = fork_plan.branch_seeds[branch]
             return scheduler.submit(
                 prompt_tokens,
                 max_tokens=max_tokens,
@@ -2527,6 +2649,9 @@ def build_v3_app(
         created = int(time.time())
 
         if stream:
+            stream_deadline_err = await _await_stream_admission(call, deadline, admitted_fut_c)
+            if stream_deadline_err is not None:
+                return stream_deadline_err
             sse_buf = call.open_sse_coalescer()
 
             async def _sse_gen() -> AsyncIterator[bytes]:
@@ -2686,8 +2811,7 @@ def build_v3_app(
                 if item is None:
                     break
                 if "error" in item:
-                    call.record_error("scheduler_error")
-                    return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
+                    return _scheduler_error_response(call, item)
                 if item.get("done"):
                     done_item = item
                     continue
@@ -2868,7 +2992,7 @@ def build_v3_app(
                 },
             )
         eff_max_tokens_l = min(resolved_l.max_tokens, max(1, max_context - len(prompt_tokens_l)))
-        deadline_err_l = _prefill_budget_error(deadline_l, len(prompt_tokens_l))
+        deadline_err_l = _prefill_budget_error(deadline_l)
         if deadline_err_l is not None:
             return deadline_err_l
 
@@ -2879,6 +3003,9 @@ def build_v3_app(
         limited = call.reserve(len(prompt_tokens_l), eff_max_tokens_l)
         if limited is not None:
             return limited
+        deadline_args_l, admitted_fut_l = _make_deadline_gate(
+            deadline_l, loop_l, wait_on_stream=resolved_l.stream
+        )
         raw_req_id_l, out_q_l = call.submit(
             prompt_tokens_l,
             max_tokens=eff_max_tokens_l,
@@ -2887,6 +3014,7 @@ def build_v3_app(
             stop_strings=resolved_l.stop_sequences,
             loop=loop_l,
             **sampling_args_l,
+            **deadline_args_l,
         )
         cmpl_id_l = f"cmpl-{raw_req_id_l}" if not str(raw_req_id_l).startswith("cmpl-") else str(raw_req_id_l)
         created_l = int(time.time())
@@ -2924,6 +3052,9 @@ def build_v3_app(
             }
 
         if resolved_l.stream:
+            stream_deadline_err_l = await _await_stream_admission(call, deadline_l, admitted_fut_l)
+            if stream_deadline_err_l is not None:
+                return stream_deadline_err_l
             async def _legacy_sse_gen() -> AsyncIterator[bytes]:
                 pending_get_l: Optional[asyncio.Task[Any]] = None
                 text_offset = len(echo_text_l)
@@ -3017,8 +3148,7 @@ def build_v3_app(
             if item_l is None:
                 break
             if "error" in item_l:
-                call.record_error("scheduler_error")
-                return JSONResponse(status_code=500, content={"error": {"message": item_l["error"]}})
+                return _scheduler_error_response(call, item_l)
             if item_l.get("done"):
                 finish_reason_l = str(item_l.get("finish_reason") or "stop")
                 prompt_n_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
@@ -3164,7 +3294,7 @@ def build_v3_app(
                 },
             )
 
-        deadline_err_r = _prefill_budget_error(deadline_r, len(prompt_tokens_r))
+        deadline_err_r = _prefill_budget_error(deadline_r)
         if deadline_err_r is not None:
             return deadline_err_r
 
@@ -3173,6 +3303,9 @@ def build_v3_app(
         limited = call.reserve(len(prompt_tokens_r), resolved.max_tokens)
         if limited is not None:
             return limited
+        deadline_args_r, admitted_fut_r = _make_deadline_gate(
+            deadline_r, loop_r, wait_on_stream=stream_r
+        )
         req_id_r, out_q_r = call.submit(
             prompt_tokens_r,
             max_tokens=resolved.max_tokens,
@@ -3180,12 +3313,16 @@ def build_v3_app(
             top_p=top_p_r,
             loop=loop_r,
             **sampling_args_r,
+            **deadline_args_r,
         )
         await asyncio.to_thread(
             _maybe_observe_autopin, messages_r, resolved.tools, resolved.reasoning_effort, prompt_tokens_r
         )
 
         if stream_r:
+            stream_deadline_err_r = await _await_stream_admission(call, deadline_r, admitted_fut_r)
+            if stream_deadline_err_r is not None:
+                return stream_deadline_err_r
             enforce_stream_tools_r = tc_plan_r.mode != "auto" or not tc_plan_r.allow_parallel_calls
             assembler_r = ResponsesStreamAssemblerV3(
                 model=eff_model_r,
@@ -3325,8 +3462,7 @@ def build_v3_app(
             if item is None:
                 break
             if "error" in item:
-                call.record_error("scheduler_error")
-                return JSONResponse(status_code=500, content={"error": {"message": item["error"]}})
+                return _scheduler_error_response(call, item)
             if item.get("done"):
                 r_finish = item["finish_reason"]
                 r_prompt_n = item["prompt_tokens"]
@@ -3413,12 +3549,6 @@ def build_v3_app(
                 status_code=404,
                 content={"error": {"type": "not_found_error", "message": f"Response {response_id!r} not found"}},
             )
-        response_object = getattr(rec, "response_object", None)
-        if response_object:
-            out_obj = dict(response_object)
-            out_obj.pop("full_messages", None)
-            out_obj.pop("messages", None)
-            return out_obj
         return {
             "id": rec.response_id,
             "object": "response",
@@ -3590,7 +3720,7 @@ def build_v3_app(
             )
 
         max_tokens = min(max_tokens, max_context - len(prompt_tokens))
-        deadline_error = _prefill_budget_error(deadline, len(prompt_tokens), anthropic=True)
+        deadline_error = _prefill_budget_error(deadline, anthropic=True)
         if deadline_error is not None:
             return deadline_error
         advisory = compaction_advisor.evaluate(
@@ -3605,6 +3735,9 @@ def build_v3_app(
         limited = call.reserve(len(prompt_tokens), max_tokens, anthropic=True)
         if limited is not None:
             return limited
+        deadline_args_a, admitted_fut_a = _make_deadline_gate(
+            deadline, loop, wait_on_stream=stream
+        )
         req_id, out_q = call.submit(
             prompt_tokens,
             max_tokens=max_tokens,
@@ -3613,11 +3746,17 @@ def build_v3_app(
             stop_strings=stop_strings,
             loop=loop,
             **sampling_args,
+            **deadline_args_a,
         )
         await asyncio.to_thread(_maybe_observe_autopin, messages, tools, reasoning_effort, prompt_tokens)
         msg_id = f"msg_{req_id}"
 
         if stream:
+            stream_deadline_err_a = await _await_stream_admission(
+                call, deadline, admitted_fut_a, anthropic=True
+            )
+            if stream_deadline_err_a is not None:
+                return stream_deadline_err_a
             async def _anth_sse() -> AsyncIterator[bytes]:
                 pending_get: Optional[asyncio.Task[Any]] = None
                 try:
@@ -3928,11 +4067,7 @@ def build_v3_app(
             if item is None:
                 break
             if "error" in item:
-                call.record_error("scheduler_error")
-                return JSONResponse(
-                    status_code=500,
-                    content={"type": "error", "error": {"type": "api_error", "message": item["error"]}},
-                )
+                return _scheduler_error_response(call, item, anthropic=True)
             if item.get("done"):
                 finish_reason = item["finish_reason"]
                 prompt_n = item["prompt_tokens"]
