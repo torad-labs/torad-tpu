@@ -3313,6 +3313,7 @@ class LiveSession:
     precomputed_page_hashes: tuple[bytes, ...] = ()
     pld_index: PromptLookupIndexV3 | None = None
     last_pld_valid_len: int = 0
+    last_pld_source: str = "local_pld"
     tenant_id: str = "default"
     tool_grammar_drafter: ToolJumpForwardDrafterV3 | None = None
     last_grammar_valid_len: int = 0
@@ -6238,10 +6239,14 @@ class LiveTPUv3Engine:
                 self.pld_proposals_total += 1
                 self.pld_tokens_proposed += int(prop.valid_len)
                 if src == "repo_corpus":
+                    s.last_pld_source = "repo_span"
                     self.repo_span_hits += 1
+                else:
+                    s.last_pld_source = "local_pld"
                 proposals.append(prop)
             else:
                 s.last_pld_valid_len = 0
+                s.last_pld_source = "local_pld"
                 proposals.append(PLDProposal((0,) * dk, 0, 0))
         return proposals
 
@@ -6535,7 +6540,7 @@ class LiveTPUv3Engine:
                     self.grammar_tokens_accepted += acc_g
                     if darb is not None:
                         darb.record_outcome(
-                            "grammar", proposed_count=s.last_grammar_valid_len, accepted_count=acc_g
+                            "tool_grammar", proposed_count=s.last_grammar_valid_len, accepted_count=acc_g
                         )
                     s.last_grammar_valid_len = 0
                 if s.last_pld_valid_len > 0:
@@ -6547,13 +6552,14 @@ class LiveTPUv3Engine:
                     )
                     if darb is not None:
                         darb.record_outcome(
-                            "pld", proposed_count=s.last_pld_valid_len, accepted_count=acc_pld
+                            s.last_pld_source, proposed_count=s.last_pld_valid_len, accepted_count=acc_pld
                         )
                     s.last_pld_valid_len = 0
+                    s.last_pld_source = "local_pld"
                 if not had_override and darb is not None and int(getattr(self, "draft_depth", 0) or 0) > 0:
                     dd = int(self.draft_depth)
                     darb.record_outcome(
-                        "dspark", proposed_count=dd, accepted_count=max(0, min(dd, n_acc - 1))
+                        "dspark_neural", proposed_count=dd, accepted_count=max(0, min(dd, n_acc - 1))
                     )
                 s.dspark_pos = len(s.token_ids)
             obs_sids.append(sid)

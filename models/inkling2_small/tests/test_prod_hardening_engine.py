@@ -525,3 +525,54 @@ def test_sync_close_refreshes_resident_pages_and_only_extracts_when_enabled(monk
         assert extracted == ([2, 3, 4] if limit else [])
         assert tier.get_restore_page(hashes[0])[1] is snapshot
         assert (tier.get_restore_page(hashes[-1]) is not None) == bool(limit)
+
+
+def test_commit_dspark_materialized_records_valid_draft_arbitrator_sources():
+    from models.inkling2_small.serving import engine as runtime
+    from models.inkling2_small.serving.multi_source_draft_arbitrator import (
+        MultiSourceDraftArbitratorV3,
+    )
+
+    engine = LiveTPUv3Engine.__new__(LiveTPUv3Engine)
+    engine._exec_lock = RLock()
+    engine.weights = SimpleNamespace(unpadded_vocab_size=1024)
+    engine._numerical_canary_nan_hook = None
+    engine.draft_depth = 7
+    engine.draft_arbitrator = MultiSourceDraftArbitratorV3(max_draft_depth=7)
+    engine.grammar_tokens_accepted = 0
+    engine.pld_tokens_accepted = 0
+    engine._pld_arbiter = SimpleNamespace(update_session_pld_outcome=lambda *a, **kw: None)
+    engine.dspark_steps = 0
+    engine.dspark_accepted_total = 0
+    engine.total_decode_tokens = 0
+    engine.dspark_speedup_guard = None
+
+    s_ds = runtime.LiveSession(session_id="ds", slot_id=0, token_ids=[1, 2])
+    s_gram = runtime.LiveSession(
+        session_id="gram", slot_id=1, token_ids=[1, 2], last_grammar_valid_len=3
+    )
+    s_pld = runtime.LiveSession(
+        session_id="pld", slot_id=2, token_ids=[1, 2], last_pld_valid_len=4, last_pld_source="local_pld"
+    )
+    s_repo = runtime.LiveSession(
+        session_id="repo", slot_id=3, token_ids=[1, 2], last_pld_valid_len=5, last_pld_source="repo_span"
+    )
+    engine.sessions = {"ds": s_ds, "gram": s_gram, "pld": s_pld, "repo": s_repo}
+
+    engine.commit_dspark_materialized(
+        ["ds", "gram", "pld", "repo"],
+        [10, 20, 30, 40],
+        [(11, 12, 13, 14), (21, 22, 23), (31, 32, 33, 34, 35), (41, 42)],
+    )
+    stats = engine.draft_arbitrator.stats()
+    assert stats["source_proposed_tokens"]["dspark_neural"] == 7
+    assert stats["source_accepted_tokens"]["dspark_neural"] == 3
+    assert stats["source_proposed_tokens"]["tool_grammar"] == 3
+    assert stats["source_accepted_tokens"]["tool_grammar"] == 2
+    assert stats["source_proposed_tokens"]["local_pld"] == 4
+    assert stats["source_accepted_tokens"]["local_pld"] == 4
+    assert stats["source_proposed_tokens"]["repo_span"] == 5
+    assert stats["source_accepted_tokens"]["repo_span"] == 1
+    assert s_gram.last_grammar_valid_len == 0
+    assert s_pld.last_pld_valid_len == 0
+    assert s_repo.last_pld_valid_len == 0 and s_repo.last_pld_source == "local_pld"

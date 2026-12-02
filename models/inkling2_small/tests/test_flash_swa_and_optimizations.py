@@ -848,6 +848,7 @@ def test_multi_tenant_turn_parking_pinning_and_host_offload_roundtrip():
     _ = eng.prefill("idle-u", ctx_2048 + [9, 8, 7], temperature=0.0)
     eng.close_session("idle-u")
     assert eng.tiered_kv is not None
+    eng.flush_prefix_snapshots()
     eng.tiered_kv.flush_d2h(timeout=5.0)
     future_now = time.monotonic() + 1900.0
     sweep = eng.sweep_idle_offload(now=future_now)

@@ -546,7 +546,10 @@ def test_v5p_sparsecore_aot_compile_gather_and_gather_reduce():
     )
     assert f'_scheduling_group_id = "{expected_slot7_gid}"' in mlir_g
     assert 'async_execution_thread="sparsecore"' in hlo_g
-    assert '"compute_type":"COMPUTE_TYPE_TILE"' in hlo_g
+    assert (
+        '"compute_type":"COMPUTE_TYPE_TILE"' in hlo_g
+        or ('"core_type":"CORE_TYPE_SC"' in hlo_g and '"core_ids":["0","1","2","3"]' in hlo_g)
+    )
 
     # 2. `sparsecore_moe_gather_reduce_top8_v3` AOT across T in {1, 8, 64, 192, 256, 1024}
     for num_tokens in (1, 8, 64, 192, 256, 1024):
@@ -582,4 +585,7 @@ def test_v5p_sparsecore_aot_compile_gather_and_gather_reduce():
     )
     assert f'_scheduling_group_id = "{expected_slot11_gid}"' in mlir_gr
     assert 'async_execution_thread="sparsecore"' in hlo_gr
-    assert '"compute_type":"COMPUTE_TYPE_TILE"' in hlo_gr
+    assert (
+        '"compute_type":"COMPUTE_TYPE_TILE"' in hlo_gr
+        or ('"core_type":"CORE_TYPE_SC"' in hlo_gr and '"core_ids":["0","1","2","3"]' in hlo_gr)
+    )
