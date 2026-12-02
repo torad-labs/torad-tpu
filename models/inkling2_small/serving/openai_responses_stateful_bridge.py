@@ -491,10 +491,26 @@ class StatefulResponsesBridgeV3:
                 )
                 self._counts["stored_total"] += 1
                 if len(self._stored) > self._capacity:
-                    self._stored.popitem(last=False)
-                    self._counts["evictions"] += 1
+                    self._evict_one_locked()
 
         return response
+
+    def _evict_one_locked(self) -> None:
+        """Evict the least recently used response of the tenant holding the most.
+
+        With one shared LRU any tenant's traffic pushes out every other tenant's
+        conversations, so a `previous_response_id` can vanish within minutes. This
+        way a heavy tenant displaces only its own.
+        """
+        held: dict[str | None, int] = {}
+        for item in self._stored.values():
+            held[item.tenant_id] = held.get(item.tenant_id, 0) + 1
+        heaviest = max(held, key=held.__getitem__)
+        for key, item in self._stored.items():
+            if item.tenant_id == heaviest:
+                del self._stored[key]
+                break
+        self._counts["evictions"] += 1
 
     def get_stored(
         self,

@@ -280,6 +280,38 @@ def _anthropic_to_openai_messages(
     return out_msgs, tools_out, effort
 
 
+async def _wait_client_disconnect(receive: Callable[[], Any]) -> None:
+    """Return once the ASGI server reports that the client went away."""
+    while (await receive()).get("type") != "http.disconnect":
+        pass
+
+
+_CLIENT_GONE = object()
+
+
+async def _run_until_client_disconnect(work: Any, request: Any) -> Any:
+    """Await `work`, or cancel it and return `_CLIENT_GONE` if the client disconnects first.
+
+    Only for responses that are sent whole at the end: a streaming response owns
+    `receive` once it starts and watches for the disconnect itself.
+    """
+    receive = getattr(request, "receive", None)
+    if not callable(receive):
+        return await work
+    work_task = asyncio.ensure_future(work)
+    gone_task = asyncio.ensure_future(_wait_client_disconnect(receive))
+    try:
+        done, _ = await asyncio.wait({work_task, gone_task}, return_when=asyncio.FIRST_COMPLETED)
+        if work_task in done:
+            return work_task.result()
+        return _CLIENT_GONE
+    finally:
+        for task in (work_task, gone_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(work_task, gone_task, return_exceptions=True)
+
+
 def _check_api_key(request: Request, expected_api_key: Optional[str]) -> Optional[JSONResponse]:
     if not expected_api_key:
         return None
@@ -731,6 +763,26 @@ def _supports_keyword(fn: Any, name: str) -> bool:
     ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+class _ReleasesGILOnEncode:
+    """A `tokenizers.Tokenizer` whose single-text `encode` runs as a batch of one.
+
+    `Tokenizer.encode` holds the GIL for the whole encode (about 0.3 s at 250K
+    tokens), which freezes the scheduler thread and every stream on the replica;
+    `encode_batch` releases it. Every other attribute is the wrapped tokenizer's.
+    """
+
+    def __init__(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+
+    def encode(self, sequence: Any, pair: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if pair is not None or args:
+            return self._tokenizer.encode(sequence, pair, *args, **kwargs)
+        return self._tokenizer.encode_batch([sequence], **kwargs)[0]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tokenizer, name)
+
+
 def build_v3_app(
     scheduler: LiveTPUv3Scheduler,
     tokenizer: Any,
@@ -754,6 +806,8 @@ def build_v3_app(
 ) -> FastAPI:
     if not 0 < batch_poll_interval_s < float("inf"):
         raise ValueError("batch_poll_interval_s must be finite and positive")
+    if callable(getattr(tokenizer, "encode_batch", None)):
+        tokenizer = _ReleasesGILOnEncode(tokenizer)
     if admin_api_key is None:
         admin_api_key = os.environ.get("TORAD_TPU_INTERNAL_ADMIN_KEY")
     if admin_api_key == api_key:
@@ -1134,8 +1188,13 @@ def build_v3_app(
             return stats(flush=False)
         return await asyncio.to_thread(stats)
 
+    # Metrics name every tenant (taken from clients' `user` fields) with its usage,
+    # so they take the same key as inference.
     @app.get("/metrics")
-    async def metrics():
+    async def metrics(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
         eng = scheduler.engine
         ds_steps = int(getattr(eng, "dspark_steps", 0))
         ds_acc = int(getattr(eng, "dspark_accepted_total", 0))
@@ -1365,7 +1424,10 @@ def build_v3_app(
         return Response(content=raw, media_type="application/json")
 
     @app.get("/metrics/prometheus")
-    async def metrics_prometheus():
+    async def metrics_prometheus(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
         eng = getattr(scheduler, "engine", None)
         ds_guard = getattr(eng, "dspark_speedup_guard", None) if eng is not None else None
         moe_an = getattr(eng, "moe_load_analyzer", None) if eng is not None else None
@@ -2028,20 +2090,14 @@ def build_v3_app(
         req_obj = getattr(call, "request", None)
         recv_fn = getattr(req_obj, "receive", None)
 
-        async def _wait_asgi_disconnect() -> bool:
-            while True:
-                msg = await recv_fn()
-                if msg.get("type") == "http.disconnect":
-                    return True
-
         admit_task = asyncio.ensure_future(asyncio.shield(admitted_fut))
-        disc_task = asyncio.create_task(_wait_asgi_disconnect()) if callable(recv_fn) else None
+        disc_task = asyncio.create_task(_wait_client_disconnect(recv_fn)) if callable(recv_fn) else None
         wait_set = {admit_task, disc_task} if disc_task is not None else {admit_task}
         try:
             done_set, _ = await asyncio.wait(
                 wait_set, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED
             )
-            if disc_task is not None and disc_task in done_set and bool(disc_task.result()):
+            if disc_task is not None and disc_task in done_set and disc_task.exception() is None:
                 call.record_error("client_disconnected")
                 call.close()
                 return Response(status_code=499)
@@ -2225,6 +2281,8 @@ def build_v3_app(
 
         def submit(self, prompt_tokens: list[int], **kwargs: Any) -> Tuple[str, Any]:
             self.begin_execution()
+            if submit_accepts_kwargs or "background" in submit_keywords:
+                kwargs["background"] = self.qos_tier == "background"
             request_id, out_q = scheduler.submit(
                 prompt_tokens, tenant_id=self.tenant_id, cancelled=self.cancelled, **kwargs,
             )
@@ -2374,7 +2432,15 @@ def build_v3_app(
                         )
                     return idem_error(409, "Concurrent leader execution aborted; retry request")
 
-            result = await generate(body, call)
+            if body.get("stream"):
+                result = await generate(body, call)
+            else:
+                # A whole-body response would otherwise keep generating to max_tokens,
+                # holding a slot, KV pages and the reservation for a client that left.
+                result = await _run_until_client_disconnect(generate(body, call), request)
+                if result is _CLIENT_GONE:
+                    call.record_error("client_disconnected")
+                    return Response(status_code=499)
             if isinstance(result, _GenerationStream):
                 streaming = True
                 return result
@@ -4256,8 +4322,10 @@ def build_v3_app(
                         )
                         if leased:
                             batch_id, item = leased[0]
+                            # Its own tenant: batch decode must not raise the fair-share
+                            # counter of unlabeled interactive clients ("default").
                             call = _GenerationCall(
-                                "default",
+                                "offline-batch",
                                 "background",
                                 large_body=item.estimated_prompt_tokens > 8 * 1024,
                                 track_activity=False,

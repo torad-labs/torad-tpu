@@ -147,6 +147,7 @@ from models.inkling2_small.serving.adaptive_spec import (
     is_residual_rejection_v3,
 )
 from models.inkling2_small.serving.admission import (
+    KVPagePoolExhausted,
     plan_prefix_replay_and_snapshot_targets,
     should_capture_boundary_snapshot_v3,
 )
@@ -4354,7 +4355,7 @@ class LiveTPUv3Engine:
                 if not self._free_pages:
                     self._free_pages.extend(self.prefix_cache.evict_pages(1))
                 if not self._free_pages:
-                    raise RuntimeError("No free HBM3 KV pages available for materialization")
+                    raise KVPagePoolExhausted(())
                 phys = self._free_pages.pop()
                 allocated.add(phys)
                 phys_ids.append(phys)
@@ -4628,20 +4629,31 @@ class LiveTPUv3Engine:
         return self._fused_dspark_fns[key]
 
     @_serialize_engine_execution
-    def _drain_async_reclaims(self) -> None:
+    def _drain_async_reclaims(self) -> int:
+        """Take back slots and pages the async parker and cache released; return how many."""
+        returned = 0
         if self._async_turn_parker is not None:
             freed_slots, freed_pages = self._async_turn_parker.drain_reclaimed()
             if freed_slots:
                 self._free_slots.extend(freed_slots)
+                returned += len(freed_slots)
             if freed_pages:
                 self._free_pages.extend(freed_pages)
+                returned += len(freed_pages)
             hashes = self._async_turn_parker.drain_reclaimed_hashes()
             if hashes and self.prefix_cache is not None:
                 self.prefix_cache.release_pages(hashes)
+                returned += len(hashes)
         if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
             z_rec = self.prefix_cache.drain_reclaimed_pages()
             if z_rec:
                 self._free_pages.extend(z_rec)
+                returned += len(z_rec)
+        return returned
+
+    def wait_until_idle(self) -> None:
+        """Block until every program already dispatched has finished on the device."""
+        jax.block_until_ready((self.gkv, self.slots))
 
     @property
     def free_slot_count(self) -> int:
@@ -5015,7 +5027,7 @@ class LiveTPUv3Engine:
                     if reclaimed:
                         self._free_pages.extend(reclaimed)
             if not self._free_pages:
-                raise RuntimeError("Global KV page pool exhausted!")
+                raise KVPagePoolExhausted([sess.session_id])
             alloc_p = self._free_pages[-1]
             if self._reset_quest_page_fn is not None:
                 self.gkv = self._reset_quest_page_fn(self.gkv, jnp.int32(alloc_p))
@@ -6059,14 +6071,21 @@ class LiveTPUv3Engine:
 
         active_sess = [self.sessions[sid] for sid in session_ids]
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
+        starved: list[str] = []
         for i in range(n_act):
             s = active_sess[i]
-            self._ensure_pages(s, len(s.token_ids) + 1)
+            try:
+                self._ensure_pages(s, len(s.token_ids) + 1)
+            except KVPagePoolExhausted:
+                starved.append(s.session_id)
+                continue
             if preallocate_lookahead and len(self._free_pages) > 0:
                 la_target = len(s.token_ids) + 2
                 la_need = (la_target + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
                 if la_target <= self.max_context and la_need <= self.max_pages_per_seq and len(s.page_table) < la_need:
                     self._ensure_pages(s, la_target)
+        if starved:
+            raise KVPagePoolExhausted(starved)
 
         pb = self._choose_page_bucket(sess_list)
         meta = np.zeros((b_pad, _PLAIN_META_HDR + pb), dtype=np.int32)
@@ -6414,14 +6433,21 @@ class LiveTPUv3Engine:
         b_pad = next((b for b in self.BATCH_BUCKETS if b >= n_act), ((n_act + 7) // 8) * 8)
         active_sess = [self.sessions[sid] for sid in session_ids]
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
+        starved: list[str] = []
         for i in range(n_act):
             s = active_sess[i]
-            self._ensure_pages(s, len(s.token_ids) + verify_q)
+            try:
+                self._ensure_pages(s, len(s.token_ids) + verify_q)
+            except KVPagePoolExhausted:
+                starved.append(s.session_id)
+                continue
             if preallocate_lookahead and len(self._free_pages) > 0:
                 la_target = len(s.token_ids) + 2 * verify_q
                 la_need = (la_target + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
                 if la_target <= self.max_context and la_need <= self.max_pages_per_seq and len(s.page_table) < la_need:
                     self._ensure_pages(s, la_target)
+        if starved:
+            raise KVPagePoolExhausted(starved)
 
         pb = self._choose_page_bucket(sess_list)
         meta = np.zeros((b_pad, meta_hdr + pb), dtype=np.int32)

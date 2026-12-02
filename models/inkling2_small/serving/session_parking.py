@@ -1082,6 +1082,11 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                     phys = [
                         e.phys_page for h in pin.page_hashes if (e := self._entries.get(h)) is not None
                     ]
+                    # Like every other source, a match must be resumable: without its
+                    # boundary state or all its pages the caller would cold-prefill and
+                    # the pins taken below would never be released.
+                    if boundary is None or len(phys) != len(pin.page_hashes):
+                        continue
                     best = cand
                     best_parked = None
                     best_pinned = pin

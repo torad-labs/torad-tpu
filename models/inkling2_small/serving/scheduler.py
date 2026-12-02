@@ -56,6 +56,7 @@ from models.inkling2_small.serving.fair_batch_prefill import (
     VirtualTokenCounterSchedulerV3,
 )
 from models.inkling2_small.serving.admission import (
+    KVPagePoolExhausted,
     PrefixAwareAdmissionControllerV3,
     decompose_engine_page_pool_v3,
     engine_tracks_kv_pages_v3,
@@ -383,6 +384,9 @@ class _PendingRequest:
     created_at: float = field(default_factory=time.perf_counter)
     cancelled: threading.Event = field(default_factory=threading.Event)
     prefill_viability_check: Optional[Callable[[int], Optional[str]]] = None
+    # Background work (offline batches) admits after every interactive request and
+    # is the first to be paused when an interactive one needs its slot.
+    background: bool = False
 
 
 @dataclass
@@ -682,6 +686,7 @@ class AsyncLiveTPUv3Scheduler:
         cancelled: Optional[threading.Event] = None,
         tenant_id: str = "default",
         prefill_viability_check: Optional[Callable[[int], Optional[str]]] = None,
+        background: bool = False,
     ) -> Tuple[str, _AsyncOutQueue]:
         if loop is None:
             try:
@@ -704,6 +709,7 @@ class AsyncLiveTPUv3Scheduler:
                 tenant_id=str(tenant_id or "default"),
                 cancelled=cancelled or threading.Event(),
                 prefill_viability_check=prefill_viability_check,
+                background=bool(background),
             )
         )
         return req_id, q
@@ -1024,6 +1030,65 @@ class AsyncLiveTPUv3Scheduler:
             return True
         return int(free_pages) >= need_pages + len(self._active)
 
+    def _paused_is_ahead_of_pending(self) -> bool:
+        """A paused stream resumes before any waiting request it outranks.
+
+        Without this a stream paused for lack of pages would wait behind every new
+        arrival and could starve under steady load.
+        """
+        if not self._pending:
+            return True
+        pick = self._preemptor.next_to_resume(self._vtc)
+        if pick is None:
+            return False
+        rank = lambda bg, tenant: (bg, self._vtc.virtual_time(tenant))
+        best_waiting = min(rank(r.background, r.tenant_id) for r in self._pending)
+        return rank(bool(getattr(pick.req, "background", False)), pick.tenant_id) <= best_waiting
+
+    def _set_aside_page_starved(
+        self,
+        group: Sequence[_ActiveDecode],
+        starved: Sequence[str],
+        still_active: list[_ActiveDecode],
+        detok_entries: list[PackedDetokEntry],
+    ) -> None:
+        """Pause the sessions that found no free KV page and keep the rest of the group.
+
+        One session crossing a page boundary on a full pool must not fail every stream
+        in its batch. The paused stream resumes once pages free up; only if it can't
+        be paused does it alone get the error.
+        """
+        starved_ids = set(starved)
+        for act in group:
+            if act.finished:
+                continue
+            if act.session_id not in starved_ids:
+                still_active.append(act)
+                continue
+            try:
+                self._beat_watchdog("offload")
+                self._preemptor.suspend_active_decode(self.engine, act, vtc=self._vtc)
+            except Exception as exc:
+                self._abort_engine_session(act.session_id)
+                detok_entries.append(
+                    PackedDetokEntry(act=act, token_ids=(), error_message=f"KV cache is full: {exc}")
+                )
+
+    def _accept_pending(self, req: _PendingRequest) -> None:
+        """Queue a new request, first lifting its tenant's virtual time if it was idle.
+
+        Without the lift an idle or never-seen tenant keeps a low counter and jumps
+        ahead of (and preempts) every busy tenant until it has used as much as they
+        have over their whole lifetime.
+        """
+        busy = {r.tenant_id for r in self._pending}
+        busy.update(a.req.tenant_id for a in self._active)
+        busy.update(j.req.tenant_id for j in self._prefilling)
+        busy.update(p.tenant_id for p in self._preemptor.paused_sessions)
+        if req.tenant_id not in busy:
+            self._vtc.lift_on_arrival(req.tenant_id, busy)
+        self._pending.append(req)
+
     def _drain_inbox(self) -> None:
         while not self._inbox.empty():
             try:
@@ -1031,7 +1096,7 @@ class AsyncLiveTPUv3Scheduler:
             except queue.Empty:
                 break
             if item is not None:
-                self._pending.append(item)
+                self._accept_pending(item)
                 self._pending_admission_paused = False
 
     def _find_peer_shared_prefix_page(
@@ -1124,7 +1189,7 @@ class AsyncLiveTPUv3Scheduler:
         ):
             lead_req = min(
                 self._pending,
-                key=lambda r: (self._vtc.virtual_time(r.tenant_id), r.created_at),
+                key=lambda r: (r.background, self._vtc.virtual_time(r.tenant_id), r.created_at),
             )
             victim = self._preemptor.select_preemption_victim(
                 lead_req, self._active, self._vtc, engine=self.engine
@@ -1154,14 +1219,20 @@ class AsyncLiveTPUv3Scheduler:
                         )
 
         # Resume paused sessions when slots free up and no lower-V new request is ahead of them.
+        if self._preemptor.paused_sessions:
+            # A client that left while paused must not keep its swap or pins until a resume.
+            self._preemptor.prune_cancelled(self.engine)
         if (
-            not self._pending
-            and slots_avail > 0
+            slots_avail > 0
             and self._preemptor.paused_sessions
             and not self._pipeline.has_in_flight
         ):
-            while slots_avail > 0 and self._preemptor.can_resume_next(
-                self.engine, active_count=len(self._active) + len(self._prefilling)
+            while (
+                slots_avail > 0
+                and self._paused_is_ahead_of_pending()
+                and self._preemptor.can_resume_next(
+                    self.engine, active_count=len(self._active) + len(self._prefilling), vtc=self._vtc
+                )
             ):
                 try:
                     if self._watchdog_beat_fn is not None:
@@ -1191,7 +1262,12 @@ class AsyncLiveTPUv3Scheduler:
                 self._pending_admission_paused = True
             return
         if self._pending_admission_paused:
-            return
+            # Retry a plan that failed for lack of pages once the turn parker or cache
+            # has handed some back; nothing else may wake admission before then.
+            drain = getattr(self.engine, "_drain_async_reclaims", None)
+            if not (callable(drain) and drain()):
+                return
+            self._pending_admission_paused = False
 
         if not engine_tracks_kv_pages_v3(self.engine):
             pending_list = list(self._pending)
@@ -1257,10 +1333,10 @@ class AsyncLiveTPUv3Scheduler:
         pending_raw = list(self._pending)
         # Multi-tenant VTC fair ordering when >1 distinct tenants are waiting
         distinct_tenants = {r.tenant_id for r in pending_raw}
-        if len(distinct_tenants) > 1:
+        if len(distinct_tenants) > 1 or any(r.background for r in pending_raw):
             pending_list = sorted(
                 pending_raw,
-                key=lambda r: (self._vtc.virtual_time(r.tenant_id), r.created_at),
+                key=lambda r: (r.background, self._vtc.virtual_time(r.tenant_id), r.created_at),
             )
         else:
             pending_list = pending_raw
@@ -1577,6 +1653,13 @@ class AsyncLiveTPUv3Scheduler:
 
         if detok_entries:
             self._detok_queue.put(PackedDetokBatch(entries=tuple(detok_entries)))
+        if self._active:
+            # Chunks that aren't a prompt's last return before the device has run them.
+            # Wait here so the storm guard is charged the device time of this slice
+            # instead of finding it in the next decode step (which credits prefill).
+            wait = getattr(self.engine, "wait_until_idle", None)
+            if callable(wait):
+                wait()
         return time.perf_counter() - started - admission_s
 
     def _pack_decode_step(
@@ -1901,7 +1984,7 @@ class AsyncLiveTPUv3Scheduler:
 
         for paused in self._preemptor.paused_sessions:
             try:
-                paused.req.out_queue.put(None)
+                self._preemptor.discard_paused(self.engine, paused.session_id)
             except Exception:
                 pass
         self._preemptor._paused.clear()
@@ -1925,7 +2008,7 @@ class AsyncLiveTPUv3Scheduler:
                             continue
                         if first is None:
                             continue
-                        self._pending.append(first)
+                        self._accept_pending(first)
                         if self._inbox.empty():
                             # 50 us micro-coalesce on idle wakeup so same-turn asyncio burst
                             # submissions enter `_pending` together before first TPU dispatch.
@@ -2133,6 +2216,11 @@ class AsyncLiveTPUv3Scheduler:
                                         still_active = self._process_materialized_pipeline_step(
                                             mat, grp_acts_t, max_ctx, detok_entries
                                         )
+                                    except KVPagePoolExhausted as exc:
+                                        t_post0 = time.perf_counter()
+                                        self._set_aside_page_starved(
+                                            grp_acts_t, exc.session_ids, still_active, detok_entries
+                                        )
                                     except Exception as exc:
                                         t_post0 = time.perf_counter()
                                         err_msg = str(exc)
@@ -2186,6 +2274,11 @@ class AsyncLiveTPUv3Scheduler:
                                         still_active = self._process_materialized_pipeline_step(
                                             mat, pl_acts_t, max_ctx, detok_entries
                                         )
+                                    except KVPagePoolExhausted as exc:
+                                        t_post0 = time.perf_counter()
+                                        self._set_aside_page_starved(
+                                            pl_acts_t, exc.session_ids, still_active, detok_entries
+                                        )
                                     except Exception as exc:
                                         t_post0 = time.perf_counter()
                                         err_msg = str(exc)
@@ -2233,6 +2326,12 @@ class AsyncLiveTPUv3Scheduler:
                                                     still_active.append(act)
                                             self.decode_steps_dispatched += 1
                                             self._beat_watchdog("decode", decode_step=True)
+                                        except KVPagePoolExhausted as exc:
+                                            t_post0 = time.perf_counter()
+                                            del still_active[survivor_start:]
+                                            self._set_aside_page_starved(
+                                                grp_acts, exc.session_ids, still_active, detok_entries
+                                            )
                                         except Exception as exc:
                                             t_post0 = time.perf_counter()
                                             err_msg = str(exc)
@@ -2262,6 +2361,12 @@ class AsyncLiveTPUv3Scheduler:
                                                 still_active.append(act)
                                         self.decode_steps_dispatched += 1
                                         self._beat_watchdog("decode", decode_step=True)
+                                    except KVPagePoolExhausted as exc:
+                                        t_post0 = time.perf_counter()
+                                        del still_active[survivor_start:]
+                                        self._set_aside_page_starved(
+                                            plain_meta.acts, exc.session_ids, still_active, detok_entries
+                                        )
                                     except Exception as exc:
                                         t_post0 = time.perf_counter()
                                         err_msg = str(exc)

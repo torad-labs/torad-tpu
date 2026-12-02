@@ -259,11 +259,21 @@ def _default_transport(client: Any, httpx: Any) -> UpstreamTransportFn:
     async def transport(
         replica_url: str, path: str, body: dict[str, Any], headers: dict[str, str], stream: bool,
     ) -> UpstreamResponse:
+        # Wait for a replica as long as the caller's own deadline allows. A replica
+        # holds stream headers until admission and may generate for minutes; a
+        # shorter fixed wait turns queueing into a 504 and repeats the same work on
+        # the next replica.
+        extensions = None
+        budget_ms = headers.get(_REMAINING_BUDGET)
+        if budget_ms is not None:
+            wait_s = max(0.001, int(budget_ms) / 1000.0)
+            extensions = {"timeout": httpx.Timeout(wait_s, connect=min(5.0, wait_s)).as_dict()}
         # A bare Request avoids carrying any client cookie-jar state into the
         # next caller's request; it also makes model discovery a real GET.
         request = httpx.Request(
             "GET" if path == _MODELS_PATH else "POST", replica_url + path,
             headers=headers, json=None if path == _MODELS_PATH else body,
+            extensions=extensions,
         )
         try:
             response = await client.send(request, stream=stream)

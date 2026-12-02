@@ -313,3 +313,21 @@ def test_stored_response_object_is_an_exact_detached_wire_snapshot():
 def test_oversized_sampling_integer_is_a_client_validation_error(field):
     with pytest.raises(ValueError, match=field):
         Bridge().resolve_request({"input": "x", field: 10**400})
+
+
+def test_a_busy_tenant_evicts_its_own_responses_not_other_tenants():
+    bridge = Bridge(max_stored_responses=3)
+    quiet = bridge.resolve_request({"input": "waiting on a tool"}, owner_id="quiet")
+    bridge.build_and_store_response(
+        response_id="resp_quiet", model="model", resolved=quiet, content="x", owner_id="quiet",
+    )
+    busy = bridge.resolve_request({"input": "burst"}, owner_id="busy")
+    for n in range(5):
+        bridge.build_and_store_response(
+            response_id=f"resp_busy_{n}", model="model", resolved=busy, content="x", owner_id="busy",
+        )
+    assert bridge.get_stored("resp_quiet", owner_id="quiet") is not None
+    assert [bridge.get_stored(f"resp_busy_{n}", owner_id="busy") is not None for n in range(5)] == [
+        False, False, False, True, True,
+    ]
+    assert bridge.stats()["evictions"] == 3

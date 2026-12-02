@@ -585,6 +585,8 @@ async def test_stream_admission_cancels_on_disconnect_and_tolerates_closed_loop(
 
     sched2._pending.append(
         SimpleNamespace(
+            tenant_id="default",
+            background=False,
             prefill_viability_check=throwing_closed_loop_cb,
             out_queue=SimpleNamespace(put=lambda _v: None),
         )
@@ -592,6 +594,64 @@ async def test_stream_admission_cancels_on_disconnect_and_tolerates_closed_loop(
     _, q2 = sched2.submit([2], max_tokens=1, temperature=0.0, top_p=1.0, loop=asyncio.get_running_loop())
     sched2.stop()
     assert q2.get(timeout=1.0) is None
+
+
+class _NeverFinishes(Scheduler):
+    def submit(self, tokens, **params):
+        self.submissions.append((tokens, params))
+
+        class Waiting:
+            async def aget(self):
+                await asyncio.Future()
+
+        return f"request-{len(self.submissions)}", Waiting()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path, body", [
+    ("/v1/chat/completions", _CHAT),
+    ("/v1/completions", {"prompt": "work", "max_tokens": 8}),
+    ("/v1/responses", {"input": "work", "max_output_tokens": 8}),
+    ("/v1/messages", {"model": "fixture", "messages": [{"role": "user", "content": "work"}], "max_tokens": 8}),
+])
+async def test_whole_body_requests_stop_generating_when_the_client_disconnects(monkeypatch, path, body):
+    monkeypatch.setenv("TORAD_TPU_ENFORCE_RATE_LIMITS", "1")
+    scheduler = _NeverFinishes()
+    app = make_app(scheduler)
+    payload = json.dumps(body).encode()
+    sent = False
+    gone = asyncio.Event()
+    responses = []
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg):
+        responses.append(msg)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"idempotency-key", b"left")],
+        "state": {},
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    for _ in range(400):
+        if scheduler.submissions:
+            break
+        await asyncio.sleep(0.005)
+    assert scheduler.submissions and not task.done()
+    gone.set()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert responses[0]["status"] == 499
+    assert scheduler.submissions[0][1]["cancelled"].is_set()
+    assert not app.state.rate_limiter._reservations
+    assert app.state.idempotency_registry.stats()["inflight_entries"] == 0
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -768,7 +828,8 @@ def test_shadow_canary_uses_live_verdict_without_changing_read_only_auth():
         assert health.json()["canary_gate"]["stage"] == "rolled_back"
         status = client.get("/internal/canary/status", headers={"x-api-key": "inference"})
         assert status.status_code == 200
-        assert status.json() == client.get("/metrics").json()["canary_gate"]
+        assert status.json() == client.get("/metrics", headers={"x-api-key": "inference"}).json()["canary_gate"]
+        assert client.get("/metrics").status_code == 401
 
 
 @pytest.mark.parametrize("settings", [{"top_k": 4}, {"logit_bias": {"3": -2}}])
