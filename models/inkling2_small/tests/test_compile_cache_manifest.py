@@ -74,11 +74,11 @@ def test_matrix_matches_serving_buckets_and_draft_shape(abi):
         "prefill", 4, 512, 320, logits_mode="last", tier="background",
     ) in matrix
     assert XLAShapeDescriptor(
-        "dspark_decode", 4, 8, 320, stochastic_mode="full_vocab", adaptive_verify=True,
+        "dspark_decode", 4, 8, 320, stochastic_mode="full_vocab", adaptive_verify=False,
         shared_prefix=True, tier="background",
     ) in matrix
     assert XLAShapeDescriptor(
-        "dspark_decode", 8, 8, 320, stochastic_mode="full_vocab", adaptive_verify=True,
+        "dspark_decode", 8, 8, 320, stochastic_mode="full_vocab", adaptive_verify=False,
         shared_prefix=True,
     ) in matrix
     assert XLAShapeDescriptor("prefill_commit", 1, 2048, 0, logits_mode="none") in matrix

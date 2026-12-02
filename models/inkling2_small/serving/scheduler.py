@@ -390,6 +390,7 @@ class _PendingRequest:
     # Background work (offline batches) admits after every interactive request and
     # is the first to be paused when an interactive one needs its slot.
     background: bool = False
+    last_estimated_cold_tokens: Optional[int] = None
 
 
 @dataclass
@@ -1313,9 +1314,27 @@ class AsyncLiveTPUv3Scheduler:
         init_cold = max(0, len(job.req.prompt_tokens) - int(job.cached_tokens))
         return init_cold <= DEFAULT_FAST_COLD_TOKENS_THRESHOLD
 
+    def _estimate_pending_cold_tokens(self, req: _PendingRequest) -> int:
+        if req.last_estimated_cold_tokens is not None:
+            return int(req.last_estimated_cold_tokens)
+        pc = getattr(self.engine, "prefix_cache", None)
+        if pc is None:
+            return len(req.prompt_tokens)
+        tier2 = getattr(self.engine, "tiered_kv", None)
+        est = int(
+            estimate_cold_prefill_tokens_v3(
+                pc,
+                req.prompt_tokens,
+                precomputed_hashes=req.page_hashes or None,
+                tiered_kv=tier2,
+            )
+        )
+        req.last_estimated_cold_tokens = est
+        return est
+
     def _has_heavy_prefill_backlog(self) -> bool:
         thresh = self._storm_guard.warm_cold_tokens_threshold
-        if any(len(r.prompt_tokens) > thresh for r in self._pending):
+        if any(self._estimate_pending_cold_tokens(r) > thresh for r in self._pending):
             return True
         now = time.perf_counter()
         return any(
@@ -1597,7 +1616,9 @@ class AsyncLiveTPUv3Scheduler:
         }
         for pos, orig_i in enumerate(eligible_indices):
             if pos < len(plan.per_candidate_cold_tokens):
-                cold_by_idx[orig_i] = plan.per_candidate_cold_tokens[pos]
+                cold_est = int(plan.per_candidate_cold_tokens[pos])
+                cold_by_idx[orig_i] = cold_est
+                pending_list[orig_i].last_estimated_cold_tokens = cold_est
         admitted_idx = [eligible_indices[j] for j in plan.admitted_indices]
         # Preserve idle fail-fast contract: if completely idle and head prompt exceeds total pool,
         # admit index 0 so `begin_prefill` immediately returns a clean capacity error to the caller.

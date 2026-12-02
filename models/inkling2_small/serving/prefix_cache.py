@@ -620,9 +620,15 @@ class V3PagePrefixCache:
                         self._enqueue_evictable_leaf_locked(entry)
 
     def evict_pages_with_meta(
-        self, num_needed: int
+        self,
+        num_needed: int,
+        *,
+        max_last_access: Optional[float] = None,
     ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
         """Evict up to `num_needed` unreferenced (`refcount == 0`) leaf-first LRU pages.
+
+        When `max_last_access` is set, stops once the oldest evictable leaf is fresher than
+        `max_last_access` (leaving non-idle leaves and their ancestors untouched).
 
         Returns `[(page_hash, phys_page, snapshot, boundary_tokens, parent_hash), ...]` so callers
         can lazily mirror actually-evicted pages in topological ancestor-first order before
@@ -635,9 +641,12 @@ class V3PagePrefixCache:
         with self._lock:
             evicted: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
             while len(evicted) < target and self._leaf_heap:
-                _, _, gen, h = heapq.heappop(self._leaf_heap)
+                last_acc, seq, gen, h = heapq.heappop(self._leaf_heap)
                 if self._leaf_heap_gen.get(h) != gen:
                     continue
+                if max_last_access is not None and last_acc > max_last_access:
+                    heapq.heappush(self._leaf_heap, (last_acc, seq, gen, h))
+                    break
                 self._leaf_heap_gen.pop(h, None)
 
                 entry = self._entries.get(h)

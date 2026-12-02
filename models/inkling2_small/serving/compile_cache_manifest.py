@@ -126,7 +126,7 @@ def build_expected_serving_shape_matrix(
             shapes.append(XLAShapeDescriptor(
                 "dspark_decode" if fused else "plain_decode", decode.batch_size,
                 abi.draft_depth + 1 if fused else 1, pages,
-                stochastic_mode=decode.stochastic_mode, adaptive_verify=fused and decode.batch_size >= 4,
+                stochastic_mode=decode.stochastic_mode, adaptive_verify=False,
                 shared_prefix=decode.shared_prefix, tier=tier,
             ))
 

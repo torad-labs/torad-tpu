@@ -4186,25 +4186,50 @@ class LiveTPUv3Engine:
 
     def sweep_idle_offload(self, now: float | None = None) -> dict[str, int]:
         """Offload idle contexts (`>= idle_offload_ttl_s`, e.g. 30 min) to Host DDR5 RAM and reclaim HBM3 pages."""
+        now_t = time.monotonic() if now is None else float(now)
         expired_parked = 0
         reclaimed_hbm = 0
         if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
-            expired_parked = self.prefix_cache.expire_parked(now)
+            expired_parked = self.prefix_cache.expire_parked(now_t)
             z_reclaimed = self.prefix_cache.drain_reclaimed_pages()
             if z_reclaimed:
                 self._free_pages.extend(z_reclaimed)
                 reclaimed_hbm += len(z_reclaimed)
         tier_res = {"demoted": 0, "evicted": 0}
+        demoted_to_host = 0
         if self.tiered_kv is not None:
-            tier_res = self.tiered_kv.sweep_ttls(now)
-            if tier_res["demoted"] > 0 and self.prefix_cache is not None:
-                ev = self._evict_prefix_pages_with_tier2_mirror(tier_res["demoted"])
+            tier_res = self.tiered_kv.sweep_ttls(now_t)
+            demoted_to_host = int(tier_res["demoted"])
+            if demoted_to_host > 0 and self.prefix_cache is not None:
+                ev = self._evict_prefix_pages_with_tier2_mirror(demoted_to_host)
                 if ev:
                     self._free_pages.extend(ev)
                     reclaimed_hbm += len(ev)
+            # With lazy on-eviction Tier-2 mirroring (`_close_mirror_batch_size == 0`), idle HBM
+            # pages past `idle_offload_ttl_s` are not yet mirrored in `tiered_kv`. Lazily mirror
+            # and demote up to one bounded mirror batch per sweep tick so idle contexts offload to
+            # Host DDR5 RAM without blocking active decode or dropping unmirrored pages.
+            ttl_s = self.idle_offload_ttl_s
+            idle_budget = self._evict_mirror_budget()
+            if (
+                ttl_s is not None
+                and ttl_s > 0.0
+                and idle_budget > 0
+                and self.prefix_cache is not None
+            ):
+                cutoff = now_t - float(ttl_s)
+                ev_idle = self._evict_prefix_pages_with_tier2_mirror(
+                    idle_budget,
+                    mirror_budget_ref=[idle_budget],
+                    max_last_access=cutoff,
+                )
+                if ev_idle:
+                    self._free_pages.extend(ev_idle)
+                    reclaimed_hbm += len(ev_idle)
+                    demoted_to_host += len(ev_idle)
         return {
             "expired_parked": expired_parked,
-            "demoted_to_host": tier_res["demoted"],
+            "demoted_to_host": demoted_to_host,
             "evicted_from_host": tier_res["evicted"],
             "reclaimed_hbm_pages": reclaimed_hbm,
         }
@@ -4986,6 +5011,7 @@ class LiveTPUv3Engine:
         num_needed: int,
         *,
         mirror_budget_ref: list[int] | None = None,
+        max_last_access: float | None = None,
     ) -> list[int]:
         """Evict HBM prefix pages and lazily mirror evicted pages to Tier-2 within a latency budget."""
         if self.prefix_cache is None or num_needed <= 0:
@@ -4995,8 +5021,11 @@ class LiveTPUv3Engine:
         refresh_fn = getattr(tier, "refresh_resident_page", None) if tier is not None else None
         extract_fn = getattr(self, "_extract_gkv_page_fn", None)
         if tier is None or not callable(evict_meta_fn) or not callable(refresh_fn) or extract_fn is None:
-            return self.prefix_cache.evict_pages(num_needed)
-        evicted = evict_meta_fn(num_needed)
+            return [] if max_last_access is not None else self.prefix_cache.evict_pages(num_needed)
+        if max_last_access is not None:
+            evicted = evict_meta_fn(num_needed, max_last_access=max_last_access)
+        else:
+            evicted = evict_meta_fn(num_needed)
         if not evicted:
             return []
         freed_phys: list[int] = [int(item[1]) for item in evicted]

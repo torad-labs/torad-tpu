@@ -742,3 +742,110 @@ def test_mandatory_batch_allocations_run_before_optional_lookahead():
     assert len(eng.sessions["row_b"].page_table) == 2  # Mandatory page satisfied!
     assert len(eng.sessions["row_a"].page_table) == 1  # Optional lookahead cleanly skipped!
     assert eng._free_pages == [10]  # Prefill's reserved page untouched!
+
+
+def test_heavy_prefill_backlog_uses_cold_tokens_not_total_prompt_length():
+    """A warm 80K Claude Code turn in _pending (<= 2048 cold tokens) must not trigger backlog pacing."""
+    from collections import deque
+    from types import SimpleNamespace
+
+    from models.inkling2_small.serving.prefix_cache import BoundarySnapshot, V3PagePrefixCache
+    from models.inkling2_small.serving.scheduler import AsyncLiveTPUv3Scheduler, _AsyncOutQueue, _PendingRequest
+
+    ps = 1024
+    pc = V3PagePrefixCache(page_size=ps)
+    cached_prefix = [7] * (8 * ps)  # 8192 cached tokens (> 2048 warm threshold!)
+    hashes = pc.compute_page_hashes(cached_prefix)
+    snap = BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=len(cached_prefix))
+    for i, h in enumerate(hashes):
+        pc.insert_or_pin_page(hashes[i - 1] if i else None, h, i + 1, snapshot=(snap if i == len(hashes) - 1 else None))
+    pc.release_pages(hashes)
+
+    eng = SimpleNamespace(
+        max_slots=8,
+        global_kv_pages=64,
+        dspark_weights=None,
+        prefix_cache=pc,
+        tiered_kv=None,
+        sessions={},
+        _free_pages=list(range(20, 64)),
+    )
+    tok = SimpleNamespace(decode=lambda ids, **_: " ".join(str(x) for x in ids), get_vocab=lambda: {})
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=8)
+    warm_prompt = cached_prefix + [99] * 256  # 8448 total, only 256 cold!
+    warm_req = _PendingRequest(
+        req_id="warm",
+        prompt_tokens=warm_prompt,
+        max_tokens=32,
+        temperature=1.0,
+        top_p=1.0,
+        stop_strings=(),
+        out_queue=_AsyncOutQueue(),
+        loop=None,
+        page_hashes=tuple(pc.compute_page_hashes(warm_prompt)),
+    )
+    sched._pending = deque([warm_req])
+    assert not sched._has_heavy_prefill_backlog()
+
+    cold_prompt = [55] * 4096  # 4096 cold tokens (> 2048 threshold!)
+    cold_req = _PendingRequest(
+        req_id="cold",
+        prompt_tokens=cold_prompt,
+        max_tokens=32,
+        temperature=1.0,
+        top_p=1.0,
+        stop_strings=(),
+        out_queue=_AsyncOutQueue(),
+        loop=None,
+        page_hashes=tuple(pc.compute_page_hashes(cold_prompt)),
+    )
+    sched._pending = deque([warm_req, cold_req])
+    assert sched._has_heavy_prefill_backlog()
+
+
+def test_sweep_idle_offload_mirrors_and_demotes_lazy_idle_pages(monkeypatch):
+    """Idle HBM pages past idle_offload_ttl_s lazily mirror and demote to Host DDR5 RAM; fresh pages stay."""
+    import time
+
+    from models.inkling2_small.serving import engine as runtime
+    from models.inkling2_small.serving.prefix_cache import BoundarySnapshot
+    from models.inkling2_small.tests.test_prod_hardening_engine import _engine_for_close
+    from models.inkling2_small.tests.test_tiered_kv_manager import make_manager, make_page
+
+    size = runtime.BLOCKSPEC_PAGE_SIZE
+    extracted: list[int] = []
+
+    def extract(_gkv, phys):
+        extracted.append(int(phys))
+        page = make_page(int(phys))
+        return page.k, page.v, page.k_scales, page.v_scales
+
+    monkeypatch.setattr(runtime.jax, "device_get", lambda tree: tree)
+    with make_manager(use_pinned_host=False) as tier:
+        eng = _engine_for_close(runtime, tier)
+        eng.idle_offload_ttl_s = 1800.0
+        eng._extract_gkv_page_fn = extract
+        eng._free_pages = []
+
+        tokens = [13] * (2 * size)
+        hashes = eng.prefix_cache.compute_page_hashes(tokens)
+        snap = BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=2 * size)
+        for idx, h in enumerate(hashes):
+            eng.prefix_cache.insert_or_pin_page(
+                hashes[idx - 1] if idx else None, h, idx + 1, snapshot=(snap if idx == 1 else None)
+            )
+        eng.prefix_cache.release_pages(hashes)
+
+        # Fresh sweep (now): nothing idle yet -> 0 demoted, 0 extracted.
+        fresh = eng.sweep_idle_offload(now=time.monotonic() + 10.0)
+        assert fresh["demoted_to_host"] == 0
+        assert extracted == []
+
+        # Idle sweep (+1900s > 1800s): lazily mirrors ancestor-first and demotes both pages to Host DDR5!
+        idle = eng.sweep_idle_offload(now=time.monotonic() + 1900.0)
+        assert idle["demoted_to_host"] == 2
+        assert idle["reclaimed_hbm_pages"] == 2
+        assert extracted == [1, 2]
+        assert sorted(eng._free_pages) == [1, 2]
+        assert tier.get_restore_page(hashes[0]) is not None
+        assert tier.get_restore_page(hashes[1]) is not None

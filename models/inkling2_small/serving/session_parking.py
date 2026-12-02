@@ -1293,18 +1293,23 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             )
 
     def evict_pages_with_meta(
-        self, num_needed: int
+        self,
+        num_needed: int,
+        *,
+        max_last_access: Optional[float] = None,
     ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
         """Evict up to `num_needed` pages with metadata, unparking lowest-utility completed turns if needed.
 
         Active sessions and explicitly pinned system prefixes (`pin_prefix`) are never evicted.
+        When `max_last_access` is given (idle TTL offload), only already-unreferenced idle leaves
+        with `last_access <= max_last_access` are evicted; non-expired parked turns stay intact.
         """
         target = int(num_needed)
         if target <= 0:
             return []
         with self._lock:
-            evicted = super().evict_pages_with_meta(target)
-            if len(evicted) >= target or not self._parked:
+            evicted = super().evict_pages_with_meta(target, max_last_access=max_last_access)
+            if max_last_access is not None or len(evicted) >= target or not self._parked:
                 return evicted
             now = float(self._clock())
             self._expire_parked(now)
