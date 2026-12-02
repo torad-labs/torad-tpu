@@ -1,8 +1,19 @@
 """Warmup contracts without a TPU checkpoint."""
 
+from itertools import combinations_with_replacement
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 
-from models.inkling2_small.serving.warmup_planner import build_tiered_warmup_plan
+from models.inkling2_small.serving.warmup_planner import (
+    DecodeShape,
+    build_tiered_warmup_plan,
+    coalesced_q_buckets,
+    decode_batch_buckets,
+    decode_sampling_mode,
+    prefill_chunk_buckets,
+)
 
 
 def _prefill(tier):
@@ -13,32 +24,31 @@ def _decode(tier):
     return {(s.batch_size, s.stochastic_mode, s.shared_prefix, s.plain) for s in tier.decode}
 
 
+MODES = ("full_vocab", "top_p")
+DEFAULT_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32)
+
+
 def test_first_traffic_waits_only_for_essential_shapes():
     plan = build_tiered_warmup_plan()
     assert plan.essential.slot_page_helpers
     assert not plan.secondary.slot_page_helpers
-    assert _prefill(plan.essential) == {
-        (1, 256, "last"), (1, 512, "last"), (1, 2048, "last"),
-        (1, 512, "none"), (1, 2048, "none"),
-    }
+    assert _prefill(plan.essential) == {(1, 256, "last"), (1, 512, "last"), (1, 2048, "last")}
     assert _decode(plan.essential) == {
-        *((b, "full_vocab", False, False) for b in (1, 4, 8, 12)),
+        *((b, mode, b >= 2, False) for b in (1, 4, 8, 12) for mode in MODES),
         (1, "full_vocab", False, True),
-        *((b, "top_p", False, False) for b in (1, 4, 8, 12)),
     }
 
 
-def test_secondary_covers_remaining_live_shapes_without_dead_none_variants():
+def test_secondary_covers_every_other_reachable_shape():
     plan = build_tiered_warmup_plan()
     assert _prefill(plan.secondary) == {
         (1, 16, "last"), (1, 64, "last"), (1, 1024, "last"),
         (4, 256, "last"), (4, 512, "last"),
     }
     assert _decode(plan.secondary) == {
-        *((b, "full_vocab", False, False) for b in (2, 16, 24, 32)),
-        *((b, "full_vocab", True, False) for b in (2, 4, 8, 12, 16, 24, 32)),
-        *((b, "top_p", False, False) for b in (16, 24, 32)),
-        (1, "greedy", False, False),
+        *((b, mode, b >= 2, False) for b in (2, 16, 24, 32) for mode in MODES),
+        *((b, mode, b >= 2, True) for b in DEFAULT_BUCKETS for mode in MODES
+          if (b, mode) != (1, "full_vocab")),
     }
     combined = plan.select("all")
     assert combined.prefill == plan.essential.prefill + plan.secondary.prefill
@@ -48,31 +58,51 @@ def test_secondary_covers_remaining_live_shapes_without_dead_none_variants():
         plan.select("unknown")
 
 
-def test_explicit_buckets_and_disabled_features_are_respected():
+def test_capacity_decides_every_bucket_a_request_can_pad_to():
+    # 20 rows pad to 24 and 40 rows to 48: both are dispatched, so both are warmed.
+    assert decode_batch_buckets(20) == (1, 2, 4, 8, 12, 16, 24)
+    assert decode_batch_buckets(40) == (*DEFAULT_BUCKETS, 48)
+    assert decode_batch_buckets(70)[-3:] == (48, 64, 72)
+    # A 1000-token prompt runs one 1024-wide chunk even though 1024 > max_context.
+    assert prefill_chunk_buckets(1000) == (16, 64, 256, 512, 1024)
+    assert prefill_chunk_buckets(16) == (16,)
+    assert coalesced_q_buckets(300) == (256, 512)
+    assert coalesced_q_buckets(100) == (256,)
+
+    plan = build_tiered_warmup_plan(max_context=1000, max_slots=20)
+    assert {s.q_len for s in plan.select("all").prefill if s.batch_size == 1} == {16, 64, 256, 512, 1024}
+    assert {s.batch_size for s in plan.select("all").decode} == {1, 2, 4, 8, 12, 16, 24}
+    # Coalesced prefill packs four sessions, so fewer slots never reach it.
+    small = build_tiered_warmup_plan(max_context=256, max_slots=3).select("all")
+    assert {s.batch_size for s in small.prefill} == {1}
+
+
+def test_greedy_rows_never_select_a_program_of_their_own():
+    assert decode_sampling_mode([0.0, 0.0], [1.0, 0.9]) == "full_vocab"
+    assert decode_sampling_mode([0.0, 1.0], [0.5, 1.0]) == "full_vocab"
+    assert decode_sampling_mode([1.0], [1.0]) == "full_vocab"
+    assert decode_sampling_mode([0.0, 0.7], [1.0, 0.95]) == "top_p"
+    assert decode_sampling_mode([0.7], [0.95]) == "top_p"
+
+
+def test_shared_prefix_follows_the_batch_size():
+    assert DecodeShape(4, "top_p", shared_prefix=False) == DecodeShape(4, "top_p", shared_prefix=True)
+    assert DecodeShape(4, "top_p").shared_prefix
+    assert not DecodeShape(1, "top_p", shared_prefix=True).shared_prefix
+
+
+def test_explicit_buckets_are_respected():
     plan = build_tiered_warmup_plan(
         prefill_chunks=(64, 256, 256, 512, 2048),
-        decode_batches=(1, 2, 2, 4, 32),
+        decode_batches=(1, 2, 2),
+        essential_decode_batches=(2,),
         max_context=256,
         max_slots=2,
-        include_stochastic=False,
-        include_top_p=True,
-        include_greedy=False,
-        include_shared_prefix=True,
-        include_batched_prefill=True,
     )
     combined = plan.select("all")
     assert _prefill(combined) == {(1, 64, "last"), (1, 256, "last")}
-    assert _decode(combined) == {(1, "top_p", False, False)}
-    assert len(combined.prefill) == 2
-
-    plan = build_tiered_warmup_plan(
-        prefill_chunks=(), decode_batches=(1, 2, 2, 4), max_slots=4,
-        include_shared_prefix=False, include_batched_prefill=True,
-    )
-    assert _prefill(plan.select("all")) == {(4, 256, "last"), (4, 512, "last")}
-    assert sum(s.batch_size == 2 and s.stochastic_mode == "full_vocab"
-               for s in plan.select("all").decode) == 1
-    assert not any(s.shared_prefix for s in plan.select("all").decode)
+    assert len(combined.decode) == len(_decode(combined)) == 8
+    assert _decode(plan.essential) == {(2, mode, True, False) for mode in MODES}
 
 
 @pytest.fixture
@@ -83,7 +113,6 @@ def tiny_engine():
     import jax
     import jax.numpy as jnp
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-    import numpy as np
 
     from models.inkling2_small.serving import engine as runtime
 
@@ -158,9 +187,9 @@ def tiny_engine():
 
 
 def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(tiny_engine, monkeypatch):
-    import numpy as np
-
     engine = tiny_engine
+    engine.max_context = 16  # one prefill width
+    engine.max_slots = 2  # decode buckets 1 and 2, no coalesced prefill
     original = (engine.gkv, engine.slots, engine.dkv)
 
     def unexpected_device_work(*args, **kwargs):
@@ -169,17 +198,14 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
     with monkeypatch.context() as m:
         m.setattr(engine, "_put_replicated", unexpected_device_work)
         m.setattr(engine, "_warmup_slot_page_helpers", unexpected_device_work)
-        options = dict(
-            prefill_chunks=(16,), decode_batches=(1, 2), include_batched_prefill=False,
-            include_greedy=False, include_top_p=False, include_shared_prefix=False, run_dummy_exec=False,
-        )
-        first = engine.warmup_shapes(**options)
-        assert first["compiled"] == 5  # prefill, commit, two fused decode buckets, plain fallback
+        first = engine.warmup_shapes(run_dummy_exec=False)
+        # Prefill and its commit, then fused and plain decode at B=1,2 in both sampling modes.
+        assert first["compiled"] == 10
         assert first["workers"] == 1
         m.setenv("TORAD_TPU_WARMUP_WORKERS", "2")
-        again = engine.warmup_shapes(**options)
+        again = engine.warmup_shapes(run_dummy_exec=False)
         assert again["compiled"] == 0
-        assert again["skipped_cached"] == 5
+        assert again["skipped_cached"] == 10
         assert again["workers"] == 2
 
     for before, after in zip(original, (engine.gkv, engine.slots, engine.dkv), strict=True):
@@ -204,7 +230,7 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
 
         meta = np.zeros((1, 13), dtype=np.int32)
         meta[0, 0] = 37
-        tokens, _ = engine._dispatch_plain_meta(1, 2, "full_vocab", False, *engine._put_replicated(meta))
+        tokens, _ = engine._dispatch_plain_meta(1, 2, "full_vocab", *engine._put_replicated(meta))
         np.testing.assert_array_equal(tokens, [37])
 
 
@@ -212,19 +238,20 @@ def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event, current_thread
-    from types import SimpleNamespace
-
-    import numpy as np
 
     engine = tiny_engine
+    engine.max_context = 16
+    engine.max_slots = 16
     get_fused = engine._get_fused_dspark_fn
-    compile_started = {2: Event(), 16: Event()}
-    release = {2: Event(), 16: Event()}
+    held = (2, 16)
+    compile_started = {b: Event() for b in held}
+    release = {b: Event() for b in held}
     joined = Event()
     compile_counts = Counter()
 
-    def observed_get_fused(batch, *args, **kwargs):
-        fn = get_fused(batch, *args, **kwargs)
+    def observed_get_fused(batch, *args, stochastic_mode, **kwargs):
+        fn = get_fused(batch, *args, stochastic_mode=stochastic_mode, **kwargs)
+        hold = batch in held and stochastic_mode == "full_vocab"
 
         def lower(*operands):
             assert current_thread().name.startswith("warmup-caller")
@@ -232,9 +259,10 @@ def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_
 
             def compile():
                 assert current_thread().name.startswith("xla-warmup")
-                compile_counts[batch] += 1
-                compile_started[batch].set()
-                assert release[batch].wait(10)
+                compile_counts[batch, stochastic_mode] += 1
+                if hold:
+                    compile_started[batch].set()
+                    assert release[batch].wait(10)
                 return lowered.compile()
 
             return SimpleNamespace(compile=compile)
@@ -260,14 +288,11 @@ def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_
         ThreadPoolExecutor(max_workers=1) as live_pool,
     ):
         warming = warm_pool.submit(
-            engine.warmup_shapes, tier="secondary", run_dummy_exec=False,
-            prefill_chunks=(), decode_batches=(2, 16),
-            include_shared_prefix=False, include_batched_prefill=False,
-            include_top_p=False, include_greedy=False, max_compile_workers=2,
+            engine.warmup_shapes, tier="secondary", run_dummy_exec=False, max_compile_workers=3,
         )
         try:
             assert all(started.wait(10) for started in compile_started.values())
-            live = live_pool.submit(engine._dispatch_dspark_meta, 2, 2, "full_vocab", False, False, meta_j)
+            live = live_pool.submit(engine._dispatch_dspark_meta, 2, 2, "full_vocab", meta_j)
             assert joined.wait(10)
             release[2].set()
             tokens, _, _ = live.result(timeout=10)
@@ -276,20 +301,285 @@ def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_
         finally:
             for event in release.values():
                 event.set()
-        assert warming.result(timeout=10)["compiled"] == 2
-    assert compile_counts == {2: 1, 16: 1}
+        assert warming.result(timeout=10)["skipped_cached"] == 0
+    # Every secondary fused program compiled once; the live step joined, not recompiled.
+    assert compile_counts == {(b, mode): 1 for b in (2, 16) for mode in MODES}
 
 
 def test_essential_dummy_dispatch_warms_helpers_and_leaves_reserved_state_unchanged(tiny_engine, monkeypatch):
     engine = tiny_engine
+    engine.max_context = 256  # one essential prefill width
+    engine.max_slots = 2
     helpers = []
     monkeypatch.setattr(engine, "_warmup_slot_page_helpers", helpers.append)
     monkeypatch.setenv("TORAD_TPU_WARMUP_WORKERS", "2")
-    summary = engine.warmup_shapes(
-        tier="essential", max_compile_workers=1, prefill_chunks=(16, 512), decode_batches=(1, 2),
-    )
+    summary = engine.warmup_shapes(tier="essential", max_compile_workers=1)
     assert helpers == [True]
     assert summary["ran_slot_page_helpers"]
     assert summary["workers"] == 1
-    assert summary["compiled"] == 6  # two prefill modes, one commit, and three B=1 decode programs (full_vocab, plain, top_p)
+    # One prefill and its commit, and B=1 decode: fused full_vocab and top_p plus the plain fallback.
+    assert summary["compiled"] == 5
     assert tuple(int(arr[0]) for arr in (engine.gkv, engine.slots, engine.dkv)) == (0, 0, 0)
+
+
+# ---------------------------------------------------------------------------
+# After warmup, live dispatch reaches exactly the warmed programs.
+# ---------------------------------------------------------------------------
+_PAGE = 1024
+_VOCAB = 8
+
+
+class _RecordingCache(dict):
+    """A compiled-program cache that remembers which programs dispatch looked up."""
+
+    def __init__(self):
+        super().__init__()
+        self.dispatched = set()
+
+    def get(self, key, default=None):
+        if key in self:
+            self.dispatched.add(key)
+        return super().get(key, default)
+
+
+class _PageCacheStub:
+    """Prefix caching on (page-aligned chunks, branch-point snapshots) without a real cache."""
+
+    def insert_or_pin_page(self, parent_hash, page_hash, phys_page, snapshot=None):
+        return phys_page, False
+
+
+def _dispatch_engine(*, max_slots, max_context, dspark, prefix_cache):
+    """Real warmup, chunk planning and decode dispatch; programs are host fakes."""
+    from threading import Lock, RLock
+
+    import jax
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from models.inkling2_small.serving import engine as runtime
+
+    engine = runtime.LiveTPUv3Engine.__new__(runtime.LiveTPUv3Engine)
+    engine.devices = jax.local_devices(backend="cpu")[:1]
+    engine._sharding_rep = NamedSharding(Mesh(np.asarray(engine.devices), ("tp",)), P())
+    engine._exec_lock = RLock()
+    engine._compile_lock = Lock()
+    engine._compiles_in_flight = {}
+    caches = {
+        "prefill": _RecordingCache(), "prefill_commit": _RecordingCache(),
+        "plain_decode": _RecordingCache(), "dspark_decode": _RecordingCache(),
+    }
+    engine._prefill_compiled = caches["prefill"]
+    engine._prefill_commit_compiled = caches["prefill_commit"]
+    engine._plain_decode_compiled = caches["plain_decode"]
+    engine._fused_dspark_compiled = caches["dspark_decode"]
+    engine.warmup_auditor = None
+
+    engine.max_slots = max_slots
+    engine.max_context = max_context
+    engine.max_pages_per_seq = -(-max_context // _PAGE)
+    engine.PAGE_BUCKETS = (engine.max_pages_per_seq,)
+    engine.draft_depth = 7 if dspark else 0
+    engine._verify_q = engine.draft_depth + 1
+    engine._dspark_meta_c_base = 4 + 2 * engine._verify_q
+    engine._dspark_meta_hdr = engine._dspark_meta_c_base + 5
+    engine.enable_adaptive_verify = None
+    engine.adaptive_min_survival = 0.15
+    state = object() if dspark else None
+    engine.dspark_weights = engine.dkv = engine._dspark_arrs = engine._dspark_commit_fn = state
+    engine.gkv = engine.slots = object()
+    engine._w_common = ()
+    engine._compile_state = ((), engine.gkv, engine.slots, state, state)
+    engine.dspark_ctx_len = 4096
+    engine.prefix_cache = _PageCacheStub() if prefix_cache else None
+    engine._async_snapshotter = None
+    engine._capture_slot_boundary = lambda *args, **kwargs: None
+    engine.weights = SimpleNamespace(unpadded_vocab_size=_VOCAB)
+    engine._rng = np.random.default_rng(0)
+    engine.total_prefill_tokens = 0
+    # Session and allocator state the numerical canary probe opens and closes.
+    engine.sessions = {}
+    engine._free_slots = list(range(max_slots, 0, -1))
+    engine._free_pages = []
+    engine._async_turn_parker = None
+    engine._reset_slot_fn = lambda slots, slot_id: slots
+    engine._reset_gkv_near_slot_fn = engine._reset_dkv_slot_fn = engine._reset_quest_page_fn = None
+    engine._numerical_canary_probe_sid = None
+    engine._numerical_canary_nan_hook = None
+    engine.live_nan_events = 0
+    engine.peak_resident = 0
+    return engine, caches
+
+
+def _fake_program(kind, key):
+    def prefill(gkv, slots, tokens, *meta):
+        b = tokens.shape[0]
+        vals = np.broadcast_to(np.float32([3.0, 1.0]), (b, 1, 2))
+        ids = np.broadcast_to(np.int32([1, 2]), (b, 1, 2))
+        return gkv, slots, np.ones((b, 1), np.int32), vals, ids, None
+
+    def commit(dw, dkv, *taps_and_meta):
+        return dkv
+
+    def plain(gkv, slots, *state_and_meta):
+        meta = np.asarray(state_and_meta[-1])
+        if key[-1]:  # has DSpark: keep its cache in step
+            return gkv, slots, state_and_meta[1], meta[:, 0], meta
+        return gkv, slots, meta[:, 0], meta
+
+    def fused(gkv, slots, dw, dkv, meta):
+        b = np.asarray(meta).shape[0]
+        return gkv, slots, dkv, np.zeros((b, 8), np.int32), np.ones((b,), np.int32), meta
+
+    return {"prefill": prefill, "prefill_commit": commit, "plain_decode": plain, "dspark_decode": fused}[kind]
+
+
+def _drive_decode(engine, *, dspark):
+    """Every batch size, sampling mix and shared-prefix layout the scheduler can hand over."""
+    n_max = engine.max_slots
+    rows = {
+        "greedy": [(0.0, 1.0), (0.0, 0.95)],
+        "full_vocab": [(1.0, 1.0)],
+        "nucleus": [(0.7, 0.95)],
+        "greedy+full_vocab": [(0.0, 0.95), (1.0, 1.0)],
+        "greedy+nucleus": [(0.0, 1.0), (0.8, 0.9)],
+        "all": [(0.0, 0.95), (1.0, 1.0), (0.6, 0.8)],
+    }
+    headroom = 2 * engine._verify_q + 2
+    lengths = [min(100, engine.max_context - headroom)]
+    if engine.max_context >= 3 * _PAGE + headroom:
+        lengths.append(3 * _PAGE - 10)  # two shared far pages when the batch shares them
+    for length in lengths:
+        for share in (False, True):
+            if share and length <= 2 * _PAGE:
+                continue  # sessions share far pages only past the first two
+            for n in range(1, n_max + 1):
+                for pattern in rows.values():
+                    engine.sessions = {}
+                    engine._free_pages = list(range(10_000, 10_000 + 8 * n_max * engine.max_pages_per_seq))
+                    shared_pages = [1, 2]
+                    sids = []
+                    for i in range(n):
+                        sid = f"s{i}"
+                        sess = engine.sessions[sid] = _new_session(sid, i + 1)
+                        sess.token_ids = [1] * length
+                        if share:
+                            sess.page_table = list(shared_pages)
+                        engine._ensure_pages(sess, length + 1)
+                        sids.append(sid)
+                    temps = [pattern[i % len(pattern)][0] for i in range(n)]
+                    tps = [pattern[i % len(pattern)][1] for i in range(n)]
+                    toks = [1] * n
+                    # The plain kernel runs at any batch size: always without DSpark, and
+                    # with it for rows near the context limit or when drafting is off.
+                    sig, _, next_meta = engine.submit_plain_step(sids, toks, temperatures=temps, top_ps=tps)
+                    engine.submit_plain_step_from_meta(sig, next_meta)
+                    if dspark:
+                        sig, _, _, next_meta = engine.submit_dspark_step(
+                            sids, toks, temperatures=temps, top_ps=tps,
+                        )
+                        engine.submit_dspark_step_from_meta(sig, next_meta)
+    engine.sessions = {}
+
+
+def _new_session(sid, slot_id):
+    from models.inkling2_small.serving.engine import LiveSession
+
+    return LiveSession(session_id=sid, slot_id=slot_id)
+
+
+def _prefill_session(engine, sid, slot_id, total, pos, targets=()):
+    sess = engine.sessions[sid] = _new_session(sid, slot_id)
+    sess.prefill_tokens = [1] * total
+    sess.prefill_pos = pos
+    sess.dspark_pos = pos
+    sess.snapshot_target_pages = frozenset(targets)
+    engine._ensure_pages(sess, total)
+    return sess
+
+
+def _drive_prefill(engine):
+    """Prompt lengths, resumes mid-page and on a page, branch-point snapshots and chunk caps."""
+    lengths = [
+        n for n in (1, 15, 16, 17, 64, 65, 255, 257, 511, 512, 513, 1000, 1023, 1024, 1025,
+                    1500, 2047, 2048, 2049, 3000, 4097, 5000)
+        if n <= engine.max_context
+    ] or [engine.max_context]
+    resumes = (0, 300, 1023, 1024, 1500, 2048)
+    caps = (None, 16, 100, 512, 2048)
+    target_sets = ((), (1, 2, 3, 4))
+    for total in lengths:
+        for pos in (p for p in resumes if p < total):
+            for cap in caps:
+                for targets in target_sets:
+                    engine.sessions = {}
+                    engine._free_pages = list(range(1, 64))
+                    _prefill_session(engine, "p", 1, total, pos, targets)
+                    first = None
+                    while first is None:
+                        n, first = engine.prefill_one_chunk("p", max_chunk_tokens=cap)
+                        assert n > 0
+
+    # Several sessions waiting at once: the coalesced pass plus solo chunks for the rest.
+    remaining = [n for n in (10, 200, 300, 600, 1500) if n <= engine.max_context]
+    for group in range(2, min(4, engine.max_slots) + 1):
+        for sizes in combinations_with_replacement(remaining, group):
+            for budget in (512, 2048):
+                engine.sessions = {}
+                engine._free_pages = list(range(1, 64))
+                sids = [f"b{i}" for i in range(group)]
+                for i, (sid, size) in enumerate(zip(sids, sizes)):
+                    resumed = min(100 * i, engine.max_context - size)
+                    _prefill_session(engine, sid, i + 1, size + resumed, resumed)
+                pending = list(sids)
+                while pending:
+                    temps = [0.0 if i % 2 else 1.0 for i in range(len(pending))]
+                    results = engine.prefill_batched_chunks(
+                        pending, temperatures=temps, top_ps=[0.95] * len(pending), max_total_tokens=budget,
+                    )
+                    pending = [sid for sid, (_, first) in zip(pending, results) if first is None]
+    engine.sessions = {}
+
+    # The numerical canary probes an isolated, unaligned prefill.
+    engine._free_pages = list(range(1, 64))
+    for total in (n for n in (1, 17, 300, 1500, 2049, 5000) if n <= engine.max_context):
+        assert engine.run_numerical_canary_probe([1] * total) is not None
+
+
+@pytest.mark.parametrize(
+    ("max_slots", "max_context", "dspark", "prefix_cache"),
+    [
+        (12, 8192, True, True),
+        (40, 8192, True, False),
+        (20, 300, True, True),
+        (3, 1000, False, True),
+        (32, 8192, False, False),
+    ],
+)
+def test_after_warmup_dispatch_compiles_nothing_and_reaches_every_warmed_program(
+    max_slots, max_context, dspark, prefix_cache,
+):
+    engine, caches = _dispatch_engine(
+        max_slots=max_slots, max_context=max_context, dspark=dspark, prefix_cache=prefix_cache,
+    )
+    names = {id(cache): name for name, cache in caches.items()}
+    serving = False
+    compiled_while_serving = []
+
+    def compile_once(cache, key, lower, executor=None, shape_desc=None):
+        if serving:
+            compiled_while_serving.append((names[id(cache)], key))
+        program = cache[key] = _fake_program(names[id(cache)], key)
+        return program, True
+
+    engine._compile_once = compile_once
+    summary = engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)
+    warmed = {name: set(cache) for name, cache in caches.items()}
+    assert summary["compiled"] == sum(map(len, warmed.values()))
+
+    serving = True
+    _drive_decode(engine, dspark=dspark)
+    _drive_prefill(engine)
+
+    assert compiled_while_serving == []
+    # Warmup compiles nothing dispatch cannot reach, either.
+    assert {name: cache.dispatched for name, cache in caches.items()} == warmed

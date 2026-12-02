@@ -4527,14 +4527,8 @@ def run_v3_gguf_server(
         stop_token_ids=tuple(sorted(resolve_stop_token_ids(tokenizer))),
         quest_top_k_pages=(quest_topk_pages if quest_topk_pages > 0 else None),
     )
-    warmup = partial(
-        engine.warmup_shapes,
-        decode_batches=tuple(b for b in (1, 2, 4, 8, 12, 16, 24, 32) if b <= max_batch_size),
-        include_stochastic=True,
-        include_top_p=True,
-        include_greedy=True,
-        include_shared_prefix=True,
-    )
+    # The engine derives every reachable shape from its own capacity.
+    warmup = engine.warmup_shapes
     try:
         warmup_params = inspect.signature(engine.warmup_shapes).parameters
     except (TypeError, ValueError):

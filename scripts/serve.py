@@ -454,13 +454,7 @@ def main() -> None:
         return
 
     if not args.no_warmup:
-        engine.warmup_shapes(
-            decode_batches=tuple(b for b in (1, 2, 4, 8, 16, 24, 32) if b <= args.max_batch_size),
-            include_stochastic=True,
-            include_top_p=True,
-            include_greedy=True,
-            include_shared_prefix=True,
-        )
+        engine.warmup_shapes()
         if args.export_checkpoint and cache_dir_raw and cache_dir_raw.lower() != "none":
             import threading
             _cdir = Path(cache_dir_raw).expanduser()
