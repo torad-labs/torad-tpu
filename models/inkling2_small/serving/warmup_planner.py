@@ -47,9 +47,9 @@ DEFAULT_BATCH_DRAFT_DEPTHS: dict[int, int] = {
     1: 7,
     2: 7,
     4: 7,
-    8: 3,
-    16: 3,
-    32: 2,
+    8: 7,
+    16: 7,
+    32: 4,
 }
 
 

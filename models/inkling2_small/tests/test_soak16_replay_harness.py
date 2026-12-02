@@ -210,10 +210,10 @@ def test_bench_k1_reset_pinned_pages_k2_effective_k_k4_dryrun_paths_k5_geomean(t
             dk = self.draft_k_for_batch(batch_size)
             return (dk + 1) if dk > 0 else 1
 
-    # Default non-empty `DEFAULT_BATCH_DRAFT_DEPTHS` clamps B=16,K=7 -> 3; `resolve_effective_engine_k` MUST reject!
+    # Default non-empty `DEFAULT_BATCH_DRAFT_DEPTHS` clamps B=32,K=7 -> 4; `resolve_effective_engine_k` MUST reject!
     clamped_eng = _MockEngineK1K2(DEFAULT_BATCH_DRAFT_DEPTHS)
-    with pytest.raises(RuntimeError, match="effective draft_k=3 != requested K=7"):
-        bdd.resolve_effective_engine_k(clamped_eng, 16, 7)
+    with pytest.raises(RuntimeError, match="effective draft_k=4 != requested K=7"):
+        bdd.resolve_effective_engine_k(clamped_eng, 32, 7)
 
     # K1 reset reclaims both pinned pages (101, 102) cleanly
     reclaimed_n = bdd.reset_engine_between_contexts(clamped_eng)

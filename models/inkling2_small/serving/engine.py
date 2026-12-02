@@ -2655,17 +2655,6 @@ def _dspark_draft7_core(
     scale = 1.0 / math.sqrt(HEAD_DIM)
     d_ff = int(dw.w_gate_up_i8.shape[-1]) // 2
 
-    # Pre-generate `(draft_k, B, V_loc)` Gumbel noise early on small batches (`B <= 4`)
-    # so XLA's Latency Hiding Scheduler overlaps RBG + `-log(-log(u))` with the 5-layer DSpark trunk!
-    early_gumbel7: jax.Array | None = gumbel_draft7_override
-    if early_gumbel7 is None and stochastic_mode == "full_vocab" and bsz <= 4:
-        assert draft_key is not None
-        chip_dkey = jax.random.fold_in(draft_key, rank)
-        u_early7 = jax.random.uniform(
-            chip_dkey, (draft_k, bsz, v_loc), dtype=jnp.float32, minval=1e-7, maxval=1.0 - 1e-7
-        )
-        early_gumbel7 = -jnp.log(-jnp.log(u_early7))
-
     def _ds_psum_tp(arr: jax.Array) -> jax.Array:
         if ici_wire_mode == "bf16" or (ici_wire_mode == "auto" and ds_ntok < 32):
             return jax.lax.psum(arr, axis_name="tp")
@@ -2797,117 +2786,49 @@ def _dspark_draft7_core(
             return draft_toks.T, None, None, None, conf_g.T
         return out_g.T, None, None, None, None  # (B, draft_k) int32
 
-    if stochastic_mode == "full_vocab":
-        # Zero-`Z` Batched Gumbel Markov Draft:
-        #   - Pre-generates `(draft_k, B, V_loc)` Gumbel draws ONCE via hardware RBG (0 per-step PRNG).
-        #   - Inside the `draft_k`-step recurrent scan: selects `next_tok = argmax_v(scaled_v + g_v)` via
-        #     1 tiny 8-byte/row `all_gather_f32_i32_tp`.
-        #   - After the scan: computes all `draft_k` steps' `q_probs_loc` + `q_draft` (+ `conf = 1 / Z`)
-        #     in ONE vectorized `(B, draft_k, V_loc)` pass with only 2 collectives!
-        assert temps is not None and (draft_key is not None or early_gumbel7 is not None)
-        is_greedy = temps <= 1e-5
-        if early_gumbel7 is not None:
-            gumbel7 = early_gumbel7
-        else:
-            assert draft_key is not None
-            chip_dkey = jax.random.fold_in(draft_key, rank)
-            u_d7 = jax.random.uniform(
-                chip_dkey, (draft_k, bsz, v_loc), dtype=jnp.float32, minval=1e-7, maxval=1.0 - 1e-7
-            )
-            gumbel7 = -jnp.log(-jnp.log(u_d7))
-
-        ctx_steps = jnp.swapaxes(ctx_proj, 0, 1)      # (draft_k, B, 768) f32
-        base_steps = jnp.swapaxes(base_logits, 0, 1)  # (draft_k, B, V_loc) f32
-        valid_v = global_v[None, :] < unpadded_vocab_size
-
-        def _markov_step_full_vocab_zero_z(carry, step_inputs):
-            ctx_step, base_step, g_step = step_inputs
-            state, prev_tok = carry
-            w1_prev = dw.markov_w1[prev_tok].astype(jnp.float32)
-            step_in = jnp.concatenate([state, w1_prev], axis=-1).astype(jnp.bfloat16)
-            j_all = (
-                jnp.dot(step_in, dw.joint_proj_step_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
-                + ctx_step
-            )
-            gate = jax.nn.sigmoid(j_all[:, :256])
-            cand = jnp.tanh(j_all[:, 256:512])
-            state_new = cand + gate * (state - cand)
-            latent = jnp.tanh(j_all[:, 512:768]).astype(jnp.bfloat16)
-            bias_loc = (
-                jnp.dot(latent, dw.fold_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
-                + dw.fold_b.astype(jnp.float32)[None, :]
-            )
-            logits_loc = base_step + bias_loc
-            if cap > 0.0:
-                logits_loc = cap * jnp.tanh(logits_loc / cap)
-            logits_loc = jnp.where(valid_v, logits_loc, NEG_INF)
-            next_tok, scaled_loc = _sharded_zero_z_gumbel_argmax(
-                logits_loc,
-                temps,
-                is_greedy,
-                None,
-                rank,
-                v_loc,
-                gumbel_noise=g_step,
-            )
-            return (state_new, next_tok), (next_tok, scaled_loc)
-
-        _, (draft_toks, scaled_all) = jax.lax.scan(
-            _markov_step_full_vocab_zero_z,
-            (init_state, anchor_tokens),
-            (ctx_steps, base_steps, gumbel7),
-            unroll=draft_k,
-        )
-        draft7 = draft_toks.T                          # (B, draft_k) i32
-        scaled_b7 = jnp.swapaxes(scaled_all, 0, 1)     # (B, draft_k, V_loc) f32
-        valid_b7 = scaled_b7 > (NEG_INF * 0.5)
-
-        m_glob7 = jax.lax.pmax(jnp.max(scaled_b7, axis=-1), axis_name="tp")  # (B, draft_k) f32
-        exp_loc7 = jnp.where(
-            valid_b7,
-            jnp.exp2((scaled_b7 - m_glob7[..., None]) * LOG2E),
-            0.0,
-        )  # (B, draft_k, V_loc) f32
-
-        loc_d7 = draft7 - rank * v_loc
-        in_s7 = (loc_d7 >= 0) & (loc_d7 < v_loc)
-        b_2d = jnp.arange(bsz, dtype=jnp.int32)[:, None]
-        j_2d = jnp.arange(draft_k, dtype=jnp.int32)[None, :]
-        sum_exp7 = jnp.sum(exp_loc7, axis=-1)  # (B, draft_k) f32
-        exp_d7 = jnp.where(
-            in_s7,
-            exp_loc7[b_2d, j_2d, jnp.where(in_s7, loc_d7, 0)],
-            0.0,
-        )  # (B, draft_k) f32
-        packed_z_qd = jax.lax.psum(jnp.stack([sum_exp7, exp_d7], axis=0), axis_name="tp")
-        z_glob7 = jnp.maximum(packed_z_qd[0], 1e-12)
-        q_probs_loc7 = exp_loc7 / z_glob7[..., None]
-        q_draft7 = jnp.where(is_greedy[:, None], 1.0, packed_z_qd[1] / z_glob7)
-        conf7 = (1.0 / z_glob7) if compute_confidences else None
-        return (
-            draft7,                                # (B, draft_k) i32
-            q_draft7,                              # (B, draft_k) f32
-            q_probs_loc7,                          # (B, draft_k, V_loc) f32 (chip-local, exact residual!)
-            None,
-            conf7,
-        )
-
-    assert stochastic_mode == "top_p", f"Unsupported stochastic_mode={stochastic_mode!r}"
-    assert temps is not None and top_ps is not None and draft_key is not None
-    k_local = min(64, v_loc)
+    if stochastic_mode not in ("full_vocab", "top_p"):
+        raise AssertionError(f"Unsupported stochastic_mode={stochastic_mode!r}")
+    # Top-64 Candidate Leviathan Proposal (`dflash.cpp:735`, `speculative.cpp:1659` `draw_k = 64`):
+    # Tuned DSpark was trained strictly on the teacher's top-64 tokens (`train_dspark.py` `tk_ids`
+    # of size 64); its 199,994 tail logits are unsupervised. Proposing strictly from the renormalized
+    # global top-64 draft candidates (`q(v) = 0` outside top-64) while verifying against the exact
+    # full-200,058-vocab target `p(v)` with residual `max(0, p(v) - q_64(v))` preserves 100% exact
+    # target sampling (`min(p, q_64) + max(0, p - q_64) == p` identically for all 200,058 tokens)
+    # and eliminates unsupervised tail draws from poisoning the 7-step Markov chain.
+    assert temps is not None and (draft_key is not None or gumbel_draft7_override is not None)
+    if stochastic_mode == "top_p":
+        assert top_ps is not None
+    k_loc_cand = min(64, v_loc)
+    k_cand_max = 64
     b_1d = jnp.arange(bsz, dtype=jnp.int32)
     is_greedy = temps <= 1e-5
     safe_t = jnp.where(is_greedy, 1.0, temps)[:, None]  # (B, 1)
-    step_keys = jax.random.split(draft_key, draft_k)
+    if (
+        gumbel_draft7_override is not None
+        and gumbel_draft7_override.ndim == 3
+        and gumbel_draft7_override.shape[:2] == (draft_k, bsz)
+        and gumbel_draft7_override.shape[2] >= k_cand_max
+    ):
+        gumbel_cand7 = gumbel_draft7_override[:, :, :k_cand_max]
+    else:
+        assert draft_key is not None
+        u_cand7 = jax.random.uniform(
+            draft_key, (draft_k, bsz, k_cand_max), dtype=jnp.float32, minval=1e-7, maxval=1.0 - 1e-7
+        )
+        gumbel_cand7 = -jnp.log(-jnp.log(u_cand7))
 
-    def _markov_step_stochastic(carry, step_pack):
-        step_idx, step_key = step_pack
+    ctx_steps = jnp.swapaxes(ctx_proj, 0, 1)      # (draft_k, B, 768) f32
+    base_steps = jnp.swapaxes(base_logits, 0, 1)  # (draft_k, B, V_loc) f32
+    valid_v = global_v[None, :] < unpadded_vocab_size
+
+    def _markov_step_top64_candidate(carry, step_inputs):
+        ctx_step, base_step, g_step = step_inputs
         state, prev_tok = carry
         w1_prev = dw.markov_w1[prev_tok].astype(jnp.float32)
         step_in = jnp.concatenate([state, w1_prev], axis=-1).astype(jnp.bfloat16)
         j_all = (
             jnp.dot(step_in, dw.joint_proj_step_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
-            + ctx_proj[:, step_idx, :]
+            + ctx_step
         )
         gate = jax.nn.sigmoid(j_all[:, :256])
         cand = jnp.tanh(j_all[:, 256:512])
@@ -2917,55 +2838,59 @@ def _dspark_draft7_core(
             jnp.dot(latent, dw.fold_w.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
             + dw.fold_b.astype(jnp.float32)[None, :]
         )
-        logits_loc = base_logits[:, step_idx, :] + bias_loc
+        logits_loc = base_step + bias_loc
         if cap > 0.0:
             logits_loc = cap * jnp.tanh(logits_loc / cap)
-        logits_loc = jnp.where(global_v[None, :] < unpadded_vocab_size, logits_loc, NEG_INF)
+        logits_loc = jnp.where(valid_v, logits_loc, NEG_INF)
 
-        lv, li = jax.lax.top_k(logits_loc, k_local)
+        lv, li = jax.lax.top_k(logits_loc, k_loc_cand)
         gi = rank * v_loc + li.astype(jnp.int32)
-        av, ai = all_gather_f32_i32_tp(lv, gi, axis_name="tp", axis=-1, tiled=True)  # (B, K)
-        k_total = int(av.shape[-1])
-        ord_q = jnp.argsort(-av, axis=-1)
-        qv_s = jnp.take_along_axis(av, ord_q, axis=-1)
-        qi_s = jnp.take_along_axis(ai, ord_q, axis=-1)
-        greedy_tok = qi_s[:, 0]
+        av, ai = all_gather_f32_i32_tp(lv, gi, axis_name="tp", axis=-1, tiled=True)  # (B, 4 * k_loc_cand)
+        k_eff = min(64, int(av.shape[-1]))
+        qv_64, top_idx_64 = jax.lax.top_k(av, k_eff)                                 # (B, k_eff), sorted desc
+        qi_64 = jnp.take_along_axis(ai, top_idx_64, axis=-1)                         # (B, k_eff)
+        greedy_tok = qi_64[:, 0]
 
-        q_scaled = (qv_s - qv_s[:, :1]) / safe_t
-        q_scaled = jnp.where(qv_s > (NEG_INF * 0.5), q_scaled, -1e9)
-        q_raw = jnp.exp(q_scaled)
+        valid_64 = qv_64 > (NEG_INF * 0.5)
+        q_scaled = jnp.where(valid_64, (qv_64 - qv_64[:, :1]) / safe_t, NEG_INF)
+        q_raw = jnp.where(valid_64, jnp.exp(q_scaled), 0.0)
         q_raw = q_raw / jnp.maximum(jnp.sum(q_raw, axis=-1, keepdims=True), 1e-12)
-        q_cdf_excl = jnp.cumsum(q_raw, axis=-1) - q_raw
-        q_keep = (q_cdf_excl < top_ps[:, None]) | (jnp.arange(k_total, dtype=jnp.int32)[None, :] == 0)
-        q_nuc = jnp.where(q_keep, q_raw, 0.0)
-        q_nuc = q_nuc / jnp.maximum(jnp.sum(q_nuc, axis=-1, keepdims=True), 1e-12)
 
-        u_d = jax.random.uniform(step_key, (bsz, 1), dtype=jnp.float32)
-        q_cdf = jnp.cumsum(q_nuc, axis=-1)
-        q_last_nz = jnp.max(
-            jnp.where(q_nuc > 0.0, jnp.arange(k_total, dtype=jnp.int32)[None, :], jnp.int32(0)),
-            axis=-1,
+        if stochastic_mode == "top_p":
+            assert top_ps is not None
+            q_cdf_excl = jnp.cumsum(q_raw, axis=-1) - q_raw
+            q_keep = (q_cdf_excl < top_ps[:, None]) | (jnp.arange(k_eff, dtype=jnp.int32)[None, :] == 0)
+            q_dist = jnp.where(q_keep & valid_64, q_raw, 0.0)
+            q_dist = q_dist / jnp.maximum(jnp.sum(q_dist, axis=-1, keepdims=True), 1e-12)
+        else:
+            q_dist = q_raw
+
+        g_eff = g_step[:, :k_eff]
+        cand_score = jnp.where(
+            q_dist > 0.0,
+            jnp.log(jnp.maximum(q_dist, 1e-30)) + g_eff,
+            NEG_INF,
         )
-        d_pick = jnp.minimum(jnp.sum((q_cdf <= u_d).astype(jnp.int32), axis=-1), q_last_nz)
-        sampled_tok = qi_s[b_1d, d_pick]
+        d_pick = jnp.argmax(cand_score, axis=-1)
+        sampled_tok = qi_64[b_1d, d_pick]
         next_tok = jnp.where(is_greedy, greedy_tok, sampled_tok)
-        q_prob = jnp.where(is_greedy, 1.0, q_nuc[b_1d, d_pick])
-        return (state_new, next_tok), (next_tok, q_prob, q_nuc, qi_s)
+        q_prob = jnp.where(is_greedy, 1.0, q_dist[b_1d, d_pick])
+        return (state_new, next_tok), (next_tok, q_prob, q_dist, qi_64)
 
-    _, (draft_toks, q_probs, q_nucs, q_ids) = jax.lax.scan(
-        _markov_step_stochastic,
+    _, (draft_toks, q_probs, q_dists, q_ids) = jax.lax.scan(
+        _markov_step_top64_candidate,
         (init_state, anchor_tokens),
-        (jnp.arange(draft_k, dtype=jnp.int32), step_keys),
+        (ctx_steps, base_steps, gumbel_cand7),
         unroll=draft_k,
     )
-    q_nucs_sw = jnp.swapaxes(q_nucs, 0, 1)  # (B, draft_k, K) f32
-    conf7_tp = q_nucs_sw[:, :, 0] if compute_confidences else None
+    q_dists_sw = jnp.swapaxes(q_dists, 0, 1)  # (B, draft_k, k_eff) f32
+    conf7_cand = q_dists_sw[:, :, 0] if compute_confidences else None
     return (
-        draft_toks.T,                       # (B, draft_k) i32
-        q_probs.T,                          # (B, draft_k) f32
-        q_nucs_sw,                          # (B, draft_k, K) f32
-        jnp.swapaxes(q_ids, 0, 1),          # (B, draft_k, K) i32
-        conf7_tp,
+        draft_toks.T,                         # (B, draft_k) i32
+        q_probs.T,                            # (B, draft_k) f32
+        q_dists_sw,                           # (B, draft_k, 64) f32
+        jnp.swapaxes(q_ids, 0, 1),            # (B, draft_k, 64) i32
+        conf7_cand,
     )
 
 
@@ -3178,11 +3103,17 @@ def _make_fused_dspark_step_fn(
                 n_accepts = jnp.where(valid_batch, jnp.int32(1) + accepted_drafts, jnp.int32(1))
                 emitted8 = greedy8
         elif stochastic_mode == "full_vocab":
-            # Zero-top_k full-vocab distributed Gumbel-max Leviathan verification!
-            assert logits_loc8 is not None and q_draft7 is not None and q_aux7 is not None
+            # Full-200,058-vocab distributed Gumbel-max Leviathan verification against Top-64 candidate `q_64`!
+            assert (
+                logits_loc8 is not None
+                and q_draft7 is not None
+                and q_aux7 is not None
+                and q_ids7 is not None
+            )
             assert temps is not None and k_acc is not None and k_res is not None
             rank = jax.lax.axis_index("tp")
-            q_probs_loc7 = q_aux7                                                       # (B, draft_k, V_loc) f32
+            q_probs64 = q_aux7                                                          # (B, draft_k, K_cand) f32
+            q_ids64 = q_ids7                                                            # (B, draft_k, K_cand) i32
             is_greedy = temps <= 1e-5                                                   # (B,)
             safe_t = jnp.where(is_greedy, 1.0, temps)[:, None, None]                    # (B, 1, 1)
 
@@ -3223,10 +3154,18 @@ def _make_fused_dspark_step_fn(
                 n_accepts = jnp.where(valid_batch, jnp.int32(1) + accepted_drafts, jnp.int32(1))
                 has_rej = accepted_drafts < draft_k
 
-            # Exact Leviathan residual on verified rejection (`max(0, p_k - q_k)`) or direct `p_k` on full accept / trim!
+            # Exact Leviathan residual (`max(0, p_k(v) - q_64(v))` on rejection, `p_k(v)` on full accept):
+            # Tokens outside DSpark's top-64 have `q_64(v) = 0` and keep 100% of `p_k(v)` (`sampling.cpp:1287`).
             p_k_loc = p_loc8[b_1d, accepted_drafts, :]                                  # (B, V_loc) f32
-            q_k_loc = q_probs_loc7[b_1d, jnp.minimum(accepted_drafts, draft_k - 1), :].astype(jnp.float32)
-            p_res_loc = jnp.where(has_rej[:, None], jnp.maximum(0.0, p_k_loc - q_k_loc), p_k_loc)
+            rej_step = jnp.minimum(accepted_drafts, draft_k - 1)                        # (B,) i32
+            q_cand_p = q_probs64[b_1d, rej_step, :].astype(jnp.float32)                 # (B, K_cand) f32
+            q_cand_id = q_ids64[b_1d, rej_step, :]                                      # (B, K_cand) i32
+            loc_q_id = q_cand_id - rank * v_loc                                         # (B, K_cand) i32
+            in_chip = (loc_q_id >= 0) & (loc_q_id < v_loc) & has_rej[:, None]
+            safe_loc_id = jnp.where(in_chip, loc_q_id, jnp.int32(0))
+            delta_q = jnp.where(in_chip, q_cand_p, jnp.float32(0.0))
+            p_sub_loc = p_k_loc.at[b_1d[:, None], safe_loc_id].add(-delta_q)
+            p_res_loc = jnp.where(has_rej[:, None], jnp.maximum(0.0, p_sub_loc), p_k_loc)
             res_sum = jax.lax.psum(jnp.sum(p_res_loc, axis=-1), axis_name="tp")         # (B,) f32
             p_final_loc = jnp.where(res_sum[:, None] > 1e-12, p_res_loc, p_k_loc)       # (B, V_loc) f32
 

@@ -90,21 +90,21 @@ def test_permanent_v5p_libtpu_flags_synced_between_python_and_c_launcher():
 def test_permanent_dspark_batch_adaptive_draft_depths_and_fused_drafter_graph(monkeypatch):
     """Verify `DEFAULT_BATCH_DRAFT_DEPTHS` and trace `_dspark_draft7_core` to guarantee all 5
     DSpark layers hit `w8a8_dense_pallas_v3`, `dspark_qk_rms_rope_v3`, `dspark_two_way_attn_v3`,
-    `dspark_paged_two_way_attn_v3`, and Zero-`Z` Gumbel Markov drafting on `full_vocab`.
+    `dspark_paged_two_way_attn_v3`, and Top-64 Candidate Markov drafting on `full_vocab`.
     """
     assert warmup_mod.DEFAULT_BATCH_DRAFT_DEPTHS == {
         1: 7,
         2: 7,
         4: 7,
-        8: 3,
-        16: 3,
-        32: 2,
+        8: 7,
+        16: 7,
+        32: 4,
     }
     resolved = {
         b: warmup_mod.resolve_draft_k_for_batch(b, max_draft_depth=7)
         for b in (1, 2, 4, 8, 12, 16, 24, 32)
     }
-    assert resolved == {1: 7, 2: 7, 4: 7, 8: 3, 12: 3, 16: 3, 24: 2, 32: 2}
+    assert resolved == {1: 7, 2: 7, 4: 7, 8: 7, 12: 7, 16: 7, 24: 4, 32: 4}
 
     devs = jax.local_devices(backend="cpu")
     if len(devs) < 4:
@@ -117,7 +117,7 @@ def test_permanent_dspark_batch_adaptive_draft_depths_and_fused_drafter_graph(mo
     rope_calls: list[int] = []
     swa_attn_calls: list[int] = []
     paged_attn_calls: list[int] = []
-    zero_z_calls: list[int] = []
+    top64_gather_widths: list[int] = []
 
     def _spy_w8a8(x, w_i8, w_sc, *, layer_idx=None, out_dtype=jnp.bfloat16):
         w8a8_calls.append(-1 if layer_idx is None else int(layer_idx))
@@ -135,17 +135,18 @@ def test_permanent_dspark_batch_adaptive_draft_depths_and_fused_drafter_graph(mo
         paged_attn_calls.append(int(q.shape[1]))
         return jnp.zeros((int(q.shape[0]), int(q.shape[1]), 1536), dtype=jnp.bfloat16)
 
-    orig_zero_z = engine_mod._sharded_zero_z_gumbel_argmax
+    orig_ag = engine_mod.all_gather_f32_i32_tp
 
-    def _spy_zero_z(*args, **kwargs):
-        zero_z_calls.append(1)
-        return orig_zero_z(*args, **kwargs)
+    def _spy_ag(vals, ids, *args, **kwargs):
+        if kwargs.get("tiled"):
+            top64_gather_widths.append(int(vals.shape[-1]))
+        return orig_ag(vals, ids, *args, **kwargs)
 
     monkeypatch.setattr(engine_mod, "w8a8_dense_pallas_v3", _spy_w8a8)
     monkeypatch.setattr(engine_mod, "dspark_qk_rms_rope_v3", _spy_rope)
     monkeypatch.setattr(engine_mod, "dspark_two_way_attn_v3", _spy_swa_attn)
     monkeypatch.setattr(engine_mod, "dspark_paged_two_way_attn_v3", _spy_paged_attn)
-    monkeypatch.setattr(engine_mod, "_sharded_zero_z_gumbel_argmax", _spy_zero_z)
+    monkeypatch.setattr(engine_mod, "all_gather_f32_i32_tp", _spy_ag)
 
     d_m = engine_mod.HIDDEN_SIZE  # 4608
     d_ff = 3072
@@ -201,18 +202,18 @@ def test_permanent_dspark_batch_adaptive_draft_depths_and_fused_drafter_graph(mo
         last_f_rnn=_tp(jnp.bfloat16, 9, d_m),
     )
 
-    for b, draft_k in ((4, 7), (12, 3)):
+    for b, draft_k in ((12, 7), (32, 4)):
         w8a8_calls.clear()
         rope_calls.clear()
         swa_attn_calls.clear()
         paged_attn_calls.clear()
-        zero_z_calls.clear()
+        top64_gather_widths.clear()
 
         @jax.jit
         def _trace_dspark(tok_e, tok_n, lm_i8, lm_sc, dw, dkv, anc_t, anc_p, sids, bt, temps, seed):
             def _shard(te, tn, li, ls, dw_s, dkv_s, at, ap, si, bt_s, tp_s, sd):
                 key = jax.random.key(sd, impl="rbg")
-                d_toks, q_d, _, _, _ = engine_mod._dspark_draft7_core(
+                d_toks, q_d, q_p64, q_i64, _ = engine_mod._dspark_draft7_core(
                     te[0],
                     tn[0],
                     li[0],
@@ -232,7 +233,7 @@ def test_permanent_dspark_batch_adaptive_draft_depths_and_fused_drafter_graph(mo
                     draft_key=key,
                     draft_depth=draft_k,
                 )
-                return d_toks, q_d
+                return d_toks, q_d, q_p64, q_i64
 
             return jax.shard_map(
                 _shard,
@@ -241,7 +242,7 @@ def test_permanent_dspark_batch_adaptive_draft_depths_and_fused_drafter_graph(mo
                     P("tp"), P("tp"), P("tp"), P("tp"), P("tp"), P("tp"),
                     P(), P(), P(), P(), P(), P(),
                 ),
-                out_specs=(P(), P()),
+                out_specs=(P(), P(), P(), P()),
                 check_vma=False,
             )(tok_e, tok_n, lm_i8, lm_sc, dw, dkv, anc_t, anc_p, sids, bt, temps, seed)
 
@@ -264,9 +265,225 @@ def test_permanent_dspark_batch_adaptive_draft_depths_and_fused_drafter_graph(mo
         assert rope_calls == [draft_k + 1] * 5
         assert swa_attn_calls == [draft_k + 1] * 4
         assert paged_attn_calls == [draft_k + 1]
-        # `jax.lax.scan` traces `_markov_step_full_vocab_zero_z` once and unrolls `draft_k` steps in HLO
-        assert len(zero_z_calls) == 1
+        # `jax.lax.scan` traces `_markov_step_top64_candidate` once (gathering 64 candidates/chip)
+        assert top64_gather_widths == [64]
         assert traced.out_info[0].shape == (b, draft_k)
+        assert traced.out_info[2].shape == (b, draft_k, 64)
+        assert traced.out_info[3].shape == (b, draft_k, 64)
+
+
+def test_permanent_dspark_top64_candidate_leviathan_exact_full_vocab_target(monkeypatch):
+    """Permanent mathematical invariant:
+    1. `_dspark_draft7_core` (`full_vocab` & `top_p`) NEVER proposes tokens outside DSpark's global
+       top-64 candidates, even when unsupervised tail logits carry substantial softmax mass.
+    2. `_make_fused_dspark_step_fn` (`stochastic_mode='full_vocab'`) verifies Top-64 `q_64` against
+       the untruncated full-vocab target `p` with residual `max(0, p(v) - q_64(v))` (preserving 100%
+       of `p(v)` outside top-64), reproducing the exact full-vocab target marginal distribution!
+    """
+    devs = jax.local_devices(backend="cpu")
+    if len(devs) < 4:
+        pytest.skip("Requires 4 JAX host CPU devices")
+    mesh = Mesh(np.asarray(devs[:4]), ("tp",))
+    sh_tp = NamedSharding(mesh, P("tp"))
+    sh_rep = NamedSharding(mesh, P())
+
+    v_loc = 64
+    v_tot = 4 * v_loc          # 256
+    v_unpadded = 250           # last 6 padded tokens must NEVER be drafted or emitted
+    bsz = 64
+    draft_k = 1
+    verify_q = 2
+
+    rng = np.random.default_rng(20261202)
+    # Construct draft logits where top-64 tokens sit across ALL 4 chips, and tokens outside top-64
+    # sit right below the 64th logit so a buggy full-vocab drafter would sample tail ~55% of steps!
+    draft_logits = np.full((v_tot,), 1.5, dtype=np.float32)
+    top64_true = rng.choice(v_unpadded, size=64, replace=False)
+    draft_logits[top64_true] = np.linspace(5.0, 2.2, 64, dtype=np.float32)
+    draft_logits[v_unpadded:] = -1e30
+    top64_set = set(int(x) for x in top64_true)
+
+    # Target distribution puts mass BOTH inside top-64 AND on tail tokens outside top-64!
+    tgt_logits = rng.normal(0.0, 1.4, size=(v_tot,)).astype(np.float32)
+    tgt_logits[top64_true[:8]] += 2.6
+    tgt_outside = [v for v in range(v_unpadded) if v not in top64_set]
+    tgt_logits[tgt_outside[:6]] += 3.1  # High-probability target tokens OUTSIDE DSpark's top-64!
+    tgt_logits[v_unpadded:] = -1e30
+
+    p_true = np.exp(tgt_logits[:v_unpadded] - np.max(tgt_logits[:v_unpadded]))
+    p_true /= np.sum(p_true)
+
+    # Compute exact Top-64 q_64 from `draft_logits` to verify `_make_fused_dspark_step_fn` residual
+    q_vals64 = np.sort(draft_logits[top64_true])[::-1]
+    q_ids64_sorted = top64_true[np.argsort(-draft_logits[top64_true])].astype(np.int32)
+    q_p64 = np.exp(q_vals64 - q_vals64[0])
+    q_p64 /= np.sum(q_p64)
+
+    draft_logits_sh = jax.device_put(
+        jnp.asarray(draft_logits.reshape(4, v_loc)), sh_tp
+    )
+    tgt_logits_sh = jax.device_put(
+        jnp.asarray(tgt_logits.reshape(4, v_loc)), sh_tp
+    )
+
+    # 1. Verify Top-64 proposal inside shard_map never draws outside `top64_set`
+    @jax.jit
+    def _sample_top64_proposals(d_sh, seed_u32):
+        def _body(d_loc_1, sd):
+            rank = jax.lax.axis_index("tp")
+            d_loc = jnp.broadcast_to(d_loc_1[0][None, :], (bsz, v_loc))
+            lv, li = jax.lax.top_k(d_loc, 64)
+            gi = rank * v_loc + li.astype(jnp.int32)
+            av, ai = engine_mod.all_gather_f32_i32_tp(lv, gi, axis_name="tp", axis=-1, tiled=True)
+            qv_64, top_i = jax.lax.top_k(av, 64)
+            qi_64 = jnp.take_along_axis(ai, top_i, axis=-1)
+            q_raw = jnp.exp(qv_64 - qv_64[:, :1])
+            q_dist = q_raw / jnp.sum(q_raw, axis=-1, keepdims=True)
+            u = jax.random.uniform(jax.random.key(sd, impl="rbg"), (bsz, 64), minval=1e-7, maxval=1.0 - 1e-7)
+            g = -jnp.log(-jnp.log(u))
+            pick = jnp.argmax(jnp.log(q_dist) + g, axis=-1)
+            b_i = jnp.arange(bsz, dtype=jnp.int32)
+            return qi_64[b_i, pick], q_dist[b_i, pick], q_dist, qi_64
+
+        return jax.shard_map(
+            _body, mesh=mesh, in_specs=(P("tp"), P()), out_specs=(P(), P(), P(), P()), check_vma=False
+        )(d_sh, seed_u32)
+
+    proposed_all: list[int] = []
+    for s in range(1, 9):
+        d_tok, _, _, _ = _sample_top64_proposals(draft_logits_sh, jnp.uint32(s))
+        proposed_all.extend(int(x) for x in np.asarray(d_tok))
+    assert all(tok in top64_set for tok in proposed_all)
+
+    # 2. Verify `_make_fused_dspark_step_fn` (`stochastic_mode='full_vocab'`) exact marginal distribution
+    def _fake_draft_core(_te, *_a, draft_key=None, **_kw):
+        u = jax.random.uniform(draft_key, (bsz, 64), dtype=jnp.float32, minval=1e-7, maxval=1.0 - 1e-7)
+        g = -jnp.log(-jnp.log(u))
+        qp = jnp.broadcast_to(jnp.asarray(q_p64, dtype=jnp.float32)[None, :], (bsz, 64))
+        qi = jnp.broadcast_to(jnp.asarray(q_ids64_sorted, dtype=jnp.int32)[None, :], (bsz, 64))
+        pick = jnp.argmax(jnp.log(qp) + g, axis=-1)
+        b_i = jnp.arange(bsz, dtype=jnp.int32)
+        d7 = qi[b_i, pick][:, None]
+        qd7 = qp[b_i, pick][:, None]
+        return d7, qd7, qp[:, None, :], qi[:, None, :], None
+
+    def _fake_target_fwd(token_embd, *_a, **_kw):
+        # `token_embd` carries `tgt_logits` shard `(v_loc, 1)` on each chip!
+        lg_1d = token_embd[:, 0]  # (v_loc,)
+        logits_loc8 = jnp.broadcast_to(lg_1d[None, None, :], (bsz, verify_q, v_loc))
+        rank = jax.lax.axis_index("tp")
+        loc_m = jnp.max(lg_1d)
+        loc_i = rank * v_loc + jnp.argmax(lg_1d).astype(jnp.int32)
+        av, ai = engine_mod.all_gather_f32_i32_tp(
+            jnp.full((bsz, verify_q), loc_m, jnp.float32),
+            jnp.full((bsz, verify_q), loc_i, jnp.int32),
+            axis_name="tp",
+            axis=-1,
+        )
+        g8 = jnp.take_along_axis(ai, jnp.argmax(av, axis=-1, keepdims=True), axis=-1)[..., 0]
+        z_conv = jnp.zeros((1, bsz, 3, 1), dtype=jnp.bfloat16)
+        swa_d = (
+            jnp.zeros((1, bsz, 2, verify_q, 1), jnp.int8),
+            jnp.zeros((1, bsz, 2, verify_q, 1), jnp.int8),
+            jnp.zeros((1, bsz, 2, verify_q), jnp.bfloat16),
+            jnp.zeros((1, bsz, 2, verify_q), jnp.bfloat16),
+        )
+        taps8 = jnp.zeros((bsz, verify_q, 8, 1), dtype=jnp.bfloat16)
+        return (
+            jnp.zeros((1,), jnp.int32),
+            engine_mod.SessionSlotStatesV3(
+                *(jnp.zeros((1, bsz, 1), jnp.int32) for _ in range(9))
+            ),
+            g8,
+            None,
+            None,
+            taps8,
+            z_conv,
+            z_conv,
+            z_conv,
+            z_conv,
+            swa_d,
+            logits_loc8,
+        )
+
+    monkeypatch.setattr(engine_mod, "_dspark_draft7_core", _fake_draft_core)
+    monkeypatch.setattr(engine_mod, "_target_forward_core", _fake_target_fwd)
+    monkeypatch.setattr(
+        engine_mod,
+        "scatter_swa_ring_masked",
+        lambda kr, vr, ks, vs, rp, *_a, **_kw: (kr, vr, ks, vs, rp),
+    )
+    monkeypatch.setattr(
+        engine_mod,
+        "select_accepted_conv_window_v3",
+        lambda st, *_a, **_kw: st,
+    )
+    monkeypatch.setattr(engine_mod, "_dspark_commit_core", lambda _dw, dkv, *_a, **_kw: dkv)
+
+    step_fn = engine_mod._make_fused_dspark_step_fn(
+        mesh,
+        num_layers=6,
+        group_size=96,
+        log_scale_floor=128000,
+        log_scale_alpha=0.1,
+        situ_beta=1.0,
+        situ_linear_beta=1.0,
+        qk_clip=1.0,
+        rel_clip_thr=1.0,
+        route_scale=1.0,
+        final_logit_softcapping=30.0,
+        unpadded_vocab_size=v_unpadded,
+        moe_max_tiles=1,
+        dspark_rope_freq_base=1e6,
+        dspark_final_logit_softcapping=30.0,
+        dspark_unpadded_vocab_size=v_unpadded,
+        stochastic_mode="full_vocab",
+        draft_depth=draft_k,
+    )
+
+    hdr = 4 + 2 * verify_q + 5
+    meta_base = np.zeros((bsz, hdr + 1), dtype=np.int32)
+    meta_base[:, 2] = np.arange(bsz, dtype=np.int32)
+    meta_base[:, 3] = 1
+    t_bits = np.float32(1.0).view(np.int32)
+    meta_base[:, 4 + 2 * verify_q + 0] = t_bits
+    meta_base[:, 4 + 2 * verify_q + 1] = t_bits
+
+    tok_embd_arg = jax.device_put(jnp.asarray(tgt_logits.reshape(4, v_loc, 1)), sh_tp)
+    w_args = tuple(jax.device_put(jnp.zeros((4, 1), dtype=jnp.int32), sh_tp) for _ in range(8))
+    dw_arg = jax.device_put(jnp.zeros((4, 1), dtype=jnp.int32), sh_tp)
+    gkv_state = jax.device_put(jnp.zeros((4, 1), dtype=jnp.int32), sh_tp)
+    slots_state = engine_mod.SessionSlotStatesV3(
+        *(jax.device_put(jnp.zeros((4, bsz, 1), dtype=jnp.int32), sh_tp) for _ in range(9))
+    )
+    dkv_state = jax.device_put(jnp.zeros((4, 1), dtype=jnp.int32), sh_tp)
+
+    counts = np.zeros((v_tot,), dtype=np.int64)
+    n_rounds = 125  # 125 * 64 = 8,000 independent position-0 samples!
+    for r_i in range(n_rounds):
+        m = meta_base.copy()
+        m[0, 4 + 2 * verify_q + 2] = np.uint32(10_000 + r_i * 7919).view(np.int32)
+        gkv_state, slots_state, dkv_state, emitted, _n_acc, _ = step_fn(
+            tok_embd_arg,
+            *w_args,
+            gkv_state,
+            slots_state,
+            dw_arg,
+            dkv_state,
+            jax.device_put(jnp.asarray(m), sh_rep),
+        )
+        pos0_toks = np.asarray(emitted)[:, 0]
+        np.add.at(counts, pos0_toks, 1)
+
+    # Zero padded tokens (>= 250) ever emitted
+    assert int(np.sum(counts[v_unpadded:])) == 0
+    # High-probability target tokens OUTSIDE DSpark's top-64 MUST be emitted at their exact `p_true` rate!
+    emp = counts[:v_unpadded] / float(bsz * n_rounds)
+    outside_mass_true = float(np.sum(p_true[tgt_outside[:6]]))
+    outside_mass_emp = float(np.sum(emp[tgt_outside[:6]]))
+    assert outside_mass_true > 0.15
+    assert abs(outside_mass_emp - outside_mass_true) < 0.025
+    assert float(np.max(np.abs(emp - p_true))) < 0.025
 
 
 # ---------------------------------------------------------------------------

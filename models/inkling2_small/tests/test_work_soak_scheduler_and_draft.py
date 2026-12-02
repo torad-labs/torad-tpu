@@ -387,13 +387,15 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
     assert eng.draft_k_for_batch(1) == 7
     assert eng.draft_k_for_batch(2) == 7
     assert eng.draft_k_for_batch(4) == 7
-    assert eng.draft_k_for_batch(8) == 3
-    assert eng.draft_k_for_batch(12) == 3
-    assert eng.draft_k_for_batch(16) == 3
-    assert eng.draft_k_for_batch(32) == 2
+    assert eng.draft_k_for_batch(8) == 7
+    assert eng.draft_k_for_batch(12) == 7
+    assert eng.draft_k_for_batch(16) == 7
+    assert eng.draft_k_for_batch(24) == 4
+    assert eng.draft_k_for_batch(32) == 4
     assert eng.verify_q_for_batch(1) == 8
-    assert eng.verify_q_for_batch(8) == 4
-    assert eng.verify_q_for_batch(32) == 3
+    assert eng.verify_q_for_batch(8) == 8
+    assert eng.verify_q_for_batch(16) == 8
+    assert eng.verify_q_for_batch(32) == 5
 
     # Env override check
     monkeypatch.setenv("TORAD_TPU_BATCH_DRAFT_DEPTHS", "1:7,2:5,4:4,8:3,16:2,32:1")
@@ -480,11 +482,12 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
         pt = [i * 2 + 1, i * 2 + 2]
         eng.sessions[sid] = engine_mod.LiveSession(session_id=sid, slot_id=i + 1, token_ids=[1] * init_len, page_table=pt)
 
-    # Consecutive bucket transitions: B=4 (expected Q=8) -> B=8 (expected Q=4) -> B=28->32 (expected Q=3)
+    # Consecutive bucket transitions: B=4 (expected Q=8) -> B=8 (expected Q=8) -> B=16 (expected Q=8) -> B=28->32 (expected Q=5)
     expected_bucket_widths = [
         (4, 4, 7, 8),
-        (8, 8, 3, 4),
-        (28, 32, 2, 3),
+        (8, 8, 7, 8),
+        (16, 16, 7, 8),
+        (28, 32, 4, 5),
     ]
     for n_live, exp_b_pad, exp_dk, exp_vq in expected_bucket_widths:
         sids = [f"s{i}" for i in range(n_live)]
@@ -507,8 +510,9 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
 
     bstats = eng.dspark_bucket_stats()
     assert bstats["4"]["draft_k"] == 7 and bstats["4"]["steps"] >= 1
-    assert bstats["8"]["draft_k"] == 3 and bstats["8"]["steps"] >= 1
-    assert bstats["32"]["draft_k"] == 2 and bstats["32"]["steps"] >= 1
+    assert bstats["8"]["draft_k"] == 7 and bstats["8"]["steps"] >= 1
+    assert bstats["16"]["draft_k"] == 7 and bstats["16"]["steps"] >= 1
+    assert bstats["32"]["draft_k"] == 4 and bstats["32"]["steps"] >= 1
 
     # F1: Mixed sampling regime partitioning
     # (a) greedy + top_p < 1.0 unifies into ONE "top_p" group (greedy is 100% exact inside top-256!)
