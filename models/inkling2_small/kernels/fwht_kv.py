@@ -2011,8 +2011,10 @@ def _local_causal_rel_sink_attention(
         0.0,
     )
     l_tok = jnp.sum(p_tok, axis=-1)
+    # Prior slots no query reads may hold stale bf16 V (NaN included); p == 0 there but 0 * NaN == NaN.
+    v_ok = jnp.where(jnp.any(valid, axis=1)[:, None, :, None], v_all, jnp.bfloat16(0.0))
     acc_tok = jnp.einsum(
-        "bhqk,bhkd->bhqd", p_tok.astype(jnp.bfloat16), v_all, preferred_element_type=jnp.float32
+        "bhqk,bhkd->bhqd", p_tok.astype(jnp.bfloat16), v_ok, preferred_element_type=jnp.float32
     )
 
     sinks_g = (

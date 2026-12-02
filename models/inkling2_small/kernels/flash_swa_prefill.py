@@ -184,10 +184,12 @@ def swa_ring_verify_flash_pallas_v3(
             gt_in = None
 
         # Exact per-offset `(B, 8, W) bf16` ring validity (`12x` smaller than `(B, 48, W) f32`!)
+        # The ring is prior history only (`ring_pos < q0`): a slot at `q0 + j` is a rolled-back draft,
+        # and the live token at that position comes from `k_new` (same rule as `build_swa_q8_ring_mask_v3`).
         dist_8 = q_positions[:, :, None] - ring_pos[:, None, :]  # (B, 8, W)
         valid_8_bf16 = (
             (ring_pos[:, None, :] >= 0)
-            & (ring_pos[:, None, :] < q_positions[:, :, None])
+            & (ring_pos[:, None, :] < q_positions[:, 0:1, None])
             & (dist_8 >= 0)
             & (dist_8 < sliding_window)
         ).astype(jnp.bfloat16)
@@ -274,8 +276,9 @@ def swa_ring_verify_flash_pallas_v3(
             m2_base = jnp.maximum(sk2, m2_r)
             p_r = jnp.where(val_r, jnp.exp2(lg2_r - m2_base), 0.0)
             l_base = jnp.exp2(sk2 - m2_base) + jnp.sum(p_r, axis=1, keepdims=True)
+            # Masked slots may hold another session's NaN V scale; 0 * NaN is NaN, so mask the product.
             acc_base = jax.lax.dot_general(
-                (p_r * vs_row).astype(jnp.bfloat16),
+                jnp.where(val_r, p_r * vs_row, 0.0).astype(jnp.bfloat16),
                 vr_bf16,
                 dimension_numbers=(((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
@@ -442,7 +445,8 @@ def swa_ring_verify_flash_pallas_v3(
         kr_bf16 = kr_ref[0, 0].astype(jnp.bfloat16)
         vr_bf16 = vr_ref[0, 0].astype(jnp.bfloat16)
         ks_row = ks_ref[0, 0, 0:1, :].astype(jnp.float32)
-        vs_row = vs_ref[0, 0, 0:1, :].astype(jnp.float32)
+        # Q = 1: every row shares one key mask. Masked slots may hold another session's NaN V scale.
+        vs_row = jnp.where(val_ref[0, 0:1, :] > 0.5, vs_ref[0, 0, 0:1, :].astype(jnp.float32), 0.0)
 
         qk_r = jax.lax.dot_general(
             q_tile,
@@ -942,8 +946,9 @@ def swa_fused_q8_pallas_v3(
         m2_base = jnp.maximum(sk2, m2_r)
         p_r = jnp.where(val_r, jnp.exp2(lg2_r - m2_base), jnp.float32(0.0))
         l_base = jnp.exp2(sk2 - m2_base) + jnp.sum(p_r, axis=1, keepdims=True)
+        # Masked slots may hold another session's NaN V scale; 0 * NaN is NaN, so mask the product.
         acc_base = jax.lax.dot_general(
-            (p_r * vs_row).astype(jnp.bfloat16),
+            jnp.where(val_r, p_r * vs_row, jnp.float32(0.0)).astype(jnp.bfloat16),
             vr_bf16,
             dimension_numbers=(((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,

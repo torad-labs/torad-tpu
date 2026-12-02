@@ -188,6 +188,7 @@ from models.inkling2_small.serving.quest_and_h2d_bridge import (
     build_batch_restore_gkv_pages_fn,
     pack_host_pages_for_batch_restore,
     reset_quest_page_bounds_v3,
+    restored_page_quest_bounds_v3,
     select_layer_quest_block_tables_v3,
     update_quest_page_bounds_scatter_v3,
 )
@@ -1512,24 +1513,23 @@ def _target_forward_core(
                 and gkv.quest_k_max is not None
                 and block_tables.shape[1] > quest_top_k_pages
             ):
-                bt_far = select_layer_quest_block_tables_v3(
+                bt_far: jax.Array | None = select_layer_quest_block_tables_v3(
                     q_for_far,
                     QuestPageBoundsV3(k_min=gkv.quest_k_min, k_max=gkv.quest_k_max),
                     blk_idx_arr,
                     block_tables,
-                    seq_lens,
+                    q_positions,
                     top_k_pages=quest_top_k_pages,
                     page_size=BLOCKSPEC_PAGE_SIZE,
-                    near_window_tokens=(GLOBAL_NEAR_RING_SIZE if has_hybrid_near else BLOCKSPEC_PAGE_SIZE),
                 )
                 sp_far: int | jax.Array = 0
             else:
-                bt_far = block_tables
+                bt_far = None
                 sp_far = shared_prefix_pages
             attn_out = global_paged_attention_v3(
                 q_for_far, r_h, sinks, glob_w.rel_bias[blk_idx],
                 g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro,
-                bt_far, q_positions, seq_lens,
+                block_tables, q_positions, seq_lens,
                 k_new=k_new_q, v_new=v_new_q,
                 layer_idx=blk_idx_arr,
                 num_splits=global_num_splits,
@@ -1542,6 +1542,7 @@ def _target_forward_core(
                 near_k_sc=(g_nks_ro[blk_idx, slot_ids] if has_hybrid_near else None),
                 near_v_sc=(g_nvs_ro[blk_idx, slot_ids] if has_hybrid_near else None),
                 near_ring_pos=(g_nrp_ro[slot_ids] if has_hybrid_near else None),
+                far_block_tables=bt_far,
             )
 
         gated = attn_out.reshape(bsz, q_len, 1536)
@@ -4030,6 +4031,10 @@ class LiveTPUv3Engine:
                 k_scales=g.k_scales.at[:, phys_page].set(ks_8x.astype(g.k_scales.dtype)),
                 v_scales=g.v_scales.at[:, phys_page].set(vs_8x.astype(g.v_scales.dtype)),
             )
+            if g.quest_k_min is not None:
+                # Bounds of the page as restored (a sub-page tail's zero padding included).
+                l_all = jnp.arange(g.k_pages.shape[0], dtype=jnp.int32)
+                out = out._replace(**restored_page_quest_bounds_v3(g, l_all, phys_page, kp, ks_1x))
             return jax.tree.map(lambda a: a[None, ...], out)
 
         return jax.jit(

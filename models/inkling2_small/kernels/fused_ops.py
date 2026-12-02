@@ -1604,15 +1604,20 @@ def dspark_two_way_attn_v3(
         0.0,
     )
     l_ctx = jnp.sum(p_ctx, axis=-1)
-    p_ctx_for_v = (
-        (p_ctx * v_ctx_sc.astype(jnp.float32)[:, :, None, :]).astype(jnp.bfloat16)
-        if is_quant_ctx
-        else p_ctx.astype(jnp.bfloat16)
-    )
+    # Invalid ctx slots keep a previous session's K/V (slot reset only clears ctx_pos); p == 0 there,
+    # but 0 * NaN == NaN in the PV product, so zero what multiplies p: the V scale, or bf16 V itself.
+    valid_3d = ctx_valid[:, None, :]
+    if is_quant_ctx:
+        v_ctx_sc_ok = jnp.where(valid_3d, v_ctx_sc.astype(jnp.float32), 0.0)
+        p_ctx_for_v = (p_ctx * v_ctx_sc_ok[:, :, None, :]).astype(jnp.bfloat16)
+        v_ctx_bf16 = v_ctx_l.astype(jnp.bfloat16)
+    else:
+        p_ctx_for_v = p_ctx.astype(jnp.bfloat16)
+        v_ctx_bf16 = jnp.where(valid_3d[..., None], v_ctx_l.astype(jnp.bfloat16), jnp.bfloat16(0.0))
     acc_ctx = jnp.einsum(
         "bhqk,bhkd->bhqd",
         p_ctx_for_v,
-        v_ctx_l.astype(jnp.bfloat16),
+        v_ctx_bf16,
         preferred_element_type=jnp.float32,
     )
 
