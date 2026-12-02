@@ -3373,7 +3373,7 @@ class LiveTPUv3Engine:
         kv_disk_cache_dir: str | None = None,
         kv_disk_budget_bytes: int = 256 * 1024**3,
         ici_wire_mode: str = "bf16",
-        enable_adaptive_verify: bool | None = None,
+        enable_adaptive_verify: bool | None = False,
         adaptive_min_survival: float = 0.15,
         async_prefix_snapshots: bool = True,
         async_turn_parking: bool = True,
@@ -5520,14 +5520,17 @@ class LiveTPUv3Engine:
             self._prefill_compiled, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc,
         )
 
-    def _uses_adaptive_verify(self, batch: int) -> bool:
-        return (batch >= 4) if self.enable_adaptive_verify is None else bool(self.enable_adaptive_verify)
+    def _uses_adaptive_verify(self) -> bool:
+        # Off unless explicitly enabled, at every batch size (matching llama.cpp p_min=0): at
+        # T=1.0, `conf7 = 1/Z = max_v q(v)` tracks entropy rather than Leviathan P(accept) and
+        # forcibly trims valid draft tokens on multi-session batches (`b_pad >= 4`).
+        return bool(self.enable_adaptive_verify)
 
     def _decode_program(self, *, plain, batch, pages, mode, has_dspark, args, executor=None):
-        # Shared-prefix and adaptive verify follow from the batch, so warmup and dispatch
-        # cannot ask for different programs for the same batch.
+        # Shared-prefix follows from the batch and adaptive verify from the engine setting,
+        # so warmup and dispatch cannot ask for different programs for the same batch.
         shared = uses_shared_prefix_program(batch)
-        adaptive = (not plain) and self._uses_adaptive_verify(batch)
+        adaptive = (not plain) and self._uses_adaptive_verify()
         if plain:
             cache = self._plain_decode_compiled
             key = (batch, pages, mode, shared, has_dspark)
@@ -6924,7 +6927,7 @@ class LiveTPUv3Engine:
         stochastic_mode = decode_sampling_mode(temps, tps)
         rng_seed = int(self._rng.integers(0, 2**31 - 1))
         meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
-        use_adaptive = self._uses_adaptive_verify(b_pad)
+        use_adaptive = self._uses_adaptive_verify()
         meta[0, c_base + 3] = int(np.float32(self.adaptive_min_survival).view(np.int32))
         meta[0, c_base + 4] = int(shared_p)
 

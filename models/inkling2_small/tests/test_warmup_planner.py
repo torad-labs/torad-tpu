@@ -616,3 +616,19 @@ def test_before_background_warmup_ends_b1_prefill_pads_up_to_an_essential_progra
                 while first is None:
                     _, first = engine.prefill_one_chunk("p", max_chunk_tokens=cap)
     assert compiled_while_serving == []
+
+
+def test_adaptive_verify_defaults_off_even_on_large_batches(tiny_engine):
+    engine = tiny_engine
+    engine.max_context = 16  # one prefill width
+    engine.max_slots = 8  # decode buckets 1, 2, 4 and 8
+    fused = engine._fused_dspark_compiled  # keys: (batch, pages, mode, adaptive, shared)
+
+    engine.enable_adaptive_verify = None
+    engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)
+    assert {(key[0], key[3]) for key in fused} == {(b, False) for b in (1, 2, 4, 8)}
+
+    unset = set(fused)
+    engine.enable_adaptive_verify = True
+    engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)
+    assert {(key[0], key[3]) for key in set(fused) - unset} == {(b, True) for b in (1, 2, 4, 8)}

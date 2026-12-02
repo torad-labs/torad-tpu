@@ -638,6 +638,68 @@ def test_scheduler_defers_only_page_blocked_decoder_without_aborting_batch():
     assert [a.session_id for a in deferred] == ["dec_blocked"]
 
 
+def test_decoder_starved_by_prefill_reservation_at_dispatch_pauses_alone():
+    """A reservation shortage the partition did not foresee pauses only that decoder; its batch steps on."""
+    import pytest
+    from models.inkling2_small.serving import engine as runtime
+    from models.inkling2_small.serving.scheduler import (
+        AsyncLiveTPUv3Scheduler,
+        _ActiveDecode,
+        _AsyncOutQueue,
+        _PendingRequest,
+    )
+    from models.inkling2_small.tests.test_prod_hardening_engine import _engine_for_close
+
+    size = runtime.BLOCKSPEC_PAGE_SIZE
+    eng = _engine_for_close(runtime, None)
+    eng.max_context = 10 * size
+    eng.max_pages_per_seq = 10
+    eng._reset_quest_page_fn = None
+    eng._free_pages = [10, 11]  # 2 free pages, ALL reserved by in-progress prefill `pf`!
+    eng.sessions["pf"] = runtime.LiveSession(
+        session_id="pf", slot_id=0, prefill_tokens=[1] * (3 * size), page_table=[1]
+    )
+    eng.sessions["dec_ok"] = runtime.LiveSession(
+        session_id="dec_ok", slot_id=1, token_ids=[2] * (size - 20), page_table=[2]
+    )
+    eng.sessions["dec_blocked"] = runtime.LiveSession(
+        session_id="dec_blocked", slot_id=2, token_ids=[3] * size, page_table=[3]
+    )
+
+    # The engine names only the starved row, before any device work, and keeps the reservation.
+    with pytest.raises(runtime.KVPagePoolExhausted) as starved:
+        eng.submit_plain_step(["dec_ok", "dec_blocked"], [5, 5])
+    assert starved.value.session_ids == ("dec_blocked",)
+    assert eng._free_pages == [10, 11]
+
+    sched = AsyncLiveTPUv3Scheduler.__new__(AsyncLiveTPUv3Scheduler)
+    sched.engine = eng
+    sched._vtc = None
+    sched._beat_watchdog = lambda *args, **kwargs: None
+    paused: list[str] = []
+
+    class _Preemptor:
+        def suspend_active_decode(self, engine, act, *, vtc=None):
+            paused.append(act.session_id)
+
+    sched._preemptor = _Preemptor()
+
+    def _mk_act(sid: str):
+        req = _PendingRequest(
+            req_id=sid, prompt_tokens=[1], max_tokens=16, temperature=0.0, top_p=1.0,
+            stop_strings=(), out_queue=_AsyncOutQueue(), loop=None,
+        )
+        return _ActiveDecode(req=req, session_id=sid, next_input_token=5, decoder=None, parser=None)
+
+    group = [_mk_act("dec_ok"), _mk_act("dec_blocked")]
+    still_active: list = []
+    detok_entries: list = []
+    sched._set_aside_page_starved(group, starved.value.session_ids, still_active, detok_entries)
+    assert paused == ["dec_blocked"]
+    assert [a.session_id for a in still_active] == ["dec_ok"]
+    assert detok_entries == []  # Nobody in the batch got an error.
+
+
 def test_mandatory_batch_allocations_run_before_optional_lookahead():
     """Earlier row's optional lookahead must never steal a later row's mandatory page in the same batch."""
     from models.inkling2_small.serving import engine as runtime
