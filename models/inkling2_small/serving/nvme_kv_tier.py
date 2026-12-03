@@ -52,6 +52,8 @@ from models.inkling2_small.serving.prefix_cache import BoundarySnapshot
 from models.inkling2_small.serving.tiered_kv_manager import (
     KVPage,
     TieredKVManagerV3,
+    KV_FORMAT_FIELDS,
+    kv_format_from_kwargs,
     pack_int4_nibbles,
     pack_kv_scales_1x,
     unpack_int4_nibbles,
@@ -335,6 +337,11 @@ class NVMeKVTierV3:
         async_workers: int = 2,
         max_pending_writes: int = 256,
         clock: Any = time.monotonic,
+        kv_descriptor: dict | None = None,
+        kv_mode: str | None = None,
+        fwht_rotated: bool = False,
+        int4_codec: str = "nibble",
+        scale_layout: str = "1x",
     ) -> None:
         self.root_dir = Path(root_dir)
         self.root_dir.mkdir(parents=True, exist_ok=True)
@@ -343,6 +350,12 @@ class NVMeKVTierV3:
             raise ValueError("max_disk_bytes must be positive")
         self.ttl_cold_s = None if ttl_cold_s is None else float(ttl_cold_s)
         self._clock = clock
+        if kv_descriptor is not None:
+            self.kv_descriptor = dict(kv_descriptor)
+        else:
+            self.kv_descriptor = kv_format_from_kwargs(
+                kv_mode, fwht_rotated, int4_codec, scale_layout, kv_dtype_fallback="int8"
+            )
         self._lock = threading.RLock()
         # Serialize publication/deletion, not fsync or metadata reads.
         self._publish_lock = threading.Lock()
@@ -355,6 +368,7 @@ class NVMeKVTierV3:
         self._corrupt = 0
         self._async_done = 0
         self._write_errors = 0
+        self._format_mismatches = 0
         self._async_cv = threading.Condition()
         self._async_pending = 0
         self._max_pending_writes = int(max_pending_writes)
@@ -368,6 +382,18 @@ class NVMeKVTierV3:
             t = threading.Thread(target=self._worker, name=f"nvme-kv-writer-{i}", daemon=True)
             t.start()
             self._workers.append(t)
+
+    def _stamp_page_format(self, page: KVPage) -> None:
+        """Validate a page's descriptor against this store and stamp it in place."""
+        for fname in KV_FORMAT_FIELDS:
+            pval = getattr(page, fname)
+            expected = self.kv_descriptor[fname]
+            if pval is None:
+                setattr(page, fname, expected)
+            elif pval != expected:
+                raise ValueError(
+                    f"KV page {fname} mismatch: store expects {expected!r}, page carries {pval!r}"
+                )
 
     # ------------------------------------------------------------------ paths
     def _path(self, page_hash: bytes) -> Path:
@@ -547,6 +573,8 @@ class NVMeKVTierV3:
         header["tensors"] = tensor_meta
         snap = _json_blob(snapshot) if snapshot is not None else None
         header["has_snapshot"] = snap is not None
+        for fname, fval in self.kv_descriptor.items():
+            header[fname] = fval
         header["wall_access_epoch_s"] = int(time.time())
         return header, bytes(body), snap
 
@@ -631,6 +659,7 @@ class NVMeKVTierV3:
         """
         h = _check_hash(page_hash)
         snap = _as_boundary_snapshot(snapshot)
+        self._stamp_page_format(page)
         with self._lock:
             existing = self._index.get(h)
             if existing is not None and (snap is None or existing.get("has_snapshot")):
@@ -654,6 +683,7 @@ class NVMeKVTierV3:
         available. Use :meth:`flush` to wait for completion.
         """
         h = _check_hash(page_hash)
+        self._stamp_page_format(page)
         with self._async_cv:
             if self._closed:
                 raise RuntimeError("NVMeKVTierV3 is closed")
@@ -737,6 +767,12 @@ class NVMeKVTierV3:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def _format_matches(self, header: dict) -> bool:
+        for fname in KV_FORMAT_FIELDS:
+            if header.get(fname) != self.kv_descriptor[fname]:
+                return False
+        return True
+
     def get_page(self, page_hash: bytes):
         """Read a page back. Returns ``(KVPage, boundary_snapshot | None, boundary_tokens)``.
 
@@ -762,6 +798,11 @@ class NVMeKVTierV3:
         except Exception:
             self._quarantine(path, h, observed=index_entry)
             with self._lock:
+                self._misses += 1
+            return None
+        if not self._format_matches(header):
+            with self._lock:
+                self._format_mismatches += 1
                 self._misses += 1
             return None
         tensors = {t["name"]: t for t in header.get("tensors", [])}
@@ -812,6 +853,10 @@ class NVMeKVTierV3:
             dspark_v=dspark_v,
             dspark_k_scales=dspark_k_scales,
             dspark_v_scales=dspark_v_scales,
+            kv_mode=header["kv_mode"],
+            fwht_rotated=header["fwht_rotated"],
+            int4_codec=header["int4_codec"],
+            scale_layout=header["scale_layout"],
         )
         return page, snapshot, int(header.get("boundary_tokens", 0))
 
@@ -871,6 +916,7 @@ class NVMeKVTierV3:
                 "async_writes_completed": async_done,
                 "async_writes_pending": pending,
                 "write_errors": errors,
+                "format_mismatches": self._format_mismatches,
             }
 
 
@@ -978,7 +1024,9 @@ def save_warm_restart_manifest(
     small stats dict.
     """
     root = Path(root_dir)
-    with (NVMeKVTierV3(root) if nvme is None else nullcontext(nvme)) as store:
+    desc = getattr(tiered_kv, "kv_descriptor", None) if tiered_kv is not None else None
+    store = nvme if nvme is not None else (NVMeKVTierV3(root, kv_descriptor=desc) if desc is not None else NVMeKVTierV3(root))
+    with (nullcontext(store) if nvme is not None else store):
         return _save_warm_restart_manifest(root, prefix_cache, tiered_kv, store)
 
 
@@ -1090,7 +1138,8 @@ def restore_into_tiered_and_prefix_cache(
         return stats
     manifest = load_warm_restart_manifest(root)
 
-    nvme = NVMeKVTierV3(root)
+    desc = getattr(tiered_kv, "kv_descriptor", None) if tiered_kv is not None else None
+    nvme = NVMeKVTierV3(root, kv_descriptor=desc) if desc is not None else NVMeKVTierV3(root)
     phys_counter = iter(range(1, 2**31))
     phys_of: dict[bytes, int] = {}
     try:

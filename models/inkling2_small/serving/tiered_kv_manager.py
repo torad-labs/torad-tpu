@@ -66,9 +66,69 @@ HEAD_DIM: int = 128
 NUM_CHIPS_V5P: int = 4
 DEFAULT_MAX_HOST_BYTES: int = 256 * 1024**3
 
+# KV format descriptor: identifies how page bytes are encoded so pages written by one
+# configuration are never silently restored into another (e.g. hybrid_int4 FWHT-rotated
+# int4 V vs plain int8). Used on KVPage, the tiered manager and .kvp headers.
+KV_MODE_INT8 = "int8"
+KV_MODE_INT4 = "int4"
+KV_MODE_HYBRID_INT4 = "hybrid_int4"
+KV_MODES = (KV_MODE_INT8, KV_MODE_INT4, KV_MODE_HYBRID_INT4)
+INT4_CODEC_NIBBLE = "nibble"
+SCALE_LAYOUT_1X = "1x"
+
+KV_FORMAT_FIELDS = ("kv_mode", "fwht_rotated", "int4_codec", "scale_layout")
+
+
+def default_kv_format(kv_mode: str | None = None) -> dict:
+    return {
+        "kv_mode": kv_mode or KV_MODE_INT8,
+        "fwht_rotated": False,
+        "int4_codec": INT4_CODEC_NIBBLE,
+        "scale_layout": SCALE_LAYOUT_1X,
+    }
+
+
+def kv_format_from_kwargs(
+    kv_mode: str | None,
+    fwht_rotated: bool,
+    int4_codec: str,
+    scale_layout: str,
+    kv_dtype_fallback: str = "int8",
+) -> dict:
+    mode = kv_mode or kv_dtype_fallback
+    if mode not in KV_MODES:
+        raise ValueError(f"kv_mode must be one of {KV_MODES}, got {mode!r}")
+    if mode == KV_MODE_INT8 and fwht_rotated:
+        # int8 pages are never FWHT-rotated in v1; keep the check honest.
+        raise ValueError("kv_mode='int8' cannot carry fwht_rotated=True")
+    return {
+        "kv_mode": mode,
+        "fwht_rotated": bool(fwht_rotated),
+        "int4_codec": str(int4_codec),
+        "scale_layout": str(scale_layout),
+    }
+
+
+def check_kv_format(actual: dict, expected: dict, *, what: str = "KV page") -> None:
+    """Raise ValueError unless ``actual`` matches ``expected`` on every descriptor field."""
+    mismatches = [f"{f}: expected {expected[f]!r}, got {actual.get(f)!r}" for f in KV_FORMAT_FIELDS if actual.get(f) != expected[f]]
+    if mismatches:
+        raise ValueError(f"{what} format mismatch: " + "; ".join(mismatches))
+
+
 __all__ = [
     "BF16",
     "BLOCKSPEC_PAGE_SIZE",
+    "INT4_CODEC_NIBBLE",
+    "KV_FORMAT_FIELDS",
+    "KV_MODE_HYBRID_INT4",
+    "KV_MODE_INT4",
+    "KV_MODE_INT8",
+    "KV_MODES",
+    "SCALE_LAYOUT_1X",
+    "check_kv_format",
+    "default_kv_format",
+    "kv_format_from_kwargs",
     "GLOBAL_LAYER_IDS",
     "GLOBAL_NUM_LAYERS",
     "HEAD_DIM",
@@ -168,6 +228,11 @@ class KVPage:
     ``k`` / ``v``: ``(num_chips, num_layers, num_kv_heads, page_size, head_dim)`` int8,
     or packed uint8 ``(..., head_dim // 2)`` for int4.
     ``k_scales`` / ``v_scales``: 1x bf16 scales, ``(num_chips, num_layers, num_kv_heads, page_size)``.
+
+    The ``kv_*`` / ``*_codec`` / ``scale_layout`` fields carry the format descriptor:
+    how the int4 payload was encoded (e.g. FWHT-rotated vs plain), and how scales are
+    stored. ``None`` means "not stamped yet"; the tier that stores the page fills in the
+    expected descriptor value on insert.
     """
 
     k: Any
@@ -178,6 +243,18 @@ class KVPage:
     dspark_v: Any = None
     dspark_k_scales: Any = None
     dspark_v_scales: Any = None
+    kv_mode: str | None = None
+    fwht_rotated: bool | None = None
+    int4_codec: str | None = None
+    scale_layout: str | None = None
+
+    def format_descriptor(self) -> dict:
+        return {
+            "kv_mode": self.kv_mode,
+            "fwht_rotated": self.fwht_rotated,
+            "int4_codec": self.int4_codec,
+            "scale_layout": self.scale_layout,
+        }
 
     def as_numpy(self) -> "KVPage":
         return KVPage(
@@ -189,6 +266,10 @@ class KVPage:
             dspark_v=None if self.dspark_v is None else np.ascontiguousarray(np.asarray(self.dspark_v)),
             dspark_k_scales=None if self.dspark_k_scales is None else np.ascontiguousarray(np.asarray(self.dspark_k_scales)),
             dspark_v_scales=None if self.dspark_v_scales is None else np.ascontiguousarray(np.asarray(self.dspark_v_scales)),
+            kv_mode=self.kv_mode,
+            fwht_rotated=self.fwht_rotated,
+            int4_codec=self.int4_codec,
+            scale_layout=self.scale_layout,
         )
 
 
@@ -403,8 +484,17 @@ class HostPinnedKVPoolV3:
             dvs = np.ascontiguousarray(np.asarray(page.dspark_v_scales))
         else:
             dk = dv = dks = dvs = None
+        desc = page.format_descriptor()
+
+        def _stored(**fields):
+            fields.setdefault("kv_mode", desc["kv_mode"])
+            fields.setdefault("fwht_rotated", desc["fwht_rotated"])
+            fields.setdefault("int4_codec", desc["int4_codec"])
+            fields.setdefault("scale_layout", desc["scale_layout"])
+            return KVPage(**fields)
+
         if self._pinned and self._pinned_sharding is not None:
-            stored = KVPage(
+            stored = _stored(
                 k=jax.device_put(k, self._pinned_sharding),
                 v=jax.device_put(v, self._pinned_sharding),
                 k_scales=jax.device_put(ks, self._pinned_sharding),
@@ -415,7 +505,7 @@ class HostPinnedKVPoolV3:
                 dspark_v_scales=None if dvs is None else jax.device_put(dvs, self._pinned_sharding),
             )
         else:
-            stored = KVPage(
+            stored = _stored(
                 k=np.array(k, copy=True),
                 v=np.array(v, copy=True),
                 k_scales=np.array(ks, copy=True),
@@ -431,6 +521,7 @@ class HostPinnedKVPoolV3:
     def read_page(self, slot: int) -> KVPage:
         with self._lock:
             stored = self._slots[slot]
+        desc = stored.format_descriptor()
         return KVPage(
             k=np.asarray(stored.k),
             v=np.asarray(stored.v),
@@ -440,6 +531,10 @@ class HostPinnedKVPoolV3:
             dspark_v=None if stored.dspark_v is None else np.asarray(stored.dspark_v),
             dspark_k_scales=None if stored.dspark_k_scales is None else np.asarray(stored.dspark_k_scales),
             dspark_v_scales=None if stored.dspark_v_scales is None else np.asarray(stored.dspark_v_scales),
+            kv_mode=desc["kv_mode"],
+            fwht_rotated=desc["fwht_rotated"],
+            int4_codec=desc["int4_codec"],
+            scale_layout=desc["scale_layout"],
         )
 
     def read_layer(self, slot: int, layer_idx: int) -> KVPage:
@@ -451,6 +546,10 @@ class HostPinnedKVPoolV3:
             v=np.asarray(stored.v)[:, layer_idx],
             k_scales=np.asarray(stored.k_scales)[:, layer_idx],
             v_scales=np.asarray(stored.v_scales)[:, layer_idx],
+            kv_mode=stored.kv_mode,
+            fwht_rotated=stored.fwht_rotated,
+            int4_codec=stored.int4_codec,
+            scale_layout=stored.scale_layout,
         )
 
 
@@ -546,6 +645,10 @@ class TieredKVManagerV3:
         mesh: Any = None,
         use_pinned_host: bool | None = None,
         host_pool: HostPinnedKVPoolV3 | None = None,
+        kv_mode: str | None = None,
+        fwht_rotated: bool = False,
+        int4_codec: str = INT4_CODEC_NIBBLE,
+        scale_layout: str = SCALE_LAYOUT_1X,
         nvme_tier: Any = None,
         nvme_cache_dir: str | None = None,
         max_nvme_bytes: int = 256 * 1024**3,
@@ -558,6 +661,9 @@ class TieredKVManagerV3:
         self.head_dim = int(head_dim)
         self.kv_dtype = kv_dtype
         self.num_chips = int(num_chips)
+        self.kv_descriptor = kv_format_from_kwargs(
+            kv_mode, fwht_rotated, int4_codec, scale_layout, kv_dtype_fallback=kv_dtype
+        )
         self.ttl_hot_s = float(ttl_hot_s)
         self.ttl_warm_s = float(ttl_warm_s)
         self._on_hbm_page_demoted = on_hbm_page_demoted
@@ -574,6 +680,7 @@ class TieredKVManagerV3:
                 max_disk_bytes=int(max_nvme_bytes),
                 ttl_cold_s=ttl_cold_s,
                 clock=(clock if clock is not None else time.monotonic),
+                kv_descriptor=self.kv_descriptor,
             )
             self._owns_nvme_tier = True
         else:
@@ -637,6 +744,19 @@ class TieredKVManagerV3:
     def _now(self) -> float:
         return float(self._clock())
 
+    def _stamp_page_format(self, page: KVPage) -> KVPage:
+        """Validate a page against this tier's descriptor and stamp it in place."""
+        for fname, expected in self.kv_descriptor.items():
+            got = getattr(page, fname)
+            if got is None:
+                setattr(page, fname, expected)
+            elif got != expected:
+                raise ValueError(
+                    f"KV page {fname} mismatch: tier expects {expected!r}, "
+                    f"page carries {got!r}"
+                )
+        return page
+
     def _entry(self, page_hash: bytes) -> _PageEntry:
         entry = self._entries.get(page_hash)
         if entry is None:
@@ -645,6 +765,8 @@ class TieredKVManagerV3:
 
     def normalize_page(self, page: KVPage) -> KVPage:
         """Use the same packed tensor layout for staging, host storage and CRCs."""
+        if isinstance(page, KVPage):
+            page = self._stamp_page_format(page)
         np_page = page if isinstance(page, KVPage) else KVPage(**page)
         np_page = np_page.as_numpy()
         out: dict[str, np.ndarray] = {}
@@ -672,7 +794,7 @@ class TieredKVManagerV3:
                 dvs_raw = pack_kv_scales_1x(dvs_raw, verify=False)
             dks = np.ascontiguousarray(dks_raw)
             dvs = np.ascontiguousarray(dvs_raw)
-        return KVPage(
+        page = KVPage(
             k=k_arr,
             v=v_arr,
             k_scales=out["k_scales"],
@@ -681,7 +803,12 @@ class TieredKVManagerV3:
             dspark_v=dv,
             dspark_k_scales=dks,
             dspark_v_scales=dvs,
+            kv_mode=np_page.kv_mode,
+            fwht_rotated=np_page.fwht_rotated,
+            int4_codec=np_page.int4_codec,
+            scale_layout=np_page.scale_layout,
         )
+        return self._stamp_page_format(page)
 
     def _empty_hbm_page(self, phys: int) -> KVPage:
         zeros_kv = np.zeros(

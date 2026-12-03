@@ -822,6 +822,44 @@ def _put_replicated_stack(arr: np.ndarray | jax.Array, mesh: Mesh) -> jax.Array:
     return _put_sharded([arr for _ in range(len(mesh.devices))], mesh)
 
 
+_REQUIRED_LAYER_TENSORS = (
+    "attn_q.weight",
+    "attn_gate.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_rel.weight",
+    "attn_sink_proj.weight",
+    "attn_output.weight",
+    "attn_q_clip.weight",
+    "attn_rel_clip.weight",
+    "attn_rel_bias.weight",
+    "attn_k_conv.weight",
+    "attn_v_conv.weight",
+    "attn_post_conv.weight",
+    "ffn_post_conv.weight",
+    "ffn_norm.weight",
+    "ffn_res_query.weight",
+    "ffn_gate_inp.weight",
+    "ffn_gate_up_exps.weight",
+    "ffn_down_exps.weight",
+)
+
+# SWA (sliding-window) layers: SWA attention norm; attn_res_query is optional (has_attn_res).
+_SWA_LAYER_TENSORS = (
+    "attn_norm.weight",
+)
+
+# Global layers: per-layer K/V input norms, attention residual query and dynamic conv proj.
+_GLOBAL_LAYER_TENSORS = (
+    "attn_q_inp_norm.weight",
+    "attn_k_inp_norm.weight",
+    "attn_v_inp_norm.weight",
+    "attn_res_query.weight",
+    "attn_k_conv_proj.weight",
+    "attn_v_conv_proj.weight",
+)
+
+
 def _fetch_layer_bundle(
     index: RemoteGGUFIndex,
     layer_idx: int,
@@ -1166,8 +1204,21 @@ def stream_load_inkling2_v3(
             p = f"blk.{l_idx}."
             is_swa = bool(swa_pattern[l_idx])
 
+            required = list(_REQUIRED_LAYER_TENSORS)
+            if is_swa:
+                required += _SWA_LAYER_TENSORS
+            else:
+                required += _GLOBAL_LAYER_TENSORS
+            missing = [name for name in required if name not in raw_map]
+            if missing:
+                raise ValueError(
+                    f"layer {l_idx}: missing required tensor(s): {', '.join(sorted(p + m for m in missing))}"
+                )
+            consumed: set[str] = set()
+
             def _dq(suffix: str) -> np.ndarray:
                 full = p + suffix
+                consumed.add(full)
                 info = index.tensors[full]
                 return dequantize_tensor(raw_map[full], info.ggml_type, info.shape_np)
 
@@ -1189,11 +1240,10 @@ def stream_load_inkling2_v3(
             ffn_norm = _dq("ffn_norm.weight").astype(np.float32)              # (D,)
             ffn_res_q = _dq("ffn_res_query.weight").astype(np.float32)        # (D,)
             router_w = _dq("ffn_gate_inp.weight").T.astype(np.float32)        # (D, 384)
-            router_b = (
-                _dq("exp_probs_b.bias").astype(np.float32)
-                if (p + "exp_probs_b.bias") in raw_map
-                else np.zeros((n_experts,), dtype=np.float32)
-            )
+            if (p + "exp_probs_b.bias") in raw_map:
+                router_b = _dq("exp_probs_b.bias").astype(np.float32)
+            else:
+                router_b = np.zeros((n_experts,), dtype=np.float32)
 
             q_cols = w_q.shape[1] // num_chips       # 1536
             kv_cols = w_k.shape[1] // num_chips      # 256
@@ -1302,6 +1352,8 @@ def stream_load_inkling2_v3(
             # ---- B. TPU-Accelerated MoE Dequant + W4A8 Quantization (4 chips in parallel!) ----
             gu_name = p + "ffn_gate_up_exps.weight"
             dn_name = p + "ffn_down_exps.weight"
+            consumed.add(gu_name)
+            consumed.add(dn_name)
             gu_info = index.tensors[gu_name]
             dn_info = index.tensors[dn_name]
             gu_raw = memoryview(raw_map[gu_name])
@@ -1385,6 +1437,11 @@ def stream_load_inkling2_v3(
                         dev_wd_i4[c], dev_wd_sc[c] = _inplace_put_slice_2(
                             dev_wd_i4[c], dev_wd_sc[c], l_idx_arr, e_off_arr, wd_i4_b, wd_sc_b
                         )
+            unconsumed = sorted(name for name in raw_map if name not in consumed)
+            if unconsumed:
+                raise ValueError(
+                    f"layer {l_idx}: unexpected unconsumed tensor(s): {', '.join(unconsumed)}"
+                )
             # Sync layer completion before freeing raw_map
             if use_tp4_moe:
                 assert moe_wdn_sc is not None

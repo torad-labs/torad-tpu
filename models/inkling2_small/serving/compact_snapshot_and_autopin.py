@@ -13,9 +13,9 @@ Two independent pieces live here:
      occupied slots.
    * `conv_state`: kept losslessly (exact dtype).
    * `dspark_state`: occupied positions only (`ctx_pos >= 0`, up to 1024 SWA /
-     4096 global), `k_ctx`/`v_ctx` quantized per-token along head_dim to int8
-     with a float16 scale (`max_abs / 127`, zero-safe), `last_f_rnn` kept exact.
-     Dequantized to the original dtype (`bfloat16` or `float32`).
+     4096 global), stored as an exact copy of the occupied slices in the original
+     dtype (no requantization), `last_f_rnn` kept exact. `compress -> decompress`
+     is bit-exact across `swa_state`, `conv_state` and `dspark_state`.
    * Exposes `.nbytes`, `.boundary_tokens`, `.to_boundary_snapshot()`.
      `compress_boundary_snapshot` is idempotent on an already-compact input.
 
@@ -66,25 +66,6 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Leaf quantization helpers
 # ---------------------------------------------------------------------------
-
-
-def _quantize_per_token(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per-token symmetric int8 quantization along `head_dim` (axis=-1).
-
-    Returns `(q_int8, scale_float16)` with `scale` shaped `x.shape[:-1]`.
-    Zero vectors get scale 1.0 (never NaN).
-    """
-    x32 = np.asarray(x, dtype=np.float32)
-    amax = np.abs(x32).max(axis=-1, keepdims=True)
-    scale = np.where(amax > 0, amax / 127.0, 1.0).astype(np.float16)
-    q = np.rint(x32 / scale.astype(np.float32))
-    q = np.clip(q, -127, 127).astype(np.int8)
-    return q, scale.reshape(scale.shape[:-1])
-
-
-def _dequantize_per_token(q: np.ndarray, scale: np.ndarray, dtype) -> np.ndarray:
-    x = q.astype(np.float32) * scale.astype(np.float32)[..., np.newaxis]
-    return x.astype(dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -179,21 +160,18 @@ def _decompact_ring(c: CompactRingV3):
 
 @dataclass
 class CompactDSparkStateV3:
-    """Compacted DSpark context KV (occupied positions, int8) + exact last_f_rnn.
+    """Compacted DSpark context KV (occupied positions only, exact dtype) + exact last_f_rnn.
 
-    Supports both the 4-tensor paged-Layer-2 layout (`k_glob_q is None`) and the
-    legacy 7-tensor layout.
+    Stores detached contiguous copies of the occupied ctx slices with no requantization,
+    so `compress -> decompress` is bit-exact. Supports both the 4-tensor paged-Layer-2
+    layout (`k_glob is None`) and the legacy 7-tensor layout.
     """
 
-    k_swa_q: np.ndarray
-    k_swa_scale: np.ndarray
-    v_swa_q: np.ndarray
-    v_swa_scale: np.ndarray
+    k_swa: np.ndarray
+    v_swa: np.ndarray
     pos_swa: np.ndarray          # compacted ctx positions (int32)
-    k_glob_q: Optional[np.ndarray]
-    k_glob_scale: Optional[np.ndarray]
-    v_glob_q: Optional[np.ndarray]
-    v_glob_scale: Optional[np.ndarray]
+    k_glob: Optional[np.ndarray]
+    v_glob: Optional[np.ndarray]
     pos_glob: Optional[np.ndarray]
     occ_swa: np.ndarray          # (S,) int16
     occ_glob: Optional[np.ndarray]  # (G,) int16
@@ -217,8 +195,8 @@ def _union_occ(pos: np.ndarray) -> np.ndarray:
 
 
 def _take_ctx(t: np.ndarray, occ: np.ndarray) -> np.ndarray:
-    # ctx axis: t is (..., T, head_dim) → axis = t.ndim - 2
-    return np.take(t, occ.astype(np.int64), axis=t.ndim - 2)
+    # ctx axis: t is (..., T, head_dim) -> axis = t.ndim - 2
+    return np.ascontiguousarray(np.take(t, occ.astype(np.int64), axis=t.ndim - 2))
 
 
 def _compact_dspark(state) -> CompactDSparkStateV3:
@@ -226,16 +204,11 @@ def _compact_dspark(state) -> CompactDSparkStateV3:
     if len(arrs) == 4:
         k_swa, v_swa, pos_swa, last_f_rnn = arrs
         occ_swa = _union_occ(pos_swa)
-        q_ks, s_ks = _quantize_per_token(_take_ctx(k_swa, occ_swa))
-        q_vs, s_vs = _quantize_per_token(_take_ctx(v_swa, occ_swa))
-        pos_swa_c = np.take(pos_swa, occ_swa.astype(np.int64), axis=pos_swa.ndim - 1)
+        pos_swa_c = np.ascontiguousarray(np.take(pos_swa, occ_swa.astype(np.int64), axis=pos_swa.ndim - 1))
         return CompactDSparkStateV3(
-            k_swa_q=q_ks, k_swa_scale=s_ks,
-            v_swa_q=q_vs, v_swa_scale=s_vs,
+            k_swa=_take_ctx(k_swa, occ_swa), v_swa=_take_ctx(v_swa, occ_swa),
             pos_swa=pos_swa_c,
-            k_glob_q=None, k_glob_scale=None,
-            v_glob_q=None, v_glob_scale=None,
-            pos_glob=None,
+            k_glob=None, v_glob=None, pos_glob=None,
             occ_swa=occ_swa,
             occ_glob=None,
             last_f_rnn=copy_payload_to_host(last_f_rnn),
@@ -254,20 +227,13 @@ def _compact_dspark(state) -> CompactDSparkStateV3:
     occ_swa = _union_occ(pos_swa)
     occ_glob = _union_occ(pos_glob)
 
-    q_ks, s_ks = _quantize_per_token(_take_ctx(k_swa, occ_swa))
-    q_vs, s_vs = _quantize_per_token(_take_ctx(v_swa, occ_swa))
-    q_kg, s_kg = _quantize_per_token(_take_ctx(k_glob, occ_glob))
-    q_vg, s_vg = _quantize_per_token(_take_ctx(v_glob, occ_glob))
-
-    pos_swa_c = np.take(pos_swa, occ_swa.astype(np.int64), axis=pos_swa.ndim - 1)
-    pos_glob_c = np.take(pos_glob, occ_glob.astype(np.int64), axis=pos_glob.ndim - 1)
+    pos_swa_c = np.ascontiguousarray(np.take(pos_swa, occ_swa.astype(np.int64), axis=pos_swa.ndim - 1))
+    pos_glob_c = np.ascontiguousarray(np.take(pos_glob, occ_glob.astype(np.int64), axis=pos_glob.ndim - 1))
 
     return CompactDSparkStateV3(
-        k_swa_q=q_ks, k_swa_scale=s_ks,
-        v_swa_q=q_vs, v_swa_scale=s_vs,
+        k_swa=_take_ctx(k_swa, occ_swa), v_swa=_take_ctx(v_swa, occ_swa),
         pos_swa=pos_swa_c,
-        k_glob_q=q_kg, k_glob_scale=s_kg,
-        v_glob_q=q_vg, v_glob_scale=s_vg,
+        k_glob=_take_ctx(k_glob, occ_glob), v_glob=_take_ctx(v_glob, occ_glob),
         pos_glob=pos_glob_c,
         occ_swa=occ_swa,
         occ_glob=occ_glob,
@@ -284,18 +250,16 @@ def _compact_dspark(state) -> CompactDSparkStateV3:
     )
 
 
+def _scatter_ctx(slice_arr, shape, occ):
+    out = np.zeros(shape, dtype=slice_arr.dtype)
+    idx = [slice(None)] * len(shape)
+    axis = len(shape) - 2
+    idx[axis] = occ.astype(np.int64)
+    out[tuple(idx)] = slice_arr
+    return out
+
+
 def _decompact_dspark(c: CompactDSparkStateV3):
-    kv_dtype = c.kv_dtype
-
-    def scatter_ctx2(q, scale, shape, occ):
-        dtype = kv_dtype
-        out = np.zeros(shape, dtype=np.float32)
-        idx = [slice(None)] * len(shape)
-        axis = len(shape) - 2
-        idx[axis] = occ.astype(np.int64)
-        out[tuple(idx)] = _dequantize_per_token(q, scale, np.float32)
-        return out.astype(dtype)
-
     def full_pos(pos_shape, pos_comp, occ):
         out = np.full(pos_shape, -1, dtype=pos_comp.dtype)
         idx = [slice(None)] * len(pos_shape)
@@ -303,17 +267,17 @@ def _decompact_dspark(c: CompactDSparkStateV3):
         out[tuple(idx)] = pos_comp
         return out
 
-    k_swa = scatter_ctx2(c.k_swa_q, c.k_swa_scale, c.k_swa_shape, c.occ_swa)
-    v_swa = scatter_ctx2(c.v_swa_q, c.v_swa_scale, c.v_swa_shape, c.occ_swa)
+    k_swa = _scatter_ctx(c.k_swa, c.k_swa_shape, c.occ_swa)
+    v_swa = _scatter_ctx(c.v_swa, c.v_swa_shape, c.occ_swa)
     pos_swa = full_pos(c.pos_swa_shape, c.pos_swa, c.occ_swa)
-    if c.k_glob_q is None:
+    if c.k_glob is None:
         return (k_swa, v_swa, pos_swa, c.last_f_rnn)
 
-    assert c.k_glob_scale is not None and c.v_glob_q is not None and c.v_glob_scale is not None
+    assert c.v_glob is not None
     assert c.k_glob_shape is not None and c.v_glob_shape is not None
     assert c.pos_glob_shape is not None and c.pos_glob is not None and c.occ_glob is not None
-    k_glob = scatter_ctx2(c.k_glob_q, c.k_glob_scale, c.k_glob_shape, c.occ_glob)
-    v_glob = scatter_ctx2(c.v_glob_q, c.v_glob_scale, c.v_glob_shape, c.occ_glob)
+    k_glob = _scatter_ctx(c.k_glob, c.k_glob_shape, c.occ_glob)
+    v_glob = _scatter_ctx(c.v_glob, c.v_glob_shape, c.occ_glob)
     pos_glob = full_pos(c.pos_glob_shape, c.pos_glob, c.occ_glob)
 
     return (k_swa, v_swa, pos_swa, k_glob, v_glob, pos_glob, c.last_f_rnn)

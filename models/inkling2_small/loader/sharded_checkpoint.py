@@ -71,6 +71,8 @@ from models.inkling2_small.loader.gguf_stream_loader import (
 )
 
 CHECKPOINT_FORMAT_VERSION = "torad-tpu-sharded-v1"
+LAYOUT_VERSION = "torad-layout-v1"
+QUANTIZER_REVISION = "nibble-fwht-v1"
 MANIFEST_FILENAME = "manifest.json"
 TOKENIZER_FILENAME = "tokenizer.json"
 COMPILE_CACHE_ARCHIVE_NAME = "jax_compile_cache.tar.gz"
@@ -1057,6 +1059,8 @@ def save_sharded_checkpoint(
 
     manifest: dict[str, Any] = {
         "format_version": CHECKPOINT_FORMAT_VERSION,
+        "layout_version": LAYOUT_VERSION,
+        "quantizer_revision": QUANTIZER_REVISION,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "num_chips": num_chips,
         "moe_sharding": moe_sharding,
@@ -1637,6 +1641,20 @@ def _load_sharded_weights(
         raise ValueError(
             f"Incompatible checkpoint format_version={fmt!r} at {prefix!r}; "
             f"expected {CHECKPOINT_FORMAT_VERSION!r}."
+        )
+    # Optional layout/quantizer metadata: absent in legacy manifests (tolerated),
+    # but a present-and-different value means the tensors are not what this build expects.
+    layout = manifest.get("layout_version")
+    if layout is not None and layout != LAYOUT_VERSION:
+        raise ValueError(
+            f"Incompatible checkpoint layout_version={layout!r} at {prefix!r}; "
+            f"expected {LAYOUT_VERSION!r}."
+        )
+    quantizer = manifest.get("quantizer_revision")
+    if quantizer is not None and quantizer != QUANTIZER_REVISION:
+        raise ValueError(
+            f"Incompatible checkpoint quantizer_revision={quantizer!r} at {prefix!r}; "
+            f"expected {QUANTIZER_REVISION!r}."
         )
 
     devices = list(jax.devices())
@@ -2555,7 +2573,11 @@ def compute_weights_digest(
     """Compute a zero-HBM-spike per-leaf bit-sensitive fingerprint across all chips.
 
     Reduces chunk-by-chunk along axis 0 per chip so even 45 GiB `jnp.int4` MoE arrays never
-    materialize an expanded `int32` copy in HBM3.
+    materialize an expanded `int32` copy in HBM3. Besides the order-insensitive sum/sum-of-
+    squares, each leaf also carries a position-weighted sum
+    `sum(bit_pattern[i] * (((i * 2654435761) & 0xFFFF) + 1))` with the index running over the
+    flattened logical order across all chips, so any permutation, transpose, or nibble swap
+    changes the digest.
     """
     num_chips = int(weights.token_embd.shape[0])
     leaves = _iter_named_leaves(weights, dspark_weights)
@@ -2609,6 +2631,15 @@ def compute_weights_digest(
             return a0 + jnp.sum(xi, dtype=jnp.int32), a1 + jnp.sum(xi * xi, dtype=jnp.int32)
         return lax.fori_loop(0, shard.shape[1], _body, (jnp.int32(0), jnp.int32(0)))
 
+    @jax.jit
+    def _reduce_pos(bits: jax.Array, start16: jax.Array) -> jax.Array:
+        # Position-weighted sum over a flat int32 bit pattern array. Weight for flattened
+        # index i is ((i * 2654435761) & 0xFFFF) + 1; only the low 16 bits of i matter,
+        # so the running offset is carried mod 2**16 and int32 wrap-around is deterministic.
+        idx = start16 + jnp.arange(bits.shape[0], dtype=jnp.int32)
+        w = ((idx * (2654435761 & 0xFFFF)) & 0xFFFF) + 1
+        return jnp.sum(bits * w, dtype=jnp.int32)
+
     for name, arr in leaves:
         if arr is None:
             out[name] = None
@@ -2616,26 +2647,39 @@ def compute_weights_digest(
         dt_name = _dtype_to_name(arr.dtype)
         shards = _get_per_chip_shards(arr, num_chips)
         chip_stats: list[list[int]] = []
+        pos_stats: list[int] = []
+        pos_offset = 0
         for s in shards:
             use_loop = (s.ndim >= 4 and s.size > 64_000_000)
             if dt_name == "int4":
                 r0, r1 = _reduce_i4_loop(s) if use_loop else _reduce_i4(s)
                 chip_stats.append([int(r0) & 0xFFFFFFFF, int(r1) & 0xFFFFFFFF])
+                bits = s.reshape(-1).astype(jnp.int32)
             elif dt_name == "bfloat16":
                 r0 = _reduce_bf16_loop(s) if use_loop else _reduce_bf16(s)
                 chip_stats.append([int(r0) & 0xFFFFFFFF, 0])
+                bits = lax.bitcast_convert_type(s.reshape(-1), jnp.uint16).astype(jnp.int32)
             elif dt_name == "float32":
                 r0 = _reduce_f32_loop(s) if use_loop else _reduce_f32(s)
                 chip_stats.append([int(r0) & 0xFFFFFFFF, 0])
+                bits = lax.bitcast_convert_type(s.reshape(-1), jnp.uint32).astype(jnp.int32)
             else:
                 r0, r1 = _reduce_int_loop(s) if use_loop else _reduce_int(s)
                 chip_stats.append([int(r0) & 0xFFFFFFFF, int(r1) & 0xFFFFFFFF])
+                bits = s.reshape(-1).astype(jnp.int32)
+            pos_stats.append(int(_reduce_pos(bits, jnp.int32(pos_offset % 65536))) & 0xFFFFFFFF)
+            pos_offset += int(s.size)
         out[name] = {
             "shape": list(arr.shape),
             "dtype": dt_name,
             "chip_stats": chip_stats,
+            "pos_digest": pos_stats,
         }
     return {
+        "digest_version": 2,
+        "position_weight": "((i * 2654435761) & 0xFFFF) + 1",
+        "layout_version": LAYOUT_VERSION,
+        "quantizer_revision": QUANTIZER_REVISION,
         "leaves": out,
         "main_scalars": {f: getattr(weights, f) for f in _MAIN_SCALAR_FIELDS},
         "dspark_scalars": (
@@ -2690,7 +2734,9 @@ __all__ = [
     "COMPILE_CACHE_META_NAME",
     "CheckpointLoadReport",
     "CheckpointSaveReport",
+    "LAYOUT_VERSION",
     "MANIFEST_FILENAME",
+    "QUANTIZER_REVISION",
     "TOKENIZER_FILENAME",
     "compute_weights_digest",
     "count_compile_cache_entries",
