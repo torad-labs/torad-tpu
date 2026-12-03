@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Production 4-Chip TPU v5p-8 Live Inference Engine (v3: W4A8 MoE + BlockSpec 291K + Tuned DSpark).
 
 Executes the exact 48-layer Inkling 2 Small architecture (abliterated `Q3_K_M-imatrix` streamed
@@ -3449,7 +3450,7 @@ class LiveSession:
 def _serialize_engine_execution(method):
     @wraps(method)
     def locked(self, *args, **kwargs):
-        with self._exec_lock:
+        with self._hold_exec_lock(method.__name__):
             return method(self, *args, **kwargs)
 
     return locked
@@ -3502,6 +3503,10 @@ class LiveTPUv3Engine:
         vision_encoder: Any = None,
     ) -> None:
         self._exec_lock = RLock()
+        self.exec_lock_holds_over_250ms: int = 0
+        self.exec_lock_max_hold_ms: float = 0.0
+        self.exec_lock_last_slow_phase: str = ""
+        self._exec_lock_over_by_phase: dict[str, int] = {}
         self.vision_encoder: Any = vision_encoder
         self._numerical_canary_nan_hook: Callable[..., Any] | None = None
         self._numerical_canary_probe_sid: str | None = None
@@ -3929,6 +3934,53 @@ class LiveTPUv3Engine:
             f"chip0_HBM={m_gib:.2f}/{m_lim:.2f} GiB)",
             flush=True,
         )
+
+    @contextmanager
+    def _hold_exec_lock(self, phase: str):
+        """Hold `_exec_lock` and record hold time; warn + count holds over 250 ms."""
+        with self._exec_lock:
+            t0 = time.perf_counter()
+            try:
+                yield
+            finally:
+                held_ms = (time.perf_counter() - t0) * 1000.0
+                if held_ms > getattr(self, "exec_lock_max_hold_ms", 0.0):
+                    self.exec_lock_max_hold_ms = held_ms
+                if held_ms > 250.0:
+                    self.exec_lock_holds_over_250ms = getattr(self, "exec_lock_holds_over_250ms", 0) + 1
+                    phase_key = phase or "unknown"
+                    counts = getattr(self, "_exec_lock_over_by_phase", None)
+                    if not isinstance(counts, dict):
+                        counts = self._exec_lock_over_by_phase = {}
+                    if len(counts) < 64 or phase_key in counts:
+                        counts[phase_key] = counts.get(phase_key, 0) + 1
+                    self.exec_lock_last_slow_phase = phase_key
+                    print(
+                        f"[torad-tpu-lock] phase={phase_key} held_ms={held_ms:.1f}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+    @contextmanager
+    def _exec_lock_released(self):
+        """Release `_exec_lock` for bounded waits/copies, then re-acquire it.
+
+        Caller must already hold the lock (the engine's critical sections run under
+        `_exec_lock`); this briefly lets sibling threads in while a bounded wait runs.
+        """
+        self._exec_lock.release()
+        try:
+            yield
+        finally:
+            self._exec_lock.acquire()
+
+    def exec_lock_stats(self) -> dict[str, Any]:
+        return {
+            "lock_holds_over_250ms": getattr(self, "exec_lock_holds_over_250ms", 0),
+            "max_lock_hold_ms": round(getattr(self, "exec_lock_max_hold_ms", 0.0), 3),
+            "last_slow_lock_phase": getattr(self, "exec_lock_last_slow_phase", ""),
+            "lock_holds_over_250ms_by_phase": dict(getattr(self, "_exec_lock_over_by_phase", {})),
+        }
 
     def _init_batch_draft_depths(self, batch_draft_depths: dict[int, int] | None = None) -> None:
         max_k = max(0, int(getattr(self, "draft_depth", 7) or 0))
@@ -5616,6 +5668,9 @@ class LiveTPUv3Engine:
             quest_cal = getattr(self, "quest_budget_calibrator", None)
             if quest_cal is not None:
                 quest_cal.close_session(session_id)
+            darb = getattr(self, "draft_arbitrator", None)
+            if darb is not None:
+                darb.clear_session(session_id)
             if not commit_turn or not sess.token_ids:
                 return
             if not self.enable_turn_parking or not isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
@@ -5646,7 +5701,8 @@ class LiveTPUv3Engine:
                     return
 
                 if self._async_snapshotter is not None:
-                    self._async_snapshotter.wait_for_hashes(sess.cached_page_hashes, timeout_s=0.020)
+                    with self._exec_lock_released():
+                        self._async_snapshotter.wait_for_hashes(sess.cached_page_hashes, timeout=0.25)
                 end_snap = self._capture_slot_boundary(sess.slot_id, boundary_tokens=total)
                 tail_snap = (
                     self._capture_subpage_tail(sess.page_table[full_pages], sess.token_ids, end_snap)
@@ -6183,13 +6239,13 @@ class LiveTPUv3Engine:
         return greedy_ids, top_vals, top_ids, taps, None
 
     def set_numerical_canary_hook(self, hook: Callable[..., Any] | None) -> None:
-        with self._exec_lock:
+        with self._hold_exec_lock("set_numerical_canary_hook"):
             self._numerical_canary_nan_hook = hook
 
     def _trip_live_nan_latch(
         self, *, source: str, session_id: str | None = None, detail: str = ""
     ) -> None:
-        with self._exec_lock:
+        with self._hold_exec_lock("trip_live_nan_latch"):
             self.live_nan_events += 1
             hook = self._numerical_canary_nan_hook
         if hook is not None:
@@ -6257,7 +6313,7 @@ class LiveTPUv3Engine:
         self, prompt_tokens: Sequence[int], top_k: int = 8, *, skip_if_busy: bool = False
     ) -> tuple[tuple[int, ...], tuple[float, ...], bool, float] | None:
         """Run a fresh target-only prefill without publishing any cache entries."""
-        with self._exec_lock:
+        with self._hold_exec_lock("run_numerical_canary_probe"):
             if skip_if_busy and (
                 self.sessions or not self._free_slots
                 or any(worker is not None and worker.pending_count for worker in (
@@ -6380,7 +6436,10 @@ class LiveTPUv3Engine:
                     and cand_hashes
                     and self._async_snapshotter.pending_count > 0
                 ):
-                    self._async_snapshotter.wait_for_hashes(cand_hashes, timeout_s=0.020)
+                    # Wait for in-flight snapshot jobs OUTSIDE `_exec_lock` so a slow
+                    # background D2H job never freezes sibling decode streams.
+                    with self._exec_lock_released():
+                        self._async_snapshotter.wait_for_hashes(cand_hashes, timeout=0.25)
                 if self.tiered_kv is not None:
                     self._restore_host_pages_if_needed(
                         prompt_tokens, precomputed_hashes=(cand_hashes or precomputed_hashes)
@@ -6396,14 +6455,15 @@ class LiveTPUv3Engine:
 
                 if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
                     if self._async_turn_parker is not None and self._async_turn_parker.pending_count > 0:
-                        try:
-                            matched_park = self._async_turn_parker.wait_if_matching(
-                                prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE, timeout_s=0.020
-                            )
-                        except TypeError:
-                            matched_park = self._async_turn_parker.wait_if_matching(
-                                prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE
-                            )
+                        with self._exec_lock_released():
+                            try:
+                                matched_park = self._async_turn_parker.wait_if_matching(
+                                    prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE, timeout_s=0.25
+                                )
+                            except TypeError:
+                                matched_park = self._async_turn_parker.wait_if_matching(
+                                    prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE
+                                )
                         if matched_park:
                             self._drain_async_reclaims()
                     pmatch = self.prefix_cache.match_prompt(
@@ -7920,7 +7980,8 @@ class LiveTPUv3Engine:
                     self.grammar_tokens_accepted += acc_g
                     if darb is not None:
                         darb.record_outcome(
-                            "tool_grammar", proposed_count=s.last_grammar_valid_len, accepted_count=acc_g
+                            "tool_grammar", proposed_count=s.last_grammar_valid_len, accepted_count=acc_g,
+                            session_id=sid,
                         )
                     s.last_grammar_valid_len = 0
                 if s.last_pld_valid_len > 0:
@@ -7932,7 +7993,8 @@ class LiveTPUv3Engine:
                     )
                     if darb is not None:
                         darb.record_outcome(
-                            s.last_pld_source, proposed_count=s.last_pld_valid_len, accepted_count=acc_pld
+                            s.last_pld_source, proposed_count=s.last_pld_valid_len, accepted_count=acc_pld,
+                            session_id=sid,
                         )
                     s.last_pld_valid_len = 0
                     s.last_pld_source = "local_pld"
@@ -7941,6 +8003,7 @@ class LiveTPUv3Engine:
                         "dspark_neural",
                         proposed_count=dd_batch,
                         accepted_count=max(0, min(dd_batch, n_acc - 1)),
+                        session_id=sid,
                     )
                 s.dspark_pos = len(s.token_ids)
             obs_sids.append(sid)
