@@ -44,9 +44,9 @@ DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
 DEFAULT_MAX_CONCURRENT_FAST_COLD_PREFILLS: int = 2
 DEFAULT_MAX_COLD_BURST_MEDIUM_PREFILLS: int = 4
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
-DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 16
+DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 24
 DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 2
-DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 10
+DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 20
 DEFAULT_MAX_TIME_CREDIT_S: float = 0.50
 DEFAULT_MAX_TIME_DEBT_S: float = 1.50
 DEFAULT_HEAVY_AGING_TAU_S: float = 6.0
@@ -219,11 +219,12 @@ class PrefillStormGuard:
         *,
         has_waiting_prefill: bool,
         has_heavy_backlog: bool = False,
+        update_ema: bool = True,
     ) -> None:
         """Credit prefill wall-time allowance proportionally to actual decode wall time."""
         dt = max(0.0, float(wall_s))
         self.total_decode_wall_s += dt
-        if dt > 0.0:
+        if update_ema and dt > 0.0:
             step_ms = dt * 1000.0
             if self._decode_step_ema_ms is None:
                 self._decode_step_ema_ms = step_ms
@@ -236,11 +237,18 @@ class PrefillStormGuard:
         else:
             self._decode_steps_since_prefill = 0
 
-    def record_prefill_slice(self, wall_s: float, *, while_decode_active: bool) -> None:
+    def record_prefill_slice(
+        self,
+        wall_s: float,
+        *,
+        while_decode_active: bool,
+        reset_steps: bool = True,
+    ) -> None:
         """Debit actual TPU wall time spent in prefill (only while active decodes exist)."""
         dt = max(0.0, float(wall_s))
         self.total_prefill_wall_s += dt
-        self._decode_steps_since_prefill = 0
+        if reset_steps:
+            self._decode_steps_since_prefill = 0
         if while_decode_active:
             self._credit_s = max(-self.max_debt_s, self._credit_s - dt)
 
@@ -264,8 +272,6 @@ class PrefillStormGuard:
         steps = self._decode_steps_since_prefill + max(0, int(extra_decode_steps))
         if has_heavy_backlog:
             max_without = self.backlog_max_decode_steps_without_prefill
-        elif int(backlog_jobs) >= 1:
-            max_without = min(self.max_decode_steps_without_prefill, 6)
         else:
             max_without = self.max_decode_steps_without_prefill
         # Starvation floor: guarantee prefill always makes steady progress even under negative credit debt.

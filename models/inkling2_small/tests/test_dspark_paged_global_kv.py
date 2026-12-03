@@ -327,10 +327,10 @@ def test_dspark_layer2_tier2_nvme_handoff_subpage_and_compact_snapshot_roundtrip
 
 
 def test_prefill_storm_guard_backlog_defaults_prevent_heavy_prefill_starvation():
-    """Verify backlog mode uses balanced 45% share, 2 heavy lanes, 2..10 decode steps, and 2048-token chunks so heavy prefills never starve decode."""
+    """Verify backlog mode uses balanced 45% share, 2 heavy lanes, 2..20 decode steps, and 2048-token chunks so heavy prefills never starve decode."""
     assert DEFAULT_BACKLOG_PREFILL_TIME_SHARE == pytest.approx(0.45)
     assert DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL == 2
-    assert DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL == 10
+    assert DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL == 20
 
     guard = PrefillStormGuard()
     assert guard.max_concurrent_heavy_prefills == 2

@@ -849,3 +849,290 @@ def test_sweep_idle_offload_mirrors_and_demotes_lazy_idle_pages(monkeypatch):
         assert sorted(eng._free_pages) == [1, 2]
         assert tier.get_restore_page(hashes[0]) is not None
         assert tier.get_restore_page(hashes[1]) is not None
+
+
+def test_starvation_floor_no_longer_clamps_backlog_jobs_to_six_steps():
+    """Fast 12ms decode steps under negative credit debt must NOT be interrupted after 6 steps (72ms << 200ms prefill)."""
+    from models.inkling2_small.serving.prefill_storm_guard import (
+        DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL,
+        DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL,
+    )
+
+    assert DEFAULT_BACKLOG_MAX_DECODE_STEPS_WITHOUT_PREFILL >= 18
+    assert DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL >= 24
+
+    # Non-heavy backlog with backlog_jobs >= 1: must respect credit debt across > 6 fast decode steps
+    guard = PrefillStormGuard()
+    guard.record_prefill_slice(0.200, while_decode_active=True)
+    allowed_at = None
+    for step in range(1, 30):
+        guard.record_decode_step(0.012, has_waiting_prefill=True, has_heavy_backlog=False)
+        if guard.should_interleave_prefill(
+            has_active_decode=True,
+            has_heavy_backlog=False,
+            backlog_jobs=2,
+        ):
+            allowed_at = step
+            break
+    assert allowed_at == DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL
+    assert guard.prefill_deferrals >= 15
+    # Decode wall time (24 * 12ms = 288ms) vs 200ms prefill -> >= 55% decode share!
+    decode_share = guard.total_decode_wall_s / (guard.total_decode_wall_s + guard.total_prefill_wall_s)
+    assert decode_share >= 0.55
+
+    # `reset_steps=False` debits credit without clobbering `_decode_steps_since_prefill`, and
+    # `update_ema=False` credits decode without polluting `_decode_step_ema_ms`.
+    g2 = PrefillStormGuard()
+    g2.record_decode_step(0.012, has_waiting_prefill=True)
+    assert g2._decode_step_ema_ms is not None and abs(g2._decode_step_ema_ms - 12.0) < 1e-6
+    g2.record_prefill_slice(0.180, while_decode_active=True, reset_steps=False)
+    assert g2._decode_steps_since_prefill == 1
+    assert g2._credit_s < -0.15
+    g2.record_decode_step(0.015, has_waiting_prefill=True, update_ema=False)
+    assert g2._decode_steps_since_prefill == 2
+    assert abs(g2._decode_step_ema_ms - 12.0) < 1e-6
+
+
+def test_async_pipelined_prefill_shadow_wall_time_attribution_prevents_decode_cliff():
+    """Simulate a pipelined TPU engine where `_step_prefill_chunk` returns in 2ms on host while the
+    next `materialize()` blocks for 200ms (async prefill shadow) + 12ms (clean decode).
+
+    Verifies the exact fleet-c23 fix:
+      1. PrefillStormGuard debits ~200ms to prefill and credits only ~12ms to decode
+         (`prefill_deferrals > 0`, `_credit_s < 0` immediately after prefill shadow materializes),
+      2. Decode achieves >= 50% wall-time share with uninterrupted lookahead decode streaks
+         (not 2-step thrash),
+      3. `_decode_step_ema_ms` stays at ~12ms (never poisoned to ~200ms),
+      4. `_prefill_planner` and `_storm_guard._cost_model` observe true ~200ms TPU prefill latency,
+      5. `wait_until_idle()` is NEVER called (`wait_idle_calls == 0`).
+    """
+    import time
+    from types import SimpleNamespace
+    import numpy as np
+
+    from models.inkling2_small.serving.async_decode_pipeline import PipelineBatchSignature
+    from models.inkling2_small.serving.scheduler import AsyncLiveTPUv3Scheduler
+
+    PREFILL_TPU_S = 0.200
+    PREFILL_HOST_ENQUEUE_S = 0.002
+    DECODE_TPU_S = 0.012
+
+    class _DelayedDeviceArray:
+        def __init__(self, values: list[int], ready_at: float):
+            self._values = np.asarray(values, dtype=np.int32)
+            self._ready_at = ready_at
+
+        def __array__(self, dtype=None, copy=None):
+            rem = self._ready_at - time.perf_counter()
+            if rem > 0.0:
+                time.sleep(rem)
+            return np.asarray(self._values, dtype=dtype) if dtype is not None else self._values
+
+    class _Sess:
+        def __init__(self, sid: str, slot_id: int, toks: list[int]):
+            self.session_id = sid
+            self.slot_id = slot_id
+            self.prefill_tokens = list(toks)
+            self.prefill_pos = 0
+            self.token_ids: list[int] = []
+            self.page_table = [slot_id * 16 + i + 1 for i in range(max(4, (len(toks) + 1023) // 1024 + 2))]
+            self.snapshot_target_pages = frozenset()
+
+    class _AsyncPipelinedSimEngine:
+        max_slots = 16
+        max_context = 327_680
+        dspark_weights = None
+        stop_token_ids = (2,)
+        draft_depth = 0
+        free_page_count = 512
+
+        def __init__(self):
+            self.sessions: dict[str, _Sess] = {}
+            self._next_slot = 0
+            self._tpu_busy_until = 0.0
+            self.wait_idle_calls = 0
+            self.events: list[str] = []
+            self.lookahead_calls = 0
+            self.credit_after_first_shadow_samples: list[float] = []
+
+        def _advance_tpu(self, dur_s: float) -> float:
+            now = time.perf_counter()
+            start = max(now, self._tpu_busy_until)
+            self._tpu_busy_until = start + dur_s
+            return self._tpu_busy_until
+
+        def begin_prefill(self, sid: str, prompt_tokens: list[int], **_kw):
+            slot = self._next_slot
+            self._next_slot += 1
+            s = _Sess(sid, slot, prompt_tokens)
+            self.sessions[sid] = s
+            return s
+
+        def prefill_one_chunk(self, sid: str, *, temperature=0.0, top_p=0.95, max_chunk_tokens=None):
+            s = self.sessions[sid]
+            rem = len(s.prefill_tokens) - s.prefill_pos
+            step = min(int(max_chunk_tokens or 2048), rem)
+            s.prefill_pos += step
+            self.events.append(f"pf:{sid}:{step}")
+            if s.prefill_pos >= len(s.prefill_tokens):
+                # Final slice transfers `first_tok` via D2H: syncs TPU before returning.
+                ready = self._advance_tpu(0.005 if len(s.prefill_tokens) <= 128 else PREFILL_TPU_S)
+                wait_rem = ready - time.perf_counter()
+                if wait_rem > 0.0:
+                    time.sleep(wait_rem)
+                s.token_ids = list(s.prefill_tokens)
+                s.prefill_tokens = []
+                return step, 10
+            # Incomplete slice: async TPU enqueue returns in ~2ms while TPU runs for 200ms!
+            self._advance_tpu(PREFILL_TPU_S)
+            time.sleep(PREFILL_HOST_ENQUEUE_S)
+            return step, None
+
+        def submit_plain_step(self, session_ids, input_tokens, temperatures=None, top_ps=None):
+            sids = tuple(session_ids)
+            temps = tuple(float(t) for t in (temperatures or [0.0] * len(sids)))
+            tps = tuple(float(p) for p in (top_ps or [1.0] * len(sids)))
+            max_pages = max(len(self.sessions[sid].page_table) for sid in sids)
+            pb = max(4, max_pages)
+            sig = PipelineBatchSignature(
+                mode="plain",
+                session_ids=sids,
+                temperatures=temps,
+                top_ps=tps,
+                shared_p=0,
+                b_pad=max(1, len(sids)),
+                pb=pb,
+                verify_q=1,
+                stochastic_mode="greedy",
+                use_adaptive=False,
+            )
+            ready = self._advance_tpu(DECODE_TPU_S)
+            self.events.append("dec_cold")
+            return sig, _DelayedDeviceArray([11] * len(sids), ready), {"step": 0}
+
+        def submit_plain_step_from_meta(self, sig, next_meta_dev):
+            self.lookahead_calls += 1
+            ready = self._advance_tpu(DECODE_TPU_S)
+            self.events.append("dec_la")
+            return _DelayedDeviceArray([11] * len(sig.session_ids), ready), {"step": next_meta_dev["step"] + 1}
+
+        def commit_plain_materialized(self, session_ids, input_tokens, emitted_tokens):
+            for sid, toks in zip(session_ids, emitted_tokens):
+                sess = self.sessions.get(sid)
+                if sess is not None:
+                    sess.token_ids.extend(int(t) for t in toks)
+
+        def submit_dspark_step(self, session_ids, input_tokens, **_kw):
+            raise NotImplementedError
+
+        def submit_dspark_step_from_meta(self, sig, meta_dev):
+            raise NotImplementedError
+
+        def commit_dspark_materialized(self, sig, emitted, n_acc, next_meta):
+            raise NotImplementedError
+
+        def wait_until_idle(self):
+            self.wait_idle_calls += 1
+
+        def close_session(self, sid: str, *, commit_turn: bool = True):
+            self.sessions.pop(sid, None)
+
+    tok = SimpleNamespace(
+        get_vocab=lambda: {"<eos>": 2},
+        decode=lambda ids, **_: " ".join(str(x) for x in ids),
+    )
+    eng = _AsyncPipelinedSimEngine()
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=8)
+    try:
+        assert sched._supports_async_pipeline is True
+        # Warm decoder running ~75 tokens (~0.9s of clean decode) while a heavy 10K cold prompt prefills
+        # across multiple async 200ms slices!
+        _, q_dec = sched.submit([1] * 32, max_tokens=75, temperature=0.0, top_p=1.0)
+        # Wait until decoder emits its first token and establishes ~12ms clean decode EMA.
+        first_item = q_dec.get(timeout=5.0)
+        assert first_item is not None
+        for _ in range(4):
+            nxt = q_dec.get(timeout=5.0)
+            assert nxt is not None
+        # Zero burst credit right before heavy prefill arrives so pacing kicks in on slice #1.
+        sched._storm_guard._credit_s = 0.0
+
+        # Submit a 10,240-token heavy cold prompt (5 x 2048 chunks -> 4 async incomplete 200ms slices + 1 final slice)
+        _, q_heavy = sched.submit([7] * 10_240, max_tokens=2, temperature=0.0, top_p=1.0)
+
+        # Observe credit right after the first async prefill slice shadow is attributed:
+        observed_negative_credit = False
+        dec_done = False
+        while not dec_done:
+            if sched._storm_guard._credit_s < -0.05:
+                observed_negative_credit = True
+            it = q_dec.get(timeout=10.0)
+            if it is None:
+                dec_done = True
+
+        # Snapshot stats right as active decode finishes (before any idle-only prefill tail runs).
+        stats = sched._storm_guard.stats()
+        ema_ms = sched._storm_guard._decode_step_ema_ms
+        lookahead_while_active = eng.lookahead_calls
+        events_while_active = list(eng.events)
+
+        # Drain heavy prefill completion
+        while q_heavy.get(timeout=10.0) is not None:
+            pass
+
+        decode_share = 1.0 - float(stats["prefill_wall_share"])
+
+        # 1. Negative credit debited accurately & prefill deferrals fired!
+        assert observed_negative_credit is True, f"Expected negative _credit_s after async prefill shadow, stats={stats}"
+        assert int(stats["prefill_deferrals"]) > 0, f"Expected prefill_deferrals > 0, stats={stats}"
+
+        # 2. Decode retains >= 50% wall-time share and runs uninterrupted lookahead streaks (NOT 2-step thrash)!
+        assert decode_share >= 0.50, f"Expected decode wall share >= 50%, got {decode_share:.3f} (stats={stats})"
+        assert lookahead_while_active >= 30, f"Expected uninterrupted lookahead decode chaining, got {lookahead_while_active}"
+        # Check max consecutive decode events between heavy prefill slices >= 10 (vs 2 before fix!)
+        heavy_pf_indices = [
+            i for i, ev in enumerate(events_while_active) if ev.startswith("pf:") and not ev.endswith(":32")
+        ]
+        streaks = [
+            sum(1 for ev in events_while_active[a + 1 : b] if ev.startswith("dec_"))
+            for a, b in zip(heavy_pf_indices[:-1], heavy_pf_indices[1:])
+        ]
+        assert streaks and max(streaks) >= 10, f"Expected >=10 consecutive decode steps between prefill slices, got streaks={streaks}"
+
+        # 3. Clean decode EMA stays near ~12ms (never poisoned to 200ms!)
+        assert ema_ms is not None and 5.0 <= ema_ms <= 35.0, f"Expected clean decode EMA ~12ms, got {ema_ms}"
+
+        # 4. Prefill cost models learned true ~200ms TPU prefill latency (not 2ms host enqueue!)
+        observed_pf_ms = sched._storm_guard._cost_model.predict_chunk_ms(2048, 2048, batch_size=1)
+        assert observed_pf_ms >= 100.0, f"Expected true TPU prefill latency >= 100ms in cost model, got {observed_pf_ms}"
+        planner_ms = sched._prefill_planner.estimate_prefill_ms(2048, 1, prefix_pos=2048)
+        assert planner_ms >= 100.0, f"Expected true TPU prefill latency >= 100ms in prefill planner, got {planner_ms}"
+
+        # 5. Zero `wait_until_idle()` stalls on pipelined engine (P1-F preserved!)
+        assert eng.wait_idle_calls == 0
+
+        # 6. Multi-chunk 2500-token tool turn (`> 512`, `<= 4096`) is warm for admission/budget,
+        #    but does NOT bypass negative leaky-bucket debt until its final `<= 512`-token slice!
+        from models.inkling2_small.serving.scheduler import _AsyncOutQueue, _PendingRequest, _PrefillJob
+        from collections import deque
+
+        eng.begin_prefill("tool-2500", [3] * 2500)
+        tool_req = _PendingRequest(
+            req_id="tool-2500",
+            prompt_tokens=[3] * 2500,
+            max_tokens=16,
+            temperature=0.0,
+            top_p=1.0,
+            stop_strings=(),
+            out_queue=_AsyncOutQueue(),
+            loop=None,
+        )
+        sched._prefilling = deque([_PrefillJob(req=tool_req, session_id="tool-2500", cached_tokens=0)])
+        assert sched._has_warm_waiting_prefill() is True
+        assert sched._has_short_warm_waiting_prefill() is False
+        eng.sessions["tool-2500"].prefill_pos = 2048  # 452 remaining <= 512
+        assert sched._has_short_warm_waiting_prefill() is True
+        sched._prefilling.clear()
+    finally:
+        sched.stop()
+

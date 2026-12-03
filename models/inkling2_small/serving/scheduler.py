@@ -854,6 +854,9 @@ class AsyncLiveTPUv3Scheduler:
         self._storm_guard = PrefillStormGuard(
             min_decode_steps_per_prefill=self.active_decode_steps_per_prefill,
         )
+        # Pending async prefill slice awaiting TPU completion on the next materialized decode step:
+        # (dispatch_started_ts, host_returned_ts, obs_bucket, obs_prefix_pos, obs_batch_size, while_decode_active)
+        self._pending_async_prefill: Optional[Tuple[float, float, int, int, int, bool]] = None
         self._prefill_planner = RooflineChunkedPrefillPlannerV3(page_size=BLOCKSPEC_PAGE_SIZE)
         self._prefix_replayer = BackgroundPrefixPinReplayerV3(page_size=BLOCKSPEC_PAGE_SIZE)
         self._disconnect_reclaimer = DisconnectSalvageCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
@@ -1417,6 +1420,7 @@ class AsyncLiveTPUv3Scheduler:
         except Exception as exc:
             print(f"[tpu-v3-scheduler] Async pipeline drain error: {exc}", file=sys.stderr)
         finally:
+            self._pending_async_prefill = None
             self._pipeline = AsyncDecodePipelineController(
                 page_size=BLOCKSPEC_PAGE_SIZE,
                 close_session_fn=self._try_close_engine_session,
@@ -2972,7 +2976,9 @@ class AsyncLiveTPUv3Scheduler:
 
         return reclaimed
 
-    def _step_prefill_chunk(self, token_budget: int) -> float:
+    def _step_prefill_chunk(
+        self, token_budget: int, *, while_decode_active: Optional[bool] = None
+    ) -> float:
         spent = 0
         started = time.perf_counter()
         admission_s = 0.0
@@ -2982,6 +2988,8 @@ class AsyncLiveTPUv3Scheduler:
         passes_dispatched = 0
         prev_was_heavy = False
         had_incomplete_slice = False
+        self._pending_async_prefill = None
+        last_slice_async_meta: Optional[Tuple[float, float, int, int, int]] = None
 
         while self._prefilling and spent < token_budget:
             # Drop any cancelled prefill jobs cleanly before selecting the next pass
@@ -3083,6 +3091,8 @@ class AsyncLiveTPUv3Scheduler:
                 for idx_j, cand_j in enumerate(self._prefilling):
                     if idx_j not in chosen_set:
                         cand_j.hol_skips += 1
+                batch_prefix_pos = max((int(pf_positions[i]) for i in sel.indices), default=0)
+                t_pf_batch0 = time.perf_counter()
                 try:
                     # The selected jobs have been removed from the prefill queue for this pass.
                     if self._watchdog_beat_fn is not None:
@@ -3129,6 +3139,43 @@ class AsyncLiveTPUv3Scheduler:
                 passes_dispatched += 1
                 prev_was_heavy = False
                 sliced_at = time.perf_counter()
+                batch_obs_n = max((max(int(cn), 1) for cn, _ in batch_out), default=1)
+                batch_obs_bucket = next(
+                    (b for b in (16, 64, 256, 512, 1024, 2048) if b >= batch_obs_n), 2048
+                )
+                batch_all_incomplete = bool(batch_out) and all(ft is None for _, ft in batch_out)
+                if batch_all_incomplete:
+                    if self._supports_async_pipeline:
+                        last_slice_async_meta = (
+                            t_pf_batch0,
+                            sliced_at,
+                            batch_obs_bucket,
+                            batch_prefix_pos,
+                            max(1, len(batch_jobs)),
+                        )
+                    else:
+                        pf_batch_ms = max(0.01, (sliced_at - t_pf_batch0) * 1000.0)
+                        self._prefill_planner.observe_prefill_latency(
+                            batch_obs_bucket, max(1, len(batch_jobs)), pf_batch_ms
+                        )
+                        self._storm_guard.observe_prefill_latency(
+                            batch_obs_bucket,
+                            max(1, len(batch_jobs)),
+                            pf_batch_ms,
+                            prefix_pos=batch_prefix_pos,
+                        )
+                else:
+                    last_slice_async_meta = None
+                    pf_batch_ms = max(0.01, (sliced_at - t_pf_batch0) * 1000.0)
+                    self._prefill_planner.observe_prefill_latency(
+                        batch_obs_bucket, max(1, len(batch_jobs)), pf_batch_ms
+                    )
+                    self._storm_guard.observe_prefill_latency(
+                        batch_obs_bucket,
+                        max(1, len(batch_jobs)),
+                        pf_batch_ms,
+                        prefix_pos=batch_prefix_pos,
+                    )
                 sess_map_after_b = getattr(self.engine, "sessions", {})
                 for j, had_t2_j, (chunk_n, first_tok) in zip(batch_jobs, had_t2_batch, batch_out):
                     j.consecutive_page_exhaustions = 0
@@ -3231,10 +3278,28 @@ class AsyncLiveTPUv3Scheduler:
             job.consecutive_page_exhaustions = 0
             passes_dispatched += 1
             prev_was_heavy = rem_before_slice > 512
-            pf_elapsed_ms = max(0.01, (time.perf_counter() - t_pf_slice0) * 1000.0)
+            t_pf_slice1 = time.perf_counter()
+            pf_elapsed_ms = max(0.01, (t_pf_slice1 - t_pf_slice0) * 1000.0)
             obs_n = max(int(chunk_n), 1)
             obs_bucket = next((b for b in (16, 64, 256, 512, 1024, 2048) if b >= obs_n), 2048)
-            self._prefill_planner.observe_prefill_latency(obs_bucket, 1, pf_elapsed_ms)
+            obs_prefix_pos = int(pf_positions[best_idx])
+            if first_tok is None and self._supports_async_pipeline:
+                # Defer latency observation until the next materialized decode step reveals
+                # actual TPU execution time (avoiding poisoning with ~2ms host enqueue latency).
+                last_slice_async_meta = (
+                    t_pf_slice0,
+                    t_pf_slice1,
+                    obs_bucket,
+                    obs_prefix_pos,
+                    1,
+                )
+            else:
+                if first_tok is not None:
+                    last_slice_async_meta = None
+                self._prefill_planner.observe_prefill_latency(obs_bucket, 1, pf_elapsed_ms)
+                self._storm_guard.observe_prefill_latency(
+                    obs_bucket, 1, pf_elapsed_ms, prefix_pos=obs_prefix_pos
+                )
             spent += obs_n
             sess_after_pf = getattr(self.engine, "sessions", {}).get(job.session_id)
             still_t2_single = bool(getattr(sess_after_pf, "pending_tier2_hashes", ())) if sess_after_pf is not None else False
@@ -3283,7 +3348,25 @@ class AsyncLiveTPUv3Scheduler:
 
         if detok_entries:
             self._detok_queue.put(PackedDetokBatch(entries=tuple(detok_entries)))
-        if (not self._supports_async_pipeline) and had_incomplete_slice and self._active:
+        if self._supports_async_pipeline:
+            if last_slice_async_meta is not None and self._active:
+                eff_while_active = (
+                    bool(self._active)
+                    if while_decode_active is None
+                    else bool(while_decode_active)
+                )
+                d_ts, h_ts, o_bkt, o_pos, o_bs = last_slice_async_meta
+                self._pending_async_prefill = (
+                    d_ts,
+                    h_ts,
+                    o_bkt,
+                    o_pos,
+                    o_bs,
+                    eff_while_active,
+                )
+            else:
+                self._pending_async_prefill = None
+        elif had_incomplete_slice and self._active:
             # Non-pipelined synchronous engines (`decode_step_*` without `submit_*_step`) sync
             # incomplete slices so slice device time is charged before the next sync decode;
             # pipelined `LiveTPUv3Engine` and completed `first_tok` slices skip this barrier
@@ -3501,6 +3584,72 @@ class AsyncLiveTPUv3Scheduler:
         thresh = self._storm_guard.warm_cold_tokens_threshold
         return any(self._remaining_prefill_tokens(j) <= thresh for j in self._prefilling)
 
+    def _has_short_warm_waiting_prefill(self) -> bool:
+        """True iff a waiting prefill can finish in a single short interactive slice (`<= 512` tokens).
+
+        Only single-slice warm completions bypass negative leaky-bucket debt; multi-chunk
+        `513..4096` deep-context tool turns are still admitted via the warm lane but remain
+        wall-time-paced across slices so active decode is never starved.
+        """
+        thresh = min(512, self._storm_guard.warm_cold_tokens_threshold)
+        return any(self._remaining_prefill_tokens(j) <= thresh for j in self._prefilling)
+
+    def _record_completed_decode_step(
+        self,
+        dec_wall_s: float,
+        *,
+        has_waiting_prefill: bool,
+        has_heavy_backlog: bool,
+    ) -> None:
+        """Record a completed decode step on `_storm_guard`, attributing any pending async
+        prefill shadow time to prefill instead of polluting decode wall-time or EMA.
+        """
+        raw_dec_s = max(0.0, float(dec_wall_s))
+        pending = getattr(self, "_pending_async_prefill", None)
+        if pending is not None:
+            self._pending_async_prefill = None
+            (
+                dispatch_started_ts,
+                host_returned_ts,
+                obs_bucket,
+                obs_prefix_pos,
+                obs_batch_size,
+                while_decode_active,
+            ) = pending
+            ema_ms = self._storm_guard._decode_step_ema_ms
+            clean_cap_s = max(0.005, (float(ema_ms) if ema_ms is not None else 15.0) / 1000.0)
+            clean_dec_s = min(raw_dec_s, clean_cap_s)
+            shadow_prefill_s = max(0.0, raw_dec_s - clean_dec_s)
+            if shadow_prefill_s > 0.0:
+                self._storm_guard.record_prefill_slice(
+                    shadow_prefill_s,
+                    while_decode_active=while_decode_active,
+                    reset_steps=False,
+                )
+            total_pf_ms = max(
+                0.01,
+                (max(0.0, host_returned_ts - dispatch_started_ts) + shadow_prefill_s) * 1000.0,
+            )
+            self._prefill_planner.observe_prefill_latency(obs_bucket, obs_batch_size, total_pf_ms)
+            self._storm_guard.observe_prefill_latency(
+                obs_bucket,
+                obs_batch_size,
+                total_pf_ms,
+                prefix_pos=obs_prefix_pos,
+            )
+            self._storm_guard.record_decode_step(
+                clean_dec_s,
+                has_waiting_prefill=has_waiting_prefill,
+                has_heavy_backlog=has_heavy_backlog,
+                update_ema=False,
+            )
+            return
+        self._storm_guard.record_decode_step(
+            raw_dec_s,
+            has_waiting_prefill=has_waiting_prefill,
+            has_heavy_backlog=has_heavy_backlog,
+        )
+
     def _is_prefill_interleave_due(self) -> bool:
         """Return True if admission or a wall-time-paced prefill slice should run after this decode step."""
         if (not self._inbox.empty()) or self._pending_admission_should_wake():
@@ -3509,7 +3658,7 @@ class AsyncLiveTPUv3Scheduler:
             act_cnt = len(getattr(self, "_active", ()))
             return self._storm_guard.should_interleave_prefill(
                 has_active_decode=True,
-                has_warm_prefill=self._has_warm_waiting_prefill(),
+                has_warm_prefill=self._has_short_warm_waiting_prefill(),
                 has_heavy_backlog=self._has_heavy_prefill_backlog(),
                 extra_decode_steps=1,
                 active_decode_count=act_cnt,
@@ -3635,6 +3784,7 @@ class AsyncLiveTPUv3Scheduler:
             self._active = [a for a in self._active if a.session_id not in in_batch_ids]
 
     def _cleanup_on_stop(self) -> None:
+        self._pending_async_prefill = None
         detok_entries: list[PackedDetokEntry] = []
         if self._pipeline.has_in_flight:
             max_ctx = int(getattr(self.engine, "max_context", 294_912))
@@ -3787,7 +3937,7 @@ class AsyncLiveTPUv3Scheduler:
                                 self.last_host_post_step_us = (
                                     time.perf_counter() - t_post0
                                 ) * 1e6
-                                self._storm_guard.record_decode_step(
+                                self._record_completed_decode_step(
                                     time.perf_counter() - t_dec_iter0,
                                     has_waiting_prefill=bool(self._prefilling or self._pending),
                                     has_heavy_backlog=self._has_heavy_prefill_backlog(),
@@ -4185,7 +4335,7 @@ class AsyncLiveTPUv3Scheduler:
                         self._admit_pending()
                         heavy_backlog = self._has_heavy_prefill_backlog()
                         if ran_decode_step:
-                            self._storm_guard.record_decode_step(
+                            self._record_completed_decode_step(
                                 dec_wall_s,
                                 has_waiting_prefill=bool(self._prefilling),
                                 has_heavy_backlog=heavy_backlog,
@@ -4195,7 +4345,7 @@ class AsyncLiveTPUv3Scheduler:
                                 self._decode_steps_since_prefill += 1
                                 if self._storm_guard.should_interleave_prefill(
                                     has_active_decode=True,
-                                    has_warm_prefill=self._has_warm_waiting_prefill(),
+                                    has_warm_prefill=self._has_short_warm_waiting_prefill(),
                                     has_heavy_backlog=heavy_backlog,
                                     active_decode_count=len(self._active),
                                     backlog_jobs=len(self._prefilling),
@@ -4217,7 +4367,7 @@ class AsyncLiveTPUv3Scheduler:
                                     else:
                                         step_budget = self.active_prefill_token_budget
                                     self._storm_guard.record_prefill_slice(
-                                        self._step_prefill_chunk(step_budget),
+                                        self._step_prefill_chunk(step_budget, while_decode_active=True),
                                         while_decode_active=True,
                                     )
                             else:
@@ -4234,15 +4384,16 @@ class AsyncLiveTPUv3Scheduler:
                                     else self.idle_prefill_token_budget
                                 )
                                 self._storm_guard.record_prefill_slice(
-                                    self._step_prefill_chunk(idle_budget),
+                                    self._step_prefill_chunk(idle_budget, while_decode_active=False),
                                     while_decode_active=False,
                                 )
                         else:
                             self._decode_steps_since_prefill = 0
+                            self._pending_async_prefill = None
                             self._storm_guard.reset_idle()
                     else:
                         if ran_decode_step or self._active:
-                            self._storm_guard.record_decode_step(
+                            self._record_completed_decode_step(
                                 dec_wall_s,
                                 has_waiting_prefill=bool(self._prefilling or self._pending),
                                 has_heavy_backlog=self._has_heavy_prefill_backlog(),
@@ -4251,6 +4402,7 @@ class AsyncLiveTPUv3Scheduler:
                             self._decode_steps_since_prefill += 1
                         else:
                             self._decode_steps_since_prefill = 0
+                            self._pending_async_prefill = None
                             self._storm_guard.reset_idle()
                 except Exception as exc:
                     print(
