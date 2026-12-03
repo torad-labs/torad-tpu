@@ -701,6 +701,7 @@ class AdmissionBatchPlanV3:
     per_candidate_charged_pages: Tuple[int, ...] = ()
     rolling_window_applied: bool = False
     over_capacity_indices: Tuple[int, ...] = ()
+    committed_prefill_full_pages: int = 0
 
 
 def _resolve_total_pool_capacity(
@@ -747,6 +748,8 @@ def plan_pending_admissions_v3(
     rolling_window_pages: int = ROLLING_PREFILL_WINDOW_PAGES,
     total_pool_capacity: Optional[int] = None,
     min_decode_headroom_pages: int = DEFAULT_MIN_DECODE_HEADROOM_PAGES,
+    inflight_prefill_full_pages: int = 0,
+    inflight_prefill_count: int = 0,
 ) -> AdmissionBatchPlanV3:
     """Select pending request indices admissible in the current tick with exact KV pool accounting.
 
@@ -791,6 +794,8 @@ def plan_pending_admissions_v3(
     active_dec_cnt = max(0, int(active_decode_count))
     base_reserved = max(0, int(reserved_pages))
     prior_head_skips = max(0, int(first_waiter_skips))
+    init_committed_pf_full = max(0, int(inflight_prefill_full_pages))
+    init_inflight_pf_cnt = max(0, int(inflight_prefill_count))
 
     pool_cap = _resolve_total_pool_capacity(
         tiered_kv,
@@ -810,6 +815,7 @@ def plan_pending_admissions_v3(
             newly_pinned_cached_pages=0,
             blocked_head_index=(0 if n_pending > 0 else None),
             next_first_waiter_skips=(prior_head_skips if n_pending > 0 else 0),
+            committed_prefill_full_pages=init_committed_pf_full,
         )
 
     cache_evictable_total = (
@@ -835,6 +841,9 @@ def plan_pending_admissions_v3(
     fast_cold_admitted = 0
     fast_cold_cap = max(0, int(max_fast_cold_overflow))
     rolling_applied_any = False
+    committed_prefill_full_pages = init_committed_pf_full
+    concurrent_prefills_so_far = init_inflight_pf_cnt
+    heavy_cold_token_floor = 4 * ps
 
     for idx, prompt_tokens in enumerate(pending_prompt_tokens_list):
         if len(admitted) >= slots_avail:
@@ -919,7 +928,12 @@ def plan_pending_admissions_v3(
                     break
             continue
 
-        if rolling_enabled and (active_dec_cnt > 0 or used_rolling_for_cand):
+        is_heavy_cold_cand = cold_tokens > heavy_cold_token_floor and need_new > 4
+        if rolling_enabled and (
+            active_dec_cnt > 0
+            or used_rolling_for_cand
+            or (concurrent_prefills_so_far >= 1 and is_heavy_cold_cand)
+        ):
             cand_decode_headroom = max(min_dec_headroom, active_dec_cnt)
         else:
             cand_decode_headroom = active_dec_cnt
@@ -933,8 +947,29 @@ def plan_pending_admissions_v3(
             if evict_pool_fits_both
             else 0
         )
+        total_hbm_avail_for_new = init_free + init_evictable - pinned_from_caller_evictable
 
-        if evict_pool_fits_both and (rem_free + avail_evictable >= charge_pages + cand_reserve):
+        # Working-set-safe rolling prefill guard:
+        # 1. Single-request rolling window when `active_dec_cnt == 0` (no swappable active decodes):
+        #    preserved iff `need_new <= free_unpinned + evictable_cached` (cannot materialize pages
+        #    beyond free+evictable when zero active decodes exist to swap out).
+        # 2. Second+ concurrent heavy cold prefill (`concurrent_prefills_so_far >= 1` / `committed_prefill_full_pages > 0`):
+        #    admitted in parallel ONLY when `committed_prefill_full_pages + need_new + cand_decode_headroom`
+        #    fits in `init_free + init_evictable` (prevents two 250K cold prefills from colliding mid-prefill!).
+        working_set_fits = True
+        if rolling_enabled and is_heavy_cold_cand:
+            if concurrent_prefills_so_far == 0 and committed_prefill_full_pages == 0:
+                if active_dec_cnt == 0 and need_new > total_hbm_avail_for_new:
+                    working_set_fits = False
+            elif used_rolling_for_cand or active_dec_cnt == 0:
+                if (committed_prefill_full_pages + need_new + cand_decode_headroom) > total_hbm_avail_for_new:
+                    working_set_fits = False
+
+        if (
+            working_set_fits
+            and evict_pool_fits_both
+            and (rem_free + avail_evictable >= charge_pages + cand_reserve)
+        ):
             from_free = min(rem_free, charge_pages)
             from_evict = charge_pages - from_free
             rem_free -= from_free
@@ -942,6 +977,8 @@ def plan_pending_admissions_v3(
             if new_unpinned_for_cand:
                 claimed_unpinned_hashes.update(new_unpinned_for_cand)
             admitted.append(idx)
+            committed_prefill_full_pages += need_new
+            concurrent_prefills_so_far += 1
             if used_rolling_for_cand:
                 rolling_applied_any = True
             if is_fast_cold_overflow:
@@ -971,6 +1008,7 @@ def plan_pending_admissions_v3(
         per_candidate_charged_pages=tuple(per_cand_charged),
         rolling_window_applied=rolling_applied_any,
         over_capacity_indices=tuple(over_capacity),
+        committed_prefill_full_pages=committed_prefill_full_pages,
     )
 
 
@@ -1059,6 +1097,8 @@ class PrefixAwareAdmissionControllerV3:
         rolling_window_pages: Optional[int] = None,
         total_pool_capacity: Optional[int] = None,
         min_decode_headroom_pages: Optional[int] = None,
+        inflight_prefill_full_pages: int = 0,
+        inflight_prefill_count: int = 0,
     ) -> AdmissionBatchPlanV3:
         """Plan admission and reuse each candidate's cache inspection & precomputed page hashes."""
 
@@ -1108,6 +1148,8 @@ class PrefixAwareAdmissionControllerV3:
             rolling_window_pages=eff_rolling,
             total_pool_capacity=eff_pool_cap,
             min_decode_headroom_pages=eff_headroom,
+            inflight_prefill_full_pages=inflight_prefill_full_pages,
+            inflight_prefill_count=inflight_prefill_count,
         )
 
         if plan.blocked_head_index is None:

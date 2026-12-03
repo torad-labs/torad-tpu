@@ -74,9 +74,11 @@ from models.inkling2_small.serving.prefill_storm_guard import (
     DEFAULT_HEAVY_MAX_WAIT_S,
     DEFAULT_MAX_HOL_SKIPS,
     DEFAULT_MAX_JOB_CHUNK_WAIT_S,
+    DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD,
     PrefillPassSelection,
     PrefillStormGuard,
     choose_prefill_pass_indices,
+    compute_cold_burst_heavy_prefill_cap,
     filter_two_lane_admission_indices,
 )
 from models.inkling2_small.serving.prefix_cache import compute_page_hashes
@@ -441,9 +443,11 @@ class _PendingRequest:
     # Background work (offline batches) admits after every interactive request and
     # is the first to be paused when an interactive one needs its slot.
     background: bool = False
+    deadline_monotonic: Optional[float] = None
     last_estimated_cold_tokens: Optional[int] = None
     last_estimated_cold_sig: Optional[Tuple[int, int]] = None
     vtc_key: str = ""
+    vtc_prefill_charged: bool = field(init=False, default=False)
     state: str = field(init=False, default="queued")
     state_since: float = field(init=False)
     last_progress_at: float = field(init=False)
@@ -606,6 +610,7 @@ class _PrefillJob:
     cached_tokens: int = 0
     hol_skips: int = 0
     last_slice_at: Optional[float] = None
+    consecutive_page_exhaustions: int = 0
 
 
 @dataclass
@@ -620,6 +625,8 @@ class _ActiveDecode:
     # Tracked in O(1) on the TPU scheduler thread:
     tpu_emitted_tokens: int = 0
     consecutive_page_deferrals: int = 0
+    preempt_count: int = 0
+    active_since: Optional[float] = None
     finished: bool = False
     finish_reason: str = "stop"
     # Written atomically (GIL bool store) by detokenizer worker, read in O(1) on TPU thread:
@@ -833,7 +840,10 @@ class AsyncLiveTPUv3Scheduler:
             BackgroundPrefixPinReplayerV3,
         )
 
-        self._preemptor = LivePreemptionCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
+        self._preemptor = LivePreemptionCoordinatorV3(
+            page_size=BLOCKSPEC_PAGE_SIZE,
+            max_preempts_per_request=8,
+        )
         self._storm_guard = PrefillStormGuard(
             min_decode_steps_per_prefill=self.active_decode_steps_per_prefill,
         )
@@ -1020,6 +1030,7 @@ class AsyncLiveTPUv3Scheduler:
         vision_spans: Tuple[Tuple[int, int, Any], ...] = (),
         precomputed_page_hashes: Optional[Tuple[bytes, ...]] = None,
         deadline_at: Optional[float] = None,
+        deadline_monotonic: Optional[float] = None,
     ) -> Tuple[str, _AsyncOutQueue]:
         """Submit with an optional absolute deadline on the perf_counter clock."""
         received_at = time.perf_counter()
@@ -1057,9 +1068,13 @@ class AsyncLiveTPUv3Scheduler:
             page_hashes=pre_hashes,
             vision_spans=tuple(vision_spans),
             background=bool(background),
+            deadline_monotonic=(float(deadline_monotonic) if deadline_monotonic is not None else None),
         )
         if deadline_at is not None:
             req.deadline_at = min(req.deadline_at, float(deadline_at))
+        if deadline_monotonic is not None:
+            rem_mono = float(deadline_monotonic) - time.monotonic()
+            req.deadline_at = min(req.deadline_at, received_at + rem_mono)
         with self._submit_lock:
             req._on_finish_accounting = self._store_finished_accounting
             if self._stop_ev.is_set():
@@ -1354,10 +1369,25 @@ class AsyncLiveTPUv3Scheduler:
     # Hot TPU Scheduler Thread Helpers (O(1) Integer Checks Only!)
     # ------------------------------------------------------------------
     def _note_capacity_wake(self) -> None:
-        self._capacity_wake_seq += 1
+        self._capacity_wake_seq = int(getattr(self, "_capacity_wake_seq", 0)) + 1
+
+    @property
+    def _pending_admission_paused(self) -> bool:
+        return getattr(self, "_admission_paused_seq", None) is not None
+
+    @_pending_admission_paused.setter
+    def _pending_admission_paused(self, paused: bool) -> None:
+        if paused:
+            cur_seq = int(getattr(self, "_capacity_wake_seq", 0))
+            self._capacity_wake_seq = cur_seq
+            self._admission_paused_seq = cur_seq
+        else:
+            self._admission_paused_seq = None
+            self._paused_admission_sig = None
+            self._paused_age_epoch = 0
 
     def _close_engine_session(self, session_id: str, *, commit_turn: bool = True) -> None:
-        if self._close_accepts_commit_turn:
+        if getattr(self, "_close_accepts_commit_turn", False):
             self.engine.close_session(session_id, commit_turn=commit_turn)
         else:
             self.engine.close_session(session_id)
@@ -1410,19 +1440,58 @@ class AsyncLiveTPUv3Scheduler:
             {"error": "Request deadline exceeded.", "error_code": reason, "http_status": 504},
         )
 
+    def _check_admitted_deadline(
+        self, req: _PendingRequest, session_id: Optional[str]
+    ) -> bool:
+        """Verify deadline has not literally passed and resolve any stream admission future.
+
+        Never rejects on heuristic `cold_toks` estimates: only rejects when the absolute
+        deadline has already expired (`time.monotonic() >= deadline_monotonic` or
+        `time.perf_counter() >= deadline_at`, or `prefill_viability_check(0)` reports an
+        already-expired budget), while always resolving any awaiting `admitted_fut`.
+        """
+        dl_mono = getattr(req, "deadline_monotonic", None)
+        if dl_mono is not None and time.monotonic() >= float(dl_mono):
+            self._reject_prefill_deadline(req, session_id, DEADLINE_EXPIRED)
+            return False
+        dl_at = getattr(req, "deadline_at", None)
+        if dl_at is not None and time.perf_counter() >= float(dl_at):
+            self._reject_prefill_deadline(req, session_id, DEADLINE_EXPIRED)
+            return False
+        if req.prefill_viability_check is not None:
+            if getattr(req, "vtc_prefill_charged", False):
+                self._notify_unadmitted(req)
+                return True
+            reject_reason = req.prefill_viability_check(0)
+            if reject_reason is not None:
+                if reject_reason == "insufficient_budget_for_prefill":
+                    self._notify_unadmitted(req)
+                else:
+                    self._reject_prefill_deadline(req, session_id, reject_reason)
+                    return False
+        return True
+
+    @staticmethod
+    def _is_req_deadline_expired(req: Any, now_perf: float, now_mono: float) -> bool:
+        if now_perf >= float(getattr(req, "deadline_at", float("inf"))):
+            return True
+        dl_mono = getattr(req, "deadline_monotonic", None)
+        return dl_mono is not None and now_mono >= float(dl_mono)
+
     def _expire_deadline_requests(self) -> None:
         now = time.perf_counter()
+        now_mono = time.monotonic()
         for req in tuple(self._pending):
-            if now >= getattr(req, "deadline_at", float("inf")):
+            if self._is_req_deadline_expired(req, now, now_mono):
                 self._pending.remove(req)
                 self._note_capacity_wake()
                 self._reject_prefill_deadline(req, None, DEADLINE_EXPIRED)
         for job in tuple(self._prefilling):
-            if now >= getattr(job.req, "deadline_at", float("inf")):
+            if self._is_req_deadline_expired(job.req, now, now_mono):
                 self._prefilling.remove(job)
                 self._reject_prefill_deadline(job.req, job.session_id, DEADLINE_EXPIRED)
         for paused in list(self._preemptor.paused_sessions):
-            if now >= getattr(paused.req, "deadline_at", float("inf")):
+            if self._is_req_deadline_expired(paused.req, now, now_mono):
                 payload = {
                     "error": "Request deadline exceeded.",
                     "error_code": DEADLINE_EXPIRED,
@@ -1469,18 +1538,32 @@ class AsyncLiveTPUv3Scheduler:
         return int(free_pages) >= need_pages + len(self._active)
 
     def _paused_is_ahead_of_pending(self) -> bool:
-        """A paused stream resumes before any waiting request it outranks.
-
-        Without this a stream paused for lack of pages would wait behind every new
-        arrival and could starve under steady load.
-        """
+        """A paused stream resumes before any waiting request it outranks (or once paused >= 5.0s)."""
         if not self._pending:
             return True
         pick = self._preemptor.next_to_resume(self._vtc)
         if pick is None:
             return False
+        is_starved_fn = getattr(self._preemptor, "is_starved", None)
+        if callable(is_starved_fn) and bool(is_starved_fn(pick)):
+            return True
         now = time.perf_counter()
         return self._waiting_rank(pick.req, now) <= min(self._waiting_rank(r, now) for r in self._pending)
+
+    def _suspend_decode_to_host(self, act: _ActiveDecode, *, page_pressure: bool = False) -> None:
+        self._beat_watchdog("offload")
+        act.consecutive_page_deferrals = 0
+        try:
+            self._preemptor.suspend_active_decode(
+                self.engine, act, vtc=self._vtc, page_pressure=page_pressure
+            )
+        except TypeError:
+            self._preemptor.suspend_active_decode(self.engine, act, vtc=self._vtc)
+        req = getattr(act, "req", None)
+        tr_fn = getattr(req, "transition", None) or getattr(req, "transition_state", None)
+        if callable(tr_fn):
+            tr_fn("paused")
+        self._note_capacity_wake()
 
     def _set_aside_page_starved(
         self,
@@ -1489,30 +1572,105 @@ class AsyncLiveTPUv3Scheduler:
         still_active: list[_ActiveDecode],
         detok_entries: list[PackedDetokEntry],
     ) -> None:
-        """Pause the sessions that found no free KV page and keep the rest of the group.
+        """Pause sessions that found no free KV page, breaking multi-decode deadlocks cleanly.
 
-        One session crossing a page boundary on a full pool must not fail every stream
-        in its batch. The paused stream resumes once pages free up; only if it can't
-        be paused does it alone get the error.
+        When >=2 growing decodes hit `KVPagePoolExhausted` simultaneously on a full pool,
+        suspending all of them causes both to resume and collide again. Instead, keep the
+        lowest-VTC / furthest-along decode active and swap its peer(s) to Host DDR5 so the
+        survivor immediately gets the freed pages and finishes its turn.
         """
         starved_ids = set(starved)
+        non_starved: list[_ActiveDecode] = []
+        starved_acts: list[_ActiveDecode] = []
         for act in group:
             if act.finished:
                 continue
-            if act.session_id not in starved_ids:
-                still_active.append(act)
-                continue
+            if act.session_id in starved_ids:
+                starved_acts.append(act)
+            else:
+                non_starved.append(act)
+
+        still_active.extend(non_starved)
+        if not starved_acts:
+            return
+
+        # If a single starved decode is competing with a larger / higher-VTC non-starved decode
+        # with zero prefill reservation, swap the larger peer once deferrals/starvation accumulate.
+        res_fn = getattr(self.engine, "_reserved_prefill_pages", None)
+        reserved_pf = int(res_fn() or 0) if callable(res_fn) else 0
+        sel_fn = getattr(self._preemptor, "select_page_pressure_victims", None)
+        if (
+            len(starved_acts) == 1
+            and non_starved
+            and reserved_pf <= 0
+            and getattr(self.engine, "tiered_kv", None) is not None
+            and callable(sel_fn)
+            and (
+                int(getattr(starved_acts[0], "consecutive_page_deferrals", 0)) >= 4
+                or int(getattr(starved_acts[0], "preempt_count", 0)) >= 1
+            )
+        ):
+            s_act = starved_acts[0]
+            peer_vics = sel_fn(
+                non_starved,
+                needed_pages=2,
+                engine=self.engine,
+                vtc=self._vtc,
+                exclude_session_ids={s_act.session_id},
+                require_more_pages_or_vtc_than=s_act,
+                emergency=True,
+            )
+            if peer_vics:
+                vic = peer_vics[0]
+                try:
+                    self._suspend_decode_to_host(vic, page_pressure=True)
+                    still_active[:] = [a for a in still_active if a.session_id != vic.session_id]
+                    s_act.consecutive_page_deferrals = 0
+                    still_active.append(s_act)
+                    return
+                except Exception:
+                    pass
+
+        # Deadlock breaker for >=2 simultaneously starved growing decodes: keep 1 survivor active
+        # as long as suspending its peer(s) frees >= 1 unreserved HBM page!
+        survivor: Optional[_ActiveDecode] = None
+        if len(starved_acts) >= 2 and engine_tracks_kv_pages_v3(self.engine):
+            def _surv_key(a: _ActiveDecode) -> tuple[float, int, str]:
+                v = (
+                    float(self._vtc.virtual_time(_req_vtc_key(a.req)))
+                    if getattr(self, "_vtc", None) is not None
+                    else 0.0
+                )
+                return (v, -int(getattr(a, "tpu_emitted_tokens", 0)), a.session_id)
+
+            survivor = min(starved_acts, key=_surv_key)
+
+        victims_to_pause = [a for a in starved_acts if a is not survivor]
+        for act in victims_to_pause:
             try:
-                self._beat_watchdog("offload")
-                act.consecutive_page_deferrals = 0
-                self._preemptor.suspend_active_decode(self.engine, act, vtc=self._vtc)
-                act.req.transition("paused")
-                self._note_capacity_wake()
+                self._suspend_decode_to_host(act, page_pressure=(survivor is not None))
             except Exception as exc:
                 self._abort_engine_session(act.session_id)
                 detok_entries.append(
                     PackedDetokEntry(act=act, token_ids=(), error_message=f"KV cache is full: {exc}")
                 )
+
+        if survivor is not None:
+            free_unp, evict_c = decompose_engine_page_pool_v3(self.engine)
+            cur_res = int(res_fn() or 0) if callable(res_fn) else 0
+            if (free_unp + evict_c) > cur_res:
+                survivor.consecutive_page_deferrals = 0
+                still_active.append(survivor)
+            else:
+                try:
+                    self._suspend_decode_to_host(survivor, page_pressure=False)
+                except Exception as exc:
+                    self._abort_engine_session(survivor.session_id)
+                    detok_entries.append(
+                        PackedDetokEntry(
+                            act=survivor, token_ids=(), error_message=f"KV cache is full: {exc}"
+                        )
+                    )
 
     def _accept_pending(self, req: _PendingRequest) -> None:
         """Queue a new request, first lifting its tenant's virtual time if it was idle.
@@ -1764,6 +1922,31 @@ class AsyncLiveTPUv3Scheduler:
         init_cold = max(0, len(job.req.prompt_tokens) - int(job.cached_tokens))
         return init_cold <= DEFAULT_FAST_COLD_TOKENS_THRESHOLD
 
+    def _is_deep_cold_prefill_job(self, job: _PrefillJob) -> bool:
+        init_cold = max(0, len(job.req.prompt_tokens) - int(job.cached_tokens))
+        return (
+            init_cold > DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD
+            or self._remaining_prefill_tokens(job) > DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD
+        )
+
+    def _compute_inflight_prefill_full_pages(self) -> int:
+        if not self._prefilling:
+            return 0
+        sessions_map = getattr(self.engine, "sessions", None)
+        ps = BLOCKSPEC_PAGE_SIZE
+        total_rem = 0
+        for job in self._prefilling:
+            sess = sessions_map.get(job.session_id) if isinstance(sessions_map, dict) else None
+            if sess is not None and getattr(sess, "page_table", None) is not None:
+                ptoks = getattr(sess, "prefill_tokens", None) or job.req.prompt_tokens
+                need_p = (len(ptoks) + ps - 1) // ps if ptoks else 0
+                alloc_p = len(sess.page_table)
+                total_rem += max(0, need_p - alloc_p)
+            else:
+                rem_t = self._remaining_prefill_tokens(job)
+                total_rem += (rem_t + ps - 1) // ps if rem_t > 0 else 0
+        return total_rem
+
     def _current_cache_epoch(self) -> Tuple[int, int]:
         snapper = getattr(self.engine, "_async_snapshotter", None)
         if snapper is not None:
@@ -1810,6 +1993,23 @@ class AsyncLiveTPUv3Scheduler:
         snap_done, park_done = self._current_cache_epoch()
         return (slots_avail, act_h, free_p, snap_done, park_done)
 
+    def _age_wake_quantum_s(
+        self,
+        *,
+        slots_avail: Optional[int] = None,
+        max_pending_wait_s: float = DEFAULT_HEAVY_MAX_WAIT_S,
+    ) -> float:
+        base_q = max(0.1, float(max_pending_wait_s))
+        if getattr(self, "_active", None):
+            eff_slots = slots_avail
+            if eff_slots is None:
+                max_b = int(getattr(self, "max_batch_size", 0) or 0)
+                act_n = len(getattr(self, "_active", ())) + len(getattr(self, "_prefilling", ()))
+                eff_slots = max(0, max_b - act_n)
+            if eff_slots > 0:
+                return min(base_q, 0.5)
+        return base_q
+
     def _pending_admission_should_wake(
         self,
         *,
@@ -1818,14 +2018,16 @@ class AsyncLiveTPUv3Scheduler:
     ) -> bool:
         if not self._pending:
             return False
-        if self._admission_paused_seq is None:
+        paused_seq = getattr(self, "_admission_paused_seq", None)
+        if paused_seq is None:
             return True
-        if self._capacity_wake_seq != self._admission_paused_seq:
+        if int(getattr(self, "_capacity_wake_seq", 0)) != paused_seq:
             return True
-        if self._admission_readiness_sig(slots_avail=slots_avail) != self._paused_admission_sig:
+        if self._admission_readiness_sig(slots_avail=slots_avail) != getattr(self, "_paused_admission_sig", None):
             return True
         oldest_wait = max(0.0, time.perf_counter() - min(r.created_at for r in self._pending))
-        age_epoch = int(oldest_wait // max(0.1, float(max_pending_wait_s)))
+        quantum = self._age_wake_quantum_s(slots_avail=slots_avail, max_pending_wait_s=max_pending_wait_s)
+        age_epoch = int(oldest_wait // quantum)
         if age_epoch > int(getattr(self, "_paused_age_epoch", 0)):
             return True
         return False
@@ -1933,22 +2135,38 @@ class AsyncLiveTPUv3Scheduler:
             and self._preemptor.paused_sessions
             and not self._pipeline.has_in_flight
         ):
-            while (
-                slots_avail > 0
-                and self._paused_is_ahead_of_pending()
-                and self._preemptor.can_resume_next(
-                    self.engine, active_count=len(self._active) + len(self._prefilling), vtc=self._vtc
-                )
-            ):
+            while slots_avail > 0 and self._paused_is_ahead_of_pending():
+                try:
+                    can_res = self._preemptor.can_resume_next(
+                        self.engine,
+                        active_count=len(self._active) + len(self._prefilling),
+                        active_decode_count=len(self._active),
+                        vtc=self._vtc,
+                    )
+                except TypeError:
+                    can_res = self._preemptor.can_resume_next(
+                        self.engine,
+                        active_count=len(self._active) + len(self._prefilling),
+                        vtc=self._vtc,
+                    )
+                if not can_res:
+                    break
                 try:
                     if self._watchdog_beat_fn is not None:
                         # The paused session is not in any of the counted queues.
                         self._beat_watchdog(
                             "offload", active_work=self._watchdog_active_work() + 1
                         )
-                    resumed = self._preemptor.pop_and_resume_next(
-                        self.engine, vtc=self._vtc
-                    )
+                    try:
+                        resumed = self._preemptor.pop_and_resume_next(
+                            self.engine,
+                            vtc=self._vtc,
+                            active_decode_count=len(self._active),
+                        )
+                    except TypeError:
+                        resumed = self._preemptor.pop_and_resume_next(
+                            self.engine, vtc=self._vtc
+                        )
                 except Exception as exc:
                     print(
                         f"[tpu-v3-scheduler] Resume paused decode failed: {exc}",
@@ -1971,7 +2189,11 @@ class AsyncLiveTPUv3Scheduler:
             self._paused_admission_sig = self._admission_readiness_sig(slots_avail=None)
             if self._pending:
                 oldest_wait = max(0.0, time.perf_counter() - min(r.created_at for r in self._pending))
-                self._paused_age_epoch = int(oldest_wait // max(0.1, DEFAULT_HEAVY_MAX_WAIT_S))
+                cur_slots = self.max_batch_size - (len(self._active) + len(self._prefilling))
+                quantum = self._age_wake_quantum_s(
+                    slots_avail=cur_slots, max_pending_wait_s=DEFAULT_HEAVY_MAX_WAIT_S
+                )
+                self._paused_age_epoch = int(oldest_wait // quantum)
             else:
                 self._paused_age_epoch = 0
 
@@ -2066,14 +2288,8 @@ class AsyncLiveTPUv3Scheduler:
                             cur_snaps = getattr(sess, "snapshot_target_pages", None)
                             if peer_p is not None and isinstance(cur_snaps, frozenset):
                                 sess.snapshot_target_pages = cur_snaps | frozenset((peer_p,))
-                    cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
-                    if req.prefill_viability_check is not None:
-                        reject_reason = req.prefill_viability_check(cold_toks)
-                        if reject_reason is not None:
-                            self._reject_prefill_deadline(
-                                req, sid if has_bp else None, reject_reason
-                            )
-                            continue
+                    if not self._check_admitted_deadline(req, sid if has_bp else None):
+                        continue
                     self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
                     req.transition_state("prefilling")
                 except Exception as exc:
@@ -2104,6 +2320,7 @@ class AsyncLiveTPUv3Scheduler:
             if isinstance(sessions_map, dict)
             else 0
         )
+        inflight_pf_full = self._compute_inflight_prefill_full_pages()
         pc = getattr(self.engine, "prefix_cache", None)
         warm_thresh = self._storm_guard.warm_cold_tokens_threshold
         active_heavy = sum(
@@ -2112,11 +2329,43 @@ class AsyncLiveTPUv3Scheduler:
         active_fast_cold = sum(
             1 for job in self._prefilling if self._is_fast_cold_prefill_job(job, warm_thresh)
         )
-        heavy_cap = self._storm_guard.max_concurrent_heavy_prefills
+        active_deep_cold = sum(
+            1 for job in self._prefilling if self._is_deep_cold_prefill_job(job)
+        )
+
+        def _compute_burst_caps(cur_free_u: int, cur_evict_c: int, cur_act_dec: int) -> tuple[int, Optional[int]]:
+            base_cap = self._storm_guard.max_concurrent_heavy_prefills
+            if getattr(self._storm_guard, "_explicit_heavy_cap", False) or cur_act_dec > 0:
+                return base_cap, None
+            has_med_cand = any(
+                warm_thresh < self._estimate_pending_cold_tokens(r) <= DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD
+                for r in pending_list
+            )
+            pool_tot = int(
+                getattr(self.engine, "global_kv_pages", 0)
+                or getattr(tier2, "max_hbm_pages", 0)
+                or 0
+            )
+            occ = (
+                max(0.0, 1.0 - float(cur_free_u + cur_evict_c) / float(pool_tot))
+                if pool_tot > 0
+                else 0.0
+            )
+            return compute_cold_burst_heavy_prefill_cap(
+                base_max_concurrent_heavy=base_cap,
+                active_decode_count=cur_act_dec,
+                active_deep_cold_prefills=active_deep_cold,
+                has_medium_cold_candidate=has_med_cand,
+                hbm_occupancy_ratio=occ,
+            )
+
+        heavy_cap, deep_cold_cap = _compute_burst_caps(
+            free_unpinned, evictable_cached, len(self._active)
+        )
         heavy_lane_occupied = active_heavy >= heavy_cap and bool(self._prefilling)
         # When heavy cap is full, keep `warm_only_threshold = warm_thresh` so cold waiters can NEVER
         # become `blocked_head_idx` and stall warm turns behind them; optionally permit at most 1
-        # fitting fast-cold overflow (<= 16K cold tokens) when `active_fast_cold == 0`.
+        # fitting fast-cold overflow (<= 48K cold tokens) when `active_fast_cold == 0`.
         plan_warm_only_thresh: Optional[int] = warm_thresh if heavy_lane_occupied else None
         plan_fast_cold_overflow: Optional[int] = (
             DEFAULT_FAST_COLD_TOKENS_THRESHOLD
@@ -2177,7 +2426,123 @@ class AsyncLiveTPUv3Scheduler:
             fast_cold_overflow_threshold=plan_fast_cold_overflow,
             reserved_pages=reserved_prefill,
             tiered_kv=tier2,
+            inflight_prefill_full_pages=inflight_pf_full,
+            inflight_prefill_count=len(self._prefilling),
         )
+        admitted_idx = [eligible_indices[j] for j in plan.admitted_indices]
+
+        # Fix 1(a) Page-Pressure Live Preemption: when eligible pending request(s) are blocked by HBM
+        # pages (`slots_avail > 0`, `not admitted_idx`, `self._active` non-empty, `not has_in_flight`)
+        # AND the lead waiter has lower VTC virtual time than an active decode OR waited >= 1.5s,
+        # suspend enough active decode victim(s) (respecting >= 1.0s residency cooldown) to Tier-2
+        # Host DDR5 and re-run `plan_from_requests` in the SAME tick!
+        sel_pp_fn = getattr(self._preemptor, "select_page_pressure_victims", None)
+        if (
+            not admitted_idx
+            and eligible_reqs
+            and slots_avail > 0
+            and self._active
+            and not self._pipeline.has_in_flight
+            and callable(sel_pp_fn)
+            and 0 not in set(plan.over_capacity_indices)
+        ):
+            lead_cand_idx = None
+            for pos_e, req_e in enumerate(eligible_reqs):
+                if pos_e in set(plan.over_capacity_indices):
+                    continue
+                c_tok_e = (
+                    int(plan.per_candidate_cold_tokens[pos_e])
+                    if pos_e < len(plan.per_candidate_cold_tokens)
+                    else len(req_e.prompt_tokens)
+                )
+                if plan_warm_only_thresh is not None and c_tok_e > plan_warm_only_thresh:
+                    if (
+                        plan_fast_cold_overflow is None
+                        or c_tok_e > plan_fast_cold_overflow
+                    ):
+                        continue
+                lead_cand_idx = pos_e
+                break
+
+            if lead_cand_idx is not None:
+                lead_req_pp = eligible_reqs[lead_cand_idx]
+                lead_wait_s = max(0.0, now - lead_req_pp.created_at)
+                lead_new_p = (
+                    int(plan.per_candidate_new_pages[lead_cand_idx])
+                    if lead_cand_idx < len(plan.per_candidate_new_pages)
+                    else max(1, (len(lead_req_pp.prompt_tokens) + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE)
+                )
+                lead_charge_p = (
+                    int(plan.per_candidate_charged_pages[lead_cand_idx])
+                    if lead_cand_idx < len(plan.per_candidate_charged_pages)
+                    else lead_new_p
+                )
+                min_hd = self._admission_ctrl.min_decode_headroom_pages
+                # If only 1 active decode exists, suspending it makes `active_decode_count == 0`,
+                # where `plan_from_requests` requires `lead_new_p` (or `inflight_pf_full + lead_new_p + min_hd`).
+                base_target = max(
+                    lead_charge_p + reserved_prefill + max(min_hd, max(0, len(self._active) - 1)),
+                    (
+                        (inflight_pf_full + lead_new_p + (min_hd if inflight_pf_full > 0 else 0))
+                        if len(self._active) <= 1 or inflight_pf_full > 0
+                        else 0
+                    ),
+                )
+                needed_to_free = max(1, base_target - (free_unpinned + evictable_cached))
+                victims_pp = sel_pp_fn(
+                    self._active,
+                    needed_pages=needed_to_free,
+                    engine=self.engine,
+                    vtc=self._vtc,
+                    incoming_req=lead_req_pp,
+                    incoming_wait_s=lead_wait_s,
+                )
+                if victims_pp:
+                    suspended_ids: set[str] = set()
+                    for vic_act in victims_pp:
+                        try:
+                            self._suspend_decode_to_host(vic_act, page_pressure=True)
+                            suspended_ids.add(vic_act.session_id)
+                        except Exception as exc:
+                            print(
+                                f"[tpu-v3-scheduler] Page-pressure preempt {vic_act.session_id} skipped: {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    if suspended_ids:
+                        self._active = [
+                            a for a in self._active if a.session_id not in suspended_ids
+                        ]
+                        slots_avail = self.max_batch_size - (
+                            len(self._active) + len(self._prefilling)
+                        )
+                        free_unpinned, evictable_cached = decompose_engine_page_pool_v3(self.engine)
+                        heavy_cap, deep_cold_cap = _compute_burst_caps(
+                            free_unpinned, evictable_cached, len(self._active)
+                        )
+                        heavy_lane_occupied = active_heavy >= heavy_cap and bool(self._prefilling)
+                        plan_warm_only_thresh = warm_thresh if heavy_lane_occupied else None
+                        plan_fast_cold_overflow = (
+                            DEFAULT_FAST_COLD_TOKENS_THRESHOLD
+                            if (heavy_lane_occupied and active_fast_cold == 0)
+                            else None
+                        )
+                        plan = self._admission_ctrl.plan_from_requests(
+                            eligible_reqs,
+                            free_unpinned_pages=free_unpinned,
+                            evictable_cached_pages=evictable_cached,
+                            active_decode_count=len(self._active),
+                            max_batch_slots_available=slots_avail,
+                            prefix_cache=pc,
+                            warm_only_threshold=plan_warm_only_thresh,
+                            fast_cold_overflow_threshold=plan_fast_cold_overflow,
+                            reserved_pages=reserved_prefill,
+                            tiered_kv=tier2,
+                            inflight_prefill_full_pages=inflight_pf_full,
+                            inflight_prefill_count=len(self._prefilling),
+                        )
+                        admitted_idx = [eligible_indices[j] for j in plan.admitted_indices]
+
         cold_by_idx: dict[int, int] = {
             i: len(pending_list[i].prompt_tokens) for i in range(len(pending_list))
         }
@@ -2188,19 +2553,53 @@ class AsyncLiveTPUv3Scheduler:
                 cold_by_idx[orig_i] = cold_est
                 pending_list[orig_i].last_estimated_cold_tokens = cold_est
                 pending_list[orig_i].last_estimated_cold_sig = cur_epoch
-        admitted_idx = [eligible_indices[j] for j in plan.admitted_indices]
         # Preserve idle fail-fast contract: if completely idle and head prompt exceeds total pool,
         # admit index 0 so `begin_prefill` immediately returns a clean capacity error to the caller.
-        if not admitted_idx and not self._active and not self._prefilling:
+        if (
+            not admitted_idx
+            and not self._active
+            and not self._prefilling
+            and not self._preemptor.paused_sessions
+        ):
             admitted_idx = [0]
 
         if not admitted_idx:
             self._record_heavy_deferrals(pending_list, set(), warm_thresh, cold_by_idx)
+            # If pending requests are held ONLY by heavy-lane / singleflight (not page-blocked),
+            # let a fitting paused decode resume into spare HBM capacity beyond in-flight prefills.
+            if (
+                slots_avail > 0
+                and self._preemptor.paused_sessions
+                and not self._pipeline.has_in_flight
+                and (not eligible_reqs or plan.deferred_heavy > 0)
+            ):
+                spare_hd = max(len(self._active), self._admission_ctrl.min_decode_headroom_pages) + inflight_pf_full
+                if self._preemptor.can_resume_next(
+                    self.engine,
+                    active_count=len(self._active) + len(self._prefilling),
+                    active_decode_count=len(self._active),
+                    headroom_pages=spare_hd,
+                    vtc=self._vtc,
+                ):
+                    try:
+                        resumed_bg = self._preemptor.pop_and_resume_next(
+                            self.engine,
+                            vtc=self._vtc,
+                            active_decode_count=len(self._active),
+                            headroom_pages=spare_hd,
+                        )
+                        if resumed_bg is not None:
+                            r_req = getattr(resumed_bg, "req", None)
+                            if r_req is not None:
+                                r_req.transition_state("decoding")
+                            self._active.append(resumed_bg)
+                    except Exception:
+                        pass
             _pause_admission()
             return
 
         # Two-lane + aged heavy + fast-cold bypass + singleflight shared-prefix admission.
-        if len(admitted_idx) > 1 or self._prefilling:
+        if len(admitted_idx) > 1 or self._prefilling or deep_cold_cap is not None:
             cold_ests = [cold_by_idx[idx] for idx in admitted_idx]
             wait_secs = [max(0.0, now - pending_list[idx].created_at) for idx in admitted_idx]
             admitted_idx, _ = filter_two_lane_admission_indices(
@@ -2211,6 +2610,8 @@ class AsyncLiveTPUv3Scheduler:
                 warm_cold_tokens_threshold=warm_thresh,
                 wait_seconds_by_candidate=wait_secs,
                 active_fast_cold_prefills=active_fast_cold,
+                active_deep_cold_prefills=active_deep_cold,
+                max_concurrent_deep_cold_prefills=deep_cold_cap,
             )
             admitted_idx, _ = self._filter_shared_prefix_singleflight(
                 admitted_idx, pending_list, cold_by_idx, warm_thresh
@@ -2256,16 +2657,13 @@ class AsyncLiveTPUv3Scheduler:
                         if peer_p is not None and isinstance(cur_snaps, frozenset):
                             sess.snapshot_target_pages = cur_snaps | frozenset((peer_p,))
                 cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
-                if req.prefill_viability_check is not None:
-                    reject_reason = req.prefill_viability_check(cold_toks)
-                    if reject_reason is not None:
-                        self._reject_prefill_deadline(
-                            req, sid if has_bp else None, reject_reason
-                        )
-                        continue
-                self._vtc.charge_tokens(
-                    req.vtc_key, hbm_cached=cached_toks, cold_prefill=cold_toks
-                )
+                if not self._check_admitted_deadline(req, sid if has_bp else None):
+                    continue
+                if not getattr(req, "vtc_prefill_charged", False):
+                    self._vtc.charge_tokens(
+                        req.vtc_key, hbm_cached=cached_toks, cold_prefill=cold_toks
+                    )
+                    req.vtc_prefill_charged = True
                 self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
                 req.transition_state("prefilling")
             except Exception as exc:
@@ -2308,6 +2706,7 @@ class AsyncLiveTPUv3Scheduler:
             is_stochastic=(job.req.temperature > 1e-5),
             cached_tokens=job.cached_tokens,
             tpu_emitted_tokens=1,
+            active_since=time.monotonic(),
         )
         if ti in self._stop_token_ids:
             act.finished = True
@@ -2470,6 +2869,88 @@ class AsyncLiveTPUv3Scheduler:
                 act.consecutive_page_deferrals = int(getattr(act, "consecutive_page_deferrals", 0)) + 1
         return ds_kept, pl_kept, deferred
 
+    def _recover_prefill_page_exhaustion(
+        self,
+        primary_idx: int,
+        max_ctx: int,
+        detok_entries: list[PackedDetokEntry],
+        *,
+        needed_pages: int = 4,
+    ) -> bool:
+        """Recover non-destructively when prefill hits `KVPagePoolExhausted` (Fix 1b).
+
+        1. Flushes any in-flight async decode pipeline.
+        2. Drains async turn-parker / prefix reclaims.
+        3. Suspends active decode victim(s) to Host DDR5 via `self._preemptor.suspend_active_decode`,
+           OR when `self._active` is empty and `len(self._prefilling) >= 2`, parks/aborts a secondary
+           `_PrefillJob` (`idx != primary_idx`) and re-queues its `req` at the front of `self._pending`
+           (preserving completed full pages in `prefix_cache`/`tiered_kv` with zero dropped streams!).
+        """
+        reclaimed = False
+        if self._pipeline.has_in_flight:
+            self._flush_pipeline_if_active(max_ctx, detok_entries)
+            reclaimed = True
+
+        drain = getattr(self.engine, "_drain_async_reclaims", None)
+        if callable(drain) and drain():
+            self._note_capacity_wake()
+            reclaimed = True
+
+        if self._active:
+            sel_fn = getattr(self._preemptor, "select_page_pressure_victims", None)
+            if callable(sel_fn):
+                victims = sel_fn(
+                    self._active,
+                    needed_pages=max(2, int(needed_pages)),
+                    engine=self.engine,
+                    vtc=self._vtc,
+                    emergency=True,
+                )
+            else:
+                victims = [self._active[-1]]
+            suspended_sids: set[str] = set()
+            for vic_act in victims:
+                try:
+                    self._suspend_decode_to_host(vic_act, page_pressure=True)
+                    suspended_sids.add(vic_act.session_id)
+                except Exception as exc:
+                    print(
+                        f"[tpu-v3-scheduler] Emergency prefill preempt {vic_act.session_id} failed: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if suspended_sids:
+                self._active = [a for a in self._active if a.session_id not in suspended_sids]
+                return True
+
+        if not self._active and len(self._prefilling) >= 2:
+            sec_indices = [i for i in range(len(self._prefilling)) if i != primary_idx]
+            if sec_indices:
+                sec_idx = max(sec_indices, key=lambda i: self._remaining_prefill_tokens(self._prefilling[i]))
+                other = self._prefilling[sec_idx]
+                del self._prefilling[sec_idx]
+                park_fn = getattr(self.engine, "park_incomplete_prefill_to_host", None)
+                try:
+                    if callable(park_fn):
+                        park_fn(other.session_id)
+                        if other.session_id in getattr(self.engine, "sessions", {}):
+                            self._abort_engine_session(other.session_id)
+                    else:
+                        flush_snaps = getattr(self.engine, "flush_prefix_snapshots", None)
+                        if callable(flush_snaps):
+                            flush_snaps()
+                        self._abort_engine_session(other.session_id)
+                except Exception:
+                    self._abort_engine_session(other.session_id)
+                ts_fn = getattr(other.req, "transition_state", None)
+                if callable(ts_fn):
+                    ts_fn("queued")
+                self._pending.appendleft(other.req)
+                self._note_capacity_wake()
+                return True
+
+        return reclaimed
+
     def _step_prefill_chunk(self, token_budget: int) -> float:
         spent = 0
         started = time.perf_counter()
@@ -2597,6 +3078,26 @@ class AsyncLiveTPUv3Scheduler:
                             active_work=self._watchdog_active_work(),
                             prefill_step=True,
                         )
+                except KVPagePoolExhausted as pf_oom:
+                    lead_j = batch_jobs[0]
+                    lead_j.consecutive_page_exhaustions = int(
+                        getattr(lead_j, "consecutive_page_exhaustions", 0)
+                    ) + 1
+                    recovered = self._recover_prefill_page_exhaustion(
+                        sel.indices[0], max_ctx, detok_entries, needed_pages=max(2, len(batch_jobs))
+                    )
+                    if (
+                        not recovered
+                        and not self._active
+                        and len(self._prefilling) <= 1
+                        and not self._preemptor.paused_sessions
+                        and lead_j.consecutive_page_exhaustions >= 8
+                    ):
+                        for j in batch_jobs:
+                            if j in self._prefilling:
+                                self._prefilling.remove(j)
+                            self._fail_unstarted_request(j.req, j.session_id, pf_oom)
+                    break
                 except Exception as exc:
                     for j in batch_jobs:
                         self._prefilling.remove(j)
@@ -2608,11 +3109,12 @@ class AsyncLiveTPUv3Scheduler:
                 sliced_at = time.perf_counter()
                 sess_map_after_b = getattr(self.engine, "sessions", {})
                 for j, had_t2_j, (chunk_n, first_tok) in zip(batch_jobs, had_t2_batch, batch_out):
+                    j.consecutive_page_exhaustions = 0
                     spent += max(int(chunk_n), 1)
                     sess_j = sess_map_after_b.get(j.session_id)
                     still_t2_j = bool(getattr(sess_j, "pending_tier2_hashes", ())) if sess_j is not None else False
                     if not still_t2_j:
-                        j.req.device_prefilled_tokens += max(0, int(chunk_n))
+                        j.req.device_prefilled_tokens = int(getattr(j.req, "device_prefilled_tokens", 0)) + max(0, int(chunk_n))
                         if had_t2_j and sess_j is not None:
                             pos_after_j = int(getattr(sess_j, "prefill_pos", 0) or 0)
                             restored_c = max(0, pos_after_j - max(0, int(chunk_n)))
@@ -2622,7 +3124,9 @@ class AsyncLiveTPUv3Scheduler:
                                 j.req.resumed = True
                     j.hol_skips = 0
                     j.last_slice_at = sliced_at
-                    j.req.transition_state("prefilling", progressed=True)
+                    ts_b = getattr(j.req, "transition_state", None)
+                    if callable(ts_b):
+                        ts_b("prefilling", progressed=True)
                     if first_tok is not None:
                         self._prefilling.remove(j)
                         self._activate_after_prefill(j, int(first_tok), max_ctx, detok_entries)
@@ -2676,11 +3180,31 @@ class AsyncLiveTPUv3Scheduler:
                     )
                     chunk_n = len(job.req.prompt_tokens)
                 self._beat_watchdog("prefill", prefill_step=True)
+            except KVPagePoolExhausted as pf_oom:
+                job.consecutive_page_exhaustions = int(
+                    getattr(job, "consecutive_page_exhaustions", 0)
+                ) + 1
+                need_chunk_p = max(2, (chunk_cap + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE)
+                recovered = self._recover_prefill_page_exhaustion(
+                    best_idx, max_ctx, detok_entries, needed_pages=need_chunk_p
+                )
+                if (
+                    not recovered
+                    and not self._active
+                    and len(self._prefilling) <= 1
+                    and not self._preemptor.paused_sessions
+                    and job.consecutive_page_exhaustions >= 8
+                ):
+                    if job in self._prefilling:
+                        self._prefilling.remove(job)
+                    self._fail_unstarted_request(job.req, job.session_id, pf_oom)
+                break
             except Exception as exc:
                 del self._prefilling[best_idx]
                 self._fail_unstarted_request(job.req, job.session_id, exc)
                 continue
 
+            job.consecutive_page_exhaustions = 0
             passes_dispatched += 1
             prev_was_heavy = rem_before_slice > 512
             pf_elapsed_ms = max(0.01, (time.perf_counter() - t_pf_slice0) * 1000.0)
@@ -2691,7 +3215,7 @@ class AsyncLiveTPUv3Scheduler:
             sess_after_pf = getattr(self.engine, "sessions", {}).get(job.session_id)
             still_t2_single = bool(getattr(sess_after_pf, "pending_tier2_hashes", ())) if sess_after_pf is not None else False
             if not still_t2_single:
-                job.req.device_prefilled_tokens += max(0, int(chunk_n))
+                job.req.device_prefilled_tokens = int(getattr(job.req, "device_prefilled_tokens", 0)) + max(0, int(chunk_n))
                 if had_t2_single and sess_after_pf is not None:
                     pos_after_s = int(getattr(sess_after_pf, "prefill_pos", 0) or 0)
                     restored_c = max(0, pos_after_s - max(0, int(chunk_n)))
@@ -2700,7 +3224,9 @@ class AsyncLiveTPUv3Scheduler:
                         job.req.cached_tokens = restored_c
                         job.req.resumed = True
             job.last_slice_at = time.perf_counter()
-            job.req.transition_state("prefilling", progressed=True)
+            ts_s = getattr(job.req, "transition_state", None)
+            if callable(ts_s):
+                ts_s("prefilling", progressed=True)
             if first_tok is None:
                 sess_after = getattr(self.engine, "sessions", {}).get(job.session_id)
                 cur_snap_page = int(getattr(sess_after, "last_snapshot_committed_page", 0) or 0)
@@ -3553,20 +4079,67 @@ class AsyncLiveTPUv3Scheduler:
                                         self._fail_decode_group(plain_meta.acts, err_msg, detok_entries)
 
                             if deferred_for_pages:
+                                # Fix 1(c): when an active decode row hits `consecutive_page_deferrals >= 4`
+                                # and another active decode holds more pages or higher VTC virtual time,
+                                # suspend that victim to Host DDR5 so the starved decode finishes its turn!
+                                sel_dec_fn = getattr(self._preemptor, "select_page_pressure_victims", None)
+                                remaining_deferred = list(deferred_for_pages)
+                                if callable(sel_dec_fn):
+                                    starved_4 = [
+                                        a
+                                        for a in remaining_deferred
+                                        if int(getattr(a, "consecutive_page_deferrals", 0)) >= 4
+                                    ]
+                                    for s_act in starved_4:
+                                        if s_act not in remaining_deferred:
+                                            continue
+                                        peer_pool = [
+                                            a
+                                            for a in (still_active + remaining_deferred)
+                                            if a.session_id != s_act.session_id and not a.finished
+                                        ]
+                                        vics = sel_dec_fn(
+                                            peer_pool,
+                                            needed_pages=2,
+                                            engine=self.engine,
+                                            vtc=self._vtc,
+                                            exclude_session_ids={s_act.session_id},
+                                            require_more_pages_or_vtc_than=s_act,
+                                            emergency=True,
+                                        )
+                                        if vics:
+                                            vic = vics[0]
+                                            try:
+                                                self._suspend_decode_to_host(vic, page_pressure=True)
+                                                still_active = [
+                                                    a for a in still_active if a.session_id != vic.session_id
+                                                ]
+                                                remaining_deferred = [
+                                                    a for a in remaining_deferred if a.session_id != vic.session_id
+                                                ]
+                                                s_act.consecutive_page_deferrals = 0
+                                                break
+                                            except Exception as exc:
+                                                print(
+                                                    f"[tpu-v3-scheduler] Decode starvation preempt {vic.session_id} skipped: {exc}",
+                                                    file=sys.stderr,
+                                                    flush=True,
+                                                )
+
                                 starved_deferred_ids = [
                                     a.session_id
-                                    for a in deferred_for_pages
+                                    for a in remaining_deferred
                                     if int(getattr(a, "consecutive_page_deferrals", 0)) >= MAX_DECODE_PAGE_DEFERRALS
                                 ]
                                 if starved_deferred_ids:
                                     self._set_aside_page_starved(
-                                        deferred_for_pages,
+                                        remaining_deferred,
                                         starved_deferred_ids,
                                         still_active,
                                         detok_entries,
                                     )
                                 else:
-                                    still_active.extend(deferred_for_pages)
+                                    still_active.extend(remaining_deferred)
                             self._active = still_active
                             ran_decode_step = bool(dspark_meta.acts or plain_meta.acts)
                             if detok_entries:

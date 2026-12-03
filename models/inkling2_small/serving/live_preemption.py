@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Live mid-decode preemption for the v3 serving stack.
 
 `LivePreemptionCoordinatorV3` lets the decode scheduler suspend a low-priority
@@ -30,10 +31,14 @@ from __future__ import annotations
 from contextlib import nullcontext
 import time
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Optional, Sequence, Tuple
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
-from models.inkling2_small.serving.admission import KVPagePoolExhausted
+from models.inkling2_small.serving.admission import (
+    KVPagePoolExhausted,
+    decompose_engine_page_pool_v3,
+    engine_tracks_kv_pages_v3,
+)
 from models.inkling2_small.serving.fair_batch_prefill import PreemptionCandidate
 from models.inkling2_small.serving.prefix_cache import compute_page_hashes
 from models.inkling2_small.serving.scheduler import _ActiveDecode
@@ -72,18 +77,37 @@ class PausedDecodeSession:
     swap_record: Any
     paused_at: float
     preempt_count: int
+    vtc_key: str = ""
+    paused_mono: float = 0.0
+    explicit_now_at_pause: bool = False
 
 
 def _resume_page_demand(engine: Any, paused: "PausedDecodeSession") -> int:
-    """HBM pages a paused session still needs from the pool to resume.
+    """HBM pages a paused session needs from `(free_unpinned + evictable)` to resume.
 
-    Pages already resident in HBM (tier `phys_page` set) or pinned in the prefix
-    cache cost nothing; only pages that must come from the pool are counted,
-    plus one tail page and one page for the next decode step.
+    Pages already pinned (`refcount > parked_count`) in the prefix cache cost 0 from
+    `(free_unpinned + evictable)`. Unpinned cached pages (`refcount == 0` / parked-only)
+    are counted inside `evictable_page_count`, so pinning them consumes 1 unit of
+    `(free_unpinned + evictable)` just like restoring an evicted Tier-2 page does.
     """
     cache = getattr(engine, "prefix_cache", None)
     get_entry = getattr(cache, "get_entry", None) if cache is not None else None
     tier = getattr(engine, "tiered_kv", None)
+    tracks_evictable = cache is not None and getattr(cache, "evictable_page_count", None) is not None
+    parked_counts = getattr(cache, "_parked_page_counts", None) if tracks_evictable else None
+
+    if tracks_evictable and callable(get_entry):
+        needed_full = 0
+        for h in paused.page_hashes:
+            entry = get_entry(h)
+            if entry is not None:
+                rc = int(getattr(entry, "refcount", 0) or 0)
+                pk = int(parked_counts.get(h, 0)) if isinstance(parked_counts, dict) else 0
+                if rc > pk:
+                    continue
+            needed_full += 1
+        tail_plus_step = 2 if paused.tail_snapshot is not None else 1
+        return needed_full + tail_plus_step
 
     def resident(h: bytes) -> bool:
         if callable(get_entry) and get_entry(h) is not None:
@@ -110,6 +134,9 @@ class LivePreemptionCoordinatorV3:
         self,
         *,
         min_preempt_interval_s: float = 0.5,
+        min_active_residency_s: float = 1.0,
+        page_pressure_wait_trigger_s: float = 1.5,
+        paused_starvation_boost_s: float = 5.0,
         v_advantage_margin: float = 256.0,
         max_preempts_per_request: int = 3,
         max_paused_sessions: int = 64,
@@ -118,6 +145,9 @@ class LivePreemptionCoordinatorV3:
         background_tenants: Optional[Sequence[str]] = None,
     ) -> None:
         self.min_preempt_interval_s = float(min_preempt_interval_s)
+        self.min_active_residency_s = max(0.0, float(min_active_residency_s))
+        self.page_pressure_wait_trigger_s = max(0.0, float(page_pressure_wait_trigger_s))
+        self.paused_starvation_boost_s = max(0.0, float(paused_starvation_boost_s))
         self.v_advantage_margin = float(v_advantage_margin)
         self.max_preempts_per_request = int(max_preempts_per_request)
         self.max_paused_sessions = int(max_paused_sessions)
@@ -128,6 +158,7 @@ class LivePreemptionCoordinatorV3:
         self._last_preempt_at: Optional[float] = None
         self._stats = {
             "preemptions_total": 0,
+            "page_pressure_preemptions": 0,
             "resumes_total": 0,
             "skipped_cooldown": 0,
             "skipped_margin": 0,
@@ -138,6 +169,7 @@ class LivePreemptionCoordinatorV3:
     def stats(self) -> dict[str, int]:
         return {
             "preemptions_total": int(self._stats["preemptions_total"]),
+            "page_pressure_preemptions": int(self._stats["page_pressure_preemptions"]),
             "resumes_total": int(self._stats["resumes_total"]),
             "currently_paused": len(self._paused),
             "skipped_cooldown": int(self._stats["skipped_cooldown"]),
@@ -152,6 +184,90 @@ class LivePreemptionCoordinatorV3:
     # ------------------------------------------------------------- selection
     def _tenant(self, obj: Any) -> str:
         return str(getattr(obj, "tenant_id", None) or getattr(getattr(obj, "req", None), "tenant_id", "default") or "default")
+
+    def _vtc_key(self, obj: Any) -> str:
+        direct = getattr(obj, "vtc_key", None)
+        if direct:
+            return str(direct)
+        req = getattr(obj, "req", None)
+        if req is not None:
+            rk = getattr(req, "vtc_key", None)
+            if rk:
+                return str(rk)
+        return self._tenant(obj)
+
+    @staticmethod
+    def _lookup_session(engine: Any, session_id: str) -> Any:
+        if engine is None:
+            return None
+        sessions = getattr(engine, "sessions", None)
+        if isinstance(sessions, dict):
+            sess = sessions.get(session_id)
+            if sess is not None:
+                return sess
+        getter = getattr(engine, "session", None)
+        return getter(session_id) if callable(getter) else None
+
+    def _session_total_pages(self, engine: Any, act: Any) -> int:
+        sess = self._lookup_session(engine, str(getattr(act, "session_id", "")))
+        if sess is None:
+            return 1
+        ptab = getattr(sess, "page_table", None)
+        if ptab is not None:
+            return max(0, len(ptab))
+        toks = getattr(sess, "token_ids", None)
+        if toks:
+            ps = _page_size_of(engine, self.page_size)
+            return (len(toks) + ps - 1) // ps
+        return 1
+
+    def _marginal_reclaimable_pages(
+        self,
+        engine: Any,
+        act: Any,
+        released_hash_counts: dict[bytes, int],
+    ) -> int:
+        """Exact marginal HBM pages freed (`free_unpinned + evictable`) if `act` is suspended next."""
+        if engine is None:
+            return 1
+        sess = self._lookup_session(engine, str(getattr(act, "session_id", "")))
+        if sess is None:
+            return 0
+        ptab = getattr(sess, "page_table", None)
+        total_pages = len(ptab) if ptab is not None else 0
+        if total_pages <= 0:
+            return 0
+        tiered = getattr(engine, "tiered_kv", None)
+        cache = getattr(engine, "prefix_cache", None)
+        if tiered is None and cache is not None:
+            # Without Tier-2 Host DDR5, `_register_pages_in_cache` pins full pages in HBM;
+            # only sub-page tail / uncached overshoot pages return to `_free_pages`.
+            ps = _page_size_of(engine, self.page_size)
+            toks = getattr(sess, "token_ids", None) or ()
+            full_pages = len(toks) // ps
+            return max(0, total_pages - full_pages)
+
+        c_hashes = tuple(getattr(sess, "cached_page_hashes", ()) or ())
+        private_pages = max(0, total_pages - len(c_hashes))
+        if cache is None or not c_hashes:
+            return total_pages
+
+        get_entry = getattr(cache, "get_entry", None)
+        parked_counts = getattr(cache, "_parked_page_counts", None)
+        freed_cached = 0
+        for h in c_hashes[:total_pages]:
+            prev_rel = released_hash_counts.get(h, 0)
+            new_rel = prev_rel + 1
+            released_hash_counts[h] = new_rel
+            entry = get_entry(h) if callable(get_entry) else None
+            if entry is None:
+                continue
+            rc = int(getattr(entry, "refcount", 1) or 0)
+            pk = int(parked_counts.get(h, 0)) if isinstance(parked_counts, dict) else 0
+            # Counts as newly evictable on the exact release that drops live refcount <= parked pins.
+            if (rc - prev_rel) > pk and (rc - new_rel) <= pk:
+                freed_cached += 1
+        return private_pages + freed_cached
 
     def _is_background(self, act: Any) -> bool:
         req = getattr(act, "req", None)
@@ -196,8 +312,8 @@ class LivePreemptionCoordinatorV3:
             self._stats["skipped_cooldown"] += 1
             return None
 
-        incoming_tenant = str(getattr(incoming_req, "tenant_id", "default") or "default")
-        in_v = float(vtc.virtual_time(incoming_tenant)) if vtc is not None else 0.0
+        incoming_key = self._vtc_key(incoming_req)
+        in_v = float(vtc.virtual_time(incoming_key)) if vtc is not None else 0.0
 
         eligible: list[Any] = []
         margin_blocked = 0
@@ -211,16 +327,17 @@ class LivePreemptionCoordinatorV3:
             count = int(getattr(act, "preempt_count", 0) or 0)
             if count >= self.max_preempts_per_request:
                 continue
+            v_key = self._vtc_key(act)
             victim = PreemptionCandidate(
                 session_id=session_id,
-                tenant_id=self._tenant(act),
+                tenant_id=v_key,
                 uncommitted_tokens=emitted,
                 pinned=bool(getattr(act, "pinned", False)),
             )
             if bool(getattr(act, "pinned", False)):
                 continue
             if not self._is_background(act):
-                v = float(vtc.virtual_time(victim.tenant_id)) if vtc is not None else 0.0
+                v = float(vtc.virtual_time(v_key)) if vtc is not None else 0.0
                 if v - in_v < self.v_advantage_margin:
                     margin_blocked += 1
                     continue
@@ -230,9 +347,146 @@ class LivePreemptionCoordinatorV3:
             if margin_blocked:
                 self._stats["skipped_margin"] += 1
             return None
-        if vtc is not None:
-            return vtc.select_preemption_victim(eligible)
-        return max(eligible, key=lambda c: (c.uncommitted_tokens,))
+        chosen = (
+            vtc.select_preemption_victim(eligible)
+            if vtc is not None
+            else max(eligible, key=lambda c: (c.uncommitted_tokens,))
+        )
+        if chosen is None:
+            return None
+        chosen_act = next(
+            (a for a in active_decodes if str(getattr(a, "session_id", "")) == chosen.session_id),
+            None,
+        )
+        if chosen_act is None:
+            return chosen
+        return PreemptionCandidate(
+            session_id=chosen.session_id,
+            tenant_id=self._tenant(chosen_act),
+            uncommitted_tokens=chosen.uncommitted_tokens,
+            pinned=chosen.pinned,
+        )
+
+    def select_page_pressure_victims(
+        self,
+        active_decodes: Sequence[Any],
+        *,
+        needed_pages: int,
+        engine: Any = None,
+        vtc: Any = None,
+        incoming_req: Optional[Any] = None,
+        incoming_wait_s: float = 0.0,
+        exclude_session_ids: Optional[AbstractSet[str]] = None,
+        require_more_pages_or_vtc_than: Optional[Any] = None,
+        emergency: bool = False,
+        min_active_residency_s: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> list[Any]:
+        """Select active decode victim(s) to swap to Host DDR5 so `needed_pages` free in HBM."""
+        now_val = time.monotonic() if now is None else float(now)
+        if engine is not None:
+            self.prune_cancelled(engine)
+        paused_room = max(0, self.max_paused_sessions - len(self._paused))
+        if paused_room <= 0 or not active_decodes:
+            return []
+
+        if (
+            not emergency
+            and self._last_preempt_at is not None
+            and 0.0 <= (now_val - self._last_preempt_at) < self.min_preempt_interval_s
+        ):
+            self._stats["skipped_cooldown"] += 1
+            return []
+
+        eff_residency = (
+            self.min_active_residency_s
+            if min_active_residency_s is None
+            else max(0.0, float(min_active_residency_s))
+        )
+        in_v = (
+            float(vtc.virtual_time(self._vtc_key(incoming_req)))
+            if (incoming_req is not None and vtc is not None)
+            else 0.0
+        )
+        ref_act = require_more_pages_or_vtc_than
+        ref_v = (
+            float(vtc.virtual_time(self._vtc_key(ref_act)))
+            if (ref_act is not None and vtc is not None)
+            else 0.0
+        )
+        ref_pages = self._session_total_pages(engine, ref_act) if ref_act is not None else 0
+
+        ranked: list[tuple[tuple[int, float, int, int, str], Any]] = []
+        cooldown_blocked = 0
+        margin_blocked = 0
+        for act in active_decodes:
+            if act is None or self._is_finished_or_cancelled(act):
+                continue
+            if bool(getattr(act, "pinned", False)):
+                continue
+            sid = str(getattr(act, "session_id", ""))
+            if exclude_session_ids is not None and sid in exclude_session_ids:
+                continue
+            emitted = int(getattr(act, "tpu_emitted_tokens", 0))
+            count = int(getattr(act, "preempt_count", 0) or 0)
+            is_bg = self._is_background(act)
+            if not emergency:
+                if emitted < self.min_decode_tokens_before_preempt:
+                    cooldown_blocked += 1
+                    continue
+                if count >= self.max_preempts_per_request:
+                    continue
+                act_since = getattr(act, "active_since", None)
+                if act_since is not None and 0.0 <= (now_val - float(act_since)) < eff_residency:
+                    cooldown_blocked += 1
+                    continue
+
+            act_v = float(vtc.virtual_time(self._vtc_key(act))) if vtc is not None else 0.0
+            act_pages = self._session_total_pages(engine, act)
+            if act_pages <= 0:
+                continue
+
+            if ref_act is not None:
+                if not is_bg and act_pages <= ref_pages and act_v <= ref_v:
+                    margin_blocked += 1
+                    continue
+            elif not emergency and incoming_req is not None:
+                waited_long = float(incoming_wait_s) >= self.page_pressure_wait_trigger_s
+                if not is_bg and not waited_long and act_v <= in_v:
+                    margin_blocked += 1
+                    continue
+
+            sort_key = (0 if is_bg else 1, -act_v, -act_pages, count, sid)
+            ranked.append((sort_key, act))
+
+        if not ranked:
+            if cooldown_blocked:
+                self._stats["skipped_cooldown"] += 1
+            elif margin_blocked:
+                self._stats["skipped_margin"] += 1
+            return []
+
+        ranked.sort(key=lambda item: item[0])
+        target_pages = max(1, int(needed_pages))
+        released_hashes: dict[bytes, int] = {}
+        chosen: list[Any] = []
+        freed_so_far = 0
+        for _key, act in ranked:
+            if len(chosen) >= paused_room:
+                break
+            probe_hashes = dict(released_hashes)
+            gain = self._marginal_reclaimable_pages(engine, act, probe_hashes)
+            if gain <= 0:
+                continue
+            released_hashes = probe_hashes
+            chosen.append(act)
+            freed_so_far += gain
+            if freed_so_far >= target_pages:
+                break
+
+        if not chosen or (not emergency and freed_so_far < target_pages):
+            return []
+        return chosen
 
     # ------------------------------------------------------------- suspend
     def _resolve_session(self, engine: Any, act: Any) -> Any:
@@ -272,9 +526,12 @@ class LivePreemptionCoordinatorV3:
         *,
         vtc: Any = None,
         now: Optional[float] = None,
+        page_pressure: bool = False,
     ) -> PausedDecodeSession:
         """Suspend an in-flight decode stream; frees its HBM slot + pages, keeps all state."""
-        now = time.monotonic() if now is None else float(now)
+        explicit_now = now is not None
+        mono_now = time.monotonic()
+        now = mono_now if now is None else float(now)
         self.prune_cancelled(engine)
         if len(self._paused) >= self.max_paused_sessions:
             raise RuntimeError(
@@ -339,6 +596,7 @@ class LivePreemptionCoordinatorV3:
 
         preempt_count = int(getattr(act, "preempt_count", 0) or 0) + 1
 
+        vtc_key = self._vtc_key(act)
         paused = PausedDecodeSession(
             act=act,
             req=act.req,
@@ -351,11 +609,16 @@ class LivePreemptionCoordinatorV3:
             swap_record=swap_record,
             paused_at=now,
             preempt_count=preempt_count,
+            vtc_key=vtc_key,
+            paused_mono=mono_now,
+            explicit_now_at_pause=explicit_now,
         )
         self._paused.append(paused)
         self._last_preempt_at = now
         self._stats["preemptions_total"] += 1
-        self._vtc_set_active(vtc, paused.tenant_id, delta=-1)
+        if page_pressure:
+            self._stats["page_pressure_preemptions"] += 1
+        self._vtc_set_active(vtc, vtc_key, delta=-1)
         return paused
 
     def _register_pages_in_cache(self, engine, sess, hashes, boundary, page_size):
@@ -433,7 +696,98 @@ class LivePreemptionCoordinatorV3:
     def paused_page_demand(self, engine: Any) -> int:
         return sum(_resume_page_demand(engine, p) for p in self._paused)
 
-    def can_resume_next(self, engine: Any, *, active_count: int = 0, vtc: Any = None) -> bool:
+    def pause_age(self, paused: PausedDecodeSession, now: Optional[float] = None) -> float:
+        if now is not None:
+            return max(0.0, float(now) - float(paused.paused_at))
+        if paused.explicit_now_at_pause and paused.paused_mono > 0.0:
+            return max(0.0, time.monotonic() - float(paused.paused_mono))
+        return max(0.0, time.monotonic() - float(paused.paused_at))
+
+    def is_starved(self, paused: PausedDecodeSession, now: Optional[float] = None) -> bool:
+        if self.paused_starvation_boost_s <= 0.0:
+            return False
+        return self.pause_age(paused, now=now) >= self.paused_starvation_boost_s
+
+    @staticmethod
+    def _available_pool_pages(engine: Any) -> Optional[int]:
+        if not engine_tracks_kv_pages_v3(engine):
+            return None
+        cache = getattr(engine, "prefix_cache", None)
+        if getattr(engine, "_free_pages", None) is not None or (
+            cache is not None and getattr(cache, "evictable_page_count", None) is not None
+        ):
+            free_unpinned, evictable = decompose_engine_page_pool_v3(engine)
+            available = free_unpinned + evictable
+        else:
+            raw_avail = getattr(engine, "free_page_count", None)
+            if raw_avail is None:
+                return None
+            available = max(0, int(raw_avail))
+        reserved_fn = getattr(engine, "_reserved_prefill_pages", None)
+        if callable(reserved_fn):
+            available = max(0, available - int(reserved_fn()))
+        return available
+
+    def _ordered_paused(
+        self, vtc: Any = None, now: Optional[float] = None
+    ) -> list[PausedDecodeSession]:
+        def key(p: PausedDecodeSession):
+            vk = p.vtc_key or p.tenant_id
+            if vtc is not None:
+                try:
+                    v = float(vtc.virtual_time(vk))
+                except Exception:
+                    v = 0.0
+            else:
+                v = 0.0
+            if self.is_starved(p, now=now):
+                return (0, float(p.paused_at), v)
+            return (1, v, float(p.paused_at))
+
+        return sorted(self._paused, key=key)
+
+    def _select_resumable_paused(
+        self,
+        engine: Any,
+        *,
+        vtc: Any = None,
+        now: Optional[float] = None,
+        active_decode_count: int = 0,
+        headroom_pages: Optional[int] = None,
+    ) -> Optional[PausedDecodeSession]:
+        if not self._paused:
+            return None
+        ordered = self._ordered_paused(vtc, now=now)
+        available = self._available_pool_pages(engine)
+        if available is None:
+            return ordered[0]
+        eff_headroom = (
+            max(0, int(headroom_pages))
+            if headroom_pages is not None
+            else max(0, int(active_decode_count))
+        )
+        head = ordered[0]
+        if _resume_page_demand(engine, head) + eff_headroom <= available:
+            return head
+        # Anti-starvation: once the head paused decode has waited >= 5.0s, hold freeing
+        # pages for it instead of letting younger small paused decodes bypass it.
+        if self.is_starved(head, now=now):
+            return None
+        for cand in ordered[1:]:
+            if _resume_page_demand(engine, cand) + eff_headroom <= available:
+                return cand
+        return None
+
+    def can_resume_next(
+        self,
+        engine: Any,
+        *,
+        active_count: int = 0,
+        active_decode_count: int = 0,
+        headroom_pages: Optional[int] = None,
+        vtc: Any = None,
+        now: Optional[float] = None,
+    ) -> bool:
         self.prune_cancelled(engine)
         if not self._paused:
             return False
@@ -442,33 +796,31 @@ class LivePreemptionCoordinatorV3:
             max_slots = 32
         if int(active_count) >= int(max_slots):
             return False
-        pick = self._pick_resume(vtc)
-        # Account for every paused session's page demand: the pool must cover
-        # the head of the queue now, and the resume loop drains one session per
-        # tick, so each remaining session's demand is charged the same way as it
-        # reaches the head.  Pages reserved for in-flight prefills are never
-        # handed to a resume (subtracted below).
-        available = getattr(engine, "free_page_count", None)
-        if available is None:
-            return True
-        reserved_fn = getattr(engine, "_reserved_prefill_pages", None)
-        if callable(reserved_fn):
-            available = max(0, int(available) - int(reserved_fn()))
-        return _resume_page_demand(engine, pick) <= int(available)
+        return (
+            self._select_resumable_paused(
+                engine,
+                vtc=vtc,
+                now=now,
+                active_decode_count=active_decode_count,
+                headroom_pages=headroom_pages,
+            )
+            is not None
+        )
 
-    def next_to_resume(self, vtc: Any = None) -> Optional[PausedDecodeSession]:
-        return self._pick_resume(vtc) if self._paused else None
+    def next_to_resume(
+        self, vtc: Any = None, *, now: Optional[float] = None
+    ) -> Optional[PausedDecodeSession]:
+        return self._pick_resume(vtc, now=now) if self._paused else None
 
     @staticmethod
-    def _pool_can_take(engine: Any, paused: PausedDecodeSession) -> bool:
+    def _pool_can_take(
+        engine: Any, paused: PausedDecodeSession, *, headroom_pages: int = 0
+    ) -> bool:
         """Whether the KV pool has room to resume `paused` now."""
-        available = getattr(engine, "free_page_count", None)  # drains async reclaims
+        available = LivePreemptionCoordinatorV3._available_pool_pages(engine)
         if available is None:
             return True
-        reserved_fn = getattr(engine, "_reserved_prefill_pages", None)
-        if callable(reserved_fn):
-            available = int(available) - int(reserved_fn())
-        return _resume_page_demand(engine, paused) <= int(available)
+        return _resume_page_demand(engine, paused) + max(0, int(headroom_pages)) <= int(available)
 
     def _vtc_set_active(self, vtc: Any, tenant: str, delta: int) -> None:
         if vtc is None or delta == 0:
@@ -485,18 +837,10 @@ class LivePreemptionCoordinatorV3:
         if isinstance(active, dict):
             active[tenant] = int(active.get(tenant, 0)) + int(delta)
 
-    def _pick_resume(self, vtc: Any) -> PausedDecodeSession:
-        def key(p: PausedDecodeSession):
-            if vtc is not None:
-                try:
-                    v = float(vtc.virtual_time(p.tenant_id))
-                except Exception:
-                    v = 0.0
-            else:
-                v = 0.0
-            return (v, p.paused_at)
-
-        return min(self._paused, key=key)
+    def _pick_resume(
+        self, vtc: Any, *, now: Optional[float] = None
+    ) -> PausedDecodeSession:
+        return self._ordered_paused(vtc, now=now)[0]
 
     def _validate_swap(self, engine: Any, paused: PausedDecodeSession) -> None:
         if paused.swap_record is None:
@@ -546,13 +890,22 @@ class LivePreemptionCoordinatorV3:
         *,
         vtc: Any = None,
         now: Optional[float] = None,
+        active_decode_count: int = 0,
+        headroom_pages: Optional[int] = None,
     ) -> Optional[_ActiveDecode]:
-        """Resume the most-starved paused session (lowest tenant V, oldest first)."""
-        del now  # paused_at ordering only; resume time is not needed for selection
+        """Resume the highest-priority fitting paused session (starved >= 5s first, then lowest V, oldest first)."""
         self.prune_cancelled(engine)
         if not self._paused:
             return None
-        pick = self._pick_resume(vtc)
+        pick = self._select_resumable_paused(
+            engine,
+            vtc=vtc,
+            now=now,
+            active_decode_count=active_decode_count,
+            headroom_pages=headroom_pages,
+        )
+        if pick is None:
+            pick = self._pick_resume(vtc, now=now)
 
         total = len(pick.committed_token_ids)
         page_size = _page_size_of(engine, self.page_size)
@@ -636,6 +989,7 @@ class LivePreemptionCoordinatorV3:
         act = pick.act
         act.session_id = sess.session_id
         act.preempt_count = pick.preempt_count
+        act.active_since = time.monotonic() if now is None else float(now)
 
         if pick.swap_record is not None:
             self._discard_swap(engine, pick)
@@ -643,5 +997,5 @@ class LivePreemptionCoordinatorV3:
             engine.prefix_cache.release_pages(pick.page_hashes)
         self._paused.remove(pick)
         self._stats["resumes_total"] += 1
-        self._vtc_set_active(vtc, pick.tenant_id, delta=+1)
+        self._vtc_set_active(vtc, pick.vtc_key or pick.tenant_id, delta=+1)
         return act

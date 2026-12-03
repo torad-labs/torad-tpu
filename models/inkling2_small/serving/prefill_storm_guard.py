@@ -39,8 +39,10 @@ DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.45
 DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 4096
 DEFAULT_MEDIUM_TOOL_TOKENS_THRESHOLD: int = 32768
 DEFAULT_FAST_COLD_TOKENS_THRESHOLD: int = 49152
+DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD: int = 65536
 DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
 DEFAULT_MAX_CONCURRENT_FAST_COLD_PREFILLS: int = 2
+DEFAULT_MAX_COLD_BURST_MEDIUM_PREFILLS: int = 4
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
 DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL: int = 16
 DEFAULT_BACKLOG_MIN_DECODE_STEPS_PER_PREFILL: int = 2
@@ -142,6 +144,10 @@ class PrefillStormGuard:
             max(1, int(max_concurrent_heavy_prefills))
             if max_concurrent_heavy_prefills is not None
             else _env_int("TORAD_TPU_MAX_CONCURRENT_HEAVY_PREFILLS", DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS)
+        )
+        self._explicit_heavy_cap: bool = (
+            max_concurrent_heavy_prefills is not None
+            or bool(os.environ.get("TORAD_TPU_MAX_CONCURRENT_HEAVY_PREFILLS", "").strip())
         )
         self.max_concurrent_heavy_prefills: int = eff_cap
 
@@ -292,6 +298,38 @@ class PrefillStormGuard:
         }
 
 
+def compute_cold_burst_heavy_prefill_cap(
+    *,
+    base_max_concurrent_heavy: int = DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS,
+    active_decode_count: int,
+    active_deep_cold_prefills: int = 0,
+    has_medium_cold_candidate: bool = False,
+    hbm_occupancy_ratio: float = 0.0,
+    max_cold_burst_medium: int = DEFAULT_MAX_COLD_BURST_MEDIUM_PREFILLS,
+) -> tuple[int, int]:
+    """Compute `(effective_max_concurrent_heavy_prefills, deep_cold_cap)` for cold bursts.
+
+    While active decodes are streaming (`active_decode_count > 0`), preserves
+    `(base_max_concurrent_heavy, base_max_concurrent_heavy)`.
+    When `active_decode_count == 0` (pure cold burst):
+      - Scales medium cold concurrency (`<= 65,536` cold tokens) up to `max_cold_burst_medium` (`4`)
+        when their combined pages fit in HBM (`plan_pending_admissions_v3` enforces working-set fit).
+      - Bounds deep cold prompts (`> 65,536` cold tokens) to `1` (or `2` when HBM occupancy `< 50%`)
+        so SRTF completes #1's TTFT quickly without ping-ponging.
+    """
+    base_cap = max(1, int(base_max_concurrent_heavy))
+    if int(active_decode_count) > 0:
+        return base_cap, base_cap
+    deep_cap = min(max(base_cap, 2), 2) if float(hbm_occupancy_ratio) < 0.5 else 1
+    if has_medium_cold_candidate and int(active_deep_cold_prefills) == 0:
+        eff_cap = max(base_cap, int(max_cold_burst_medium))
+    elif has_medium_cold_candidate:
+        eff_cap = max(base_cap, deep_cap + 1)
+    else:
+        eff_cap = deep_cap
+    return eff_cap, deep_cap
+
+
 def filter_two_lane_admission_indices(
     candidate_indices: Sequence[int],
     cold_tokens_by_candidate: Sequence[int],
@@ -309,6 +347,9 @@ def filter_two_lane_admission_indices(
     medium_tool_aging_boost: float = DEFAULT_MEDIUM_TOOL_AGING_BOOST,
     medium_tool_max_wait_s: float = DEFAULT_MEDIUM_TOOL_MAX_WAIT_S,
     medium_tool_overflow_wait_s: float = DEFAULT_MEDIUM_TOOL_OVERFLOW_WAIT_S,
+    deep_cold_tokens_threshold: int = DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD,
+    active_deep_cold_prefills: int = 0,
+    max_concurrent_deep_cold_prefills: int | None = None,
 ) -> tuple[list[int], int]:
     """Filter admitted indices into warm lane + aged heavy lane + widened medium-tool fast lane.
 
@@ -367,7 +408,20 @@ def filter_two_lane_admission_indices(
             heavy_candidates.append((tier, score, c_int, pos, int(idx), wait_s))
 
     heavy_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-    chosen_heavy = heavy_candidates[:heavy_slots]
+    if max_concurrent_deep_cold_prefills is None:
+        chosen_heavy = heavy_candidates[:heavy_slots]
+    else:
+        deep_thresh = max(thresh, int(deep_cold_tokens_threshold))
+        deep_rem = max(0, max(1, int(max_concurrent_deep_cold_prefills)) - max(0, int(active_deep_cold_prefills)))
+        chosen_heavy = []
+        for cand_item in heavy_candidates:
+            if len(chosen_heavy) >= heavy_slots:
+                break
+            if cand_item[2] > deep_thresh:
+                if deep_rem <= 0:
+                    continue
+                deep_rem -= 1
+            chosen_heavy.append(cand_item)
 
     # Fast-cold + aged medium-tool overflow lane when the heavy lane is occupied by deep prompts.
     if heavy_slots == 0 and heavy_candidates:
@@ -581,6 +635,7 @@ __all__ = [
     "DEFAULT_FAST_COLD_TOKENS_THRESHOLD",
     "DEFAULT_HEAVY_AGING_TAU_S",
     "DEFAULT_HEAVY_MAX_WAIT_S",
+    "DEFAULT_MAX_COLD_BURST_MEDIUM_PREFILLS",
     "DEFAULT_MAX_CONCURRENT_FAST_COLD_PREFILLS",
     "DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS",
     "DEFAULT_MAX_DECODE_STEPS_WITHOUT_PREFILL",
@@ -589,6 +644,7 @@ __all__ = [
     "DEFAULT_MAX_PREFILL_TIME_SHARE",
     "DEFAULT_MAX_TIME_CREDIT_S",
     "DEFAULT_MAX_TIME_DEBT_S",
+    "DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD",
     "DEFAULT_MEDIUM_TOOL_AGING_BOOST",
     "DEFAULT_MEDIUM_TOOL_MAX_WAIT_S",
     "DEFAULT_MEDIUM_TOOL_OVERFLOW_WAIT_S",
@@ -598,5 +654,6 @@ __all__ = [
     "PrefillPassSelection",
     "PrefillStormGuard",
     "choose_prefill_pass_indices",
+    "compute_cold_burst_heavy_prefill_cap",
     "filter_two_lane_admission_indices",
 ]
