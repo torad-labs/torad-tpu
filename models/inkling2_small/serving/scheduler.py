@@ -80,6 +80,7 @@ from models.inkling2_small.serving.prefill_storm_guard import (
     filter_two_lane_admission_indices,
 )
 from models.inkling2_small.serving.prefix_cache import compute_page_hashes
+from models.inkling2_small.serving.slo_telemetry import format_dspark_split_key
 from models.inkling2_small.serving.warmup_planner import decode_batch_bucket, decode_sampling_mode
 from models.inkling2_small.serving.async_decode_pipeline import (
     AsyncDecodePipelineController,
@@ -412,6 +413,15 @@ def _finish_req_once(req: Any, payload: Optional[dict[str, Any]] = None) -> bool
     return False
 
 
+_TRACKED_STATE_ATTRS: dict[str, str] = {
+    "queued": "queued_ms",
+    "prefilling": "prefilling_ms",
+    "decoding": "decoding_ms",
+    "paused": "paused_ms",
+    "parked": "parked_ms",
+}
+
+
 @dataclass
 class _PendingRequest:
     req_id: str
@@ -423,7 +433,7 @@ class _PendingRequest:
     out_queue: _AsyncOutQueue
     loop: Optional[asyncio.AbstractEventLoop]
     tenant_id: str = "default"
-    created_at: float = field(default_factory=time.perf_counter)
+    created_at: float = field(default_factory=lambda: time.perf_counter())
     cancelled: threading.Event = field(default_factory=threading.Event)
     prefill_viability_check: Optional[Callable[[int], Optional[str]]] = None
     page_hashes: Tuple[bytes, ...] = ()
@@ -438,8 +448,22 @@ class _PendingRequest:
     state_since: float = field(init=False)
     last_progress_at: float = field(init=False)
     deadline_at: float = field(init=False)
+    queued_ms: float = field(init=False, default=0.0)
+    prefilling_ms: float = field(init=False, default=0.0)
+    decoding_ms: float = field(init=False, default=0.0)
+    paused_ms: float = field(init=False, default=0.0)
+    parked_ms: float = field(init=False, default=0.0)
+    cached_tokens: int = field(init=False, default=0)
+    device_prefilled_tokens: int = field(init=False, default=0)
+    decoded_tokens: int = field(init=False, default=0)
+    resumed: bool = field(init=False, default=False)
+    adaptive_verify: bool = field(init=False, default=False)
+    padded_batch_size: int = field(init=False, default=0)
+    finish_reason: Optional[str] = field(init=False, default=None)
+    error_code: Optional[str] = field(init=False, default=None)
     _stream_lock: Any = field(init=False, default_factory=threading.Lock, repr=False)
     _on_finish: Optional[Callable[[str], Any]] = field(default=None, repr=False)
+    _on_finish_accounting: Optional[Callable[[str, dict[str, Any]], Any]] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self.vtc_key:
@@ -456,14 +480,70 @@ class _PendingRequest:
     def received_at(self) -> float:
         return self.created_at
 
+    def _accumulate_state_ms_locked(self, now: float) -> None:
+        attr = _TRACKED_STATE_ATTRS.get(self.state)
+        if attr is not None:
+            elapsed_ms = max(0.0, (now - self.state_since) * 1000.0)
+            setattr(self, attr, float(getattr(self, attr)) + elapsed_ms)
+
     def transition(self, state: str, *, progressed: bool = False) -> None:
         with self._stream_lock:
             if self.state != "terminal":
                 now = time.perf_counter()
                 if self.state != state:
+                    self._accumulate_state_ms_locked(now)
                     self.state, self.state_since = state, now
                 if progressed:
                     self.last_progress_at = now
+
+    def transition_state(self, state: str, *, progressed: bool = False) -> None:
+        self.transition(state, progressed=progressed)
+
+    def _accounting_snapshot_locked(self, now: Optional[float] = None) -> dict[str, Any]:
+        q_ms = self.queued_ms
+        pf_ms = self.prefilling_ms
+        dec_ms = self.decoding_ms
+        pau_ms = self.paused_ms
+        prk_ms = self.parked_ms
+        if self.state == "terminal":
+            end_ts = self.state_since
+        else:
+            end_ts = time.perf_counter() if now is None else now
+            cur_elapsed = max(0.0, (end_ts - self.state_since) * 1000.0)
+            if self.state == "queued":
+                q_ms += cur_elapsed
+            elif self.state == "prefilling":
+                pf_ms += cur_elapsed
+            elif self.state == "decoding":
+                dec_ms += cur_elapsed
+            elif self.state == "paused":
+                pau_ms += cur_elapsed
+            elif self.state == "parked":
+                prk_ms += cur_elapsed
+        return {
+            "request_id": self.req_id,
+            "tenant_id": self.tenant_id,
+            "state": self.state,
+            "prompt_tokens": len(self.prompt_tokens),
+            "cached_tokens": int(self.cached_tokens),
+            "device_prefilled_tokens": int(self.device_prefilled_tokens),
+            "decoded_tokens": int(self.decoded_tokens),
+            "queued_ms": round(q_ms, 3),
+            "prefilling_ms": round(pf_ms, 3),
+            "decoding_ms": round(dec_ms, 3),
+            "paused_ms": round(pau_ms, 3),
+            "parked_ms": round(prk_ms, 3),
+            "e2e_ms": round(max(0.0, (end_ts - self.received_at) * 1000.0), 3),
+            "resumed": bool(self.resumed),
+            "adaptive_verify": bool(self.adaptive_verify),
+            "padded_batch_size": int(self.padded_batch_size),
+            "finish_reason": self.finish_reason,
+            "error_code": self.error_code,
+        }
+
+    def accounting_snapshot(self) -> dict[str, Any]:
+        with self._stream_lock:
+            return self._accounting_snapshot_locked()
 
     def emit(self, payload: dict[str, Any]) -> None:
         with self._stream_lock:
@@ -475,11 +555,46 @@ class _PendingRequest:
         with self._stream_lock:
             if self.state == "terminal":
                 return False
-            self.state, self.state_since = "terminal", time.perf_counter()
+            now = time.perf_counter()
+            self._accumulate_state_ms_locked(now)
+            self.state, self.state_since = "terminal", now
+            if isinstance(payload, dict):
+                if payload.get("finish_reason") is not None:
+                    self.finish_reason = str(payload["finish_reason"])
+                if payload.get("error_code") is not None:
+                    self.error_code = str(payload["error_code"])
+                elif "error" in payload and self.error_code is None:
+                    self.error_code = "scheduler_error"
+                if "cached_tokens" in payload and payload["cached_tokens"] is not None:
+                    self.cached_tokens = max(self.cached_tokens, max(0, int(payload["cached_tokens"])))
+                    if self.cached_tokens > 0:
+                        self.resumed = True
+                if "completion_tokens" in payload and payload["completion_tokens"] is not None:
+                    self.decoded_tokens = max(0, int(payload["completion_tokens"]))
+            else:
+                if self.error_code is None:
+                    self.error_code = "cancelled" if self.cancelled.is_set() else "aborted"
+            acct = self._accounting_snapshot_locked(now)
+            if self._on_finish_accounting is not None:
+                self._on_finish_accounting(self.req_id, acct)
             if self._on_finish is not None:
                 self._on_finish(self.req_id)
             if payload is not None:
-                self.out_queue.put(payload)
+                out_payload = dict(payload)
+                out_payload.setdefault("request_accounting", acct)
+                out_payload.setdefault("prompt_tokens", acct["prompt_tokens"])
+                out_payload.setdefault("cached_tokens", acct["cached_tokens"])
+                out_payload.setdefault("device_prefilled_tokens", acct["device_prefilled_tokens"])
+                out_payload.setdefault("decoded_tokens", acct["decoded_tokens"])
+                out_payload.setdefault("queued_ms", acct["queued_ms"])
+                out_payload.setdefault("prefilling_ms", acct["prefilling_ms"])
+                out_payload.setdefault("decoding_ms", acct["decoding_ms"])
+                out_payload.setdefault("paused_ms", acct["paused_ms"])
+                out_payload.setdefault("parked_ms", acct["parked_ms"])
+                out_payload.setdefault("resumed", acct["resumed"])
+                out_payload.setdefault("adaptive_verify", acct["adaptive_verify"])
+                out_payload.setdefault("padded_batch_size", acct["padded_batch_size"])
+                self.out_queue.put(out_payload)
             self.out_queue.put(None)
             return True
 
@@ -659,6 +774,10 @@ class AsyncLiveTPUv3Scheduler:
         self._paused_age_epoch: int = 0
         self._prefilling: "deque[_PrefillJob]" = deque()
         self._requests: dict[str, _PendingRequest] = {}
+        self._finished_accounting_lock = threading.Lock()
+        self._finished_accounting: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._dspark_split_lock = threading.Lock()
+        self._dspark_split_totals: dict[str, list[int]] = {}
         self._submit_lock = threading.Lock()
         self.max_wait_s = float(max_wait_s)
         self._active: list[_ActiveDecode] = []
@@ -710,7 +829,6 @@ class AsyncLiveTPUv3Scheduler:
             ClosedLoopServingGovernorV3,
             ControlTickInputsV3,
         )
-        self._control_tick_inputs_cls = ControlTickInputsV3
         from models.inkling2_small.serving.prefix_warmup_replayer import (
             BackgroundPrefixPinReplayerV3,
         )
@@ -779,8 +897,9 @@ class AsyncLiveTPUv3Scheduler:
 
     def oldest_request_progress(self) -> Optional[dict[str, Any]]:
         """Sample request age off the hot path, without taking the engine lock."""
-        oldest = min(self._requests.copy().values(), key=lambda req: req.last_progress_at, default=None)
-        if oldest is None or oldest.state == "terminal":
+        active = [req for req in self._requests.copy().values() if req.state != "terminal"]
+        oldest = min(active, key=lambda req: req.last_progress_at, default=None)
+        if oldest is None:
             return None
         last_progress = oldest.last_progress_at
         return {
@@ -789,6 +908,70 @@ class AsyncLiveTPUv3Scheduler:
             "last_progress_at": last_progress,
             "stall_seconds": max(0.0, time.perf_counter() - last_progress),
         }
+
+    def _store_finished_accounting(self, req_id: str, acct: dict[str, Any]) -> None:
+        with self._finished_accounting_lock:
+            self._finished_accounting[req_id] = acct
+            self._finished_accounting.move_to_end(req_id)
+            while len(self._finished_accounting) > 4096:
+                self._finished_accounting.popitem(last=False)
+
+    def pop_request_accounting(self, req_id: str) -> Optional[dict[str, Any]]:
+        """Return and remove the finalized accounting record for ``req_id``, or live snapshot if still active."""
+        rid = str(req_id)
+        with self._finished_accounting_lock:
+            acct = self._finished_accounting.pop(rid, None)
+        if acct is not None:
+            return acct
+        req = self._requests.get(rid)
+        if req is not None:
+            return req.accounting_snapshot()
+        return None
+
+    def _record_dspark_split_step(
+        self,
+        acts: Sequence[_ActiveDecode],
+        emitted_lists: Sequence[Sequence[int]],
+        *,
+        b_pad: int,
+        use_adaptive: bool,
+    ) -> None:
+        b_val = max(1, int(b_pad))
+        adapt_val = bool(use_adaptive)
+        local_counts: dict[str, list[int]] = {}
+        for act, toks in zip(acts, emitted_lists):
+            act.req.padded_batch_size = max(act.req.padded_batch_size, b_val)
+            if adapt_val:
+                act.req.adaptive_verify = True
+            if not toks:
+                continue
+            key = format_dspark_split_key(b_val, adapt_val, bool(act.req.resumed))
+            rec = local_counts.get(key)
+            if rec is None:
+                local_counts[key] = [1, len(toks)]
+            else:
+                rec[0] += 1
+                rec[1] += len(toks)
+        if not local_counts:
+            return
+        with self._dspark_split_lock:
+            for key, (steps_inc, acc_inc) in local_counts.items():
+                cur = self._dspark_split_totals.get(key)
+                if cur is None:
+                    if len(self._dspark_split_totals) >= 128:
+                        continue
+                    self._dspark_split_totals[key] = [steps_inc, acc_inc]
+                else:
+                    cur[0] += steps_inc
+                    cur[1] += acc_inc
+
+    def dspark_split_totals(self) -> dict[str, dict[str, int]]:
+        """Return cumulative DSpark `(steps, accepted)` split by `(b_pad, adaptive_verify, warm|cold)`."""
+        with self._dspark_split_lock:
+            return {
+                k: {"steps": int(v[0]), "accepted": int(v[1])}
+                for k, v in sorted(self._dspark_split_totals.items())
+            }
 
     def _beat_watchdog(
         self,
@@ -878,8 +1061,9 @@ class AsyncLiveTPUv3Scheduler:
         if deadline_at is not None:
             req.deadline_at = min(req.deadline_at, float(deadline_at))
         with self._submit_lock:
+            req._on_finish_accounting = self._store_finished_accounting
             if self._stop_ev.is_set():
-                req.finish_once({"error": "scheduler stopped"})
+                req.finish_once({"error": "scheduler stopped", "error_code": "scheduler_stopped"})
             else:
                 req._on_finish = lambda rid, _r=self._requests: _r.pop(rid, None)
                 self._requests[req_id] = req
@@ -933,6 +1117,7 @@ class AsyncLiveTPUv3Scheduler:
         bstats_fn = getattr(self.engine, "dspark_bucket_stats", None)
         if callable(bstats_fn):
             snap["dspark_bucket_stats"] = bstats_fn()
+        snap["dspark_split_totals"] = self.dspark_split_totals()
         return snap
 
     def _drain_autopin_queue(self) -> None:
@@ -1083,12 +1268,14 @@ class AsyncLiveTPUv3Scheduler:
         if entry.cancelled:
             act._detok_stopped = True
             act.async_stopped = True
+            act.req.decoded_tokens = max(act.emitted_tokens, act.req.decoded_tokens)
             act.req.finish_once()
             return
 
         if entry.error_message is not None:
             act._detok_stopped = True
             act.async_stopped = True
+            act.req.decoded_tokens = max(act.emitted_tokens, act.req.decoded_tokens)
             act.req.finish_once({"error": entry.error_message})
             return
 
@@ -1126,6 +1313,10 @@ class AsyncLiveTPUv3Scheduler:
             else:
                 final_reason = raw_fin
 
+            act.req.cached_tokens = max(act.req.cached_tokens, int(act.cached_tokens))
+            if act.req.cached_tokens > 0:
+                act.req.resumed = True
+            act.req.decoded_tokens = act.emitted_tokens
             done_payload: dict[str, Any] = {
                 "done": True,
                 "finish_reason": final_reason,
@@ -1716,7 +1907,9 @@ class AsyncLiveTPUv3Scheduler:
                         self._preemptor.suspend_active_decode(
                             self.engine, vic_act, vtc=self._vtc
                         )
-                        vic_act.req.transition("paused")
+                        vic_req = getattr(vic_act, "req", None)
+                        if vic_req is not None:
+                            vic_req.transition_state("paused")
                         self._note_capacity_wake()
                         self._active = [
                             a for a in self._active if a.session_id != victim.session_id
@@ -1765,7 +1958,9 @@ class AsyncLiveTPUv3Scheduler:
                     break
                 if resumed is None:
                     break
-                resumed.req.transition("decoding")
+                resumed_req = getattr(resumed, "req", None)
+                if resumed_req is not None:
+                    resumed_req.transition_state("decoding")
                 self._active.append(resumed)
                 slots_avail = self.max_batch_size - (
                     len(self._active) + len(self._prefilling)
@@ -1853,6 +2048,13 @@ class AsyncLiveTPUv3Scheduler:
                             )
                         sess = self._call_begin_prefill(sid, req)
                         cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
+                        req.cached_tokens = max(0, cached_toks)
+                        req.resumed = bool(
+                            cached_toks > 0
+                            or getattr(sess, "resumed", False)
+                            or getattr(sess, "resumed_from_park", False)
+                            or getattr(sess, "prefix_cache_hit", False)
+                        )
                         if (
                             waiting_peers
                             and (len(req.prompt_tokens) - cached_toks) > min(warm_thresh, 2 * BLOCKSPEC_PAGE_SIZE)
@@ -1873,7 +2075,7 @@ class AsyncLiveTPUv3Scheduler:
                             )
                             continue
                     self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
-                    req.transition("prefilling")
+                    req.transition_state("prefilling")
                 except Exception as exc:
                     self._fail_unstarted_request(req, sid, exc)
             return
@@ -2035,6 +2237,13 @@ class AsyncLiveTPUv3Scheduler:
                         )
                     sess = self._call_begin_prefill(sid, req)
                     cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
+                    req.cached_tokens = max(0, cached_toks)
+                    req.resumed = bool(
+                        cached_toks > 0
+                        or getattr(sess, "resumed", False)
+                        or getattr(sess, "resumed_from_park", False)
+                        or getattr(sess, "prefix_cache_hit", False)
+                    )
                     if (
                         waiting_peers
                         and (len(req.prompt_tokens) - cached_toks) > warm_thresh
@@ -2058,7 +2267,7 @@ class AsyncLiveTPUv3Scheduler:
                     req.vtc_key, hbm_cached=cached_toks, cold_prefill=cold_toks
                 )
                 self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
-                req.transition("prefilling")
+                req.transition_state("prefilling")
             except Exception as exc:
                 self._fail_unstarted_request(req, sid, exc)
 
@@ -2085,7 +2294,11 @@ class AsyncLiveTPUv3Scheduler:
             job.req.finish_once()
             return
         ti = int(first_tok)
-        job.req.transition("decoding", progressed=True)
+        job.req.cached_tokens = max(job.req.cached_tokens, int(job.cached_tokens))
+        if job.req.cached_tokens > 0:
+            job.req.resumed = True
+        job.req.decoded_tokens = max(job.req.decoded_tokens, 1)
+        job.req.transition_state("decoding", progressed=True)
         act = _ActiveDecode(
             req=job.req,
             session_id=job.session_id,
@@ -2110,7 +2323,11 @@ class AsyncLiveTPUv3Scheduler:
             gen_before_eos: Optional[Tuple[int, ...]] = () if ti in self._stop_token_ids else None
             stopped_tid: Optional[int] = ti if ti in self._stop_token_ids else None
             if ti in self._stop_token_ids:
-                self._try_close_engine_session(act.session_id, commit_turn=True)
+                act.req.transition_state("parked")
+                try:
+                    self._try_close_engine_session(act.session_id, commit_turn=True)
+                finally:
+                    act.req.transition_state("decoding")
             else:
                 self._abort_engine_session(act.session_id)
             self._vtc.complete_request(act.req.vtc_key)
@@ -2355,6 +2572,11 @@ class AsyncLiveTPUv3Scheduler:
             if can_coalesce_now:
                 chosen_set = set(sel.indices)
                 batch_jobs = [self._prefilling[i] for i in sel.indices]
+                sess_map_b = getattr(self.engine, "sessions", {})
+                had_t2_batch = [
+                    bool(getattr(sess_map_b.get(j.session_id), "pending_tier2_hashes", ()))
+                    for j in batch_jobs
+                ]
                 for idx_j, cand_j in enumerate(self._prefilling):
                     if idx_j not in chosen_set:
                         cand_j.hol_skips += 1
@@ -2384,11 +2606,23 @@ class AsyncLiveTPUv3Scheduler:
                 passes_dispatched += 1
                 prev_was_heavy = False
                 sliced_at = time.perf_counter()
-                for j, (chunk_n, first_tok) in zip(batch_jobs, batch_out):
+                sess_map_after_b = getattr(self.engine, "sessions", {})
+                for j, had_t2_j, (chunk_n, first_tok) in zip(batch_jobs, had_t2_batch, batch_out):
                     spent += max(int(chunk_n), 1)
+                    sess_j = sess_map_after_b.get(j.session_id)
+                    still_t2_j = bool(getattr(sess_j, "pending_tier2_hashes", ())) if sess_j is not None else False
+                    if not still_t2_j:
+                        j.req.device_prefilled_tokens += max(0, int(chunk_n))
+                        if had_t2_j and sess_j is not None:
+                            pos_after_j = int(getattr(sess_j, "prefill_pos", 0) or 0)
+                            restored_c = max(0, pos_after_j - max(0, int(chunk_n)))
+                            if restored_c > j.cached_tokens:
+                                j.cached_tokens = restored_c
+                                j.req.cached_tokens = restored_c
+                                j.req.resumed = True
                     j.hol_skips = 0
                     j.last_slice_at = sliced_at
-                    j.req.transition("prefilling", progressed=True)
+                    j.req.transition_state("prefilling", progressed=True)
                     if first_tok is not None:
                         self._prefilling.remove(j)
                         self._activate_after_prefill(j, int(first_tok), max_ctx, detok_entries)
@@ -2414,6 +2648,7 @@ class AsyncLiveTPUv3Scheduler:
             rem_before_slice = int(rem_list[best_idx])
             chunk_cap = max(1, min(token_budget - spent, sel.token_budget))
             sess_before = getattr(self.engine, "sessions", {}).get(job.session_id)
+            had_t2_single = bool(getattr(sess_before, "pending_tier2_hashes", ())) if sess_before is not None else False
             prev_snap_page = int(getattr(sess_before, "last_snapshot_committed_page", 0) or 0)
             t_pf_slice0 = time.perf_counter()
             try:
@@ -2453,8 +2688,19 @@ class AsyncLiveTPUv3Scheduler:
             obs_bucket = next((b for b in (16, 64, 256, 512, 1024, 2048) if b >= obs_n), 2048)
             self._prefill_planner.observe_prefill_latency(obs_bucket, 1, pf_elapsed_ms)
             spent += obs_n
+            sess_after_pf = getattr(self.engine, "sessions", {}).get(job.session_id)
+            still_t2_single = bool(getattr(sess_after_pf, "pending_tier2_hashes", ())) if sess_after_pf is not None else False
+            if not still_t2_single:
+                job.req.device_prefilled_tokens += max(0, int(chunk_n))
+                if had_t2_single and sess_after_pf is not None:
+                    pos_after_s = int(getattr(sess_after_pf, "prefill_pos", 0) or 0)
+                    restored_c = max(0, pos_after_s - max(0, int(chunk_n)))
+                    if restored_c > job.cached_tokens:
+                        job.cached_tokens = restored_c
+                        job.req.cached_tokens = restored_c
+                        job.req.resumed = True
             job.last_slice_at = time.perf_counter()
-            job.req.transition("prefilling", progressed=True)
+            job.req.transition_state("prefilling", progressed=True)
             if first_tok is None:
                 sess_after = getattr(self.engine, "sessions", {}).get(job.session_id)
                 cur_snap_page = int(getattr(sess_after, "last_snapshot_committed_page", 0) or 0)
@@ -2614,7 +2860,7 @@ class AsyncLiveTPUv3Scheduler:
 
         stop_ids = self._stop_token_ids
         max_toks = act.req.max_tokens
-        act.req.transition("decoding", progressed=True)
+        act.req.transition_state("decoding", progressed=True)
         kept: list[int] = []
         hit_stop_tid: Optional[int] = None
         for t in raw_tokens:
@@ -2631,6 +2877,7 @@ class AsyncLiveTPUv3Scheduler:
                 act.finish_reason = "length"
                 break
 
+        act.req.decoded_tokens = act.tpu_emitted_tokens
         act.next_input_token = int(raw_tokens[-1])
         if kept:
             self._vtc.charge_tokens(act.req.vtc_key, decode=len(kept))
@@ -2666,12 +2913,20 @@ class AsyncLiveTPUv3Scheduler:
                 )
                 if not deferred:
                     if can_commit_turn:
-                        self._try_close_engine_session(act.session_id, commit_turn=True)
+                        act.req.transition_state("parked")
+                        try:
+                            self._try_close_engine_session(act.session_id, commit_turn=True)
+                        finally:
+                            act.req.transition_state("decoding")
                     else:
                         self._abort_engine_session(act.session_id)
             else:
                 if can_commit_turn:
-                    self._try_close_engine_session(act.session_id, commit_turn=True)
+                    act.req.transition_state("parked")
+                    try:
+                        self._try_close_engine_session(act.session_id, commit_turn=True)
+                    finally:
+                        act.req.transition_state("decoding")
                 else:
                     self._abort_engine_session(act.session_id)
             self._vtc.complete_request(act.req.vtc_key)
@@ -2719,6 +2974,7 @@ class AsyncLiveTPUv3Scheduler:
     ) -> list[_ActiveDecode]:
         """Commit a materialized async step to engine state and scan stop tokens."""
         sig = mat.signature
+        b_pad_step = int(getattr(sig, "b_pad", 0) or decode_batch_bucket(max(1, len(acts))))
         if sig.mode == "dspark":
             try:
                 self.engine.commit_dspark_materialized(
@@ -2728,6 +2984,12 @@ class AsyncLiveTPUv3Scheduler:
                 self.engine.commit_dspark_materialized(
                     sig.session_ids, mat.input_tokens, mat.emitted_tokens
                 )
+            self._record_dspark_split_step(
+                acts,
+                mat.emitted_tokens,
+                b_pad=b_pad_step,
+                use_adaptive=bool(getattr(sig, "use_adaptive", False)),
+            )
             draft_k_cur = max(1, int(sig.verify_q) - 1)
             live_rows = [toks for toks in mat.emitted_tokens if toks]
             if live_rows:
@@ -2739,6 +3001,8 @@ class AsyncLiveTPUv3Scheduler:
             self.engine.commit_plain_materialized(
                 sig.session_ids, mat.input_tokens, mat.emitted_tokens
             )
+            for act in acts:
+                act.req.padded_batch_size = max(act.req.padded_batch_size, b_pad_step)
 
         survivors: list[_ActiveDecode] = []
         defer_close = self._pipeline.has_in_flight
@@ -2850,6 +3114,7 @@ class AsyncLiveTPUv3Scheduler:
                 self._preemptor.discard_paused(self.engine, paused.session_id)
             except Exception:
                 pass
+            _finish_req_once(paused.req)
         self._preemptor._paused.clear()
 
     def _run_loop(self) -> None:
@@ -3200,6 +3465,18 @@ class AsyncLiveTPUv3Scheduler:
                                                     grp_toks,
                                                 )
                                             t_post0 = time.perf_counter()
+                                            use_adapt_fn = getattr(self.engine, "_uses_adaptive_verify", None)
+                                            use_adapt_cur = (
+                                                bool(use_adapt_fn())
+                                                if callable(use_adapt_fn)
+                                                else bool(getattr(self.engine, "enable_adaptive_verify", False))
+                                            )
+                                            self._record_dspark_split_step(
+                                                grp_acts,
+                                                emitted_lists,
+                                                b_pad=int(b_pad_g),
+                                                use_adaptive=use_adapt_cur,
+                                            )
                                             acc_drafts = sum(max(0, len(toks) - 1) for toks in emitted_lists)
                                             draft_trials = sum(
                                                 min(draft_k_cur, max(0, len(toks) - 1) + 1)
@@ -3247,7 +3524,9 @@ class AsyncLiveTPUv3Scheduler:
                                             top_ps=plain_meta.top_ps,
                                         )
                                         t_post0 = time.perf_counter()
+                                        b_pad_p = decode_batch_bucket(max(1, len(plain_meta.acts)))
                                         for act, nxt in zip(plain_meta.acts, next_toks):
+                                            act.req.padded_batch_size = max(act.req.padded_batch_size, int(b_pad_p))
                                             act.consecutive_page_deferrals = 0
                                             try:
                                                 if self._scan_emitted_tokens_o1(act, (nxt,), max_ctx, detok_entries):
@@ -3356,14 +3635,6 @@ class AsyncLiveTPUv3Scheduler:
                         else:
                             self._decode_steps_since_prefill = 0
                             self._storm_guard.reset_idle()
-                            if not ran_decode_step:
-                                self._closed_loop_governor.step(
-                                    self._control_tick_inputs_cls(
-                                        active_decode_count=len(self._active),
-                                        pending_prefill_count=len(self._pending),
-                                        recent_max_itl_ms=dec_wall_s * 1000.0,
-                                    )
-                                )
                     else:
                         if ran_decode_step or self._active:
                             self._storm_guard.record_decode_step(
@@ -3376,14 +3647,6 @@ class AsyncLiveTPUv3Scheduler:
                         else:
                             self._decode_steps_since_prefill = 0
                             self._storm_guard.reset_idle()
-                            if not ran_decode_step:
-                                self._closed_loop_governor.step(
-                                    self._control_tick_inputs_cls(
-                                        active_decode_count=len(self._active),
-                                        pending_prefill_count=len(self._pending),
-                                        recent_max_itl_ms=dec_wall_s * 1000.0,
-                                    )
-                                )
                 except Exception as exc:
                     print(
                         f"[tpu-v3-scheduler] Unexpected scheduler loop error: {exc}",

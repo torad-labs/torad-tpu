@@ -143,7 +143,12 @@ from models.inkling2_small.serving.scheduler import (
 )
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
-from models.inkling2_small.serving.slo_telemetry import RollingDeltaWindow, RollingSLORecorderV3
+from models.inkling2_small.serving.slo_telemetry import (
+    ClientRequestCounterRegistry,
+    RollingDeltaWindow,
+    RollingSLORecorderV3,
+    resolve_client_tag,
+)
 from models.inkling2_small.serving.spot_preemption_live_evacuator import (
     EvacuableSessionCandidate,
     SpotPreemptionEvacuatorV3,
@@ -560,27 +565,97 @@ def _request_log_enabled() -> bool:
 
 def _log_request(call: "_GenerationCall") -> None:
     usage = getattr(call.span, "usage", None) if call.span is not None else None
-    if not isinstance(usage, dict):
+    if not isinstance(usage, dict) or not usage:
+        e2e_fallback = round(call.elapsed_ms(), 3)
         usage = {
-            "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0,
-            "ttft_ms": 0.0, "decode_ms": 0.0, "e2e_ms": 0.0, "finish_reason": None,
+            "prompt_tokens": int(getattr(call, "prompt_tokens", 0) or 0),
+            "cached_tokens": int(getattr(call, "cached_tokens", 0) or 0),
+            "completion_tokens": int(getattr(call, "decoded_tokens", 0) or 0),
+            "ttft_ms": e2e_fallback,
+            "decode_ms": 0.0,
+            "e2e_ms": e2e_fallback,
+            "finish_reason": None,
         }
-    request_id = getattr(call.span, "request_id", "") if call.span is not None else ""
+    request_id = (
+        getattr(call.span, "request_id", "")
+        if call.span is not None and getattr(call.span, "request_id", "")
+        else getattr(call, "request_id", "")
+    )
+    p_toks = int(usage.get("prompt_tokens", 0) or 0)
+    c_toks = int(usage.get("cached_tokens", 0) or 0)
+    comp_toks = int(usage.get("completion_tokens", 0) or 0)
+    ttft_ms = float(usage.get("ttft_ms", 0.0) or 0.0)
+    decode_ms = float(usage.get("decode_ms", 0.0) or 0.0)
+    e2e_ms = float(usage.get("e2e_ms", 0.0) or 0.0)
+    finish_reason = usage.get("finish_reason")
     payload = {
         "request_id": request_id,
         "tenant_id": call.tenant_id,
         "qos_tier": call.qos_tier,
-        "prompt_tokens": usage.get("prompt_tokens", 0),
-        "cached_tokens": usage.get("cached_tokens", 0),
-        "completion_tokens": usage.get("completion_tokens", 0),
-        "ttft_ms": usage.get("ttft_ms", 0.0),
-        "decode_ms": usage.get("decode_ms", 0.0),
-        "e2e_ms": usage.get("e2e_ms", 0.0),
-        "finish_reason": usage.get("finish_reason"),
+        "prompt_tokens": p_toks,
+        "cached_tokens": c_toks,
+        "completion_tokens": comp_toks,
+        "ttft_ms": ttft_ms,
+        "decode_ms": decode_ms,
+        "e2e_ms": e2e_ms,
+        "finish_reason": finish_reason,
         "error": call._error_code,
+    }
+    acct = getattr(call, "accounting", None)
+    if not isinstance(acct, dict):
+        acct = {}
+    has_sched_timing = any(
+        k in acct for k in ("queued_ms", "prefilling_ms", "decoding_ms", "paused_ms", "parked_ms")
+    )
+    if has_sched_timing:
+        queued_ms = round(float(acct.get("queued_ms", 0.0) or 0.0), 3)
+        prefilling_ms = round(float(acct.get("prefilling_ms", 0.0) or 0.0), 3)
+        decoding_ms = round(float(acct.get("decoding_ms", 0.0) or 0.0), 3)
+        paused_ms = round(float(acct.get("paused_ms", 0.0) or 0.0), 3)
+        parked_ms = round(float(acct.get("parked_ms", 0.0) or 0.0), 3)
+    else:
+        queued_ms = 0.0
+        prefilling_ms = round(ttft_ms, 3)
+        decoding_ms = round(decode_ms, 3)
+        paused_ms = 0.0
+        parked_ms = 0.0
+    dev_pf = int(getattr(call, "device_prefilled_tokens", 0) or 0)
+    dec_toks = int(getattr(call, "decoded_tokens", comp_toks) or 0)
+    resumed = bool(acct.get("resumed", c_toks > 0))
+    adaptive_verify = bool(acct.get("adaptive_verify", False))
+    padded_batch_size = int(acct.get("padded_batch_size", 0) or 0)
+    req_line = {
+        "request_id": request_id,
+        "client": getattr(call, "client", call.tenant_id),
+        "tenant_id": call.tenant_id,
+        "qos_tier": call.qos_tier,
+        "prompt_tokens": p_toks,
+        "cached_tokens": c_toks,
+        "device_prefilled_tokens": dev_pf,
+        "decoded_tokens": dec_toks,
+        "queued_ms": queued_ms,
+        "prefilling_ms": prefilling_ms,
+        "decoding_ms": decoding_ms,
+        "paused_ms": paused_ms,
+        "parked_ms": parked_ms,
+        "ttft_ms": round(ttft_ms, 3),
+        "e2e_ms": round(e2e_ms, 3),
+        "resumed": resumed,
+        "adaptive_verify": adaptive_verify,
+        "padded_batch_size": padded_batch_size,
+        "finish_reason": finish_reason,
+        "error_code": call._error_code,
     }
     try:
         _REQUEST_LOG.info(json.dumps(payload, separators=(",", ":"), default=str))
+    except Exception:
+        pass
+    try:
+        print(
+            f"[torad-tpu-req] {json.dumps(req_line, separators=(',', ':'), default=str)}",
+            file=sys.stderr,
+            flush=True,
+        )
     except Exception:
         pass
 
@@ -795,6 +870,11 @@ class _ActivityTracker:
             self._inflight = max(0, self._inflight - 1)
             self._last_activity = float(self._clock())
 
+    def record_completed_without_enter(self) -> None:
+        with self._lock:
+            self._total_requests += 1
+            self._last_activity = float(self._clock())
+
     def snapshot(self, *, scheduler_busy: bool = False) -> Tuple[int, float]:
         with self._lock:
             inflight = self._inflight
@@ -875,6 +955,8 @@ class _SLOSpan:
         cached_tokens: int,
         completion_tokens: int,
         finish_reason: str,
+        device_prefilled_tokens: Optional[int] = None,
+        is_error: bool = False,
     ) -> None:
         if self.recorded:
             return
@@ -891,6 +973,11 @@ class _SLOSpan:
         tpot_ms = (decode_ms / max(1, comp - 1)) if comp > 1 else 0.0
         p_toks = int(prompt_tokens)
         c_toks = int(cached_tokens)
+        uncached_pf = (
+            max(0, int(device_prefilled_tokens))
+            if device_prefilled_tokens is not None
+            else max(0, p_toks - c_toks)
+        )
         self.completion_tokens = comp
         self.usage = {
             "prompt_tokens": p_toks,
@@ -918,13 +1005,14 @@ class _SLOSpan:
             cached_tokens=c_toks,
             completion_tokens=comp,
             finish_reason=str(finish_reason),
+            is_error=is_error,
         )
         if self.qos_shaper is not None:
             try:
                 self.qos_shaper.on_tokens_served(
                     self.tenant_id,
                     self.qos_tier,  # type: ignore[arg-type]
-                    uncached_prefill_tokens=max(0, p_toks - c_toks),
+                    uncached_prefill_tokens=uncached_pf,
                     cached_prefill_tokens=max(0, c_toks),
                     decode_tokens=comp,
                 )
@@ -935,14 +1023,14 @@ class _SLOSpan:
                 self.quota_ledger.reconcile_completed(
                     self.tenant_id,
                     None,
-                    actual_uncached_tokens=max(0, p_toks - c_toks),
+                    actual_uncached_tokens=uncached_pf,
                     actual_cached_tokens=max(0, c_toks),
                     actual_decode_tokens=comp,
                     chip_ms=e2e_ms,
                 )
             except Exception:
                 pass
-        if self.prompt_cache_savings is not None:
+        if self.prompt_cache_savings is not None and not is_error:
             try:
                 attr = compute_prompt_cache_attribution(
                     max(0, p_toks),
@@ -954,7 +1042,10 @@ class _SLOSpan:
                 pass
         if self.flight_recorder is not None:
             fr_str = str(finish_reason)
-            safe_fr = fr_str if fr_str in ("stop", "length", "tool_calls", "cancelled", "error") else "stop"
+            if is_error:
+                safe_fr = "cancelled" if "cancel" in fr_str or "disconnect" in fr_str else "error"
+            else:
+                safe_fr = fr_str if fr_str in ("stop", "length", "tool_calls", "cancelled", "error") else "stop"
             try:
                 self.flight_recorder.record(
                     "request_done",
@@ -1350,6 +1441,23 @@ def build_v3_app(
     app.state.slo_recorder = slo_recorder
     dspark_window = RollingDeltaWindow(window=64)
     app.state.dspark_window = dspark_window
+    client_counters = ClientRequestCounterRegistry(max_clients=256)
+    app.state.client_counters = client_counters
+
+    def _observe_dspark_window() -> None:
+        eng_cur = getattr(scheduler, "engine", None)
+        if eng_cur is not None:
+            ds_steps_v = getattr(eng_cur, "dspark_steps", None)
+            ds_acc_v = getattr(eng_cur, "dspark_accepted_total", None)
+            if ds_steps_v is not None and ds_acc_v is not None:
+                dspark_window.observe_cumulative(int(ds_steps_v), int(ds_acc_v))
+        split_src = getattr(scheduler, "dspark_split_totals", None)
+        if split_src is None and eng_cur is not None:
+            split_src = getattr(eng_cur, "dspark_split_totals", None)
+        if split_src is not None:
+            split_map = split_src() if callable(split_src) else split_src
+            if isinstance(split_map, dict) and split_map:
+                dspark_window.observe_splits_cumulative(split_map, baseline_zero=True)
     proactive_compactor = ProactiveCompactionCoordinatorV3(
         advertised_context=eff_advertised_context,
         clock=clock_fn,
@@ -1523,6 +1631,15 @@ def build_v3_app(
         wd_status = hang_watchdog.status()
         watchdog_stalled = bool(wd_status["stalled"])
         watchdog_healthy = bool(wd_status["healthy"]) and scheduler_alive
+        oldest_stalled = None
+        sampler = getattr(scheduler, "oldest_request_progress", None)
+        if callable(sampler):
+            try:
+                oldest_stalled = sampler()
+            except Exception:
+                oldest_stalled = None
+        if oldest_stalled is None and isinstance(wd_status, dict):
+            oldest_stalled = wd_status.get("oldest_stalled_request")
         # Lock-free cached HBM telemetry (seeded once on startup or first unstalled /health read;
         # NEVER calls devices[0].memory_stats() on steady-state or stalled /health polls).
         m_gib = _read_or_seed_chip0_hbm_gib(stalled=watchdog_stalled)
@@ -1574,6 +1691,7 @@ def build_v3_app(
             "watchdog_stalled": watchdog_stalled,
             "watchdog_phase": wd_status["phase"],
             "watchdog_stall_seconds": wd_status["stall_seconds"],
+            "oldest_stalled_request": oldest_stalled,
             "max_context": max_context,
             "chip0_hbm_gib": round(m_gib, 2),
         }
@@ -1618,9 +1736,9 @@ def build_v3_app(
 
     def _collect_metrics_snapshot() -> dict[str, Any]:
         eng = scheduler.engine
+        _observe_dspark_window()
         ds_steps = int(getattr(eng, "dspark_steps", 0))
         ds_acc = int(getattr(eng, "dspark_accepted_total", 0))
-        dspark_window.observe_cumulative(ds_steps, ds_acc)
         avg_acc = (ds_acc / ds_steps) if ds_steps > 0 else 0.0
         pc_stats = _prefix_cache_stats_sync(eng, {"enabled": False})
         n_active = len(scheduler._active)
@@ -1629,14 +1747,17 @@ def build_v3_app(
         inflight, idle_s = activity.snapshot(
             scheduler_busy=(n_active > 0 or n_prefill > 0 or n_pending > 0)
         )
+        dspark_win_stats = dspark_window.stats()
         out_metrics: dict[str, Any] = {
             "model_id": model_id,
             "total_requests": activity.total_requests,
             "total_prefill_tokens": int(getattr(eng, "total_prefill_tokens", 0)),
             "total_decode_tokens": int(getattr(eng, "total_decode_tokens", 0)),
+            "by_client": client_counters.snapshot(),
             "dspark_steps": ds_steps,
             "dspark_avg_accepted_per_step": round(avg_acc, 3),
-            "window_dspark_avg_accepted": round(dspark_window.window_avg_accepted(), 4),
+            "window_dspark_avg_accepted": round(float(dspark_win_stats["window_dspark_avg_accepted"]), 4),
+            "dspark_window": dspark_win_stats,
             "prefix_cache": pc_stats,
             "turn_token_cache": turn_token_cache.stats(),
             "auto_pin": {
@@ -2665,7 +2786,7 @@ def build_v3_app(
         call: Any, item: dict[str, Any], *, anthropic: bool = False
     ) -> JSONResponse:
         if item.get("http_status") == 503:
-            call.record_error("overloaded")
+            call.record_error("overloaded", item=item)
             err = {
                 "type": "overloaded_error" if anthropic else "server_error",
                 "code": item.get("error_code") or "overloaded",
@@ -2677,7 +2798,7 @@ def build_v3_app(
                 headers=dict(call.response_headers),
             )
         if item.get("http_status") == 504:
-            call.record_error("deadline_exceeded")
+            call.record_error("deadline_exceeded", item=item)
             err = {
                 "type": "overloaded_error" if anthropic else "timeout_error",
                 "code": item.get("error_code") or "insufficient_budget_for_prefill",
@@ -2688,7 +2809,7 @@ def build_v3_app(
                 content={"type": "error", "error": err} if anthropic else {"error": err},
                 headers=dict(call.response_headers),
             )
-        call.record_error("scheduler_error")
+        call.record_error("scheduler_error", item=item)
         if anthropic:
             return JSONResponse(
                 status_code=500,
@@ -2753,6 +2874,7 @@ def build_v3_app(
             enforce_rate_limits: bool = True,
         ) -> None:
             self.tenant_id = tenant_id
+            self.client = resolve_client_tag(headers, tenant_id)
             self.qos_tier = qos_tier
             self.headers = headers if headers is not None else {}
             self.request = request
@@ -2760,22 +2882,54 @@ def build_v3_app(
             self.large_body = large_body
             self.track_activity = track_activity
             self.enforce_rate_limits = enforce_rate_limits
+            self._clock = clock_fn
+            self.t0 = float(clock_fn())
             self.cancelled = threading.Event()
             self._error_code: Optional[str] = None
             self.reservation_id: Optional[str] = None
             self.response_headers: dict[str, str] = {}
             self.idem_lease: Optional[IdempotencyAcquireResultV3] = None
             self.sse_stream_buf: Optional[Any] = None
+            self.request_id: str = ""
+            self.prompt_tokens: int = 0
+            self.cached_tokens: int = 0
+            self.device_prefilled_tokens: int = 0
+            self.decoded_tokens: int = 0
             self.output_tokens: int = 0
+            self.accounting: Optional[dict[str, Any]] = None
             self.span: Optional[_SLOSpan] = None
             self.activity_entered: bool = False
+            self._ever_entered_activity: bool = False
+            self._accounting_recorded: bool = False
+            self._idempotency_replayed: bool = False
             self.closed: bool = False
 
-        def record_error(self, code: str) -> None:
+        def elapsed_ms(self) -> float:
+            return max(0.0, (float(self._clock()) - self.t0) * 1000.0)
+
+        def record_error(self, code: str, *, item: Optional[dict[str, Any]] = None) -> None:
             if self._error_code is None:
                 self._error_code = code
             if self.request_state is not None:
                 self.request_state.inference_error = code
+            if isinstance(item, dict):
+                acct = item.get("request_accounting")
+                if isinstance(acct, dict):
+                    self.accounting = acct
+                if item.get("prompt_tokens") is not None:
+                    self.prompt_tokens = max(self.prompt_tokens, max(0, int(item["prompt_tokens"])))
+                if item.get("cached_tokens") is not None:
+                    self.cached_tokens = max(self.cached_tokens, max(0, int(item["cached_tokens"])))
+                if item.get("completion_tokens") is not None:
+                    self.output_tokens = max(self.output_tokens, max(0, int(item["completion_tokens"])))
+                if item.get("device_prefilled_tokens") is not None:
+                    self.device_prefilled_tokens = max(
+                        self.device_prefilled_tokens, max(0, int(item["device_prefilled_tokens"]))
+                    )
+                elif item.get("done"):
+                    self.device_prefilled_tokens = max(
+                        self.device_prefilled_tokens, max(0, self.prompt_tokens - self.cached_tokens)
+                    )
 
         def reserve(
             self, prompt_tokens_count: int, max_output_tokens: int, *, anthropic: bool = False
@@ -2833,9 +2987,12 @@ def build_v3_app(
             if self.track_activity and not self.activity_entered:
                 activity.enter()
                 self.activity_entered = True
+                self._ever_entered_activity = True
             return self.span
 
         def bind_request(self, request_id: str, prompt_len: int) -> None:
+            self.request_id = str(request_id)
+            self.prompt_tokens = max(0, int(prompt_len))
             if self.span is not None:
                 self.span.bind_request(request_id, prompt_len)
 
@@ -2872,6 +3029,22 @@ def build_v3_app(
             if self.span is not None:
                 self.span.on_chunk()
 
+        def _fetch_scheduler_accounting(self) -> Optional[dict[str, Any]]:
+            if self.accounting is not None:
+                return self.accounting
+            if not self.request_id:
+                return None
+            pop_fn = getattr(scheduler, "pop_request_accounting", None)
+            if callable(pop_fn):
+                try:
+                    acct = pop_fn(self.request_id)
+                    if isinstance(acct, dict):
+                        self.accounting = acct
+                        return acct
+                except Exception:
+                    pass
+            return None
+
         def finish(
             self,
             *,
@@ -2879,25 +3052,99 @@ def build_v3_app(
             cached_tokens: int,
             completion_tokens: int,
             finish_reason: str,
+            accounting: Optional[dict[str, Any]] = None,
         ) -> None:
             try:
-                eng = getattr(scheduler, "engine", None)
-                ds_steps = getattr(eng, "dspark_steps", None) if eng is not None else None
-                ds_acc = getattr(eng, "dspark_accepted_total", None) if eng is not None else None
-                if ds_steps is not None and ds_acc is not None:
-                    dspark_window.observe_cumulative(int(ds_steps), int(ds_acc))
+                _observe_dspark_window()
             except Exception:
                 pass
-            self.output_tokens = int(completion_tokens)
+            if isinstance(accounting, dict):
+                self.accounting = accounting
+            acct = self._fetch_scheduler_accounting() or {}
+            p_toks = max(0, int(prompt_tokens))
+            c_toks = max(0, int(cached_tokens))
+            comp = max(0, int(completion_tokens))
+            dev_pf = (
+                max(0, int(acct["device_prefilled_tokens"]))
+                if "device_prefilled_tokens" in acct
+                else max(0, p_toks - c_toks)
+            )
+            dec_toks = (
+                max(comp, int(acct["decoded_tokens"]))
+                if "decoded_tokens" in acct
+                else comp
+            )
+            self.prompt_tokens = p_toks
+            self.cached_tokens = c_toks
+            self.device_prefilled_tokens = dev_pf
+            self.decoded_tokens = dec_toks
+            self.output_tokens = comp
             if self.output_tokens > 0 and _last_token_monotonic[0] is None:
                 _last_token_monotonic[0] = float(clock_fn())
             if self.span is not None:
                 self.span.finish(
-                    prompt_tokens=prompt_tokens,
-                    cached_tokens=cached_tokens,
-                    completion_tokens=completion_tokens,
+                    prompt_tokens=p_toks,
+                    cached_tokens=c_toks,
+                    completion_tokens=comp,
                     finish_reason=finish_reason,
+                    device_prefilled_tokens=dev_pf,
+                    is_error=False,
                 )
+            if not self._accounting_recorded:
+                self._accounting_recorded = True
+                client_counters.record(
+                    self.client,
+                    prompt_tokens=p_toks,
+                    cached_tokens=c_toks,
+                    device_prefilled_tokens=dev_pf,
+                    decoded_tokens=dec_toks,
+                    is_error=False,
+                )
+
+        def _finalize_error_accounting(self) -> None:
+            if self._accounting_recorded or self._idempotency_replayed:
+                return
+            self._accounting_recorded = True
+            try:
+                _observe_dspark_window()
+            except Exception:
+                pass
+            acct = self._fetch_scheduler_accounting() or {}
+            p_toks = max(0, int(acct.get("prompt_tokens", self.prompt_tokens) or 0))
+            c_toks = max(0, int(acct.get("cached_tokens", self.cached_tokens) or 0))
+            dev_pf = max(0, int(acct.get("device_prefilled_tokens", self.device_prefilled_tokens) or 0))
+            dec_toks = max(0, int(acct.get("decoded_tokens", self.output_tokens) or 0))
+            err_code = (
+                self._error_code
+                or (str(acct["error_code"]) if acct.get("error_code") else None)
+                or ("client_disconnected" if self.cancelled.is_set() else "error")
+            )
+            if self._error_code is None:
+                self._error_code = err_code
+            self.prompt_tokens = p_toks
+            self.cached_tokens = c_toks
+            self.device_prefilled_tokens = dev_pf
+            self.decoded_tokens = dec_toks
+            if self.span is not None and not self.span.recorded:
+                self.span.finish(
+                    prompt_tokens=p_toks,
+                    cached_tokens=c_toks,
+                    completion_tokens=dec_toks,
+                    finish_reason=f"error:{err_code}",
+                    device_prefilled_tokens=dev_pf,
+                    is_error=True,
+                )
+            if self.track_activity and not self._ever_entered_activity:
+                activity.record_completed_without_enter()
+                self._ever_entered_activity = True
+            client_counters.record(
+                self.client,
+                prompt_tokens=p_toks,
+                cached_tokens=c_toks,
+                device_prefilled_tokens=dev_pf,
+                decoded_tokens=dec_toks,
+                is_error=True,
+            )
 
         def incomplete_response(self, *, anthropic: bool = False) -> Optional[JSONResponse]:
             if self.span is None or self.span.recorded:
@@ -2919,6 +3166,11 @@ def build_v3_app(
             self.closed = True
             self.cancelled.set()
             log = logging.getLogger(__name__)
+            if not self._accounting_recorded and not self._idempotency_replayed:
+                try:
+                    self._finalize_error_accounting()
+                except Exception:
+                    log.exception("Could not finalize error accounting")
             if self.idem_lease is not None:
                 lease, self.idem_lease = self.idem_lease, None
                 try:
@@ -2950,7 +3202,7 @@ def build_v3_app(
                     activity.exit()
                 except Exception:
                     log.exception("Could not release the activity counter")
-            if _request_log_enabled():
+            if _request_log_enabled() and not self._idempotency_replayed:
                 _log_request(self)
 
     async def _await_leader_lease(scoped_key_hash: str) -> Optional[IdempotencyAcquireResultV3]:
@@ -3021,6 +3273,7 @@ def build_v3_app(
                         # observed leader generation rather than a later replacement.
                         acquisition = await _await_leader_lease(acquisition.scoped_key_hash)
                     if acquisition is not None and acquisition.cached_response_bytes is not None:
+                        call._idempotency_replayed = True
                         return Response(
                             content=acquisition.cached_response_bytes,
                             status_code=acquisition.cached_status_code or 200,
@@ -3040,6 +3293,8 @@ def build_v3_app(
             if isinstance(result, _GenerationStream):
                 streaming = True
                 return result
+            if isinstance(result, Response) and result.status_code >= 400 and call._error_code is None:
+                call.record_error(f"http_{result.status_code}")
             if call.idem_lease is not None or call.response_headers:
                 if not isinstance(result, Response):
                     result = JSONResponse(content=result, headers=call.response_headers)
@@ -3411,7 +3666,12 @@ def build_v3_app(
                             frame = sse_buf.flush_immediate("error")
                             if frame is not None:
                                 yield encode_flush(frame)
-                            call.record_error("generation_incomplete" if item is None else "scheduler_error")
+                            err_code_c = (
+                                "generation_incomplete"
+                                if item is None
+                                else str(item.get("error_code") or "scheduler_error")
+                            )
+                            call.record_error(err_code_c, item=item)
                             err_msg = "Generation ended without a terminal result." if item is None else item["error"]
                             evt = item if isinstance(item, dict) else {}
                             overloaded = _is_overloaded_error(http_status=evt.get("http_status"), code=str(evt.get("error_code") or ""))
@@ -3424,7 +3684,7 @@ def build_v3_app(
                                 yield encode_flush(frame)
                             s_tcs, bad_tc = _finalize_stream_tool_calls(s_tcs, tools, item["finish_reason"], tool_call_healer)
                             if bad_tc:
-                                call.record_error("tool_call_invalid")
+                                call.record_error("tool_call_invalid", item=item)
                                 bad_payload = {
                                     "error": {
                                         "message": "Assistant produced invalid tool-call arguments.",
@@ -3458,6 +3718,7 @@ def build_v3_app(
                                 cached_tokens=cached_n,
                                 completion_tokens=item["completion_tokens"],
                                 finish_reason=item["finish_reason"],
+                                accounting=item.get("request_accounting"),
                             )
                             fin = {
                                 "id": req_id,
@@ -3500,6 +3761,8 @@ def build_v3_app(
                             yield encode_delta({"tool_calls": stream_tcs})
                     yield b"data: [DONE]\n\n"
                 except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
+                    if not call._accounting_recorded:
+                        call.record_error("client_disconnected")
                     raise
                 except Exception as exc:
                     frame = sse_buf.flush_immediate("error")
@@ -3521,6 +3784,7 @@ def build_v3_app(
         cached_n = 0
         comp_n = 0
         first_finish = "stop"
+        branch_accts: list[dict[str, Any]] = []
         for branch in range(branches):
             if branch > 0:
                 try:
@@ -3570,6 +3834,8 @@ def build_v3_app(
                 )
             finish_reason = done_item["finish_reason"]
             branch_tokens = int(done_item["completion_tokens"])
+            if isinstance(done_item.get("request_accounting"), dict):
+                branch_accts.append(done_item["request_accounting"])
             comp_n += branch_tokens
             call.output_tokens = comp_n
             if branch == 0:
@@ -3631,11 +3897,30 @@ def build_v3_app(
 
         if fork_plan is not None:
             choices, comp_n = fork_coordinator.expand_and_format_openai_choices(fork_plan, outcomes)
+        merged_acct: Optional[dict[str, Any]] = None
+        if len(branch_accts) == 1:
+            merged_acct = branch_accts[0]
+        elif len(branch_accts) > 1:
+            merged_acct = {
+                "prompt_tokens": prompt_n,
+                "cached_tokens": cached_n,
+                "device_prefilled_tokens": sum(int(a.get("device_prefilled_tokens", 0)) for a in branch_accts),
+                "decoded_tokens": sum(int(a.get("decoded_tokens", 0)) for a in branch_accts),
+                "queued_ms": round(sum(float(a.get("queued_ms", 0.0)) for a in branch_accts), 3),
+                "prefilling_ms": round(sum(float(a.get("prefilling_ms", 0.0)) for a in branch_accts), 3),
+                "decoding_ms": round(sum(float(a.get("decoding_ms", 0.0)) for a in branch_accts), 3),
+                "paused_ms": round(sum(float(a.get("paused_ms", 0.0)) for a in branch_accts), 3),
+                "parked_ms": round(sum(float(a.get("parked_ms", 0.0)) for a in branch_accts), 3),
+                "resumed": any(bool(a.get("resumed", False)) for a in branch_accts),
+                "adaptive_verify": any(bool(a.get("adaptive_verify", False)) for a in branch_accts),
+                "padded_batch_size": max(int(a.get("padded_batch_size", 0)) for a in branch_accts),
+            }
         call.finish(
             prompt_tokens=prompt_n,
             cached_tokens=cached_n,
             completion_tokens=comp_n,
             finish_reason=first_finish,
+            accounting=merged_acct,
         )
 
         return {
@@ -3835,7 +4120,12 @@ def build_v3_app(
                         item_l = pending_get_l.result()
                         pending_get_l = None
                         if item_l is None or "error" in item_l:
-                            call.record_error("generation_incomplete" if item_l is None else "scheduler_error")
+                            err_code_l = (
+                                "generation_incomplete"
+                                if item_l is None
+                                else str(item_l.get("error_code") or "scheduler_error")
+                            )
+                            call.record_error(err_code_l, item=item_l)
                             err_l = "Generation ended without a terminal result." if item_l is None else item_l["error"]
                             yield f"data: {json.dumps({'error': {'message': err_l}})}\n\n".encode("utf-8")
                             return
@@ -3851,6 +4141,7 @@ def build_v3_app(
                                 cached_tokens=c_tok_l,
                                 completion_tokens=g_tok_l,
                                 finish_reason=fin_l,
+                                accounting=item_l.get("request_accounting"),
                             )
                             yield legacy_completions_bridge.format_sse_chunk(
                                 request_id=cmpl_id_l,
@@ -3883,6 +4174,10 @@ def build_v3_app(
                             )
                             text_offset += len(piece_l)
                     yield b"data: [DONE]\n\n"
+                except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
+                    if not call._accounting_recorded:
+                        call.record_error("client_disconnected")
+                    raise
                 finally:
                     if pending_get_l is not None and not pending_get_l.done():
                         pending_get_l.cancel()
@@ -3912,6 +4207,7 @@ def build_v3_app(
                     cached_tokens=cached_n_l,
                     completion_tokens=comp_n_l,
                     finish_reason=finish_reason_l,
+                    accounting=item_l.get("request_accounting"),
                 )
                 continue
             call.on_chunk()
@@ -4135,7 +4431,12 @@ def build_v3_app(
                         item = pending_get_r.result()
                         pending_get_r = None
                         if item is None or "error" in item:
-                            call.record_error("generation_incomplete" if item is None else "scheduler_error")
+                            err_code_r = (
+                                "generation_incomplete"
+                                if item is None
+                                else str(item.get("error_code") or "scheduler_error")
+                            )
+                            call.record_error(err_code_r, item=item)
                             err_r = "Generation ended without a terminal result." if item is None else item["error"]
                             evt_status = item.get("http_status") if isinstance(item, dict) else None
                             evt_code = str(item.get("error_code") or "") if isinstance(item, dict) else ""
@@ -4147,7 +4448,7 @@ def build_v3_app(
                             r_fin = item["finish_reason"]
                             sr_tools, bad_tc = _finalize_stream_tool_calls(sr_tools, resolved.tools, r_fin, tool_call_healer)
                             if bad_tc:
-                                call.record_error("tool_call_invalid")
+                                call.record_error("tool_call_invalid", item=item)
                                 for frame in assembler_r.fail("invalid_tool_call", "Assistant produced invalid tool-call arguments."):
                                     yield frame.encode_sse()
                                 return
@@ -4177,6 +4478,7 @@ def build_v3_app(
                                 cached_tokens=r_cn,
                                 completion_tokens=r_comp,
                                 finish_reason=r_fin,
+                                accounting=item.get("request_accounting"),
                             )
                             def _post_stream_responses_sync() -> Tuple[Any, ...]:
                                 _maybe_record_turn_tokens(
@@ -4245,6 +4547,8 @@ def build_v3_app(
                                 ):
                                     yield frame.encode_sse()
                 except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
+                    if not call._accounting_recorded:
+                        call.record_error("client_disconnected")
                     raise
                 except Exception as exc:
                     call.record_error("scheduler_error")
@@ -4285,6 +4589,7 @@ def build_v3_app(
                     cached_tokens=r_cached_n,
                     completion_tokens=r_comp_n,
                     finish_reason=r_finish,
+                    accounting=item.get("request_accounting"),
                 )
                 continue
             call.on_chunk()
@@ -4820,7 +5125,12 @@ def build_v3_app(
                             item = pending_get.result()
                             pending_get = None
                             if item is None or "error" in item:
-                                call.record_error("generation_incomplete" if item is None else "scheduler_error")
+                                err_code_a = (
+                                    "generation_incomplete"
+                                    if item is None
+                                    else str(item.get("error_code") or "scheduler_error")
+                                )
+                                call.record_error(err_code_a, item=item)
                                 err_a = "Generation ended without a terminal result." if item is None else item["error"]
                                 err_code_l = str((item or {}).get("error_code") or "").lower()
                                 http_st_a = (item or {}).get("http_status")
@@ -4934,6 +5244,8 @@ def build_v3_app(
                                     )
                                     yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
                     except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
+                        if not call._accounting_recorded:
+                            call.record_error("client_disconnected")
                         raise
                     except Exception as exc:
                         call.record_error("scheduler_error")
@@ -4961,7 +5273,7 @@ def build_v3_app(
                     fr = terminal["finish_reason"]
                     s_tcs_a, bad_tc = _finalize_stream_tool_calls(s_tcs_a, tools, fr, tool_call_healer)
                     if bad_tc:
-                        call.record_error("tool_call_invalid")
+                        call.record_error("tool_call_invalid", item=terminal)
                         c_err = _close_open_on_error()
                         if c_err:
                             yield c_err
@@ -4980,6 +5292,7 @@ def build_v3_app(
                         cached_tokens=int(terminal.get("cached_tokens", 0)),
                         completion_tokens=comp_n,
                         finish_reason=fr,
+                        accounting=terminal.get("request_accounting"),
                     )
                     await asyncio.to_thread(
                         partial(
@@ -5014,6 +5327,8 @@ def build_v3_app(
                     )
                     yield _sse_event("message_stop", {"type": "message_stop"})
                 except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
+                    if not call._accounting_recorded:
+                        call.record_error("client_disconnected")
                     raise
                 except Exception as exc:
                     call.record_error("scheduler_error")
@@ -5061,6 +5376,7 @@ def build_v3_app(
                     cached_tokens=cached_n_a,
                     completion_tokens=comp_n,
                     finish_reason=finish_reason,
+                    accounting=item.get("request_accounting"),
                 )
                 continue
             call.on_chunk()

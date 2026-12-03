@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Rolling SLO telemetry, goodput math, and load generation for the serving fleet.
 
 Three self-contained pieces, all CPU-only and dependency-light (stdlib only; ``httpx`` is imported lazily for the ASGI replay):
@@ -30,14 +31,14 @@ is stateless. `MultiAgentTraceLoadgenV3` builds deterministic traces from `seed`
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 import asyncio
 import json
 import math
 import random
 import threading
 import time
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 from .prometheus_fleet_exporter import quote_prometheus_label
 
@@ -125,9 +126,16 @@ class RollingSLORecorderV3:
         pld_accepted: int = 0,
         preempt_count: int = 0,
         finish_reason: str = "stop",
+        is_error: bool = False,
         now: Optional[float] = None,
     ) -> None:
         ts = float(self._clock() if now is None else now)
+        fr = str(finish_reason)
+        err_finish = (
+            bool(is_error)
+            or fr in ("error", "cancelled", "deadline_exceeded")
+            or fr.startswith("error:")
+        )
         rec = {
             "tenant_id": str(tenant_id),
             "ttft_ms": max(0.0, float(ttft_ms)),
@@ -140,9 +148,11 @@ class RollingSLORecorderV3:
             "dspark_accepted": int(dspark_accepted),
             "pld_accepted": int(pld_accepted),
             "preempt_count": int(preempt_count),
-            "finish_reason": str(finish_reason),
+            "finish_reason": fr,
+            "is_error": err_finish,
             "good": (
-                float(ttft_ms) <= self.ttft_slo_ms
+                not err_finish
+                and float(ttft_ms) <= self.ttft_slo_ms
                 and float(tpot_ms) <= self.tpot_slo_ms
                 and float(max_itl_ms) <= self.max_itl_slo_ms
             ),
@@ -355,6 +365,134 @@ class RollingSLORecorderV3:
         return "\n".join(lines) + "\n"
 
 
+def format_dspark_split_key(
+    padded_batch_size: int,
+    adaptive_verify: bool,
+    resumed: bool,
+) -> str:
+    """Format canonical DSpark split key: ``b{B}_adapt{0|1}_{warm|cold}``."""
+    b = max(1, int(padded_batch_size))
+    adapt = 1 if adaptive_verify else 0
+    warm_cold = "warm" if resumed else "cold"
+    return f"b{b}_adapt{adapt}_{warm_cold}"
+
+
+def _clean_delta_number(value: float) -> int | float:
+    val = float(value)
+    return int(val) if val.is_integer() else round(val, 4)
+
+
+def _sanitize_client_tag(raw: Any, *, max_length: int = 128) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+        return ""
+    return cleaned[:max_length]
+
+
+def resolve_client_tag(
+    headers: Any = None,
+    tenant_id: Optional[str] = None,
+    *,
+    max_length: int = 128,
+) -> str:
+    """Resolve client counter tag from ``x-torad-client`` / ``x-client-name`` / ``tenant_id`` / ``"default"``."""
+    if headers is not None:
+        get_fn = getattr(headers, "get", None)
+        if callable(get_fn):
+            for hdr_name in ("x-torad-client", "x-client-name"):
+                val = get_fn(hdr_name)
+                if val is None and isinstance(headers, Mapping):
+                    for k, v in headers.items():
+                        if isinstance(k, str) and k.lower() == hdr_name:
+                            val = v
+                            break
+                cleaned = _sanitize_client_tag(val, max_length=max_length)
+                if cleaned:
+                    return cleaned
+    cleaned_tenant = _sanitize_client_tag(tenant_id, max_length=max_length)
+    if cleaned_tenant:
+        return cleaned_tenant
+    return "default"
+
+
+class ClientRequestCounterRegistry:
+    """Thread-safe bounded-LRU per-client request & token counter registry."""
+
+    def __init__(self, *, max_clients: int = 256) -> None:
+        self.max_clients = max(1, int(max_clients))
+        self._lock = threading.Lock()
+        self._clients: OrderedDict[str, dict[str, int]] = OrderedDict()
+        self._totals: dict[str, int] = {
+            "requests": 0,
+            "errors": 0,
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "device_prefilled_tokens": 0,
+            "decoded_tokens": 0,
+        }
+        self._evicted_clients: int = 0
+
+    def record(
+        self,
+        client: str,
+        *,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        device_prefilled_tokens: int = 0,
+        decoded_tokens: int = 0,
+        is_error: bool = False,
+    ) -> None:
+        key = _sanitize_client_tag(client) or "default"
+        p_tok = max(0, int(prompt_tokens))
+        c_tok = max(0, int(cached_tokens))
+        dev_pf = max(0, int(device_prefilled_tokens))
+        dec_tok = max(0, int(decoded_tokens))
+        err_inc = 1 if is_error else 0
+        with self._lock:
+            self._totals["requests"] += 1
+            self._totals["errors"] += err_inc
+            self._totals["prompt_tokens"] += p_tok
+            self._totals["cached_tokens"] += c_tok
+            self._totals["device_prefilled_tokens"] += dev_pf
+            self._totals["decoded_tokens"] += dec_tok
+
+            rec = self._clients.get(key)
+            if rec is not None:
+                self._clients.move_to_end(key)
+            else:
+                while len(self._clients) >= self.max_clients:
+                    self._clients.popitem(last=False)
+                    self._evicted_clients += 1
+                rec = {
+                    "requests": 0,
+                    "errors": 0,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "device_prefilled_tokens": 0,
+                    "decoded_tokens": 0,
+                }
+                self._clients[key] = rec
+            rec["requests"] += 1
+            rec["errors"] += err_inc
+            rec["prompt_tokens"] += p_tok
+            rec["cached_tokens"] += c_tok
+            rec["device_prefilled_tokens"] += dev_pf
+            rec["decoded_tokens"] += dec_tok
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._clients.items()}
+
+    def totals(self) -> dict[str, int]:
+        with self._lock:
+            out = dict(self._totals)
+            out["tracked_clients"] = len(self._clients)
+            out["evicted_clients"] = self._evicted_clients
+            return out
+
+
 class RollingDeltaWindow:
     """Rolling window of cumulative-counter deltas over the last N observations.
 
@@ -363,13 +501,32 @@ class RollingDeltaWindow:
     last ``window`` observations. ``window_avg_accepted`` is the accepted
     tokens per step over that window, which is what rolls the DSpark
     acceptance check off the boot totals and onto recent behavior.
+
+    Also tracks per-split rolling deltas keyed by
+    ``(padded_batch_size, adaptive_verify, resumed_or_cold)`` (e.g.
+    ``"b1_adapt0_warm"``, ``"b1_adapt0_cold"``, ``"b8_adapt0_warm"``).
     """
 
-    def __init__(self, window: int = 64) -> None:
-        self.window = int(window)
+    def __init__(self, window: int = 64, *, max_splits: int = 128) -> None:
+        self.window = max(1, int(window))
+        self.max_splits = max(1, int(max_splits))
         self._deltas: deque[tuple[float, float]] = deque(maxlen=self.window)
         self._last: Optional[tuple[float, float]] = None
+        self._split_deltas: OrderedDict[str, deque[tuple[float, float]]] = OrderedDict()
+        self._split_last: dict[str, tuple[float, float]] = {}
         self._lock = threading.Lock()
+
+    def _get_split_queue_locked(self, split_key: str) -> deque[tuple[float, float]]:
+        q = self._split_deltas.get(split_key)
+        if q is not None:
+            self._split_deltas.move_to_end(split_key)
+            return q
+        while len(self._split_deltas) >= self.max_splits:
+            evicted_key, _ = self._split_deltas.popitem(last=False)
+            self._split_last.pop(evicted_key, None)
+        q = deque(maxlen=self.window)
+        self._split_deltas[split_key] = q
+        return q
 
     def observe_cumulative(self, steps: float, accepted: float) -> bool:
         """Observe cumulative (steps, accepted) counters; returns True if a delta was recorded."""
@@ -390,6 +547,86 @@ class RollingDeltaWindow:
             self._deltas.append((d_steps, d_acc))
             return True
 
+    def observe_split_delta(
+        self,
+        split_key: Optional[str] = None,
+        *,
+        padded_batch_size: int = 1,
+        adaptive_verify: bool = False,
+        resumed: bool = False,
+        steps_delta: float,
+        accepted_delta: float,
+    ) -> bool:
+        """Record a direct `(steps_delta, accepted_delta)` observation for one split."""
+        d_steps = float(steps_delta)
+        d_acc = float(accepted_delta)
+        if d_steps <= 0 or d_acc < 0:
+            return False
+        key = (
+            str(split_key)
+            if split_key
+            else format_dspark_split_key(padded_batch_size, adaptive_verify, resumed)
+        )
+        with self._lock:
+            q = self._get_split_queue_locked(key)
+            q.append((d_steps, d_acc))
+            return True
+
+    def observe_split_cumulative(
+        self,
+        split_key: str,
+        steps: float,
+        accepted: float,
+        *,
+        baseline_zero: bool = False,
+    ) -> bool:
+        """Observe cumulative `(steps, accepted)` for a split key; returns True if a delta was recorded."""
+        key = str(split_key)
+        cur_steps = float(steps)
+        cur_acc = float(accepted)
+        with self._lock:
+            prev = self._split_last.get(key)
+            if prev is None:
+                if not baseline_zero:
+                    self._split_last[key] = (cur_steps, cur_acc)
+                    return False
+                last_steps, last_acc = 0.0, 0.0
+            else:
+                last_steps, last_acc = prev
+            d_steps = cur_steps - last_steps
+            d_acc = cur_acc - last_acc
+            if d_steps < 0 or d_acc < 0:
+                self._split_last[key] = (cur_steps, cur_acc)
+                return False
+            self._split_last[key] = (cur_steps, cur_acc)
+            if d_steps == 0:
+                return False
+            q = self._get_split_queue_locked(key)
+            q.append((d_steps, d_acc))
+            return True
+
+    def observe_splits_cumulative(
+        self,
+        split_totals: Mapping[str, Mapping[str, float | int]],
+        *,
+        baseline_zero: bool = False,
+    ) -> int:
+        """Observe a map of `{split_key: {'steps': ..., 'accepted': ...}}` cumulative counters."""
+        recorded = 0
+        for split_key, rec in split_totals.items():
+            if not isinstance(rec, Mapping):
+                continue
+            steps = rec.get("steps", 0)
+            accepted = rec.get("accepted", rec.get("accepted_tokens", 0))
+            if self.observe_split_cumulative(
+                str(split_key),
+                float(steps),
+                float(accepted),
+                baseline_zero=baseline_zero,
+            ):
+                recorded += 1
+        return recorded
+
     def window_avg_accepted(self) -> float:
         with self._lock:
             total_steps = sum(d[0] for d in self._deltas)
@@ -397,14 +634,37 @@ class RollingDeltaWindow:
                 return 0.0
             return sum(d[1] for d in self._deltas) / total_steps
 
+    def _split_stats_locked(self) -> dict[str, dict[str, float | int]]:
+        out: dict[str, dict[str, float | int]] = {}
+        for key in sorted(self._split_deltas):
+            q = self._split_deltas[key]
+            total_steps = sum(d[0] for d in q)
+            total_acc = sum(d[1] for d in q)
+            out[key] = {
+                "observations": len(q),
+                "steps_delta": _clean_delta_number(total_steps),
+                "accepted_delta": _clean_delta_number(total_acc),
+                "mean_accepted_per_step": round(total_acc / total_steps, 4) if total_steps > 0 else 0.0,
+            }
+        return out
+
+    def split_stats(self) -> dict[str, dict[str, float | int]]:
+        with self._lock:
+            return self._split_stats_locked()
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             total_steps = sum(d[0] for d in self._deltas)
             total_acc = sum(d[1] for d in self._deltas)
+            mean_acc = total_acc / total_steps if total_steps > 0 else 0.0
             return {
                 "window": self.window,
                 "observations": len(self._deltas),
-                "window_dspark_avg_accepted": total_acc / total_steps if total_steps > 0 else 0.0,
+                "steps_delta": _clean_delta_number(total_steps),
+                "accepted_delta": _clean_delta_number(total_acc),
+                "window_dspark_avg_accepted": mean_acc,
+                "mean_accepted_per_step": round(mean_acc, 4),
+                "by_split": self._split_stats_locked(),
             }
 
 
