@@ -496,9 +496,11 @@ def _make_cpu_parallel_moe_tp4_quantizer(
     num_chips: int,
     group_size: int,
     *,
-    num_threads: int = 48,
+    num_threads: int | None = None,
 ):
     """Multi-threaded L3-local NumPy MoE dequant+W4A8 packer (10x lower RSS & 3x faster than XLA CPU gather)."""
+    if num_threads is None:
+        num_threads = min(24, max(1, os.cpu_count() or 8))
     i_loc = inter // num_chips
     k_groups = w4a8_padded_num_groups(hidden, group_size)
     n_g_full = inter // group_size
@@ -1344,6 +1346,18 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         _emit_static_leaf(upload_pool, "main.lm_head_sc", "bfloat16", (v_loc,), lm_sc_chips)
         del lm_i8_chips, lm_sc_chips
 
+        if dspark_leaves is not None:
+            for f in TunedDSparkWeightsV3._fields:
+                if f in _DSPARK_SCALAR_FIELDS:
+                    continue
+                dname = f"dspark.{f}"
+                dt_name, pshape, per_chip_arrs = dspark_leaves[dname]
+                _emit_static_leaf(upload_pool, dname, dt_name, pshape, per_chip_arrs)
+            dspark_leaves.clear()
+            dspark_leaves = None
+        while inflight:
+            _drain_one()
+
         # 4. Pipelined 48-layer streaming loop (1-layer lookahead HTTP Range prefetch)
         prefetch_pool = ThreadPoolExecutor(max_workers=1)
         next_fut: Future[dict[str, bytearray]] | None = (
@@ -1572,15 +1586,6 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                         "chunks": moe_chunk_descs[mname],
                     }
                 )
-
-        if dspark_leaves is not None:
-            for f in TunedDSparkWeightsV3._fields:
-                if f in _DSPARK_SCALAR_FIELDS:
-                    continue
-                dname = f"dspark.{f}"
-                dt_name, pshape, per_chip_arrs = dspark_leaves[dname]
-                _emit_static_leaf(upload_pool, dname, dt_name, pshape, per_chip_arrs)
-            dspark_leaves.clear()
 
         # Upload per-chip bundles
         bundle_files: list[dict[str, Any]] = []
