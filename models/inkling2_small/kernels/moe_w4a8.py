@@ -3006,6 +3006,10 @@ def w4a16_moe_tp4_small_dedup_pallas(
 
     n_tok = int(x_bf16.shape[0])
     k_top = int(topk_ids.shape[1])
+    if n_tok < 1 or n_tok > 8:
+        raise ValueError(f"w4a16_moe_tp4_small_dedup_pallas expects 1 <= n_tok <= 8, got {n_tok}")
+    if k_top < 1:
+        raise ValueError(f"w4a16_moe_tp4_small_dedup_pallas expects k_top >= 1, got {k_top}")
     n_routes = n_tok * k_top
     pad_t = 8 - n_tok
     x8 = jnp.pad(x_bf16.astype(jnp.bfloat16), ((0, pad_t), (0, 0))) if pad_t > 0 else x_bf16.astype(jnp.bfloat16)
@@ -3078,14 +3082,12 @@ def w4a16_moe_tp4_small_dedup_pallas(
                     def _alloc_slot():
                         slot_map_s[eid] = cur
                         u_exp_s[cur] = eid
-                        cbase = cur * jnp.int32(8)
                         for r in range(8):
-                            u_rw_s[cbase + jnp.int32(r)] = jnp.float32(0.0)
+                            u_rw_s[cur, r] = jnp.float32(0.0)
                         n_uniq_s[0] = cur + jnp.int32(1)
 
                     eff_slot = jnp.where(is_new, cur, slot)
-                    rw_idx = eff_slot * jnp.int32(8) + tok
-                    u_rw_s[rw_idx] = u_rw_s[rw_idx] + rw
+                    u_rw_s[eff_slot, tok] = u_rw_s[eff_slot, tok] + rw
 
                 return None
 
@@ -3128,7 +3130,7 @@ def w4a16_moe_tp4_small_dedup_pallas(
                 _start_gu(0, u_exp_s[tc])
                 xi8, xsc = _tp4_quantize_vmem_i8(xr[...].astype(jnp.float32))
                 x_i8_vmem[...] = xi8
-                x_sc_vmem[...] = jnp.broadcast_to(xsc, (8, 128))
+                x_sc_vmem[...] = xsc
                 acc_out_vmem[...] = jnp.zeros((8, d_dim), dtype=jnp.float32)
 
                 def _step_body(st, _):
@@ -3137,9 +3139,12 @@ def w4a16_moe_tp4_small_dedup_pallas(
                     sl = st & jnp.int32(1)
                     nsl = (st + jnp.int32(1)) & jnp.int32(1)
                     x_i8_reg = x_i8_vmem[...]
-                    x_sc_reg = x_sc_vmem[:, 0:1]
+                    x_sc_reg = x_sc_vmem[...]
 
                     _start_dn(sl, eid)
+                    @pl.when(st + jnp.int32(1) < my_steps)
+                    def _pref_next():
+                        _start_gu(nsl, u_exp_s[(st + jnp.int32(1)) * jnp.int32(2) + tc])
                     _wait_gu(sl, eid)
                     acc_gu = _tp4_accum_gu_w4a8_spillfree(
                         jnp.zeros((8, two_i), dtype=jnp.float32),
@@ -3159,13 +3164,8 @@ def w4a16_moe_tp4_small_dedup_pallas(
                         situ_linear_beta=situ_linear_beta,
                     )
                     hi8, hsc = _tp4_quantize_vmem_i8(hf)
-                    base = u_idx * jnp.int32(8)
-                    row_rw = jnp.stack([u_rw_s[base + jnp.int32(r)] for r in range(8)], axis=0)[:, None]
+                    row_rw = jnp.stack([u_rw_s[u_idx, r] for r in range(8)], axis=0)[:, None]
                     srw = hsc * row_rw
-
-                    @pl.when(st + jnp.int32(1) < my_steps)
-                    def _pref_next():
-                        _start_gu(nsl, u_exp_s[(st + jnp.int32(1)) * jnp.int32(2) + tc])
 
                     _wait_dn(sl, eid)
                     for sub in range(n_dn_sub):
@@ -3218,11 +3218,11 @@ def w4a16_moe_tp4_small_dedup_pallas(
                         pltpu.VMEM((2, i_loc, d_dim), jnp.int4),
                         pltpu.VMEM((2, dn_sc_rows, d_dim), w_dn_sc.dtype),
                         pltpu.VMEM((8, k_dim), jnp.int8),
-                        pltpu.VMEM((8, 128), jnp.float32),
+                        pltpu.VMEM((8, 1), jnp.float32),
                         pltpu.VMEM((8, d_dim), jnp.float32),
                         pltpu.SMEM((n_experts,), jnp.int32),
                         pltpu.SMEM((m_r,), jnp.int32),
-                        pltpu.SMEM((m_r * 8,), jnp.float32),
+                        pltpu.SMEM((m_r, 8), jnp.float32),
                         pltpu.SMEM((1,), jnp.int32),
                         pltpu.SemaphoreType.DMA((2,)),
                         pltpu.SemaphoreType.DMA((2,)),
