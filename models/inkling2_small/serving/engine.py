@@ -1454,14 +1454,17 @@ def _target_forward_core(
             inp_q_3d = inp_q[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp_q
             sinks = jnp.dot(inp_q_3d.astype(jnp.float32), glob_w.w_sink[blk_idx].astype(jnp.float32)).astype(jnp.bfloat16)
 
-        inp_k_3d = inp_k[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp_k
-        inp_v_3d = inp_v[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp_v
-        k_raw = w8a8_dense_linear(inp_k_3d, W8A8DenseWeight(glob_w.w_k_i8[blk_idx], glob_w.w_k_sc[blk_idx]))
-        v_raw = w8a8_dense_linear(inp_v_3d, W8A8DenseWeight(glob_w.w_v_i8[blk_idx], glob_w.w_v_sc[blk_idx]))
+        # Fused Global K/V Pallas W8A8 GEMMs (eliminates 16 stacked-weight XLA gathers & quant/dequant chains/step)
+        k_raw_p = w8a8_dense_pallas_v3(inp_k, glob_w.w_k_i8, glob_w.w_k_sc, layer_idx=blk_idx_arr)
+        v_raw_p = w8a8_dense_pallas_v3(inp_v, glob_w.w_v_i8, glob_w.w_v_sc, layer_idx=blk_idx_arr)
+        k_raw = k_raw_p[0:1].reshape(1, 1, -1) if pad_m1_to_8 else k_raw_p
+        v_raw = v_raw_p[0:1].reshape(1, 1, -1) if pad_m1_to_8 else v_raw_p
         if glob_w.w_k_i8.shape[-1] == GLOB_KV_DYN_PADDED_COLS:
             k_p, k_dyn = split_glob_kv_dyn(k_raw)
             v_p, v_dyn = split_glob_kv_dyn(v_raw)
         else:
+            inp_k_3d = inp_k[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp_k
+            inp_v_3d = inp_v[0:1].reshape(1, 1, HIDDEN_SIZE) if pad_m1_to_8 else inp_v
             k_p, v_p = k_raw, v_raw
             k_dyn = jnp.dot(inp_k_3d.astype(jnp.float32), glob_w.k_conv_proj[blk_idx].astype(jnp.float32)).reshape(
                 bsz, q_len, 2, SCONV_KERNEL_SIZE
@@ -2285,8 +2288,8 @@ def _dspark_commit_core(
     p_idx_swa = pos_swa_safe[:, None, :]                    # (B, 1, N_tok)
     for il in range(5):
         ctx_h = _rms_norm(all_mixed[il], dw.dflare_norm[il], RMS_NORM_EPS)  # (B, N_tok, D)
-        # Fused W8A8 KV context projection: [w_k_ctx(256), w_v_ctx(256)] -> 512
-        kv_c = w8a8_dense_linear(ctx_h, W8A8DenseWeight(dw.w_kv_ctx_i8[il], dw.w_kv_ctx_sc[il]))
+        # Fused Pallas W8A8 KV context projection: [w_k_ctx(256), w_v_ctx(256)] -> 512
+        kv_c = w8a8_dense_pallas_v3(ctx_h, dw.w_kv_ctx_i8, dw.w_kv_ctx_sc, layer_idx=il)
         k_c = kv_c[..., 0:256].reshape(bsz, n_t, 2, HEAD_DIM)
         v_c = kv_c[..., 256:512].reshape(bsz, n_t, 2, HEAD_DIM)
         k_c = dspark_rms_rope_v3(k_c, dw.k_ctx_norm[il], positions, freq_base=rope_freq_base, eps=RMS_NORM_EPS)

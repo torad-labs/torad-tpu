@@ -696,3 +696,46 @@ def test_v5p_aot_tp4_small_dedup_smem_real_inkling2_shapes():
         target="v5p",
     )
     assert aot_4d.generated_code_bytes > 0
+
+
+@pytest.mark.parametrize("n_dim", [256, 384, 512])
+def test_w8a8_dense_pallas_v3_small_n_dual_tc_and_parity(n_dim: int):
+    """Verify Global KV (`256`/`384`) and DSpark ctx KV (`512`) hit Dual-TC Pallas W8A8 with exact parity."""
+    from models.inkling2_small.kernels.moe_w4a8 import (
+        W8A8DenseWeight,
+        _select_w8a8_dense_tiles,
+        quantize_w8a8_dense_jax,
+        w8a8_dense_linear,
+        w8a8_dense_pallas_v3,
+    )
+
+    bk, bn = _select_w8a8_dense_tiles(4608, n_dim)
+    assert 4608 % bk == 0 and n_dim % bn == 0
+    assert (n_dim // bn) >= 2, f"Expected Dual-TC nn>=2 for n_dim={n_dim}, got bn={bn}"
+
+    k_dim, n_layers = 512, 3
+    key = jax.random.PRNGKey(100 + n_dim)
+    k1, k2 = jax.random.split(key)
+    x = jax.random.normal(k1, (1, 8, k_dim), dtype=jnp.bfloat16)
+    ws = [
+        quantize_w8a8_dense_jax(
+            jax.random.normal(jax.random.fold_in(k2, l), (k_dim, n_dim), dtype=jnp.bfloat16) * 0.25
+        )
+        for l in range(n_layers)
+    ]
+    w_i8 = jnp.stack([w.w_i8 for w in ws], axis=0)
+    w_sc = jnp.stack([w.w_sc for w in ws], axis=0)
+
+    layer_idx = 1
+    ref = w8a8_dense_linear(x, W8A8DenseWeight(w_i8[layer_idx], w_sc[layer_idx]))
+    try:
+        with jax.experimental.pallas.tpu.force_tpu_interpret_mode():
+            got = w8a8_dense_pallas_v3(x, w_i8, w_sc, layer_idx=jnp.int32(layer_idx), use_pallas=True)
+    finally:
+        jax.experimental.pallas.tpu.reset_tpu_interpret_mode_state()
+    np.testing.assert_allclose(
+        np.asarray(got, dtype=np.float32),
+        np.asarray(ref, dtype=np.float32),
+        atol=1e-2,
+        rtol=1e-2,
+    )

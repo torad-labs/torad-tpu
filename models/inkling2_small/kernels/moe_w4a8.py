@@ -31,7 +31,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import math
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -268,8 +268,10 @@ def _select_w8a8_dense_tiles(k_dim: int, n_dim: int) -> tuple[int, int]:
     if (n_dim // 2) % 128 == 0 and (n_dim // 2) <= 2304 and (n_dim // 2) >= 128:
         bn = n_dim // 2
     else:
+        max_bn = min(n_dim // 2, 2304) if n_dim >= 256 else min(n_dim, 2304)
+        max_bn = (max_bn // 128) * 128
         bn = 128
-        for cand in range(min(n_dim, 2304), 127, -128):
+        for cand in range(max_bn, 127, -128):
             if n_dim % cand == 0:
                 bn = cand
                 break
@@ -323,7 +325,7 @@ def w8a8_dense_pallas_v3(
         or m_orig == 0
         or m_orig > 256
         or k_dim < 512
-        or n_dim < 512
+        or n_dim < 256
         or (k_dim % 128 != 0)
         or (n_dim % 128 != 0)
     ):
