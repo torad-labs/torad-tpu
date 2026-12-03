@@ -143,7 +143,7 @@ from models.inkling2_small.serving.scheduler import (
 )
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
-from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
+from models.inkling2_small.serving.slo_telemetry import RollingDeltaWindow, RollingSLORecorderV3
 from models.inkling2_small.serving.spot_preemption_live_evacuator import (
     EvacuableSessionCandidate,
     SpotPreemptionEvacuatorV3,
@@ -551,6 +551,113 @@ def _invalid_request(message: str, *, anthropic: bool = False) -> JSONResponse:
         content={"type": "error", "error": error} if anthropic else {"error": error},
     )
 
+_REQUEST_LOG = logging.getLogger("torad_tpu.requests")
+
+
+def _request_log_enabled() -> bool:
+    return os.environ.get("TORAD_TPU_REQUEST_LOG", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _log_request(call: "_GenerationCall") -> None:
+    usage = getattr(call.span, "usage", None) if call.span is not None else None
+    if not isinstance(usage, dict):
+        usage = {
+            "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0,
+            "ttft_ms": 0.0, "decode_ms": 0.0, "e2e_ms": 0.0, "finish_reason": None,
+        }
+    request_id = getattr(call.span, "request_id", "") if call.span is not None else ""
+    payload = {
+        "request_id": request_id,
+        "tenant_id": call.tenant_id,
+        "qos_tier": call.qos_tier,
+        "prompt_tokens": usage.get("prompt_tokens", 0),
+        "cached_tokens": usage.get("cached_tokens", 0),
+        "completion_tokens": usage.get("completion_tokens", 0),
+        "ttft_ms": usage.get("ttft_ms", 0.0),
+        "decode_ms": usage.get("decode_ms", 0.0),
+        "e2e_ms": usage.get("e2e_ms", 0.0),
+        "finish_reason": usage.get("finish_reason"),
+        "error": call._error_code,
+    }
+    try:
+        _REQUEST_LOG.info(json.dumps(payload, separators=(",", ":"), default=str))
+    except Exception:
+        pass
+
+
+_DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
+
+
+def _max_body_bytes() -> int:
+    try:
+        return max(1, int(os.environ.get("TORAD_TPU_MAX_BODY_BYTES", str(_DEFAULT_MAX_BODY_BYTES))))
+    except ValueError:
+        return _DEFAULT_MAX_BODY_BYTES
+
+
+def _request_body_too_large(size: int, limit: int, *, anthropic: bool) -> JSONResponse:
+    error = {
+        "type": "invalid_request_error",
+        "message": f"Request body too large: {size} bytes exceeds the {limit} byte limit.",
+    }
+    return JSONResponse(
+        status_code=413,
+        content={"type": "error", "error": error} if anthropic else {"error": error},
+    )
+
+
+def _retry_error_status(status: int) -> bool:
+    return status in (503, 504)
+
+
+def _is_overloaded_error(*, http_status: Optional[int] = None, code: str = "") -> bool:
+    if http_status in (429, 503, 504):
+        return True
+    code_l = code.lower()
+    return any(k in code_l for k in ("kv", "overload", "deadline", "budget", "capacity"))
+
+
+def _exception_is_overloaded(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(k in text for k in ("kv", "overload", "deadline", "budget", "capacity", "timeout"))
+
+
+def _finalize_stream_tool_calls(
+    tool_calls: Sequence[dict[str, Any]],
+    tools: Any,
+    finish_reason: Optional[str],
+    healer: Any,
+) -> Tuple[list, list[int]]:
+    """Validate/heal tool calls at stream end.
+
+    Returns ``(calls, bad_indices)``. Truncated finishes ("length") keep their
+    partial arguments and are never flagged bad; on a complete finish,
+    arguments that are neither valid JSON nor healable are reported in
+    ``bad`` so the caller can fail loudly instead of committing them.
+    """
+    if not tool_calls:
+        return [], []
+    if finish_reason == "length":
+        return list(tool_calls), []
+    if tools and healer is not None:
+        healed, audits = healer.validate_and_heal_batch(tool_calls, tools)
+        bad = [i for i, a in enumerate(audits) if getattr(a, "status", None) == "invalid_json"]
+        return list(healed), bad
+    healed = []
+    bad = []
+    for i, tc in enumerate(tool_calls):
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        args = fn.get("arguments") if isinstance(fn, dict) else None
+        if isinstance(args, str) and args.strip():
+            try:
+                json.loads(args)
+            except ValueError:
+                bad.append(i)
+        healed.append(tc)
+    return healed, bad
+
 
 class _GenerationStream(StreamingResponse):
     """Own request resources even if ASGI fails while sending response start/frames."""
@@ -635,6 +742,29 @@ def _sse_event(event_name: str, data: dict[str, Any]) -> bytes:
 # ---------------------------------------------------------------------------
 # FastAPI App (OpenAI + Anthropic + Health/Metrics)
 # ---------------------------------------------------------------------------
+
+
+class _RetryAfterMiddleware:
+    """Stamp ``Retry-After: 1`` on 503/504 responses so clients back off briefly."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_retry_after(message: Any) -> None:
+            if message.get("type") == "http.response.start" and message.get("status") in (503, 504):
+                hdrs = MutableHeaders(raw=message["headers"])
+                if "retry-after" not in hdrs:
+                    hdrs["retry-after"] = "1"
+            await send(message)
+
+        await self.app(scope, receive, send_with_retry_after)
+
+
 _GCP_PREEMPTED_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/preempted"
 _GCP_MAINTENANCE_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/maintenance-event"
 
@@ -703,6 +833,7 @@ class _SLOSpan:
         self.t_prev: Optional[float] = None
         self.max_itl_ms: float = 0.0
         self.trace_usage: dict[str, Any] = {}
+        self.usage: dict[str, Any] = {}
         self.completion_tokens = 0
         self.recorded: bool = False
         self.released: bool = False
@@ -761,6 +892,15 @@ class _SLOSpan:
         p_toks = int(prompt_tokens)
         c_toks = int(cached_tokens)
         self.completion_tokens = comp
+        self.usage = {
+            "prompt_tokens": p_toks,
+            "cached_tokens": c_toks,
+            "completion_tokens": comp,
+            "ttft_ms": round(ttft_ms, 3),
+            "decode_ms": round(decode_ms, 3),
+            "e2e_ms": round(e2e_ms, 3),
+            "finish_reason": str(finish_reason),
+        }
         self.trace_usage = dict(
             input_tokens=p_toks,
             cached_input_tokens=c_toks,
@@ -1186,6 +1326,7 @@ def build_v3_app(
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)", lifespan=lifespan)
     trace_recorder = GenAITracePropagatorAndRecorderV3()
     app.state.trace_recorder = trace_recorder
+    app.add_middleware(_RetryAfterMiddleware)
     app.add_middleware(_InferenceMiddleware, recorder=trace_recorder, model=model_id)
     deadline_propagator = DeadlineBudgetPropagatorV3(clock=clock_fn)
     app.state.deadline_propagator = deadline_propagator
@@ -1207,6 +1348,8 @@ def build_v3_app(
     app.state.preemption_watcher = preempt_watcher
     slo_recorder = RollingSLORecorderV3(clock=clock_fn)
     app.state.slo_recorder = slo_recorder
+    dspark_window = RollingDeltaWindow(window=64)
+    app.state.dspark_window = dspark_window
     proactive_compactor = ProactiveCompactionCoordinatorV3(
         advertised_context=eff_advertised_context,
         clock=clock_fn,
@@ -1477,6 +1620,7 @@ def build_v3_app(
         eng = scheduler.engine
         ds_steps = int(getattr(eng, "dspark_steps", 0))
         ds_acc = int(getattr(eng, "dspark_accepted_total", 0))
+        dspark_window.observe_cumulative(ds_steps, ds_acc)
         avg_acc = (ds_acc / ds_steps) if ds_steps > 0 else 0.0
         pc_stats = _prefix_cache_stats_sync(eng, {"enabled": False})
         n_active = len(scheduler._active)
@@ -1492,6 +1636,7 @@ def build_v3_app(
             "total_decode_tokens": int(getattr(eng, "total_decode_tokens", 0)),
             "dspark_steps": ds_steps,
             "dspark_avg_accepted_per_step": round(avg_acc, 3),
+            "window_dspark_avg_accepted": round(dspark_window.window_avg_accepted(), 4),
             "prefix_cache": pc_stats,
             "turn_token_cache": turn_token_cache.stats(),
             "auto_pin": {
@@ -1729,8 +1874,11 @@ def build_v3_app(
             moe_stats=(moe_an.stats() if moe_an is not None else None),
             governor_stats=(cl_gov_fn() if callable(cl_gov_fn) else None),
         )
+        prom = slo_recorder.render_prometheus(
+            extra_gauges={"inkling_dspark_window_avg_accepted": dspark_window.window_avg_accepted()}
+        )
         return PlainTextResponse(
-            slo_recorder.render_prometheus() + quota_ledger.render_prometheus() + comp_prom,
+            prom + quota_ledger.render_prometheus() + comp_prom,
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
@@ -2074,8 +2222,18 @@ def build_v3_app(
     async def _parse_json_body(
         request: Request, *, anthropic: bool = False
     ) -> Tuple[Optional[dict[str, Any]], Optional[JSONResponse]]:
+        limit = _max_body_bytes()
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > limit:
+                    return None, _request_body_too_large(int(content_length), limit, anthropic=anthropic)
+            except ValueError:
+                pass
         try:
             raw_bytes = await request.body()
+            if len(raw_bytes) > limit:
+                return None, _request_body_too_large(len(raw_bytes), limit, anthropic=anthropic)
             if len(raw_bytes) >= 32768:
                 body = await asyncio.to_thread(json.loads, raw_bytes)
             else:
@@ -2506,6 +2664,18 @@ def build_v3_app(
     def _scheduler_error_response(
         call: Any, item: dict[str, Any], *, anthropic: bool = False
     ) -> JSONResponse:
+        if item.get("http_status") == 503:
+            call.record_error("overloaded")
+            err = {
+                "type": "overloaded_error" if anthropic else "server_error",
+                "code": item.get("error_code") or "overloaded",
+                "message": item["error"],
+            }
+            return JSONResponse(
+                status_code=503,
+                content={"type": "error", "error": err} if anthropic else {"error": err},
+                headers=dict(call.response_headers),
+            )
         if item.get("http_status") == 504:
             call.record_error("deadline_exceeded")
             err = {
@@ -2591,6 +2761,7 @@ def build_v3_app(
             self.track_activity = track_activity
             self.enforce_rate_limits = enforce_rate_limits
             self.cancelled = threading.Event()
+            self._error_code: Optional[str] = None
             self.reservation_id: Optional[str] = None
             self.response_headers: dict[str, str] = {}
             self.idem_lease: Optional[IdempotencyAcquireResultV3] = None
@@ -2601,6 +2772,8 @@ def build_v3_app(
             self.closed: bool = False
 
         def record_error(self, code: str) -> None:
+            if self._error_code is None:
+                self._error_code = code
             if self.request_state is not None:
                 self.request_state.inference_error = code
 
@@ -2707,6 +2880,14 @@ def build_v3_app(
             completion_tokens: int,
             finish_reason: str,
         ) -> None:
+            try:
+                eng = getattr(scheduler, "engine", None)
+                ds_steps = getattr(eng, "dspark_steps", None) if eng is not None else None
+                ds_acc = getattr(eng, "dspark_accepted_total", None) if eng is not None else None
+                if ds_steps is not None and ds_acc is not None:
+                    dspark_window.observe_cumulative(int(ds_steps), int(ds_acc))
+            except Exception:
+                pass
             self.output_tokens = int(completion_tokens)
             if self.output_tokens > 0 and _last_token_monotonic[0] is None:
                 _last_token_monotonic[0] = float(clock_fn())
@@ -2769,6 +2950,8 @@ def build_v3_app(
                     activity.exit()
                 except Exception:
                     log.exception("Could not release the activity counter")
+            if _request_log_enabled():
+                _log_request(self)
 
     async def _await_leader_lease(scoped_key_hash: str) -> Optional[IdempotencyAcquireResultV3]:
         wait_async = getattr(idempotency_registry, "wait_for_leader_async", None)
@@ -3126,6 +3309,8 @@ def build_v3_app(
                 opts["vision_spans"] = vision_spans_c
             if page_hashes_c is not None and ("precomputed_page_hashes" in submit_keywords or submit_accepts_kwargs):
                 opts["precomputed_page_hashes"] = page_hashes_c
+            if "background" in submit_keywords or submit_accepts_kwargs:
+                opts["background"] = call.qos_tier == "background"
             return scheduler.submit(
                 prompt_tokens,
                 max_tokens=max_tokens,
@@ -3228,12 +3413,27 @@ def build_v3_app(
                                 yield encode_flush(frame)
                             call.record_error("generation_incomplete" if item is None else "scheduler_error")
                             err_msg = "Generation ended without a terminal result." if item is None else item["error"]
-                            yield f"data: {json.dumps({'error': {'message': err_msg}})}\n\n".encode("utf-8")
+                            evt = item if isinstance(item, dict) else {}
+                            overloaded = _is_overloaded_error(http_status=evt.get("http_status"), code=str(evt.get("error_code") or ""))
+                            chat_type = "overloaded_error" if overloaded else "api_error"
+                            yield f"data: {json.dumps({'error': {'message': err_msg, 'type': chat_type}})}\n\n".encode("utf-8")
                             return
                         if item.get("done"):
                             frame = sse_buf.flush_immediate()
                             if frame is not None:
                                 yield encode_flush(frame)
+                            s_tcs, bad_tc = _finalize_stream_tool_calls(s_tcs, tools, item["finish_reason"], tool_call_healer)
+                            if bad_tc:
+                                call.record_error("tool_call_invalid")
+                                bad_payload = {
+                                    "error": {
+                                        "message": "Assistant produced invalid tool-call arguments.",
+                                        "type": "api_error",
+                                        "code": "invalid_tool_call",
+                                    }
+                                }
+                                yield f"data: {json.dumps(bad_payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                                return
                             record_turn_completion(s_tcs, item["finish_reason"])
                             await asyncio.to_thread(
                                 partial(
@@ -3299,14 +3499,15 @@ def build_v3_app(
                                 yield encode_flush(frame)
                             yield encode_delta({"tool_calls": stream_tcs})
                     yield b"data: [DONE]\n\n"
-                except (asyncio.CancelledError, GeneratorExit, OSError, ClientDisconnect):
+                except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
                     raise
                 except Exception as exc:
                     frame = sse_buf.flush_immediate("error")
                     if frame is not None:
                         yield encode_flush(frame)
                     call.record_error("scheduler_error")
-                    yield f"data: {json.dumps({'error': {'message': str(exc) or type(exc).__name__}})}\n\n".encode("utf-8")
+                    chat_type = "overloaded_error" if _exception_is_overloaded(exc) else "api_error"
+                    yield f"data: {json.dumps({'error': {'message': str(exc) or type(exc).__name__, 'type': chat_type}})}\n\n".encode("utf-8")
                 finally:
                     if pending_get is not None and not pending_get.done():
                         pending_get.cancel()
@@ -3936,11 +4137,20 @@ def build_v3_app(
                         if item is None or "error" in item:
                             call.record_error("generation_incomplete" if item is None else "scheduler_error")
                             err_r = "Generation ended without a terminal result." if item is None else item["error"]
-                            for frame in assembler_r.fail("server_error", str(err_r)):
+                            evt_status = item.get("http_status") if isinstance(item, dict) else None
+                            evt_code = str(item.get("error_code") or "") if isinstance(item, dict) else ""
+                            r_type = "overloaded_error" if _is_overloaded_error(http_status=evt_status, code=evt_code) else "api_error"
+                            for frame in assembler_r.fail(r_type, str(err_r)):
                                 yield frame.encode_sse()
                             return
                         if item.get("done"):
                             r_fin = item["finish_reason"]
+                            sr_tools, bad_tc = _finalize_stream_tool_calls(sr_tools, resolved.tools, r_fin, tool_call_healer)
+                            if bad_tc:
+                                call.record_error("tool_call_invalid")
+                                for frame in assembler_r.fail("invalid_tool_call", "Assistant produced invalid tool-call arguments."):
+                                    yield frame.encode_sse()
+                                return
                             if enforce_stream_tools_r:
                                 post = tool_choice_governor.postprocess_assistant_output(
                                     tc_plan_r, text="".join(sr_content), tool_calls=sr_tools, strict=False,
@@ -4034,11 +4244,12 @@ def build_v3_app(
                                     arguments_delta=str(fn.get("arguments") or ""),
                                 ):
                                     yield frame.encode_sse()
-                except (asyncio.CancelledError, GeneratorExit, OSError, ClientDisconnect):
+                except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
                     raise
                 except Exception as exc:
                     call.record_error("scheduler_error")
-                    for frame in assembler_r.fail("server_error", str(exc) or type(exc).__name__):
+                    d_type = "overloaded_error" if _exception_is_overloaded(exc) else "api_error"
+                    for frame in assembler_r.fail(d_type, str(exc) or type(exc).__name__):
                         yield frame.encode_sse()
                 finally:
                     if pending_get_r is not None and not pending_get_r.done():
@@ -4518,9 +4729,14 @@ def build_v3_app(
                             return b"".join(frames)
                         stop_ev = _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
                         if previous_type == "thinking":
-                            sig = thinking_signature_codec.sign_thinking(
-                                "".join(cur_thinking_buf_a), model_id=model_id, block_index=blk_idx
-                            )
+                            try:
+                                sig = thinking_signature_codec.sign_thinking(
+                                    "".join(cur_thinking_buf_a), model_id=model_id, block_index=blk_idx
+                                )
+                            except Exception:
+                                # Keep the block open so the error path closes it with content_block_stop.
+                                cur_type = previous_type
+                                raise
                             cur_thinking_buf_a.clear()
                             sig_ev = _sse_event(
                                 "content_block_delta",
@@ -4569,9 +4785,10 @@ def build_v3_app(
                             cur_type = None
                         elif cur_type is not None:
                             closed_blk = blk_idx
-                            c_ev = _close_open()
-                            if c_ev:
-                                frames_err.append(c_ev)
+                            # Close the block without computing the thinking signature:
+                            # the error path must always be able to terminate the block.
+                            cur_type = None
+                            frames_err.append(_sse_event("content_block_stop", {"type": "content_block_stop", "index": closed_blk}))
                             for k_ti, v_bi in list(open_tool_indices.items()):
                                 if v_bi == closed_blk:
                                     open_tool_indices.pop(k_ti, None)
@@ -4716,16 +4933,17 @@ def build_v3_app(
                                         },
                                     )
                                     yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
-                    except (asyncio.CancelledError, GeneratorExit, OSError, ClientDisconnect):
+                    except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
                         raise
                     except Exception as exc:
                         call.record_error("scheduler_error")
                         c_err = _close_open_on_error()
                         if c_err:
                             yield c_err
+                        anth_type = "overloaded_error" if _exception_is_overloaded(exc) else "api_error"
                         yield _sse_event(
                             "error",
-                            {"type": "error", "error": {"type": "api_error", "message": str(exc) or type(exc).__name__}},
+                            {"type": "error", "error": {"type": anth_type, "message": str(exc) or type(exc).__name__}},
                         )
                         return
 
@@ -4741,6 +4959,17 @@ def build_v3_app(
                         return
                     # The scheduler flushes its stop holdback before sending this terminal item.
                     fr = terminal["finish_reason"]
+                    s_tcs_a, bad_tc = _finalize_stream_tool_calls(s_tcs_a, tools, fr, tool_call_healer)
+                    if bad_tc:
+                        call.record_error("tool_call_invalid")
+                        c_err = _close_open_on_error()
+                        if c_err:
+                            yield c_err
+                        yield _sse_event(
+                            "error",
+                            {"type": "error", "error": {"type": "api_error", "message": "Assistant produced invalid tool-call arguments."}},
+                        )
+                        return
                     comp_n = int(terminal["completion_tokens"])
                     matched_stop_a = terminal.get("stop_sequence")
                     stop_reason = (
@@ -4784,10 +5013,22 @@ def build_v3_app(
                         },
                     )
                     yield _sse_event("message_stop", {"type": "message_stop"})
+                except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
+                    raise
+                except Exception as exc:
+                    call.record_error("scheduler_error")
+                    c_err = _close_open_on_error()
+                    if c_err:
+                        yield c_err
+                    anth_type = "overloaded_error" if _exception_is_overloaded(exc) else "api_error"
+                    yield _sse_event(
+                        "error",
+                        {"type": "error", "error": {"type": anth_type, "message": str(exc) or type(exc).__name__}},
+                    )
                 finally:
-                    if pending_get is not None and not pending_get.done():
-                        pending_get.cancel()
-                    call.close()
+                        if pending_get is not None and not pending_get.done():
+                            pending_get.cancel()
+                        call.close()
 
             return _GenerationStream(_anth_sse(), call)
 

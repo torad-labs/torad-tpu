@@ -355,6 +355,59 @@ class RollingSLORecorderV3:
         return "\n".join(lines) + "\n"
 
 
+class RollingDeltaWindow:
+    """Rolling window of cumulative-counter deltas over the last N observations.
+
+    Feed it samples of a pair of monotonically increasing counters (steps,
+    accepted); it records the delta between consecutive samples and keeps the
+    last ``window`` observations. ``window_avg_accepted`` is the accepted
+    tokens per step over that window, which is what rolls the DSpark
+    acceptance check off the boot totals and onto recent behavior.
+    """
+
+    def __init__(self, window: int = 64) -> None:
+        self.window = int(window)
+        self._deltas: deque[tuple[float, float]] = deque(maxlen=self.window)
+        self._last: Optional[tuple[float, float]] = None
+        self._lock = threading.Lock()
+
+    def observe_cumulative(self, steps: float, accepted: float) -> bool:
+        """Observe cumulative (steps, accepted) counters; returns True if a delta was recorded."""
+        with self._lock:
+            if self._last is None:
+                self._last = (float(steps), float(accepted))
+                return False
+            last_steps, last_accepted = self._last
+            d_steps = float(steps) - last_steps
+            d_acc = float(accepted) - last_accepted
+            if d_steps < 0 or d_acc < 0:
+                # Counter reset (e.g. engine restart): re-baseline without recording.
+                self._last = (float(steps), float(accepted))
+                return False
+            self._last = (float(steps), float(accepted))
+            if d_steps == 0:
+                return False
+            self._deltas.append((d_steps, d_acc))
+            return True
+
+    def window_avg_accepted(self) -> float:
+        with self._lock:
+            total_steps = sum(d[0] for d in self._deltas)
+            if total_steps <= 0:
+                return 0.0
+            return sum(d[1] for d in self._deltas) / total_steps
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            total_steps = sum(d[0] for d in self._deltas)
+            total_acc = sum(d[1] for d in self._deltas)
+            return {
+                "window": self.window,
+                "observations": len(self._deltas),
+                "window_dspark_avg_accepted": total_acc / total_steps if total_steps > 0 else 0.0,
+            }
+
+
 # =========================================================================
 # 2. DynamicInterleavePacerV3
 # =========================================================================
