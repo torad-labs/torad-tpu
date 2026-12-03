@@ -3444,6 +3444,8 @@ class LiveSession:
     last_grammar_valid_len: int = 0
     grammar_observed_count: int = 0
     vision_spans: tuple[tuple[int, int, Any], ...] = ()
+    pending_tier2_hashes: tuple[bytes, ...] = ()
+    staged_tier2_pins: list[bytes] = field(default_factory=list)
 
 
 def _serialize_engine_execution(method):
@@ -4709,23 +4711,23 @@ class LiveTPUv3Engine:
                     return None
         return page, snap
 
-    def _restore_host_pages_if_needed(
+    def _find_deepest_tier2_restore_hashes(
         self,
         prompt_tokens: list[int],
         *,
         precomputed_hashes: Sequence[bytes] | None = None,
-    ) -> int:
-        """Transparently restore Tier-2 Host DDR5 KV pages back into HBM3 when an offloaded context resumes."""
+    ) -> tuple[tuple[bytes, ...], int]:
+        """Return `(cand_hashes[:best_tier2_idx+1], missing_in_hbm)` when Tier-2 holds restorable prefix pages."""
         if self.tiered_kv is None or self.prefix_cache is None:
-            return 0
+            return (), 0
         nvme = getattr(self.tiered_kv, "_nvme_tier", None)
         raw_entries = getattr(self.tiered_kv, "_entries", None)
         if isinstance(raw_entries, dict) and not raw_entries and nvme is None:
-            return 0
+            return (), 0
         n_tok = len(prompt_tokens)
         max_pages = (n_tok - 1) // BLOCKSPEC_PAGE_SIZE if n_tok > BLOCKSPEC_PAGE_SIZE else 0
         if max_pages <= 0:
-            return 0
+            return (), 0
         if precomputed_hashes is not None and len(precomputed_hashes) >= max_pages:
             cand_hashes: Sequence[bytes] = precomputed_hashes[:max_pages]
         else:
@@ -4743,35 +4745,62 @@ class LiveTPUv3Engine:
                 continue
             break
         if best_tier2_idx < 0:
-            return 0
+            return (), 0
+        target = tuple(cand_hashes[: best_tier2_idx + 1])
+        missing = sum(1 for h in target if self.prefix_cache.get_entry(h) is None)
+        return target, missing
 
+    def _restore_host_pages_bounded(
+        self,
+        target_hashes: Sequence[bytes],
+        *,
+        max_restore_pages: int | None = None,
+        staged_pins: list[bytes] | None = None,
+    ) -> tuple[int, bool]:
+        """Restore up to `max_restore_pages` missing Tier-2 pages (`(restored_count, is_complete)`)."""
+        if not target_hashes or self.tiered_kv is None or self.prefix_cache is None:
+            return 0, True
         restored = 0
-        parent_h: bytes | None = None
         pending_batch: list[tuple[bytes | None, bytes, int, KVPage, BoundarySnapshot | None]] = []
         is_int4_mode = self.global_kv_mode in ("int4", "hybrid_int4")
 
         allocated: set[int] = set()
-        pinned_hashes: list[bytes] = []
+        local_pins: list[bytes] = []
+        held_set = set(staged_pins) if staged_pins is not None else set()
         sync_mirror_rem = [self._evict_mirror_budget()]
+        more_remaining = False
+        aborted = False
         try:
-            # Pass 1: Pin EVERY already-resident prefix page FIRST so subsequent eviction
-            # can NEVER evict this restore's own resident ancestors!
+            # Pass 1: Pin every already-resident prefix page first so eviction cannot drop our own ancestors.
             resident_by_idx: dict[int, int] = {}
             pin_parent: bytes | None = None
-            for idx in range(best_tier2_idx + 1):
-                h = cand_hashes[idx]
+            for idx, h in enumerate(target_hashes):
                 existing = self.prefix_cache.get_entry(h)
                 if existing is not None:
-                    self.prefix_cache.insert_or_pin_page(pin_parent, h, existing.phys_page)
-                    pinned_hashes.append(h)
+                    if staged_pins is not None:
+                        if h not in held_set:
+                            self.prefix_cache.insert_or_pin_page(pin_parent, h, existing.phys_page)
+                            staged_pins.append(h)
+                            held_set.add(h)
+                    else:
+                        self.prefix_cache.insert_or_pin_page(pin_parent, h, existing.phys_page)
+                        local_pins.append(h)
                     resident_by_idx[idx] = existing.phys_page
                 pin_parent = h
 
-            # Pass 2: Pre-evict the exact deficit in ONE call (safe because resident inputs are pinned).
-            missing_in_hbm = (best_tier2_idx + 1) - len(resident_by_idx)
-            if missing_in_hbm > len(self._free_pages):
+            total_missing = len(target_hashes) - len(resident_by_idx)
+            if total_missing <= 0:
+                return 0, True
+            target_this_step = (
+                min(total_missing, max(1, int(max_restore_pages)))
+                if max_restore_pages is not None
+                else total_missing
+            )
+
+            # Pass 2: Pre-evict the deficit for this slice only (`<= 16` pages when chunked -> <15ms!).
+            if target_this_step > len(self._free_pages):
                 self._drain_async_reclaims()
-            deficit = missing_in_hbm - len(self._free_pages)
+            deficit = target_this_step - len(self._free_pages)
             if deficit > 0:
                 reclaimed = self._evict_prefix_pages_with_tier2_mirror(
                     deficit, mirror_budget_ref=sync_mirror_rem
@@ -4779,14 +4808,18 @@ class LiveTPUv3Engine:
                 if reclaimed:
                     self._free_pages.extend(reclaimed)
 
-            # Pass 3: Fetch & stage missing Tier-2 pages.
-            for idx in range(best_tier2_idx + 1):
-                h = cand_hashes[idx]
+            # Pass 3: Fetch & stage up to `target_this_step` missing Tier-2 pages.
+            parent_h: bytes | None = None
+            for idx, h in enumerate(target_hashes):
                 if idx in resident_by_idx:
                     parent_h = h
                     continue
+                if len(pending_batch) >= target_this_step:
+                    more_remaining = True
+                    break
                 restored_page = self._verified_tier_restore_page(h)
                 if restored_page is None:
+                    aborted = True
                     break
                 kv_p, snap = restored_page
                 if not self._free_pages:
@@ -4798,13 +4831,13 @@ class LiveTPUv3Engine:
                     if reclaimed:
                         self._free_pages.extend(reclaimed)
                 if not self._free_pages:
+                    aborted = True
                     break
                 new_phys = self._free_pages.pop()
                 allocated.add(new_phys)
                 pending_batch.append((parent_h, h, new_phys, kv_p, snap))
                 parent_h = h
 
-            # Transfer & scatter up to `H2D_RESTORE_BATCH_PAGES` (`16`) pages per single PJRT + Pallas/XLA dispatch!
             cap = H2D_RESTORE_BATCH_PAGES
             for b_start in range(0, len(pending_batch), cap):
                 chunk = pending_batch[b_start : b_start + cap]
@@ -4837,14 +4870,37 @@ class LiveTPUv3Engine:
                     canon, deduped = self.prefix_cache.insert_or_pin_page(
                         p_parent, p_h, p_phys, snapshot=p_snap
                     )
-                    pinned_hashes.append(p_h)
+                    if staged_pins is not None:
+                        if p_h not in held_set:
+                            staged_pins.append(p_h)
+                            held_set.add(p_h)
+                        else:
+                            self.prefix_cache.release_pages((p_h,))
+                    else:
+                        local_pins.append(p_h)
                     allocated.remove(p_phys)
                     if deduped and canon != p_phys:
                         self._free_pages.append(p_phys)
                     restored += 1
         finally:
-            self.prefix_cache.release_pages(pinned_hashes)
+            if local_pins:
+                self.prefix_cache.release_pages(local_pins)
             self._free_pages.extend(allocated)
+        return restored, (not more_remaining or aborted)
+
+    def _restore_host_pages_if_needed(
+        self,
+        prompt_tokens: list[int],
+        *,
+        precomputed_hashes: Sequence[bytes] | None = None,
+    ) -> int:
+        """Transparently restore Tier-2 Host DDR5 KV pages back into HBM3 when an offloaded context resumes."""
+        target_hashes, missing = self._find_deepest_tier2_restore_hashes(
+            prompt_tokens, precomputed_hashes=precomputed_hashes
+        )
+        if not target_hashes or missing <= 0:
+            return 0
+        restored, _ = self._restore_host_pages_bounded(target_hashes, max_restore_pages=None)
         return restored
 
     @_serialize_engine_execution
@@ -5616,7 +5672,7 @@ class LiveTPUv3Engine:
             quest_cal = getattr(self, "quest_budget_calibrator", None)
             if quest_cal is not None:
                 quest_cal.close_session(session_id)
-            if not commit_turn or not sess.token_ids:
+            if not commit_turn or not sess.token_ids or getattr(sess, "pending_tier2_hashes", ()):
                 return
             if not self.enable_turn_parking or not isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
                 self._mirror_closed_pages(sess)
@@ -5679,6 +5735,11 @@ class LiveTPUv3Engine:
                         if n_cached and self.prefix_cache is not None and not is_probe:
                             self.prefix_cache.release_pages(sess.cached_page_hashes)
                         self._free_pages.extend(sess.page_table[n_cached:])
+                    staged_pins_close = getattr(sess, "staged_tier2_pins", None)
+                    if staged_pins_close and self.prefix_cache is not None and not is_probe:
+                        self.prefix_cache.release_pages(staged_pins_close)
+                        staged_pins_close.clear()
+                        sess.pending_tier2_hashes = ()
                     if not is_probe and isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
                         self._free_pages.extend(self.prefix_cache.drain_reclaimed_pages())
                 finally:
@@ -6334,62 +6395,20 @@ class LiveTPUv3Engine:
                 finally:
                     self._numerical_canary_probe_sid = None
 
-    @_serialize_engine_execution
-    def begin_prefill(
+    def _match_and_bind_prefix_cache(
         self,
-        session_id: str,
+        sess: LiveSession,
         prompt_tokens: list[int],
-        *,
-        tenant_id: str = "default",
-        precomputed_hashes: Sequence[bytes] | None = None,
-        vision_spans: tuple[tuple[int, int, Any], ...] = (),
-    ) -> LiveSession:
-        """Open a session, reuse cached/parked/pinned/Host-offloaded prefixes + boundary snapshot, and allocate suffix pages."""
-        if not prompt_tokens:
-            raise ValueError("prompt_tokens must be non-empty")
-        if len(prompt_tokens) > self.max_context:
-            raise ValueError(f"Prompt length {len(prompt_tokens)} exceeds max_context={self.max_context}")
-        sess = self.open_session(session_id)
-        eff_tenant = (tenant_id or "default").strip() or "default"
-        sess.tenant_id = eff_tenant
-        sess.grammar_observed_count = len(prompt_tokens)
-        sess.vision_spans = tuple(vision_spans)
-        kv_router = getattr(self, "kv_precision_router", None)
-        if kv_router is not None:
-            try:
-                kv_router.select_precision(
-                    prompt_tokens=len(prompt_tokens),
-                    page_size=BLOCKSPEC_PAGE_SIZE,
-                    free_hbm_ratio=len(self._free_pages) / max(1, self.global_kv_pages),
-                )
-            except Exception:
-                pass
+        cand_hashes: Sequence[bytes] | None,
+    ) -> None:
+        """Bind resident prefix cache pages, boundary snapshot, and initial suffix pages onto `sess`."""
         try:
             if self.prefix_cache is not None:
-                num_full_p = len(prompt_tokens) // BLOCKSPEC_PAGE_SIZE
-                if precomputed_hashes is not None and len(precomputed_hashes) >= num_full_p:
-                    cand_hashes: list[bytes] = list(precomputed_hashes[:num_full_p])
-                elif num_full_p > 0:
-                    cand_hashes = compute_page_hashes(prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE)
-                else:
-                    cand_hashes = []
-                # Await any in-flight boundary snapshots BEFORE host restore & replay planning so
-                # `plan.deepest_restorable_pages` and `plan.snapshot_target_pages` see fresh snapshots!
-                if (
-                    self._async_snapshotter is not None
-                    and cand_hashes
-                    and self._async_snapshotter.pending_count > 0
-                ):
-                    self._async_snapshotter.wait_for_hashes(cand_hashes, timeout_s=0.020)
-                if self.tiered_kv is not None:
-                    self._restore_host_pages_if_needed(
-                        prompt_tokens, precomputed_hashes=(cand_hashes or precomputed_hashes)
-                    )
                 plan = plan_prefix_replay_and_snapshot_targets(
                     self.prefix_cache,
                     prompt_tokens,
                     page_size=BLOCKSPEC_PAGE_SIZE,
-                    precomputed_hashes=(cand_hashes or precomputed_hashes),
+                    precomputed_hashes=cand_hashes,
                 )
                 sess.snapshot_target_pages = plan.snapshot_target_pages
                 sess.precomputed_page_hashes = tuple(plan.page_hashes)
@@ -6429,7 +6448,7 @@ class LiveTPUv3Engine:
                             sess.prefill_pos = pmatch.matched_tokens
                             sess.dspark_pos = pmatch.matched_tokens
                             sess.prefill_tokens = list(prompt_tokens)
-                            return sess
+                            return
                 else:
                     match = (
                         self._async_snapshotter.match_prefix(prompt_tokens, timeout=0.020)
@@ -6447,11 +6466,92 @@ class LiveTPUv3Engine:
                             self._restore_slot_boundary(sess.slot_id, match.snapshot)
                             sess.prefill_pos = match.matched_tokens
                             sess.dspark_pos = match.matched_tokens
+            sess.prefill_pos = int(sess.prefill_pos)
+            sess.dspark_pos = int(sess.dspark_pos)
             self._ensure_initial_prefill_pages(sess, len(prompt_tokens), start_pos=sess.prefill_pos)
+            sess.prefill_tokens = list(prompt_tokens)
+        finally:
+            staged_pins_bind = getattr(sess, "staged_tier2_pins", None)
+            if staged_pins_bind and self.prefix_cache is not None:
+                self.prefix_cache.release_pages(staged_pins_bind)
+                staged_pins_bind.clear()
+            if hasattr(sess, "pending_tier2_hashes"):
+                sess.pending_tier2_hashes = ()
+
+    @_serialize_engine_execution
+    def begin_prefill(
+        self,
+        session_id: str,
+        prompt_tokens: list[int],
+        *,
+        tenant_id: str = "default",
+        precomputed_hashes: Sequence[bytes] | None = None,
+        vision_spans: tuple[tuple[int, int, Any], ...] = (),
+    ) -> LiveSession:
+        """Open a session, reuse cached/parked/pinned/Host-offloaded prefixes + boundary snapshot, and allocate suffix pages."""
+        if not prompt_tokens:
+            raise ValueError("prompt_tokens must be non-empty")
+        if len(prompt_tokens) > self.max_context:
+            raise ValueError(f"Prompt length {len(prompt_tokens)} exceeds max_context={self.max_context}")
+        sess = self.open_session(session_id)
+        eff_tenant = (tenant_id or "default").strip() or "default"
+        sess.tenant_id = eff_tenant
+        sess.grammar_observed_count = len(prompt_tokens)
+        sess.vision_spans = tuple(vision_spans)
+        kv_router = getattr(self, "kv_precision_router", None)
+        if kv_router is not None:
+            try:
+                kv_router.select_precision(
+                    prompt_tokens=len(prompt_tokens),
+                    page_size=BLOCKSPEC_PAGE_SIZE,
+                    free_hbm_ratio=len(self._free_pages) / max(1, self.global_kv_pages),
+                )
+            except Exception:
+                pass
+        try:
+            cand_hashes: list[bytes] = []
+            if self.prefix_cache is not None:
+                num_full_p = len(prompt_tokens) // BLOCKSPEC_PAGE_SIZE
+                if precomputed_hashes is not None and len(precomputed_hashes) >= num_full_p:
+                    cand_hashes = list(precomputed_hashes[:num_full_p])
+                elif num_full_p > 0:
+                    cand_hashes = compute_page_hashes(prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE)
+                if (
+                    self._async_snapshotter is not None
+                    and cand_hashes
+                    and self._async_snapshotter.pending_count > 0
+                ):
+                    self._async_snapshotter.wait_for_hashes(cand_hashes, timeout_s=0.020)
+                if self.tiered_kv is not None:
+                    eff_hashes = cand_hashes or precomputed_hashes
+                    t2_hashes, missing_t2 = self._find_deepest_tier2_restore_hashes(
+                        prompt_tokens, precomputed_hashes=eff_hashes
+                    )
+                    if t2_hashes and missing_t2 > 0:
+                        # When peer sessions are actively decoding/prefilling and a large Tier-2 prefix
+                        # (>16 pages) must be restored from Host DDR5, pace H2D in 16-page slices across
+                        # scheduler prefill interleaves so active decode ITL never stalls for seconds!
+                        if len(self.sessions) > 1 and missing_t2 > H2D_RESTORE_BATCH_PAGES:
+                            _, done_t2 = self._restore_host_pages_bounded(
+                                t2_hashes,
+                                max_restore_pages=H2D_RESTORE_BATCH_PAGES,
+                                staged_pins=sess.staged_tier2_pins,
+                            )
+                            if not done_t2:
+                                sess.pending_tier2_hashes = t2_hashes
+                                sess.precomputed_page_hashes = tuple(cand_hashes)
+                                sess.prefill_tokens = list(prompt_tokens)
+                                sess.prefill_pos = len(t2_hashes) * BLOCKSPEC_PAGE_SIZE
+                                sess.dspark_pos = sess.prefill_pos
+                                return sess
+                        else:
+                            self._restore_host_pages_bounded(t2_hashes, max_restore_pages=None)
+            self._match_and_bind_prefix_cache(
+                sess, prompt_tokens, (cand_hashes or precomputed_hashes)
+            )
         except Exception:
             self.close_session(session_id, commit_turn=False)
             raise
-        sess.prefill_tokens = list(prompt_tokens)
         return sess
 
     def _is_prefill_shape_warm(
@@ -6515,6 +6615,20 @@ class LiveTPUv3Engine:
         prefill is complete and `sess.token_ids` holds the full prompt.
         """
         sess = self.sessions[session_id]
+        pending_t2 = getattr(sess, "pending_tier2_hashes", ())
+        if pending_t2:
+            _, done_t2 = self._restore_host_pages_bounded(
+                pending_t2,
+                max_restore_pages=H2D_RESTORE_BATCH_PAGES,
+                staged_pins=sess.staged_tier2_pins,
+            )
+            if not done_t2:
+                return 1, None
+            prompt_copy = list(sess.prefill_tokens)
+            pre_hashes = sess.precomputed_page_hashes or None
+            sess.prefill_pos = 0
+            sess.dspark_pos = 0
+            self._match_and_bind_prefix_cache(sess, prompt_copy, pre_hashes)
         total = len(sess.prefill_tokens)
         pos = sess.prefill_pos
         if pos >= total:
@@ -6699,7 +6813,12 @@ class LiveTPUv3Engine:
         active_sess = []
         for sid in session_ids:
             sess = self.sessions.get(sid)
-            if sess is None or not sess.prefill_tokens or sess.prefill_pos >= len(sess.prefill_tokens):
+            if (
+                sess is None
+                or getattr(sess, "pending_tier2_hashes", ())
+                or not sess.prefill_tokens
+                or sess.prefill_pos >= len(sess.prefill_tokens)
+            ):
                 return False
             sl = plan_session_prefill_slice(
                 sid,

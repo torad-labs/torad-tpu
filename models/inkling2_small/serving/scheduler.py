@@ -1266,11 +1266,12 @@ class AsyncLiveTPUv3Scheduler:
         snapper = getattr(self.engine, "_async_snapshotter", None)
         is_pending_fn = getattr(snapper, "is_hash_pending", None) if snapper is not None else None
         min_shared_uncached_pages = 2
+        sf_min_cold = min_shared_uncached_pages * ps
 
-        # Active heavy prefilling jobs that have not yet reached their end.
+        # Active prefilling jobs with >2 uncached pages that have not yet reached their end.
         active_leaders: list[tuple[Sequence[int], Sequence[bytes], int, Any]] = []
         for job in self._prefilling:
-            if not self._is_heavy_prefill_job(job, warm_thresh):
+            if not self._is_heavy_prefill_job(job, sf_min_cold):
                 continue
             sess = sessions_map.get(job.session_id)
             cur_pos = int(getattr(sess, "prefill_pos", 0) or 0) if sess is not None else 0
@@ -1282,7 +1283,7 @@ class AsyncLiveTPUv3Scheduler:
         for idx in admitted_idx:
             req = pending_list[idx]
             cold_n = cold_by_idx.get(idx, len(req.prompt_tokens))
-            if cold_n <= warm_thresh or len(req.prompt_tokens) < 2 * ps:
+            if cold_n <= sf_min_cold or len(req.prompt_tokens) < sf_min_cold:
                 kept.append(idx)
                 continue
             cached_pages_est = max(0, (len(req.prompt_tokens) - cold_n) // ps)
@@ -1621,6 +1622,7 @@ class AsyncLiveTPUv3Scheduler:
             )
             cands = list(range(len(pending_list)))
             pc = getattr(self.engine, "prefix_cache", None)
+            sf_min_cold = min(warm_thresh, 2 * BLOCKSPEC_PAGE_SIZE)
             cold_ests = [
                 estimate_cold_prefill_tokens_v3(
                     pc,
@@ -1628,7 +1630,7 @@ class AsyncLiveTPUv3Scheduler:
                     precomputed_hashes=pending_list[i].page_hashes or None,
                     tiered_kv=tier2,
                 )
-                if len(pending_list[i].prompt_tokens) > warm_thresh else len(pending_list[i].prompt_tokens)
+                if len(pending_list[i].prompt_tokens) > sf_min_cold else len(pending_list[i].prompt_tokens)
                 for i in cands
             ]
             wait_secs = [max(0.0, now - pending_list[i].created_at) for i in cands]
@@ -1666,7 +1668,7 @@ class AsyncLiveTPUv3Scheduler:
                         cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
                         if (
                             waiting_peers
-                            and (len(req.prompt_tokens) - cached_toks) > warm_thresh
+                            and (len(req.prompt_tokens) - cached_toks) > min(warm_thresh, 2 * BLOCKSPEC_PAGE_SIZE)
                             and hasattr(sess, "snapshot_target_pages")
                         ):
                             peer_p = self._find_peer_shared_prefix_page(
@@ -1732,8 +1734,9 @@ class AsyncLiveTPUv3Scheduler:
         )
         # Exclude heavy followers already covered by an active singleflight leader BEFORE page/slot
         # planning so a held follower never consumes `slots_avail` or blocks a warm turn behind it.
+        sf_min_cold = min(warm_thresh, 2 * BLOCKSPEC_PAGE_SIZE)
         sf_held: set[int] = set()
-        if active_heavy > 0:
+        if any(self._is_heavy_prefill_job(job, sf_min_cold) for job in self._prefilling):
             active_cand_cold = {
                 i: (
                     estimate_cold_prefill_tokens_v3(
@@ -1742,7 +1745,7 @@ class AsyncLiveTPUv3Scheduler:
                         precomputed_hashes=pending_list[i].page_hashes or None,
                         tiered_kv=tier2,
                     )
-                    if len(pending_list[i].prompt_tokens) > warm_thresh
+                    if len(pending_list[i].prompt_tokens) > sf_min_cold
                     else len(pending_list[i].prompt_tokens)
                 )
                 for i in range(len(pending_list))
@@ -2087,10 +2090,23 @@ class AsyncLiveTPUv3Scheduler:
             rem_list = [self._remaining_prefill_tokens(j) for j in self._prefilling]
             max_passes_when_active = 1
             now_pf = time.perf_counter()
-            job_skips = [j.hol_skips for j in self._prefilling]
-            job_waits = [
+            raw_skips = [j.hol_skips for j in self._prefilling]
+            raw_waits = [
                 now_pf - (j.req.created_at if j.last_slice_at is None else j.last_slice_at)
                 for j in self._prefilling
+            ]
+            # Preserve strict SRTF completion across >=2 deep (>49K) cold prefills so two 150K cold forks
+            # do not ping-pong every 1.5s (which doubles both TTFTs), while keeping the 1.5s / 4-skip
+            # rescue intact for warm (<=4K) and fast-cold (<=49K) jobs.
+            deep_indices = [i for i, r in enumerate(rem_list) if int(r) > DEFAULT_FAST_COLD_TOKENS_THRESHOLD]
+            shortest_deep_idx = min(deep_indices, key=lambda i: int(rem_list[i])) if len(deep_indices) >= 2 else -1
+            job_skips = [
+                (0 if (len(deep_indices) >= 2 and int(rem_list[i]) > DEFAULT_FAST_COLD_TOKENS_THRESHOLD and i != shortest_deep_idx and raw_waits[i] < 25.0) else raw_skips[i])
+                for i in range(len(self._prefilling))
+            ]
+            job_waits = [
+                (0.0 if (len(deep_indices) >= 2 and int(rem_list[i]) > DEFAULT_FAST_COLD_TOKENS_THRESHOLD and i != shortest_deep_idx and raw_waits[i] < 25.0) else raw_waits[i])
+                for i in range(len(self._prefilling))
             ]
             heavy_backlog = self._has_heavy_prefill_backlog()
             sel = choose_prefill_pass_indices(
@@ -2476,7 +2492,8 @@ class AsyncLiveTPUv3Scheduler:
         return True
 
     def _has_warm_waiting_prefill(self) -> bool:
-        return any(self._remaining_prefill_tokens(j) <= 512 for j in self._prefilling)
+        thresh = self._storm_guard.warm_cold_tokens_threshold
+        return any(self._remaining_prefill_tokens(j) <= thresh for j in self._prefilling)
 
     def _is_prefill_interleave_due(self) -> bool:
         """Return True if admission or a wall-time-paced prefill slice should run after this decode step."""
@@ -3082,7 +3099,7 @@ class AsyncLiveTPUv3Scheduler:
                                         step_budget = max(self.backlog_prefill_token_budget, 4096)
                                     elif heavy_backlog:
                                         step_budget = self.backlog_prefill_token_budget
-                                    elif len(self._prefilling) >= 2:
+                                    elif len(self._prefilling) >= 2 or self._has_warm_waiting_prefill():
                                         step_budget = max(self.active_prefill_token_budget, min(self.idle_prefill_token_budget, 2048))
                                     else:
                                         step_budget = self.active_prefill_token_budget

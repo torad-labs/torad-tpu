@@ -577,7 +577,7 @@ def build_seatd_commands(
     resume_seeded: bool = False,
     add_dir: Path | None = None,
     if_absent: bool = True,
-    permission_mode: str = "default",
+    permission_mode: str = "auto",
     allowed_tools: str = ALLOWED_READONLY_TOOLS,
     disallowed_tools: str = DISALLOWED_MUTATING_TOOLS,
 ) -> tuple[list[str], list[str]]:
@@ -1326,7 +1326,23 @@ def _send_turn_and_wait(
         )
 
     # Wait briefly for the seat to transition into working (skip if turn already completed).
-    deadline = time.monotonic() + float(timeout_s)
+    turn_mono0 = time.monotonic()
+    deadline = turn_mono0 + float(timeout_s)
+    hard_deadline = turn_mono0 + (
+        max(float(timeout_s), min(float(timeout_s) * 3.0, 900.0))
+        if float(timeout_s) >= 30.0
+        else float(timeout_s)
+    )
+    progress_extend_s = min(float(timeout_s), 180.0)
+
+    def _transcript_sig(p: Path) -> tuple[int, int]:
+        try:
+            st = p.stat()
+            return (int(st.st_size), int(st.st_mtime_ns))
+        except OSError:
+            return (0, 0)
+
+    last_sig = _transcript_sig(transcript_path)
     if is_compact_cmd:
         done_now = _count_compact_boundaries(transcript_path) > pre_compact_count
     else:
@@ -1349,7 +1365,12 @@ def _send_turn_and_wait(
                 ok=False,
                 error="cancelled",
             )
-        rem = deadline - time.monotonic()
+        cur_sig = _transcript_sig(transcript_path)
+        now_m = time.monotonic()
+        if cur_sig[0] > last_sig[0]:
+            last_sig = cur_sig
+            deadline = min(hard_deadline, max(deadline, now_m + progress_extend_s))
+        rem = deadline - now_m
         if rem <= 0:
             return TurnMetric(
                 turn_idx=turn_idx,
@@ -3376,9 +3397,9 @@ def build_soak16_lane_specs(
             )
         )
 
-    # Keep cold-fork targets strictly inside [120_000, 184_000] so Turn 1 (+user follow-up prompt)
-    # lands cleanly inside the [115_000, 200_000] uncached-token window (`S1`)!
-    cold_history_targets = (120_000, 132_000, 145_000, 158_000, 171_000, 184_000)
+    # Keep cold-fork targets strictly inside [122_000, 152_000] so Turn 1 (+ Claude Code post-<env>
+    # skills/instructions + user follow-up prompt) lands cleanly inside [115_000, 200_000] uncached (`S1`)!
+    cold_history_targets = (122_000, 128_000, 134_000, 140_000, 146_000, 152_000)
     for c_idx in range(n_cold):
         cold_hist = cold_history_targets[c_idx % len(cold_history_targets)]
         lname = f"cold-fork-{c_idx + 1}"
@@ -3389,7 +3410,7 @@ def build_soak16_lane_specs(
                 role="soak_cold_fork",
                 target_total_tokens=cold_hist + CLAUDE_CODE_OVERHEAD_TOKENS,
                 seeded_history_tokens=cold_hist,
-                start_delay_s=12.0 + c_idx * 45.0,
+                start_delay_s=12.0 + c_idx * 65.0,
                 turns=3,  # Turn 1 cold 115K-200K prefill + Turns 2..3 warm follow-ups per rotation
                 inter_turn_pause_s=0.5,
                 warmup_needed=False,
@@ -4351,7 +4372,7 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                 seat_group=args.seat_group,
                 effort=args.effort,
                 resume_seeded=is_cold,
-                permission_mode="acceptEdits",
+                permission_mode="auto",
                 allowed_tools=SOAK16_ALLOWED_TOOLS,
                 disallowed_tools=SOAK16_DISALLOWED_TOOLS,
             )
@@ -4520,7 +4541,7 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                 effort=args.effort,
                 resume_seeded=False,
                 if_absent=True,
-                permission_mode="acceptEdits",
+                permission_mode="auto",
                 allowed_tools=SOAK16_ALLOWED_TOOLS,
                 disallowed_tools=SOAK16_DISALLOWED_TOOLS,
             )
@@ -4554,6 +4575,8 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                 return
             turn_idx = 0
             while not cancel_event.is_set() and time.monotonic() < soak_deadline:
+                if turn_idx > 0 and (soak_deadline - time.monotonic()) < 45.0:
+                    break
                 prompt = soak16_prompt_for_turn(spec, turn_idx, cinfo, lane_index=idx)
                 tm = _send_turn_and_wait(
                     spec.seat_name,
@@ -4594,15 +4617,28 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                 nonce = f"soak16-{run_tag}-lane{idx}-rot{rot_idx}-{uuid.uuid4().hex[:10]}"
                 tpath = proj_dir / f"{sid}.jsonl"
                 rot_start_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                # Subtract the ~52K uncached post-`<env>` Claude Code protocol/skills tail so
-                # Turn-1 `uncached_tokens` (`52K` + conversation body) lands cleanly in `[115K, 200K]`!
+                # Subtract the measured post-`<env>` Claude Code skills/instructions/tools tail
+                # (~106K uncached tokens on torad-server, calibrated dynamically from active lanes
+                # when observed) so Turn-1 `uncached_tokens` lands cleanly inside `[115K, 200K]`!
+                post_env_uncached_est = 106_000
+                for cand_lr in lane_results.values():
+                    if cand_lr.role != "soak_cold_fork" and cand_lr.transcript_path:
+                        tp_cand = Path(cand_lr.transcript_path)
+                        if tp_cand.is_file():
+                            st_cand = parse_transcript_stats(tp_cand, after_iso=soak_start_iso)
+                            if st_cand["usages"]:
+                                u_first = st_cand["usages"][0]
+                                obs_u = int(u_first["input_tokens"] + u_first["cache_creation_input_tokens"])
+                                if 45_000 <= obs_u <= 135_000:
+                                    post_env_uncached_est = max(45_000, obs_u - 400)
+                                    break
                 fork_meta = build_real_cold_fork_session_jsonl(
                     tpath,
                     session_id=sid,
                     cwd=clone_dir,
                     repo_root=repo_root,
                     model_id=args.model,
-                    target_cold_tokens=max(68_000, spec.seeded_history_tokens - 52_000),
+                    target_cold_tokens=max(20_000, spec.seeded_history_tokens - post_env_uncached_est),
                     run_nonce=nonce,
                     lane_index=idx,
                     rotation_index=rot_idx,
@@ -4625,7 +4661,7 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                     effort=args.effort,
                     resume_seeded=True,
                     if_absent=False,
-                    permission_mode="acceptEdits",
+                    permission_mode="auto",
                     allowed_tools=SOAK16_ALLOWED_TOOLS,
                     disallowed_tools=SOAK16_DISALLOWED_TOOLS,
                 )

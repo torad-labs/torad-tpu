@@ -1514,3 +1514,91 @@ def test_p1c_p2_11_p2_2_decode_page_deferral_cap_and_unpark_under_reservation():
     assert suspended == ["d0"]
     assert act.consecutive_page_deferrals == 0
     assert still_active == []
+
+
+def test_warm_4k_bypass_deep_cold_srtf_and_chunked_tier2_restore():
+    """Regression coverage for soak16 Gate 4 (<4K warm TTFT, <60s cold SRTF) & Gate 5 (<2.5s max ITL):
+    1. `DEFAULT_WARM_COLD_TOKENS_THRESHOLD == 4096` lets 2,049..4,095 uncached warm turns bypass
+       `max_concurrent_heavy_prefills` immediately and prefill in <=2048-token chunks.
+    2. >=2 deep (>49K) cold prefills run strict SRTF without 1.5s ping-pong, while <=49K fast-cold
+       jobs still rescue at 1.5s / 4 skips.
+    """
+    assert storm_mod.DEFAULT_WARM_COLD_TOKENS_THRESHOLD == 4096
+    kept, deferred = storm_mod.filter_two_lane_admission_indices(
+        [0, 1, 2],
+        [180_000, 3_200, 150_000],
+        active_heavy_prefills=2,
+        wait_seconds_by_candidate=[0.5, 0.05, 0.4],
+    )
+    # 3,200-token warm turn bypasses full heavy lane immediately!
+    assert kept == [1]
+    assert deferred == 2
+
+    sel_warm_3k = storm_mod.choose_prefill_pass_indices(
+        [160_000, 3_200],
+        has_active_decode=True,
+        has_heavy_backlog=False,
+    )
+    assert sel_warm_3k.indices == (1,)
+    assert sel_warm_3k.token_budget == 2048
+
+    # Two deep cold forks (130K vs 170K): 170K fork with raw wait=2.0s must NOT preempt 130K SRTF leader!
+    class _FakeSess:
+        def __init__(self, rem: int):
+            self.prefill_tokens = [1] * rem
+            self.prefill_pos = 0
+            self.token_ids = []
+            self.snapshot_target_pages = frozenset()
+
+    chosen_sids: list[str] = []
+
+    class _FakeEng:
+        max_slots = 16
+        max_context = 327_680
+        dspark_weights = None
+        stop_token_ids = (2,)
+        draft_depth = 0
+        free_page_count = 1024
+
+        def __init__(self):
+            self.sessions = {"deep_short": _FakeSess(130_000), "deep_long": _FakeSess(170_000)}
+
+        def prefill_one_chunk(self, sid: str, *, temperature=0.0, top_p=0.95, max_chunk_tokens=None):
+            chosen_sids.append(sid)
+            s = self.sessions[sid]
+            step = min(int(max_chunk_tokens or 2048), len(s.prefill_tokens) - s.prefill_pos)
+            s.prefill_pos += step
+            return step, None
+
+    eng = _FakeEng()
+    tok = SimpleNamespace(get_vocab=lambda: {"<eos>": 2}, decode=lambda ids, **_: "")
+    sched = sched_mod.AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=8)
+    sched.stop()
+    now_p = time.perf_counter()
+    j_long = sched_mod._PrefillJob(
+        req=SimpleNamespace(req_id="rL", prompt_tokens=[1] * 170_000, temperature=0.0, top_p=1.0, cancelled=threading.Event(), created_at=now_p - 5.0),
+        session_id="deep_long",
+        cached_tokens=0,
+    )
+    j_long.hol_skips = 6
+    j_long.last_slice_at = now_p - 2.2
+    j_short = sched_mod._PrefillJob(
+        req=SimpleNamespace(req_id="rS", prompt_tokens=[1] * 130_000, temperature=0.0, top_p=1.0, cancelled=threading.Event(), created_at=now_p - 5.0),
+        session_id="deep_short",
+        cached_tokens=0,
+    )
+    j_short.hol_skips = 0
+    j_short.last_slice_at = now_p - 0.1
+    sched._prefilling.extend([j_long, j_short])
+    sched._active.append(
+        sched_mod._ActiveDecode(
+            req=SimpleNamespace(req_id="rA", temperature=0.0, top_p=1.0, tenant_id="default", cancelled=threading.Event()),
+            session_id="act0",
+            next_input_token=5,
+            decoder=SimpleNamespace(),
+            parser=SimpleNamespace(),
+        )
+    )
+    sched._step_prefill_chunk(2048)
+    assert chosen_sids == ["deep_short"]
+

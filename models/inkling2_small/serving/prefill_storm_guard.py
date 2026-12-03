@@ -24,7 +24,7 @@ from typing import Sequence
 
 DEFAULT_MAX_PREFILL_TIME_SHARE: float = 0.25
 DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.45
-DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 2048
+DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 4096
 DEFAULT_FAST_COLD_TOKENS_THRESHOLD: int = 49152
 DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
@@ -403,8 +403,11 @@ def choose_prefill_pass_indices(
 
     if not has_active_decode:
         budget = max(1, int(idle_token_budget))
-    elif has_heavy_backlog and int(remaining_tokens[best_idx]) > max_q:
+    elif has_heavy_backlog and best_rem > max_q:
         budget = max(1, int(backlog_token_budget))
+    elif best_rem > max_q and best_rem <= DEFAULT_WARM_COLD_TOKENS_THRESHOLD:
+        # Complete a 513..4096 warm turn in 1-2 chunks (`<= 2048`) instead of 512-tok fragments.
+        budget = max(int(active_token_budget), min(best_rem, int(backlog_token_budget)))
     else:
         budget = max(1, int(active_token_budget))
     return PrefillPassSelection(mode="single_srtf", indices=(best_idx,), token_budget=budget)

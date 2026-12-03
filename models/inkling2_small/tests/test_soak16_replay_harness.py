@@ -418,15 +418,16 @@ def test_soak16_lane_specs_prompts_and_seatd_only_commands(tmp_path: Path) -> No
             work_label="soak16-test",
             effort="high",
             resume_seeded=is_cold,
-            permission_mode="acceptEdits",
             allowed_tools=rw.SOAK16_ALLOWED_TOOLS,
             disallowed_tools=rw.SOAK16_DISALLOWED_TOOLS,
         )
-        # Strictly seatd commands — NEVER headless `claude -p` or `codex exec`!
+        # Strictly seatd commands in `--permission-mode auto` — NEVER headless `claude -p`, `codex exec`, or `acceptEdits`!
         assert d_cmd[0] == "seatd" and d_cmd[1] == "declare"
         assert "-p" not in d_cmd and "codex" not in " ".join(d_cmd)
         assert "--effort" in d_cmd and "high" in d_cmd
-        assert "acceptEdits" in d_cmd
+        pm_idx = d_cmd.index("--permission-mode")
+        assert d_cmd[pm_idx + 1] == "auto"
+        assert "acceptEdits" not in d_cmd
         assert "Edit" in rw.SOAK16_ALLOWED_TOOLS and "Agent" in rw.SOAK16_ALLOWED_TOOLS
         if is_cold:
             assert l_cmd[:3] == ["seatd", "resume", spec.seat_name]
@@ -919,9 +920,14 @@ def test_soak16_gates_with_real_slo_and_queue_producers_and_all_regressions() ->
     assert not next(c for c in rw.evaluate_soak16_gates(**fx_no_followup)["checks"] if c["name"] == "gate7_workload_and_reasoning_fidelity")["ok"]
 
 
-def test_soak16_dry_run_and_bench_batch_draft_depths_dry_run(tmp_path: Path) -> None:
+def test_soak16_dry_run_and_bench_batch_draft_depths_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     rc_soak = rw.main(["--mode", "soak16", "--soak-minutes", "20", "--concurrency", "16", "--dry-run"])
     assert rc_soak == 0
+    dry_out = capsys.readouterr().out
+    assert "--permission-mode auto" in dry_out
+    assert "acceptEdits" not in dry_out
 
     out_json = tmp_path / "bench_kb.json"
     out_md = tmp_path / "bench_kb.md"
