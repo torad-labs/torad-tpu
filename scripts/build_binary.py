@@ -105,6 +105,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/loader/ggml_dequant.py",
         "models/inkling2_small/loader/gguf_stream_loader.py",
         "models/inkling2_small/loader/mmproj_loader.py",
+        "models/inkling2_small/loader/safetensors_stream_loader.py",
         "models/inkling2_small/loader/sharded_checkpoint.py",
         # Inkling2v vision encoder & PDF multimodal extractor
         "models/inkling2_small/vision/inkling2v.py",
