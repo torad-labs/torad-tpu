@@ -1,10 +1,13 @@
+# cython: annotation_typing=False
 """Arbitrate live serving controls in memory, latency, backlog, and idle order."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from math import isfinite
+from math import inf, isfinite
 from threading import Lock
+import time
 from typing import Any
 
 from models.inkling2_small.serving.adaptive_kv_controller import LayerAdaptiveQuestControllerV3
@@ -26,6 +29,8 @@ _REGIMES = (
 )
 # The base memory governor reports pressure, but does not set a Quest policy.
 _QUEST_PRESSURE_SCALES = {"high": 0.75, "critical": 0.50}
+DEFAULT_MIN_TICK_INTERVAL_S = 1.0
+DEFAULT_ITL_HYSTERESIS_RATIO = 0.10
 
 
 @dataclass(frozen=True)
@@ -57,7 +62,7 @@ class UnifiedControlPlanV3:
 
 
 class ClosedLoopServingGovernorV3:
-    """Produce one plan per tick; the scheduler owns applying it."""
+    """Produce one plan per tick; supports rate-limited lock-free `maybe_tick(...)`."""
 
     def __init__(
         self,
@@ -68,11 +73,26 @@ class ClosedLoopServingGovernorV3:
         dspark_guard: DSparkNetSpeedupGuardV3 | None = None,
         base_max_batch_size: int = 16,
         itl_slo_ms: float = 250.0,
+        min_tick_interval_s: float = DEFAULT_MIN_TICK_INTERVAL_S,
+        clock: Callable[[], float] = time.monotonic,
+        inputs_provider: Callable[[], ControlTickInputsV3 | None] | None = None,
+        auto_tick_on_stats: bool = True,
+        itl_hysteresis_ratio: float = DEFAULT_ITL_HYSTERESIS_RATIO,
     ) -> None:
         if base_max_batch_size < 1 or not isfinite(itl_slo_ms) or itl_slo_ms <= 0:
             raise ValueError("batch cap and a finite ITL SLO must be positive")
+        if not isfinite(min_tick_interval_s) or min_tick_interval_s < 0:
+            raise ValueError("min_tick_interval_s must be finite and nonnegative")
+        if not isfinite(itl_hysteresis_ratio) or not 0.0 <= itl_hysteresis_ratio < 0.8:
+            raise ValueError("itl_hysteresis_ratio must be in [0.0, 0.8)")
         self._base_max_batch_size = base_max_batch_size
         self._itl_slo_ms = itl_slo_ms
+        self._itl_enter_ms = 0.8 * itl_slo_ms
+        self._itl_exit_ms = (0.8 - float(itl_hysteresis_ratio)) * itl_slo_ms
+        self._min_tick_interval_s = float(min_tick_interval_s)
+        self._clock = clock
+        self._inputs_provider = inputs_provider
+        self._auto_tick_on_stats = bool(auto_tick_on_stats)
         self._pacer = (
             pacer if pacer is not None else DynamicInterleavePacerV3(max_itl_slo_ms=itl_slo_ms)
         )
@@ -86,12 +106,42 @@ class ClosedLoopServingGovernorV3:
             else UnifiedMemoryPressureGovernorV3(
                 base_max_batch_size=base_max_batch_size,
                 min_batch_size=min(2, base_max_batch_size),
+                min_eval_interval_s=self._min_tick_interval_s,
+                clock=clock,
             )
         )
         self._dspark = dspark_guard if dspark_guard is not None else DSparkNetSpeedupGuardV3()
         self._lock = Lock()
         self._regime_counts = dict.fromkeys(_REGIMES, 0)
         self._conflict_overrides_total = 0
+        self._itl_protective_active = False
+        self._last_tick_ts = -inf
+        self._last_plan: UnifiedControlPlanV3 | None = None
+        self._last_regime = "steady"
+        self._in_flight_tick = False
+
+    @property
+    def min_tick_interval_s(self) -> float:
+        return self._min_tick_interval_s
+
+    @property
+    def last_plan(self) -> UnifiedControlPlanV3 | None:
+        return self._last_plan
+
+    @property
+    def current_regime(self) -> str:
+        return self._last_regime
+
+    @property
+    def has_inputs_provider(self) -> bool:
+        return self._inputs_provider is not None
+
+    def attach_inputs_provider(
+        self, provider: Callable[[], ControlTickInputsV3 | None] | None
+    ) -> None:
+        """Attach or clear a telemetry callback polled by `maybe_tick()` and `stats()`."""
+        with self._lock:
+            self._inputs_provider = provider
 
     def step(self, inputs: ControlTickInputsV3) -> UnifiedControlPlanV3:
         """Evaluate sub-controllers and resolve their directives as one ordered tick."""
@@ -99,18 +149,97 @@ class ClosedLoopServingGovernorV3:
             plan = self._plan(inputs)
             self._regime_counts[plan.regime] += 1
             self._conflict_overrides_total += len(plan.overrides_applied)
+            self._last_plan = plan
+            self._last_regime = plan.regime
             return plan
+
+    def maybe_tick(
+        self,
+        inputs: ControlTickInputsV3 | Callable[[], ControlTickInputsV3 | None] | None = None,
+        *,
+        now: float | None = None,
+        force: bool = False,
+    ) -> UnifiedControlPlanV3 | None:
+        """Rate-limited, non-blocking closed-loop tick (`>= min_tick_interval_s`, zero contention).
+
+        Skipped calls return the immutable last plan without acquiring any lock.
+        When due, a single caller claims the tick non-blockingly and evaluates any
+        telemetry provider outside the lock before advancing regime recommendations.
+        """
+        ts = float(self._clock()) if now is None else float(now)
+        if not isfinite(ts):
+            raise ValueError("timestamp must be finite")
+
+        cached = self._last_plan
+        if not force and cached is not None and (ts - self._last_tick_ts) < self._min_tick_interval_s:
+            return cached
+
+        if not force:
+            if not self._lock.acquire(blocking=False):
+                return self._last_plan
+            try:
+                if (
+                    (
+                        self._last_plan is not None
+                        and (ts - self._last_tick_ts) < self._min_tick_interval_s
+                    )
+                    or self._in_flight_tick
+                ):
+                    return self._last_plan
+                self._in_flight_tick = True
+            finally:
+                self._lock.release()
+
+        try:
+            if callable(inputs):
+                resolved = inputs()
+            elif inputs is not None:
+                resolved = inputs
+            elif self._inputs_provider is not None:
+                resolved = self._inputs_provider()
+            else:
+                resolved = None
+
+            if resolved is None:
+                return self._last_plan
+
+            if resolved.memory_sample is None and getattr(self._memory, "has_sample_provider", False):
+                eval_due = getattr(self._memory, "evaluate_if_due", None)
+                if callable(eval_due):
+                    eval_due(now=ts, force=force)
+
+            plan = self.step(resolved)
+            with self._lock:
+                self._last_tick_ts = ts if not force else max(self._last_tick_ts, ts)
+            return plan
+        finally:
+            if not force:
+                with self._lock:
+                    self._in_flight_tick = False
+
+    evaluate_if_due = maybe_tick
 
     def _plan(self, inputs: ControlTickInputsV3) -> UnifiedControlPlanV3:
         sample = inputs.memory_sample
-        memory = self._memory.evaluate(sample) if sample is not None else None
+        if sample is not None:
+            memory = self._memory.evaluate(sample)
+        elif getattr(self._memory, "has_sample_provider", False):
+            memory = getattr(self._memory, "last_directive", None)
+        else:
+            memory = None
         state = memory.state if memory is not None else "normal"
         constrained = state in _QUEST_PRESSURE_SCALES
         active = inputs.active_decode_count
         pending = inputs.pending_prefill_count
         idle = active == 0 and pending == 0
         itl = inputs.recent_max_itl_ms
-        itl_breach = active > 0 and itl > 0.8 * self._itl_slo_ms
+        if active <= 0:
+            itl_breach = False
+        elif self._itl_protective_active:
+            itl_breach = itl >= self._itl_exit_ms
+        else:
+            itl_breach = itl > self._itl_enter_ms
+        self._itl_protective_active = itl_breach
 
         if state == "critical":
             regime = "memory_emergency"
@@ -228,11 +357,16 @@ class ClosedLoopServingGovernorV3:
         dense_k = total_pages if total_pages > 0 else quest.base_top_k_pages
         return tuple(dense_k if k is None else k for k in schedule.per_layer_top_k_pages)
 
-    def stats(self) -> dict[str, Any]:
+    def stats(self, *, tick_if_due: bool = False) -> dict[str, Any]:
         """Snapshot tick and override counters without exposing mutable state."""
+        if tick_if_due or (self._auto_tick_on_stats and self._inputs_provider is not None):
+            self.maybe_tick()
         with self._lock:
             return {
                 "ticks_total": sum(self._regime_counts.values()),
                 "regime_counts": self._regime_counts.copy(),
                 "conflict_overrides_total": self._conflict_overrides_total,
+                "current_regime": self._last_regime,
+                "min_tick_interval_s": self._min_tick_interval_s,
+                "itl_protective_active": self._itl_protective_active,
             }
