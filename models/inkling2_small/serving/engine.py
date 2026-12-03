@@ -160,6 +160,7 @@ from models.inkling2_small.serving.adaptive_spec import (
 )
 from models.inkling2_small.serving.admission import (
     KVPagePoolExhausted,
+    compute_rolling_prefill_reserved_pages,
     plan_prefix_replay_and_snapshot_targets,
     should_capture_boundary_snapshot_v3,
 )
@@ -3915,6 +3916,8 @@ class LiveTPUv3Engine:
         self.memory_governor = UnifiedMemoryPressureGovernorV3(
             base_max_batch_size=max(2, self.max_slots)
         )
+        if hasattr(self.memory_governor, "attach_sample_provider"):
+            self.memory_governor.attach_sample_provider(self._build_memory_telemetry_sample)
         _flags_sha = hashlib.sha256(
             os.environ.get("LIBTPU_INIT_ARGS", "").strip().encode("utf-8")
         ).hexdigest()
@@ -4688,13 +4691,7 @@ class LiveTPUv3Engine:
             "reclaimed_hbm_pages": reclaimed_hbm,
         }
 
-    def evaluate_memory_pressure(
-        self,
-        *,
-        apply_reclaim: bool = True,
-        now: float | None = None,
-    ) -> GovernorDirectiveV3:
-        """Sample HBM3 + Host DDR5 + Linux VMA + NVMe pressure and optionally execute proactive reclaim."""
+    def _build_memory_telemetry_sample(self) -> MemoryTelemetrySample:
         hbm_used = max(0, self.global_kv_pages - len(self._free_pages))
         host_kv_used = 0
         host_kv_max = 0
@@ -4718,7 +4715,7 @@ class LiveTPUv3Engine:
             )
             snap_max = int(getattr(self.prefix_cache, "max_snapshot_bytes", 0) or 0)
         linux_mem = probe_linux_host_memory_and_vmas()
-        sample = MemoryTelemetrySample(
+        return MemoryTelemetrySample(
             hbm_used_pages=hbm_used,
             hbm_total_pages=max(1, self.global_kv_pages),
             host_kv_used_bytes=host_kv_used,
@@ -4732,6 +4729,15 @@ class LiveTPUv3Engine:
             nvme_used_bytes=nvme_used,
             nvme_max_bytes=nvme_max,
         )
+
+    def evaluate_memory_pressure(
+        self,
+        *,
+        apply_reclaim: bool = True,
+        now: float | None = None,
+    ) -> GovernorDirectiveV3:
+        """Sample HBM3 + Host DDR5 + Linux VMA + NVMe pressure and optionally execute proactive reclaim."""
+        sample = self._build_memory_telemetry_sample()
         directive = self.memory_governor.evaluate(sample)
         if apply_reclaim and directive.state != "normal":
             if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3) and directive.shorten_park_ttl_factor < 1.0:
@@ -4775,6 +4781,9 @@ class LiveTPUv3Engine:
         ds = snap.dspark_state
         if isinstance(snap, BoundarySnapshot):
             if len(ds) != 4:
+                return False
+        elif hasattr(ds, "k_glob"):
+            if ds.k_glob is not None:
                 return False
         elif hasattr(ds, "k_glob_q"):
             if ds.k_glob_q is not None:
@@ -6131,16 +6140,13 @@ class LiveTPUv3Engine:
                     self._free_slots.append(sess.slot_id)
 
     def _reserved_prefill_pages(self, *, exclude_session_id: str | None = None) -> int:
-        """Count unallocated KV pages already committed to admitted in-progress prefills."""
-        reserved = 0
-        for sid, s in self.sessions.items():
-            if exclude_session_id is not None and sid == exclude_session_id:
-                continue
-            if s.prefill_tokens:
-                need_p = (len(s.prefill_tokens) + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
-                if need_p > len(s.page_table):
-                    reserved += need_p - len(s.page_table)
-        return reserved
+        """Count unallocated KV pages committed to admitted in-progress prefills (rolling window when Tier-2 active)."""
+        return compute_rolling_prefill_reserved_pages(
+            self.sessions,
+            page_size=BLOCKSPEC_PAGE_SIZE,
+            exclude_session_id=exclude_session_id,
+            use_rolling_window=(getattr(self, "tiered_kv", None) is not None),
+        )
 
     def _ensure_pages(
         self,

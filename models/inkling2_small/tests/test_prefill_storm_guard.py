@@ -787,7 +787,7 @@ def test_heavy_prefill_backlog_uses_cold_tokens_not_total_prompt_length():
     sched._pending = deque([warm_req])
     assert not sched._has_heavy_prefill_backlog()
 
-    cold_prompt = [55] * 4096  # 4096 cold tokens (> 2048 threshold!)
+    cold_prompt = [55] * 8192  # 8192 cold tokens (> 4096 threshold!)
     cold_req = _PendingRequest(
         req_id="cold",
         prompt_tokens=cold_prompt,

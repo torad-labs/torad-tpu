@@ -58,11 +58,13 @@ from models.inkling2_small.serving.fair_batch_prefill import (
 from models.inkling2_small.serving.admission import (
     KVPagePoolExhausted,
     PrefixAwareAdmissionControllerV3,
+    compute_rolling_prefill_reserved_pages,
     decompose_engine_page_pool_v3,
     engine_tracks_kv_pages_v3,
     estimate_cold_prefill_tokens_v3,
     partition_batch_by_sampling_regime_v3,
 )
+from models.inkling2_small.serving.tenant_qos_shaper import derive_session_lineage_key
 from models.inkling2_small.serving.prefill_storm_guard import (
     DEFAULT_FAST_COLD_TOKENS_THRESHOLD,
     DEFAULT_HEAVY_AGING_TAU_S,
@@ -399,6 +401,16 @@ class _PendingRequest:
     background: bool = False
     last_estimated_cold_tokens: Optional[int] = None
     last_estimated_cold_sig: Optional[Tuple[int, int]] = None
+    vtc_key: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.vtc_key:
+            if self.tenant_id == "default" and len(self.prompt_tokens) >= 2048:
+                self.vtc_key = derive_session_lineage_key(
+                    "default", prompt_tokens=self.prompt_tokens
+                )
+            else:
+                self.vtc_key = self.tenant_id
 
 
 @dataclass
@@ -638,6 +650,14 @@ class AsyncLiveTPUv3Scheduler:
             dspark_guard=getattr(engine, "dspark_speedup_guard", None),
             base_max_batch_size=self.max_batch_size,
         )
+        if hasattr(self._closed_loop_governor, "attach_inputs_provider"):
+            self._closed_loop_governor.attach_inputs_provider(
+                lambda: ControlTickInputsV3(
+                    active_decode_count=len(self._active),
+                    pending_prefill_count=len(self._prefilling) + len(self._pending),
+                    recent_max_itl_ms=float(self.last_host_post_step_us / 1000.0),
+                )
+            )
         self._autopin_queue: "queue.SimpleQueue[Tuple[list[int], str]]" = queue.SimpleQueue()
         self.decode_steps_dispatched: int = 0
         self.decode_page_deferrals: int = 0
@@ -990,12 +1010,15 @@ class AsyncLiveTPUv3Scheduler:
                 )
                 act._stop_hold_buf = ""
 
-            if act.parser.all_tool_calls:
+            raw_fin = entry.finish_reason or act.finish_reason
+            if not act._detok_stopped and raw_fin == "length":
+                final_reason = "length"
+            elif act.parser.all_tool_calls:
                 final_reason = "tool_calls"
             elif act._detok_stopped:
                 final_reason = act._detok_finish_reason
             else:
-                final_reason = entry.finish_reason or act.finish_reason
+                final_reason = raw_fin
 
             done_payload: dict[str, Any] = {
                 "done": True,
@@ -1113,8 +1136,9 @@ class AsyncLiveTPUv3Scheduler:
         if pick is None:
             return False
         rank = lambda bg, tenant: (bg, self._vtc.virtual_time(tenant))
-        best_waiting = min(rank(r.background, r.tenant_id) for r in self._pending)
-        return rank(bool(getattr(pick.req, "background", False)), pick.tenant_id) <= best_waiting
+        best_waiting = min(rank(r.background, r.vtc_key) for r in self._pending)
+        pick_key = getattr(pick.req, "vtc_key", None) or pick.tenant_id
+        return rank(bool(getattr(pick.req, "background", False)), pick_key) <= best_waiting
 
     def _set_aside_page_starved(
         self,
@@ -1154,12 +1178,12 @@ class AsyncLiveTPUv3Scheduler:
         ahead of (and preempts) every busy tenant until it has used as much as they
         have over their whole lifetime.
         """
-        busy = {r.tenant_id for r in self._pending}
-        busy.update(a.req.tenant_id for a in self._active)
-        busy.update(j.req.tenant_id for j in self._prefilling)
-        busy.update(p.tenant_id for p in self._preemptor.paused_sessions)
-        if req.tenant_id not in busy:
-            self._vtc.lift_on_arrival(req.tenant_id, busy)
+        busy = {r.vtc_key for r in self._pending}
+        busy.update(a.req.vtc_key for a in self._active)
+        busy.update(j.req.vtc_key for j in self._prefilling)
+        busy.update(getattr(p.req, "vtc_key", None) or p.tenant_id for p in self._preemptor.paused_sessions)
+        if req.vtc_key not in busy:
+            self._vtc.lift_on_arrival(req.vtc_key, busy)
         self._pending.append(req)
 
     def _drain_inbox(self) -> None:
@@ -1518,7 +1542,7 @@ class AsyncLiveTPUv3Scheduler:
         ):
             lead_req = min(
                 self._pending,
-                key=lambda r: (r.background, self._vtc.virtual_time(r.tenant_id), r.created_at),
+                key=lambda r: (r.background, self._vtc.virtual_time(r.vtc_key), r.created_at),
             )
             victim = self._preemptor.select_preemption_victim(
                 lead_req, self._active, self._vtc, engine=self.engine
@@ -1691,28 +1715,28 @@ class AsyncLiveTPUv3Scheduler:
             return
 
         pending_raw = list(self._pending)
-        # Multi-tenant VTC fair ordering when >1 distinct tenants are waiting
-        distinct_tenants = {r.tenant_id for r in pending_raw}
+        # Multi-tenant / multi-session-lineage VTC fair ordering when >1 distinct keys are waiting
+        distinct_tenants = {r.vtc_key for r in pending_raw}
         if len(distinct_tenants) > 1 or any(r.background for r in pending_raw):
             pending_list = sorted(
                 pending_raw,
-                key=lambda r: (r.background, self._vtc.virtual_time(r.tenant_id), r.created_at),
+                key=lambda r: (r.background, self._vtc.virtual_time(r.vtc_key), r.created_at),
             )
         else:
             pending_list = pending_raw
         free_unpinned, evictable_cached = decompose_engine_page_pool_v3(self.engine)
         # Reserve unallocated pages for in-progress incremental prefills via `reserved_pages`
-        # (never by reducing `evictable_cached_pages`, which would credit those pages to cache pins!).
-        reserved_prefill = 0
+        # (rolling lookahead window when `tier2` Host DDR5 backs evictions!).
         sessions_map = getattr(self.engine, "sessions", None)
-        if isinstance(sessions_map, dict):
-            for _sess in sessions_map.values():
-                _ptoks = getattr(_sess, "prefill_tokens", None)
-                _ptab = getattr(_sess, "page_table", None)
-                if _ptoks and isinstance(_ptab, list):
-                    _need_p = (len(_ptoks) + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
-                    if _need_p > len(_ptab):
-                        reserved_prefill += _need_p - len(_ptab)
+        reserved_prefill = (
+            compute_rolling_prefill_reserved_pages(
+                sessions_map,
+                page_size=BLOCKSPEC_PAGE_SIZE,
+                use_rolling_window=(tier2 is not None),
+            )
+            if isinstance(sessions_map, dict)
+            else 0
+        )
         pc = getattr(self.engine, "prefix_cache", None)
         warm_thresh = self._storm_guard.warm_cold_tokens_threshold
         active_heavy = sum(
@@ -1866,7 +1890,7 @@ class AsyncLiveTPUv3Scheduler:
                         )
                         continue
                 self._vtc.charge_tokens(
-                    req.tenant_id, hbm_cached=cached_toks, cold_prefill=cold_toks
+                    req.vtc_key, hbm_cached=cached_toks, cold_prefill=cold_toks
                 )
                 self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
             except Exception as exc:
@@ -1922,7 +1946,7 @@ class AsyncLiveTPUv3Scheduler:
                 self._try_close_engine_session(act.session_id, commit_turn=True)
             else:
                 self._abort_engine_session(act.session_id)
-            self._vtc.complete_request(act.req.tenant_id)
+            self._vtc.complete_request(act.req.vtc_key)
             detok_entries.append(
                 PackedDetokEntry(
                     act=act,
@@ -2109,6 +2133,8 @@ class AsyncLiveTPUv3Scheduler:
                 for i in range(len(self._prefilling))
             ]
             heavy_backlog = self._has_heavy_prefill_backlog()
+            pf_totals = [len(j.req.prompt_tokens) for j in self._prefilling]
+            pf_positions = [max(0, tot - int(r)) for tot, r in zip(pf_totals, rem_list)]
             sel = choose_prefill_pass_indices(
                 rem_list,
                 has_active_decode=bool(self._active),
@@ -2125,6 +2151,9 @@ class AsyncLiveTPUv3Scheduler:
                 job_hol_skips=job_skips,
                 job_wait_s=job_waits,
                 max_job_chunk_wait_s=DEFAULT_MAX_JOB_CHUNK_WAIT_S,
+                prefix_positions=pf_positions,
+                total_prompt_tokens=pf_totals,
+                active_decode_count=len(self._active),
             )
             if passes_dispatched >= 1 and prev_was_heavy:
                 warm_waiting = [i for i, r in enumerate(rem_list) if int(r) <= 512]
@@ -2434,7 +2463,7 @@ class AsyncLiveTPUv3Scheduler:
 
         act.next_input_token = int(raw_tokens[-1])
         if kept:
-            self._vtc.charge_tokens(act.req.tenant_id, decode=len(kept))
+            self._vtc.charge_tokens(act.req.vtc_key, decode=len(kept))
 
         if not act.finished and self._session_len(act.session_id) >= max_ctx:
             act.finished = True
@@ -2475,7 +2504,7 @@ class AsyncLiveTPUv3Scheduler:
                     self._try_close_engine_session(act.session_id, commit_turn=True)
                 else:
                     self._abort_engine_session(act.session_id)
-            self._vtc.complete_request(act.req.tenant_id)
+            self._vtc.complete_request(act.req.vtc_key)
             detok_entries.append(
                 PackedDetokEntry(
                     act=act,
