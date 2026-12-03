@@ -155,10 +155,25 @@ class SchedulerHangWatchdogV3:
         self._dump_finished = False
         self._traceback_dumped = False
         self._fatal_triggered = False
+        # Oldest in-flight request progress sample, refreshed on loop ticks so a
+        # spinning scheduler with no per-request progress is visible to /health.
+        self._oldest_request: Optional[dict[str, Any]] = None
 
     def bind_scheduler(self, scheduler: Any) -> None:
         with self._lock:
             self._scheduler = scheduler
+
+    def _sample_oldest_request(self) -> None:
+        """Refresh the oldest in-flight request sample from the bound scheduler."""
+        scheduler = self._scheduler
+        sampler = getattr(scheduler, "oldest_request_progress", None) if scheduler else None
+        sample = None
+        if callable(sampler):
+            try:
+                sample = sampler()
+            except Exception:
+                sample = None
+        self._oldest_request = sample
 
     def heartbeat(
         self,
@@ -172,8 +187,13 @@ class SchedulerHangWatchdogV3:
         now = float(self._clock_fn())
         if active_work is not None:
             active_work = max(0, int(active_work))
+        if loop_tick and not (prefill_step or decode_step):
+            # A bare loop tick is not proof of progress: only real work
+            # (prefill slices, decode steps, offloads) may move the clock.
+            self._sample_oldest_request()
         with self._lock:
-            self._last_progress_ts = max(self._last_progress_ts, now)
+            if not loop_tick or prefill_step or decode_step:
+                self._last_progress_ts = max(self._last_progress_ts, now)
             if phase is not None:
                 self._phase = phase
             if active_work is not None:
@@ -410,6 +430,11 @@ class SchedulerHangWatchdogV3:
             return self._timing_locked(now, queue_work)[1]
 
     @property
+    def oldest_stalled_request(self) -> Optional[dict[str, Any]]:
+        with self._lock:
+            return self._oldest_request
+
+    @property
     def stall_reason(self) -> Optional[str]:
         with self._lock:
             return self._stall_reason
@@ -442,8 +467,11 @@ class SchedulerHangWatchdogV3:
             phase = self._phase
             prefill_steps, decode_steps, loop_ticks = self._prefill_steps, self._decode_steps, self._loop_ticks
             dumped, fatal = self._traceback_dumped, self._fatal_triggered
+            oldest = self._oldest_request
         return {
             "enabled": self._enabled,
+            "oldest_stalled_request": oldest,
+
             "running": running,
             "healthy": reason is None and (
                 not self._enabled or stopping or (alive is not False and detok_alive is not False)

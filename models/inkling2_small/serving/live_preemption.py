@@ -74,6 +74,35 @@ class PausedDecodeSession:
     preempt_count: int
 
 
+def _resume_page_demand(engine: Any, paused: "PausedDecodeSession") -> int:
+    """HBM pages a paused session still needs from the pool to resume.
+
+    Pages already resident in HBM (tier `phys_page` set) or pinned in the prefix
+    cache cost nothing; only pages that must come from the pool are counted,
+    plus one tail page and one page for the next decode step.
+    """
+    cache = getattr(engine, "prefix_cache", None)
+    get_entry = getattr(cache, "get_entry", None) if cache is not None else None
+    tier = getattr(engine, "tiered_kv", None)
+
+    def resident(h: bytes) -> bool:
+        if callable(get_entry) and get_entry(h) is not None:
+            return True
+        if tier is not None:
+            entry_fn = getattr(tier, "_entry", None)
+            if callable(entry_fn):
+                try:
+                    entry = entry_fn(h)
+                except Exception:
+                    entry = None
+                if entry is not None and getattr(entry, "phys_page", None) is not None:
+                    return True
+        return False
+
+    missing = sum(1 for h in paused.page_hashes if not resident(h))
+    return missing + 2
+
+
 class LivePreemptionCoordinatorV3:
     """Coordinates zero-token-drop preemption of live decode streams."""
 
@@ -102,6 +131,7 @@ class LivePreemptionCoordinatorV3:
             "resumes_total": 0,
             "skipped_cooldown": 0,
             "skipped_margin": 0,
+            "resume_retries": 0,
         }
 
     # ------------------------------------------------------------------ stats
@@ -112,6 +142,7 @@ class LivePreemptionCoordinatorV3:
             "currently_paused": len(self._paused),
             "skipped_cooldown": int(self._stats["skipped_cooldown"]),
             "skipped_margin": int(self._stats["skipped_margin"]),
+            "resume_retries": int(self._stats["resume_retries"]),
         }
 
     @property
@@ -384,7 +415,12 @@ class LivePreemptionCoordinatorV3:
             if paused.session_id == session_id:
                 self._paused.pop(index)
                 self._discard_swap(engine, paused)
-                paused.req.out_queue.put(None)
+                req = paused.req
+                finish = getattr(req, "finish_once", None)
+                if callable(finish):
+                    finish()
+                else:
+                    req.out_queue.put(None)
                 return True
         return False
 
@@ -392,6 +428,10 @@ class LivePreemptionCoordinatorV3:
         """Discard cancelled streams and return the number of freed paused slots."""
         cancelled = [p.session_id for p in self._paused if self._is_finished_or_cancelled(p)]
         return sum(self.discard_paused(engine, session_id) for session_id in cancelled)
+
+
+    def paused_page_demand(self, engine: Any) -> int:
+        return sum(_resume_page_demand(engine, p) for p in self._paused)
 
     def can_resume_next(self, engine: Any, *, active_count: int = 0, vtc: Any = None) -> bool:
         self.prune_cancelled(engine)
@@ -402,33 +442,33 @@ class LivePreemptionCoordinatorV3:
             max_slots = 32
         if int(active_count) >= int(max_slots):
             return False
-        return self._pool_can_take(engine, self._pick_resume(vtc))
+        pick = self._pick_resume(vtc)
+        # Account for every paused session's page demand: the pool must cover
+        # the head of the queue now, and the resume loop drains one session per
+        # tick, so each remaining session's demand is charged the same way as it
+        # reaches the head.  Pages reserved for in-flight prefills are never
+        # handed to a resume (subtracted below).
+        available = getattr(engine, "free_page_count", None)
+        if available is None:
+            return True
+        reserved_fn = getattr(engine, "_reserved_prefill_pages", None)
+        if callable(reserved_fn):
+            available = max(0, int(available) - int(reserved_fn()))
+        return _resume_page_demand(engine, pick) <= int(available)
 
     def next_to_resume(self, vtc: Any = None) -> Optional[PausedDecodeSession]:
         return self._pick_resume(vtc) if self._paused else None
 
     @staticmethod
     def _pool_can_take(engine: Any, paused: PausedDecodeSession) -> bool:
-        """Whether the KV pool has room to resume `paused` now.
-
-        Pages still in the prefix cache are reused in place; the rest, the partial
-        tail page and the next step's page come from free or evictable pages not
-        already reserved for an admitted prefill. A stream paused because the pool
-        ran out stays paused until this holds, instead of resuming into the same
-        shortage or taking the pages a prefill in progress was admitted with.
-        """
+        """Whether the KV pool has room to resume `paused` now."""
         available = getattr(engine, "free_page_count", None)  # drains async reclaims
         if available is None:
             return True
         reserved_fn = getattr(engine, "_reserved_prefill_pages", None)
         if callable(reserved_fn):
             available = int(available) - int(reserved_fn())
-        cache = getattr(engine, "prefix_cache", None)
-        get_entry = getattr(cache, "get_entry", None) if cache is not None else None
-        missing = sum(
-            1 for h in paused.page_hashes if not callable(get_entry) or get_entry(h) is None
-        )
-        return missing + 2 <= int(available)
+        return _resume_page_demand(engine, paused) <= int(available)
 
     def _vtc_set_active(self, vtc: Any, tenant: str, delta: int) -> None:
         if vtc is None or delta == 0:
@@ -562,9 +602,12 @@ class LivePreemptionCoordinatorV3:
                 if not used_materializer:
                     sess.cached_page_hashes = list(pick.page_hashes)
         except Exception as exc:
-            # Pages ran short between the check and the restore: the stream and its
-            # swapped-out KV stay paused and are retried when pages free up.
-            stays_paused = isinstance(exc, KVPagePoolExhausted)
+            # Resume failure handling: transient I/O/scheduler errors keep the stream
+            # paused so the caller can retry later; a broken swap record is fatal and
+            # the stream is ended once with an error.
+            stays_paused = isinstance(exc, KVPagePoolExhausted) or isinstance(
+                exc, (OSError, TimeoutError, ConnectionError)
+            )
             try:
                 if sess is not None:
                     with getattr(engine, "_exec_lock", None) or nullcontext():
@@ -575,12 +618,19 @@ class LivePreemptionCoordinatorV3:
                             sess.cached_page_hashes = []
                         self._close_session(engine, pick.session_id)
             finally:
-                if not stays_paused:
+                if stays_paused:
+                    self._stats["resume_retries"] += 1
+                else:
                     if pick in self._paused:
                         self._paused.remove(pick)
                     self._discard_swap(engine, pick)
-                    pick.req.out_queue.put({"error": "could not resume paused decode"})
-                    pick.req.out_queue.put(None)
+                    req = pick.req
+                    finish = getattr(req, "finish_once", None)
+                    if callable(finish):
+                        finish({"error": "could not resume paused decode"})
+                    else:
+                        req.out_queue.put({"error": "could not resume paused decode"})
+                        req.out_queue.put(None)
             raise
 
         act = pick.act
