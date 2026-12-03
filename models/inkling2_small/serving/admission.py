@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """250K+ Branching Snapshot Policy, Prefix-Aware KV Admission, & Sampling-Regime Grouping (TPU v3).
 
 Solves three long-context (`250K-291K` tokens) and multi-client serving bottlenecks for
@@ -47,7 +48,7 @@ Inkling 2 Small + Tuned DSpark on 4-chip Cloud TPU `v5p-8` so they plug directly
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import AbstractSet, Any, Iterator, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Iterator, Mapping, Optional, Sequence, Tuple
 
 from models.inkling2_small.serving.prefix_cache import (
     PrefixCacheEntry,
@@ -75,6 +76,9 @@ V3_GREEDY_TEMP_EPS: float = 1e-5
 V3_FULL_VOCAB_TOP_P_MIN: float = 1.0 - 1e-6
 V3_DECODE_BATCH_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32)
 V3_APPROX_BOUNDARY_SNAPSHOT_BYTES: int = 124 * 1024 * 1024
+ROLLING_PREFILL_WINDOW_PAGES: int = 32
+DEFAULT_MIN_DECODE_HEADROOM_PAGES: int = 8
+DEFAULT_MAX_FAST_COLD_OVERFLOW: int = 2
 
 
 def _resolve_page_size(
@@ -611,6 +615,76 @@ def estimate_required_new_pages_v3(
     return max(0, info.total_pages - effective_restorable)
 
 
+def compute_rolling_prefill_reserved_pages(
+    sessions: Any,
+    page_size: int = V3_PREFIX_PAGE_SIZE,
+    window_pages: int = ROLLING_PREFILL_WINDOW_PAGES,
+    *,
+    exclude_session_id: Optional[str] = None,
+    use_rolling_window: bool = True,
+) -> int:
+    """Compute O(S) unallocated KV pages reserved for in-progress prefills.
+
+    Shared helper for `scheduler.py` and `engine.py`. Accepts either a `Mapping[str, LiveSession]`
+    (such as `engine.sessions`) or any iterable of session objects exposing `prefill_tokens` and
+    `page_table` (and optional `session_id`).
+
+    For each session actively prefilling (`bool(prefill_tokens)`):
+      - `remaining = max(0, ceil(len(prefill_tokens) / page_size) - len(page_table))`
+      - When `use_rolling_window=True` and `window_pages > 0`, charges `min(remaining, window_pages)`
+        (vLLM-V1 incremental rolling lookahead) so 285K cold prompts at `pos=16K` reserve only
+        `window_pages` ahead instead of locking `~269` future pages upfront.
+      - When `use_rolling_window=False` or `window_pages <= 0`, reserves the full `remaining`.
+    """
+    ps = int(page_size)
+    if ps <= 0:
+        raise ValueError(f"page_size must be > 0, got {page_size}")
+    win = int(window_pages)
+    if win < 0:
+        raise ValueError(f"window_pages must be >= 0, got {window_pages}")
+    if sessions is None:
+        return 0
+
+    reserved = 0
+    if isinstance(sessions, Mapping):
+        entries_iter = sessions.items()
+        for sid, sess in entries_iter:
+            if exclude_session_id is not None and (
+                sid == exclude_session_id or getattr(sess, "session_id", None) == exclude_session_id
+            ):
+                continue
+            ptoks = getattr(sess, "prefill_tokens", None)
+            if not ptoks:
+                continue
+            n_tok = len(ptoks)
+            if n_tok <= 0:
+                continue
+            need_p = (n_tok + ps - 1) // ps
+            ptab = getattr(sess, "page_table", None)
+            alloc_p = len(ptab) if ptab is not None else 0
+            rem_p = need_p - alloc_p
+            if rem_p > 0:
+                reserved += min(rem_p, win) if (use_rolling_window and win > 0) else rem_p
+        return reserved
+
+    for sess in sessions:
+        if exclude_session_id is not None and getattr(sess, "session_id", None) == exclude_session_id:
+            continue
+        ptoks = getattr(sess, "prefill_tokens", None)
+        if not ptoks:
+            continue
+        n_tok = len(ptoks)
+        if n_tok <= 0:
+            continue
+        need_p = (n_tok + ps - 1) // ps
+        ptab = getattr(sess, "page_table", None)
+        alloc_p = len(ptab) if ptab is not None else 0
+        rem_p = need_p - alloc_p
+        if rem_p > 0:
+            reserved += min(rem_p, win) if (use_rolling_window and win > 0) else rem_p
+    return reserved
+
+
 @dataclass(frozen=True)
 class AdmissionBatchPlanV3:
     """Detailed admission result for one scheduler tick."""
@@ -624,6 +698,32 @@ class AdmissionBatchPlanV3:
     blocked_head_index: Optional[int]
     next_first_waiter_skips: int
     deferred_heavy: int = 0
+    per_candidate_charged_pages: Tuple[int, ...] = ()
+    rolling_window_applied: bool = False
+    over_capacity_indices: Tuple[int, ...] = ()
+
+
+def _resolve_total_pool_capacity(
+    tiered_kv: Any,
+    total_pool_capacity: Optional[int],
+    *,
+    observed_available_pages: int,
+) -> Optional[int]:
+    if total_pool_capacity is not None:
+        cap = int(total_pool_capacity)
+        if cap <= 0:
+            raise ValueError(f"total_pool_capacity must be > 0, got {total_pool_capacity}")
+        return cap
+    if tiered_kv is not None:
+        raw_cap = getattr(tiered_kv, "max_hbm_pages", None)
+        if raw_cap is not None:
+            try:
+                cap_int = int(raw_cap)
+            except (TypeError, ValueError):
+                cap_int = 0
+            if cap_int > 0:
+                return max(cap_int, max(0, int(observed_available_pages)))
+    return None
 
 
 def plan_pending_admissions_v3(
@@ -639,11 +739,14 @@ def plan_pending_admissions_v3(
     tracked_waiter_index: int = 0,
     warm_only_threshold: Optional[int] = None,
     fast_cold_overflow_threshold: Optional[int] = None,
-    max_fast_cold_overflow: int = 1,
+    max_fast_cold_overflow: int = DEFAULT_MAX_FAST_COLD_OVERFLOW,
     reserved_pages: int = 0,
     page_size: int = V3_PREFIX_PAGE_SIZE,
     precomputed_hashes_list: Optional[Sequence[Optional[Sequence[bytes]]]] = None,
     tiered_kv: Any = None,
+    rolling_window_pages: int = ROLLING_PREFILL_WINDOW_PAGES,
+    total_pool_capacity: Optional[int] = None,
+    min_decode_headroom_pages: int = DEFAULT_MIN_DECODE_HEADROOM_PAGES,
 ) -> AdmissionBatchPlanV3:
     """Select pending request indices admissible in the current tick with exact KV pool accounting.
 
@@ -651,15 +754,20 @@ def plan_pending_admissions_v3(
       1. **Prefix-aware charging**: Each prompt is charged only `total_pages - deepest_restorable_pages`
          new pages, allowing a 250,000-token follow-up sharing 244 cached pages (`need_new == 1`)
          to enter immediately with only a handful of free pages.
-      2. **Zero evictable double-counting**:
+      2. **vLLM-V1 Rolling Window Prefill Reservation**: When `tiered_kv is not None` (Tier-2 DDR5
+         backs evictions) and `total_prompt_pages <= total_pool_capacity`, each heavy cold prefill
+         candidate is charged `min(need_new, rolling_window_pages)` (default `32` pages = `32,768`
+         tokens ahead) against immediate HBM capacity while guaranteeing at least
+         `max(min_decode_headroom_pages, active_decode_count)` (default `>= max(8, active_decode_count)`)
+         pages remain free for active decode growth. Prompts exceeding `total_pool_capacity` are
+         strictly rejected (fail-fast preserved).
+      3. **Zero evictable double-counting**:
          - New-page spillover past `free_unpinned_pages` deducts from `evictable_cached_pages`
            monotonically across simultaneous admissions in the same tick.
          - Unpinned cached pages (`refcount == 0`) that an admitted request *pins* via prefix match
            are removed from the evictable pool (`claimed_unpinned_hashes`) so neither that request
            nor a concurrent request in the same tick can count them as evictable for new pages,
            while two requests sharing the *same* prefix share those pinned pages at zero extra cost.
-      3. **Decode headroom**: Preserves `max(0, active_decode_count)` pages across the pool so active
-         decode streams never starve when crossing a 1024-token page boundary.
       4. **Bounded HOL-skip anti-starvation**: Fitting requests may bypass the first blocked waiter
          only while `skips_on_blocked_head < max_hol_skips`. Once `skips_on_blocked_head >= max_hol_skips`,
          no further requests bypass the head waiter until enough pages free up to admit it.
@@ -668,12 +776,28 @@ def plan_pending_admissions_v3(
     hol_cap = int(max_hol_skips)
     if hol_cap < 0:
         raise ValueError(f"max_hol_skips must be >= 0, got {max_hol_skips}")
+    rolling_win = int(rolling_window_pages)
+    if rolling_win < 0:
+        raise ValueError(f"rolling_window_pages must be >= 0, got {rolling_window_pages}")
+    min_dec_headroom = int(min_decode_headroom_pages)
+    if min_dec_headroom < 0:
+        raise ValueError(
+            f"min_decode_headroom_pages must be >= 0, got {min_decode_headroom_pages}"
+        )
 
     slots_avail = max(0, int(max_batch_slots_available))
     init_free = max(0, int(free_unpinned_pages))
     init_evictable = max(0, int(evictable_cached_pages))
-    decode_reserve = max(0, int(active_decode_count)) + max(0, int(reserved_pages))
+    active_dec_cnt = max(0, int(active_decode_count))
+    base_reserved = max(0, int(reserved_pages))
     prior_head_skips = max(0, int(first_waiter_skips))
+
+    pool_cap = _resolve_total_pool_capacity(
+        tiered_kv,
+        total_pool_capacity,
+        observed_available_pages=init_free + init_evictable,
+    )
+    rolling_enabled = tiered_kv is not None and rolling_win > 0
 
     n_pending = len(pending_prompt_tokens_list)
     if slots_avail <= 0 or n_pending == 0:
@@ -702,12 +826,15 @@ def plan_pending_admissions_v3(
 
     admitted: list[int] = []
     per_cand_new: list[int] = []
+    per_cand_charged: list[int] = []
     per_cand_cold: list[int] = []
+    over_capacity: list[int] = []
     blocked_head_idx: Optional[int] = None
     blocked_head_skips: int = 0
     deferred_heavy = 0
     fast_cold_admitted = 0
     fast_cold_cap = max(0, int(max_fast_cold_overflow))
+    rolling_applied_any = False
 
     for idx, prompt_tokens in enumerate(pending_prompt_tokens_list):
         if len(admitted) >= slots_avail:
@@ -730,6 +857,7 @@ def plan_pending_admissions_v3(
             info = inspect_prefix_match_v3(
                 prefix_cache, prompt_tokens, page_size=ps, precomputed_hashes=pre_h
             )
+            total_prompt_pages = info.total_pages
             parked_tokens = _estimate_parked_match_tokens_safe(
                 prefix_cache, prompt_tokens, precomputed_hashes=info.page_hashes
             )
@@ -750,10 +878,18 @@ def plan_pending_admissions_v3(
         else:
             n_tok = len(prompt_tokens)
             cold_tokens = n_tok
-            need_new = (n_tok + ps - 1) // ps if n_tok > 0 else 0
+            total_prompt_pages = (n_tok + ps - 1) // ps if n_tok > 0 else 0
+            need_new = total_prompt_pages
             new_unpinned_for_cand = frozenset()
 
+        exceeds_total_capacity = pool_cap is not None and total_prompt_pages > pool_cap
+        used_rolling_for_cand = (
+            rolling_enabled and (not exceeds_total_capacity) and need_new > rolling_win
+        )
+        charge_pages = rolling_win if used_rolling_for_cand else need_new
+
         per_cand_new.append(need_new)
+        per_cand_charged.append(charge_pages)
         per_cand_cold.append(max(0, cold_tokens))
 
         # When the heavy lane is occupied, inspect past cold waiters without reserving pages
@@ -771,6 +907,24 @@ def plan_pending_admissions_v3(
                 deferred_heavy += 1
                 continue
 
+        if exceeds_total_capacity:
+            over_capacity.append(idx)
+            if is_fast_cold_overflow:
+                deferred_heavy += 1
+                continue
+            if blocked_head_idx is None:
+                blocked_head_idx = idx
+                blocked_head_skips = prior_head_skips if idx == tracked_waiter_index else 0
+                if blocked_head_skips >= hol_cap:
+                    break
+            continue
+
+        if rolling_enabled and (active_dec_cnt > 0 or used_rolling_for_cand):
+            cand_decode_headroom = max(min_dec_headroom, active_dec_cnt)
+        else:
+            cand_decode_headroom = active_dec_cnt
+        cand_reserve = cand_decode_headroom + base_reserved
+
         total_claimed_after = len(claimed_unpinned_hashes) + len(new_unpinned_for_cand)
         pinned_from_caller_evictable = max(0, total_claimed_after - excluded_by_caller)
         evict_pool_fits_both = (pinned_from_caller_evictable + evicted_used) <= init_evictable
@@ -780,14 +934,16 @@ def plan_pending_admissions_v3(
             else 0
         )
 
-        if evict_pool_fits_both and (rem_free + avail_evictable >= need_new + decode_reserve):
-            from_free = min(rem_free, need_new)
-            from_evict = need_new - from_free
+        if evict_pool_fits_both and (rem_free + avail_evictable >= charge_pages + cand_reserve):
+            from_free = min(rem_free, charge_pages)
+            from_evict = charge_pages - from_free
             rem_free -= from_free
             evicted_used += from_evict
             if new_unpinned_for_cand:
                 claimed_unpinned_hashes.update(new_unpinned_for_cand)
             admitted.append(idx)
+            if used_rolling_for_cand:
+                rolling_applied_any = True
             if is_fast_cold_overflow:
                 fast_cold_admitted += 1
             if blocked_head_idx is not None:
@@ -812,6 +968,9 @@ def plan_pending_admissions_v3(
         blocked_head_index=blocked_head_idx,
         next_first_waiter_skips=(blocked_head_skips if blocked_head_idx is not None else 0),
         deferred_heavy=deferred_heavy,
+        per_candidate_charged_pages=tuple(per_cand_charged),
+        rolling_window_applied=rolling_applied_any,
+        over_capacity_indices=tuple(over_capacity),
     )
 
 
@@ -850,13 +1009,29 @@ class PrefixAwareAdmissionControllerV3:
         *,
         max_hol_skips: int = 8,
         page_size: int = V3_PREFIX_PAGE_SIZE,
+        rolling_window_pages: int = ROLLING_PREFILL_WINDOW_PAGES,
+        min_decode_headroom_pages: int = DEFAULT_MIN_DECODE_HEADROOM_PAGES,
+        total_pool_capacity: Optional[int] = None,
     ) -> None:
         if int(max_hol_skips) < 0:
             raise ValueError(f"max_hol_skips must be >= 0, got {max_hol_skips}")
         if int(page_size) <= 0:
             raise ValueError(f"page_size must be > 0, got {page_size}")
+        if int(rolling_window_pages) < 0:
+            raise ValueError(f"rolling_window_pages must be >= 0, got {rolling_window_pages}")
+        if int(min_decode_headroom_pages) < 0:
+            raise ValueError(
+                f"min_decode_headroom_pages must be >= 0, got {min_decode_headroom_pages}"
+            )
+        if total_pool_capacity is not None and int(total_pool_capacity) <= 0:
+            raise ValueError(f"total_pool_capacity must be > 0, got {total_pool_capacity}")
         self.max_hol_skips: int = int(max_hol_skips)
         self.page_size: int = int(page_size)
+        self.rolling_window_pages: int = int(rolling_window_pages)
+        self.min_decode_headroom_pages: int = int(min_decode_headroom_pages)
+        self.total_pool_capacity: Optional[int] = (
+            int(total_pool_capacity) if total_pool_capacity is not None else None
+        )
         self._tracked_waiter_key: Optional[object] = None
         self._first_waiter_skips: int = 0
 
@@ -878,9 +1053,12 @@ class PrefixAwareAdmissionControllerV3:
         prefix_cache: Optional[V3PagePrefixCache] = None,
         warm_only_threshold: Optional[int] = None,
         fast_cold_overflow_threshold: Optional[int] = None,
-        max_fast_cold_overflow: int = 1,
+        max_fast_cold_overflow: int = DEFAULT_MAX_FAST_COLD_OVERFLOW,
         reserved_pages: int = 0,
         tiered_kv: Any = None,
+        rolling_window_pages: Optional[int] = None,
+        total_pool_capacity: Optional[int] = None,
+        min_decode_headroom_pages: Optional[int] = None,
     ) -> AdmissionBatchPlanV3:
         """Plan admission and reuse each candidate's cache inspection & precomputed page hashes."""
 
@@ -897,6 +1075,18 @@ class PrefixAwareAdmissionControllerV3:
                 if getattr(request, "req_id", id(request)) == self._tracked_waiter_key:
                     tracked_waiter_index = idx
                     break
+
+        eff_rolling = (
+            self.rolling_window_pages if rolling_window_pages is None else int(rolling_window_pages)
+        )
+        eff_pool_cap = (
+            self.total_pool_capacity if total_pool_capacity is None else int(total_pool_capacity)
+        )
+        eff_headroom = (
+            self.min_decode_headroom_pages
+            if min_decode_headroom_pages is None
+            else int(min_decode_headroom_pages)
+        )
 
         plan = plan_pending_admissions_v3(
             tokens_list,
@@ -915,6 +1105,9 @@ class PrefixAwareAdmissionControllerV3:
             page_size=self.page_size,
             precomputed_hashes_list=hashes_list,
             tiered_kv=tiered_kv,
+            rolling_window_pages=eff_rolling,
+            total_pool_capacity=eff_pool_cap,
+            min_decode_headroom_pages=eff_headroom,
         )
 
         if plan.blocked_head_index is None:
@@ -1153,9 +1346,13 @@ def partition_batch_by_sampling_regime_v3(
 
 __all__ = [
     "AdmissionBatchPlanV3",
+    "DEFAULT_MAX_FAST_COLD_OVERFLOW",
+    "DEFAULT_MIN_DECODE_HEADROOM_PAGES",
+    "KVPagePoolExhausted",
     "PrefixAwareAdmissionControllerV3",
     "PrefixInspectionV3",
     "PrefixReplayPlanV3",
+    "ROLLING_PREFILL_WINDOW_PAGES",
     "SamplingBatchPartitionV3",
     "SamplingGroupV3",
     "V3_APPROX_BOUNDARY_SNAPSHOT_BYTES",
@@ -1164,8 +1361,10 @@ __all__ = [
     "V3_GREEDY_TEMP_EPS",
     "V3_LONG_CONTEXT_PAGE_SIZE",
     "classify_sampling_mode_v3",
+    "compute_rolling_prefill_reserved_pages",
     "decompose_engine_page_pool_v3",
     "engine_tracks_kv_pages_v3",
+    "estimate_cold_prefill_tokens_v3",
     "estimate_required_new_pages_v3",
     "inspect_prefix_match_v3",
     "partition_batch_by_sampling_regime_v3",
