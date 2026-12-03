@@ -101,9 +101,15 @@ DEADLINE_EXPIRED = "deadline_already_expired"
 
 
 def _default_request_deadline_s() -> float:
-    value = float(os.environ.get("TORAD_TPU_DEFAULT_REQUEST_DEADLINE_S", "300.0"))
+    raw = os.environ.get("TORAD_TPU_DEFAULT_REQUEST_DEADLINE_S", "").strip()
+    if not raw:
+        return math.inf
+    try:
+        value = float(raw)
+    except ValueError:
+        return math.inf
     if not math.isfinite(value) or value <= 0:
-        return 300.0
+        return math.inf
     return value
 
 
@@ -1436,7 +1442,18 @@ class AsyncLiveTPUv3Scheduler:
         self, req: _PendingRequest, session_id: Optional[str], reason: str
     ) -> None:
         if session_id is not None:
-            self._abort_engine_session(session_id)
+            park_fn = getattr(self.engine, "park_incomplete_prefill_to_host", None)
+            sess_map = getattr(self.engine, "sessions", None)
+            sess = sess_map.get(session_id) if isinstance(sess_map, dict) else None
+            pf_pos = int(getattr(sess, "prefill_pos", 0) or 0) if sess is not None else 0
+            if callable(park_fn) and pf_pos >= BLOCKSPEC_PAGE_SIZE:
+                try:
+                    park_fn(session_id)
+                    self._note_capacity_wake()
+                except Exception:
+                    self._abort_engine_session(session_id)
+            else:
+                self._abort_engine_session(session_id)
         self._notify_unadmitted(req)
         _finish_req_once(
             req,

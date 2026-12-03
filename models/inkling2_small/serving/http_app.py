@@ -3343,11 +3343,9 @@ def build_v3_app(
         deadline: Any, loop: asyncio.AbstractEventLoop, *, wait_on_stream: bool = False
     ) -> Tuple[dict[str, Any], Optional[asyncio.Future[Optional[str]]]]:
         # Never block `StreamingResponse` (`200 OK` + initial SSE + `: keepalive\n\n`) or
-        # speculatively reject cold prefills on SDK `x-stainless-timeout` / `x-request-timeout-s`.
+        # convert SDK socket-idle headers (`x-stainless-timeout`, `x-request-timeout-s`) into
+        # mid-flight wall-clock kills while the client connection is still open.
         if deadline.source != "torad_budget_ms":
-            if deadline.source != "default" and "deadline_at" in submit_keywords:
-                rem_s = deadline_propagator.remaining_seconds(deadline)
-                return {"deadline_at": time.perf_counter() + rem_s}, None
             return {}, None
         if not ("prefill_viability_check" in submit_keywords or submit_accepts_kwargs):
             return {}, None

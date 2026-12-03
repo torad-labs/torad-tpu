@@ -46,7 +46,7 @@ DEFAULT_DYNAMIC_CHUNK_SMOOTH_FACTOR: float = 0.75
 DEPTH_TIER_SHALLOW_TOKENS: int = 32_768
 DEPTH_TIER_MEDIUM_TOKENS: int = 98_304
 DEPTH_TIER_DEEP_TOKENS: int = 196_608
-LOW_DECODE_CONCURRENCY_MAX: int = 4
+LOW_DECODE_CONCURRENCY_MAX: int = 12
 
 # Principled v5p-8 SGLang quadratic attention defaults:
 #   Runtime(L + dL) - Runtime(L) + c0 = c0 + c1 * dL + c2 * dL * (L + dL / 2)
