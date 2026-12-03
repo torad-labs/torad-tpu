@@ -184,6 +184,39 @@ def mirror_nvfp4_4bit_to_r2(r2_bucket: str = DEFAULT_R2_REMOTE_BUCKET) -> None:
             )
 
 
+def _manifest_sha_map(manifest_obj: dict[str, Any]) -> dict[str, str]:
+    shas: dict[str, str] = {}
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            path = node.get("path")
+            sha = node.get("sha256")
+            if isinstance(path, str) and isinstance(sha, str) and sha:
+                shas[path] = sha
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                _walk(v)
+
+    _walk(manifest_obj)
+    return shas
+
+
+def _rclone_remote_manifest_shas(dst_root: str) -> dict[str, str]:
+    res = subprocess.run(
+        ["rclone", "cat", "--s3-no-check-bucket", f"{dst_root}/manifest.json"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return {}
+    try:
+        return _manifest_sha_map(json.loads(res.stdout))
+    except Exception:
+        return {}
+
+
 def mirror_local_or_http_tpu_ckpt_to_r2(
     src_prefix: str,
     r2_bucket: str = DEFAULT_R2_REMOTE_BUCKET,
@@ -193,8 +226,13 @@ def mirror_local_or_http_tpu_ckpt_to_r2(
     """Mirror a `torad-tpu-sharded-v1` directory or HTTP/signed manifest source into `qgre-models`."""
     dst_root = f"{r2_bucket.rstrip('/')}/{DEFAULT_MODEL_SUBPATH}/tpu-v5p-w4a8"
     existing = _rclone_existing_sizes(dst_root)
+    remote_shas = _rclone_remote_manifest_shas(dst_root)
     p = Path(src_prefix)
     if p.is_dir():
+        local_shas: dict[str, str] = {}
+        man_path = p / "manifest.json"
+        if man_path.is_file():
+            local_shas = _manifest_sha_map(json.loads(man_path.read_text(encoding="utf-8")))
         files = sorted(
             [f.relative_to(p).as_posix() for f in p.rglob("*") if f.is_file()],
             key=lambda rel: (1 if rel == "manifest.json" else 0, rel),
@@ -204,7 +242,12 @@ def mirror_local_or_http_tpu_ckpt_to_r2(
         def _up_local(rel: str) -> None:
             fp = p / rel
             sz = fp.stat().st_size
-            if existing.get(rel) == sz:
+            if (
+                rel != "manifest.json"
+                and existing.get(rel) == sz
+                and rel in local_shas
+                and remote_shas.get(rel) == local_shas[rel]
+            ):
                 return
             subprocess.run(
                 ["rclone", "copyto", "--s3-no-check-bucket", "--s3-chunk-size", "64M", str(fp), f"{dst_root}/{rel}"],
