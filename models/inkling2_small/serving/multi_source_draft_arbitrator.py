@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Compare whole-batch decode modes using independently calibrated draft sources.
 
 The caller supplies measured step costs for the current batch and verifier
@@ -8,6 +9,7 @@ when two depths earn the same goodput, use the narrower verifier.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import OrderedDict
 import math
 from operator import index
 from threading import Lock
@@ -127,20 +129,49 @@ def _wins(rate: float, step_ms: float, incumbent: BatchArbitrationPlanV3) -> boo
 class MultiSourceDraftArbitratorV3:
     """Pick per-slot proposals and pay each candidate mode's step cost once."""
 
-    def __init__(self, *, max_draft_depth: int = 7, ema_alpha: float = 0.20):
+    def __init__(self, *, max_draft_depth: int = 7, ema_alpha: float = 0.20, max_sessions: int = 1024):
         self._max_depth = _nonnegative_int(max_draft_depth, "max_draft_depth")
         if not self._max_depth:
             raise ValueError("max_draft_depth must be positive")
         if not 0 < ema_alpha <= 1:
             raise ValueError("ema_alpha must be in (0, 1]")
+        self._max_sessions = _nonnegative_int(max_sessions, "max_sessions")
+        if not self._max_sessions:
+            raise ValueError("max_sessions must be positive")
         self._alpha = float(ema_alpha)
         self._lock = Lock()
         self._rates = dict(_PRIORS)
         self._proposed = dict.fromkeys(_PRIORS, 0)
         self._accepted = dict.fromkeys(_PRIORS, 0)
         self._modes = dict.fromkeys(_MODES, 0)
+        # Per-session tally: session_id -> [proposed, accepted]. Bounded by an LRU cap so
+        # per-session dicts never grow without limit over server uptime.
+        self._sessions: "OrderedDict[str, list[int]]" = OrderedDict()
 
-    def record_outcome(self, source: str, *, proposed_count: int, accepted_count: int) -> None:
+    def _note_session(self, session_id: str) -> None:
+        entry = self._sessions.get(session_id)
+        if entry is None:
+            entry = [0, 0]
+            self._sessions[session_id] = entry
+        else:
+            self._sessions.move_to_end(session_id)
+        return entry
+
+    def clear_session(self, session_id: str) -> None:
+        """Drop all per-session state for `session_id` (called from engine close)."""
+        if not session_id:
+            return
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+    def record_outcome(
+        self,
+        source: str,
+        *,
+        proposed_count: int,
+        accepted_count: int,
+        session_id: str | None = None,
+    ) -> None:
         if source not in _PRIORS:
             raise ValueError(f"unknown draft source: {source!r}")
         proposed = _nonnegative_int(proposed_count, "proposed_count")
@@ -154,6 +185,12 @@ class MultiSourceDraftArbitratorV3:
             self._rates[source] = last + self._alpha * (accepted / proposed - last)
             self._proposed[source] += proposed
             self._accepted[source] += accepted
+            if session_id:
+                entry = self._note_session(session_id)
+                entry[0] += proposed
+                entry[1] += accepted
+                while len(self._sessions) > self._max_sessions:
+                    self._sessions.popitem(last=False)
 
     def arbitrate_step(
         self,
@@ -238,4 +275,6 @@ class MultiSourceDraftArbitratorV3:
                 "total_proposed_tokens": sum(self._proposed.values()),
                 "total_accepted_tokens": sum(self._accepted.values()),
                 "mode_selection_counts": self._modes.copy(),
+                "sessions_tracked": len(self._sessions),
+                "sessions_capacity": self._max_sessions,
             }

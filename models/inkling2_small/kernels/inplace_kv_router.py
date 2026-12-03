@@ -43,7 +43,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from models.inkling2_small.kernels.attention import quantize_kv_tokens
-from models.inkling2_small.spec import N_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOK
+from models.inkling2_small.spec import N_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOK, ROUTE_SCALE
 
 # Clamp floor strictly above float32 min (-3.4028235e38) so masked-out columns
 # never tie with clamped NaN/-inf entries (mirrors `vllm_torchtpu/kernels/router_topk.py`).
@@ -214,7 +214,7 @@ def router_sigmoid_topk_jax_v3(
     valid_tok: jax.Array | None = None,
     *,
     topk: int = NUM_EXPERTS_PER_TOK,
-    route_scale: float = 2.5,
+    route_scale: float = ROUTE_SCALE,
     invalid_expert_id: int = -1,
 ) -> tuple[jax.Array, jax.Array]:
     """Pure-JAX reference / CPU fallback for `router_sigmoid_topk_v3`."""
@@ -314,7 +314,7 @@ def router_sigmoid_topk_pallas_v3(
     valid_tok: jax.Array | None = None,
     *,
     topk: int = NUM_EXPERTS_PER_TOK,
-    route_scale: float = 2.5,
+    route_scale: float = ROUTE_SCALE,
     invalid_expert_id: int = -1,
     block_t: int | None = None,
     interpret: bool = False,
@@ -422,7 +422,7 @@ def router_sigmoid_topk_sortfree_jax_v3(
     valid_tok: jax.Array | None = None,
     *,
     topk: int = NUM_EXPERTS_PER_TOK,
-    route_scale: float = 2.5,
+    route_scale: float = ROUTE_SCALE,
     invalid_expert_id: int = -1,
 ) -> tuple[jax.Array, jax.Array]:
     """Pure-XLA sort-free `topk`-pass `argmax` router (`sigmoid + bias + top-k + unbiased prob norm`).
@@ -478,7 +478,7 @@ def router_sigmoid_topk_v3(
     valid_tok: jax.Array | None = None,
     *,
     topk: int = NUM_EXPERTS_PER_TOK,
-    route_scale: float = 2.5,
+    route_scale: float = ROUTE_SCALE,
     invalid_expert_id: int = -1,
     block_t: int | None = None,
     use_pallas: bool | None = None,
@@ -529,7 +529,7 @@ def router_matmul_sigmoid_topk_pallas_v3(
     *,
     layer_idx: jax.Array | int | None = None,
     topk: int = NUM_EXPERTS_PER_TOK,
-    route_scale: float = 2.5,
+    route_scale: float = ROUTE_SCALE,
     invalid_expert_id: int = -1,
 ) -> tuple[jax.Array, jax.Array]:
     """Fused VMEM Pallas Router (`x @ router_w + sigmoid + bias + 8-pass top-k + norm`).

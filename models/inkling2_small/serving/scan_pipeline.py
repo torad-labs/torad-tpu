@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Loop-Pipelined Scan Unroll Controller, Zero-Carry Block Updater, & Async Boundary Snapshotter (v3).
 
 Eliminates three structural bottlenecks in `LiveTPUv3Engine` (`live_tpu_v3_runner.py`) on 4-chip
@@ -1418,9 +1419,14 @@ class AsyncBoundarySnapshotter:
         page_hashes: Sequence[bytes],
         *,
         timeout_s: float | None = None,
-        timeout: float | None = None,
+        timeout: float | None = 0.25,
     ) -> int:
-        """Await ONLY in-flight snapshots matching `page_hashes` (returns cleanly on `timeout_s`)."""
+        """Await ONLY in-flight snapshots matching `page_hashes` (returns cleanly on `timeout_s`).
+
+        `timeout` bounds the wait for callers that do not pass `timeout_s`; `timeout_s`
+        remains for backwards compatibility and takes precedence when both are set. Pass
+        `timeout=None, timeout_s=None` to wait unbounded.
+        """
         if not page_hashes:
             return 0
         with self._cond:
