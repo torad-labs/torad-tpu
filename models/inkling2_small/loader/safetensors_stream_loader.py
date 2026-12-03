@@ -1346,6 +1346,18 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         _emit_static_leaf(upload_pool, "main.lm_head_sc", "bfloat16", (v_loc,), lm_sc_chips)
         del lm_i8_chips, lm_sc_chips
 
+        if dspark_leaves is not None:
+            for f in TunedDSparkWeightsV3._fields:
+                if f in _DSPARK_SCALAR_FIELDS:
+                    continue
+                dname = f"dspark.{f}"
+                dt_name, pshape, per_chip_arrs = dspark_leaves[dname]
+                _emit_static_leaf(upload_pool, dname, dt_name, pshape, per_chip_arrs)
+            dspark_leaves.clear()
+            dspark_leaves = None
+        while inflight:
+            _drain_one()
+
         # 4. Pipelined 48-layer streaming loop (1-layer lookahead HTTP Range prefetch)
         prefetch_pool = ThreadPoolExecutor(max_workers=1)
         next_fut: Future[dict[str, bytearray]] | None = (
@@ -1574,15 +1586,6 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                         "chunks": moe_chunk_descs[mname],
                     }
                 )
-
-        if dspark_leaves is not None:
-            for f in TunedDSparkWeightsV3._fields:
-                if f in _DSPARK_SCALAR_FIELDS:
-                    continue
-                dname = f"dspark.{f}"
-                dt_name, pshape, per_chip_arrs = dspark_leaves[dname]
-                _emit_static_leaf(upload_pool, dname, dt_name, pshape, per_chip_arrs)
-            dspark_leaves.clear()
 
         # Upload per-chip bundles
         bundle_files: list[dict[str, Any]] = []
