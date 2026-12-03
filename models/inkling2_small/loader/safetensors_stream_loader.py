@@ -35,7 +35,7 @@ import struct
 import threading
 import time
 from typing import Any, Callable, Optional
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urlencode, urljoin
 import urllib.error
 import urllib.request
 
@@ -699,9 +699,14 @@ def _make_moe_tp4_batch_quantizer(
     raise ValueError(f"Unsupported MoE expert quantization scheme: {scheme!r}")
 
 
-def _extract_layer_tensor_names(repo_idx: SafetensorsRepoIndex, layer_idx: int) -> list[str]:
+def _extract_layer_tensor_names(
+    repo_idx: SafetensorsRepoIndex, layer_idx: int, *, include_moe: bool = True
+) -> list[str]:
     p = f"model.llm.layers.{layer_idx}."
-    names = [k for k in repo_idx.tensors if k.startswith(p)]
+    names = [
+        k for k in repo_idx.tensors
+        if k.startswith(p) and (include_moe or ".mlp.experts." not in k)
+    ]
     mlp_q = f"model.llm.attn_res.mlp_queries.{layer_idx}"
     if mlp_q in repo_idx.tensors:
         names.append(mlp_q)
@@ -710,6 +715,60 @@ def _extract_layer_tensor_names(repo_idx: SafetensorsRepoIndex, layer_idx: int) 
         if attn_q in repo_idx.tensors:
             names.append(attn_q)
     return sorted(names)
+
+
+_RESUME_LEDGER_FILENAME = "_resume_hashes.json"
+
+
+def _load_resume_state(dest_prefix: str) -> tuple[dict[str, int], dict[str, str]]:
+    """Return `(existing_sizes_by_rel, existing_sha256_by_rel)` from `dest_prefix` if any."""
+    sizes: dict[str, int] = {}
+    shas: dict[str, str] = {}
+    try:
+        if dest_prefix.startswith("gs://"):
+            bucket, pfx = _split_gcs_uri(dest_prefix)
+            norm_pfx = pfx.strip("/") + "/"
+            tok = _get_gcs_bearer_token()
+            if not tok:
+                return {}, {}
+            page_tok: str | None = None
+            while True:
+                q: dict[str, str] = {"prefix": norm_pfx, "maxResults": "1000"}
+                if page_tok:
+                    q["pageToken"] = page_tok
+                url = f"https://storage.googleapis.com/storage/v1/b/{quote(bucket, safe='')}/o?{urlencode(q)}"
+                req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                for item in data.get("items", []):
+                    name = str(item.get("name", ""))
+                    if name.startswith(norm_pfx) and len(name) > len(norm_pfx):
+                        sizes[name[len(norm_pfx) :]] = int(item.get("size", 0))
+                page_tok = data.get("nextPageToken")
+                if not page_tok:
+                    break
+            if _RESUME_LEDGER_FILENAME in sizes:
+                l_obj = quote(norm_pfx + _RESUME_LEDGER_FILENAME, safe="")
+                l_url = f"https://storage.googleapis.com/storage/v1/b/{quote(bucket, safe='')}/o/{l_obj}?alt=media"
+                req = urllib.request.Request(l_url, headers={"Authorization": f"Bearer {tok}"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw_j = json.loads(resp.read().decode("utf-8"))
+                if isinstance(raw_j, dict):
+                    shas = {str(k): str(v) for k, v in raw_j.items() if isinstance(v, str) and len(v) == 64}
+        else:
+            root = Path(dest_prefix)
+            if root.is_dir():
+                for fp in root.rglob("*"):
+                    if fp.is_file():
+                        sizes[fp.relative_to(root).as_posix()] = fp.stat().st_size
+                lp = root / _RESUME_LEDGER_FILENAME
+                if lp.is_file():
+                    raw_j = json.loads(lp.read_text(encoding="utf-8"))
+                    if isinstance(raw_j, dict):
+                        shas = {str(k): str(v) for k, v in raw_j.items() if isinstance(v, str) and len(v) == 64}
+    except Exception as exc:
+        print(f"[st_convert] Resume probe warning (starting fresh where needed): {exc}", flush=True)
+    return sizes, shas
 
 
 def _convert_dense_layer_per_chip(
@@ -1086,6 +1145,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
     bundle_threshold_bytes: int = DEFAULT_BUNDLE_THRESHOLD_BYTES,
     max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
     verify_manifest: bool = True,
+    resume: bool = True,
 ) -> CheckpointSaveReport:
     """Stream-quantize Safetensors directly into a 4-chip `torad-tpu-sharded-v1` checkpoint.
 
@@ -1132,6 +1192,22 @@ def stream_convert_safetensors_to_sharded_checkpoint(
 
     total_bytes = 0
     num_objects = 0
+    existing_sizes, resume_shas = _load_resume_state(dest_prefix) if resume else ({}, {})
+    if resume_shas:
+        print(
+            f"[st_convert] Found resume ledger with {len(resume_shas)} verified chunk hashes "
+            f"({len(existing_sizes)} existing objects in {dest_prefix})",
+            flush=True,
+        )
+
+    def _flush_resume_ledger() -> None:
+        if not resume_shas:
+            return
+        try:
+            payload = json.dumps(resume_shas, sort_keys=True).encode("utf-8")
+            _write_object(dest_prefix, _RESUME_LEDGER_FILENAME, payload, content_type="application/json")
+        except Exception:
+            pass
 
     # 1. Copy tokenizer.json into checkpoint root
     has_tokenizer = False
@@ -1170,9 +1246,10 @@ def stream_convert_safetensors_to_sharded_checkpoint(
     def _drain_one() -> None:
         nonlocal total_bytes, num_objects
         fut, meta_slot = inflight.popleft()
-        _, written, digest = fut.result()
+        rel_p, written, digest = fut.result()
         meta_slot["nbytes"] = written
         meta_slot["sha256"] = digest
+        resume_shas[rel_p] = digest
         total_bytes += written
         num_objects += 1
 
@@ -1228,6 +1305,14 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                 _, slice_nbytes, _ = _packed_byte_shape_and_size(slice_shape, dtype_name)
                 chip_objs: list[dict[str, Any]] = []
                 for c in range(num_chips):
+                    rel_obj = f"chip{c}/{safe_name}_s{lo:04d}_{hi:04d}.bin"
+                    if existing_sizes.get(rel_obj) == slice_nbytes and rel_obj in resume_shas:
+                        chip_objs.append(
+                            {"chip": c, "path": rel_obj, "nbytes": slice_nbytes, "sha256": resume_shas[rel_obj]}
+                        )
+                        total_bytes += slice_nbytes
+                        num_objects += 1
+                        continue
                     while len(inflight) >= max(1, max_inflight_uploads):
                         _drain_one()
                     sub_arr = np.ascontiguousarray(per_chip_raw_arrays[c][lo:hi])
@@ -1235,7 +1320,6 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                         raise RuntimeError(
                             f"Chunk byte mismatch for {name} [{lo}:{hi}] chip {c}: {sub_arr.nbytes} != {slice_nbytes}"
                         )
-                    rel_obj = f"chip{c}/{safe_name}_s{lo:04d}_{hi:04d}.bin"
                     obj_meta: dict[str, Any] = {"chip": c, "path": rel_obj, "nbytes": slice_nbytes}
                     chip_objs.append(obj_meta)
                     inflight.append((pool.submit(_upload_one, rel_obj, sub_arr), obj_meta))
@@ -1328,8 +1412,43 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         _, nbytes_chip, _ = _packed_byte_shape_and_size(pshape, dt_name)
         is_b = nbytes_chip <= bundle_threshold_bytes
         moe_is_bundle[mname] = is_b
-        moe_slices[mname] = [] if is_b else _choose_axis0_slices(pshape, nbytes_chip, max_chunk_bytes)
+        # Flush MoE scale chunks every ~2 layers alongside w_dn_i4 so RAM stays tiny & resume granularity is 2 layers!
+        eff_max_chunk = (
+            min(max_chunk_bytes, 100 * 1024 * 1024)
+            if mname.endswith("_sc") and not is_b
+            else max_chunk_bytes
+        )
+        moe_slices[mname] = [] if is_b else _choose_axis0_slices(pshape, nbytes_chip, eff_max_chunk)
         moe_next_slice_idx[mname] = 0
+
+    def _is_moe_slice_cached(mname: str, lo: int, hi: int) -> bool:
+        dt_name, pshape = moe_specs[mname]
+        _, slice_nbytes, _ = _packed_byte_shape_and_size((hi - lo,) + pshape[1:], dt_name)
+        safe_name = mname.replace(".", "_")
+        for c in range(num_chips):
+            rel_obj = f"chip{c}/{safe_name}_s{lo:04d}_{hi:04d}.bin"
+            if existing_sizes.get(rel_obj) != slice_nbytes or rel_obj not in resume_shas:
+                return False
+        return True
+
+    layer_moe_cached: list[bool] = [False] * num_layers
+    if resume and resume_shas and not any(moe_is_bundle.values()):
+        for l_i in range(num_layers):
+            all_ok = True
+            for mname in moe_specs:
+                for lo, hi in moe_slices[mname]:
+                    if lo <= l_i < hi:
+                        if not _is_moe_slice_cached(mname, lo, hi):
+                            all_ok = False
+                        break
+                if not all_ok:
+                    break
+            layer_moe_cached[l_i] = all_ok
+        if any(layer_moe_cached):
+            print(
+                f"[st_convert] Resuming: {sum(layer_moe_cached)}/{num_layers} layers already have verified MoE chunks in {dest_prefix}",
+                flush=True,
+            )
 
     swa_fields: dict[str, list[list[np.ndarray]]] = {k: [[] for _ in range(num_chips)] for k in StackedSWADenseV3._fields}
     glob_fields: dict[str, list[list[np.ndarray]]] = {k: [[] for _ in range(num_chips)] for k in StackedGlobalDenseV3._fields}
@@ -1357,6 +1476,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
             dspark_leaves = None
         while inflight:
             _drain_one()
+        _flush_resume_ledger()
 
         # 4. Pipelined 48-layer streaming loop (1-layer lookahead HTTP Range prefetch)
         prefetch_pool = ThreadPoolExecutor(max_workers=1)
@@ -1364,7 +1484,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
             prefetch_pool.submit(
                 _fetch_tensor_batch,
                 repo_idx,
-                _extract_layer_tensor_names(repo_idx, 0),
+                _extract_layer_tensor_names(repo_idx, 0, include_moe=not layer_moe_cached[0]),
                 max_workers=max_http_workers,
                 verify_manifest=verify_manifest,
             )
@@ -1383,7 +1503,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                     next_fut = prefetch_pool.submit(
                         _fetch_tensor_batch,
                         repo_idx,
-                        _extract_layer_tensor_names(repo_idx, l_idx + 1),
+                        _extract_layer_tensor_names(repo_idx, l_idx + 1, include_moe=not layer_moe_cached[l_idx + 1]),
                         max_workers=max_http_workers,
                         verify_manifest=verify_manifest,
                     )
@@ -1402,6 +1522,45 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                     swa_fields=swa_fields,
                     glob_fields=glob_fields,
                 )
+
+                if layer_moe_cached[l_idx]:
+                    raw_map.clear()
+                    for mname in moe_specs:
+                        s_idx = moe_next_slice_idx[mname]
+                        lo, hi = moe_slices[mname][s_idx]
+                        if (l_idx + 1) == hi:
+                            dt_name, pshape = moe_specs[mname]
+                            slice_shape = (hi - lo,) + pshape[1:]
+                            _, slice_nbytes, _ = _packed_byte_shape_and_size(slice_shape, dt_name)
+                            safe_name = mname.replace(".", "_")
+                            chip_objs = [
+                                {
+                                    "chip": c,
+                                    "path": f"chip{c}/{safe_name}_s{lo:04d}_{hi:04d}.bin",
+                                    "nbytes": slice_nbytes,
+                                    "sha256": resume_shas[f"chip{c}/{safe_name}_s{lo:04d}_{hi:04d}.bin"],
+                                }
+                                for c in range(num_chips)
+                            ]
+                            total_bytes += slice_nbytes * num_chips
+                            num_objects += num_chips
+                            moe_chunk_descs[mname].append(
+                                {
+                                    "start": lo,
+                                    "end": hi,
+                                    "slice_shape": list(slice_shape),
+                                    "nbytes_per_chip": slice_nbytes,
+                                    "objects": chip_objs,
+                                }
+                            )
+                            moe_next_slice_idx[mname] = s_idx + 1
+                            moe_buf_start_layer[mname] = hi
+                    print(
+                        f"[st_convert] Layer {l_idx + 1:2d}/{num_layers} (resumed cached MoE) done "
+                        f"(dense_fetch={t_dl:.2f}s, elapsed={time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
+                    continue
 
                 # Quantize MoE experts for layer l_idx
                 p = f"model.llm.layers.{l_idx}.mlp.experts."
@@ -1539,6 +1698,10 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                             moe_next_slice_idx[mname] = s_idx + 1
                             moe_buf_start_layer[mname] = hi
 
+                if (l_idx + 1) % 2 == 0 or (l_idx + 1) == num_layers:
+                    while inflight:
+                        _drain_one()
+                    _flush_resume_ledger()
                 t_q = time.perf_counter() - t_q0
                 print(
                     f"[st_convert] Layer {l_idx + 1:2d}/{num_layers} ({scheme}) done "
