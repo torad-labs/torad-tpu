@@ -1,23 +1,23 @@
-"""Quest + DuoAttention sparse Far-page selection for v3 global attention layers.
+# cython: annotation_typing=False
+"""Quest + HiSparse + DuoAttention sparse Far-page selection for v3 global attention layers.
 
 Quest (MIT Han Lab, ICML 2024) picks the pages a query actually attends to *before*
-streaming them from HBM, using only per-page channel-wise bounding boxes of the keys.
+streaming them from HBM, using only per-page channel-wise bounding boxes (`AABB` min/max)
+of the keys. HiSparse (LMSYS + Alibaba Tair, 2026) exploits high temporal top-k overlap
+(80-90% across adjacent decode steps) to maintain sticky hot-page working sets while
+keeping critical retrieval layers and short contexts (`L < 65,536`) exact/dense.
 DuoAttention (ICLR 2025) pre-classifies each attention head as *retrieval* (needs far
-pages) or *streaming* (needs only attention sinks + the local window), so a layer whose
-heads are all streaming needs no Far pages at all.
+pages) or *streaming* (needs only attention sinks + the local window).
 
-Key observation for the v3 hybrid KV cache: the Far keys are stored in FWHT-rotated
-(or raw RoPE) coordinates. The 128-dim Walsh-Hadamard transform is orthogonal, so for
-`k_rot = k @ H` we have `<q, k> = <q @ H, k @ H>` — Quest's exact upper bound can be
-evaluated directly in whichever basis the keys are stored, no un-rotation needed:
+Key algebraic identity for TPU v5p MXU lowering:
+For every coordinate `d` with `k_lo[d] <= k_hi[d]`:
 
-    ub(q, page) = sum_d max(q_d * k_min[d], q_d * k_max[d])  >=  max_{t in page} <q, k_t>
+    max(q_d * k_lo[d], q_d * k_hi[d]) = max(q_d, 0) * k_hi[d] + min(q_d, 0) * k_lo[d]
 
-The bound holds coordinate-wise because `max` distributes over the two cases of the sign
-of `q_d`: `max(q*k_min, q*k_max) >= q*k` for every `k` in `[k_min, k_max]`.
-
-Metadata cost: 2 x 2 bytes x head_dim x page (bf16 k_min/k_max) = `8 KiB/page/kv-head`,
-i.e. `0.39%` of a 2 MiB INT4 page — the Quest paper's `0.38%` overhead.
+Summing over `d` turns the 5D elementwise broadcast `(B, H, Q*G, P, D)` into a single
+MXU-friendly batched matmul `[q_pos, q_neg] @ [k_hi, k_lo]^T` with inner dimension `2*D`
+(`256 = 2` v5p MXU tiles), eliminating ~128x temporary activation memory and executing
+with zero Python loops and zero NaNs on masked/unfilled pages.
 
 Public API
 ----------
@@ -27,11 +27,14 @@ Bounds lifecycle:
     `update_quest_page_bounds_scatter_v3` -> running min/max scatter as tokens are written
     `dequantize_kv_pages_v3`     -> v3 page dequant (int8 / int4 / bf16 native)
 
-Selection:
-    `score_quest_far_pages_v3`       -> Quest upper bound per (batch, kv head, page)
-    `select_quest_topk_block_tables_v3` -> (B, K_eff) or (B, H, K_eff) block tables
-    `effective_far_pages_v3`         -> DuoAttention clamp of num_far_pages
-    `calibrate_duo_attention_heads_v3` -> retrieval/streaming head masks from calibration
+Selection & HiSparse / Critical-Layer Bypass:
+    `score_quest_far_pages_v3`              -> MXU-vectorized AABB upper bound per (B, H, P)
+    `select_quest_topk_block_tables_v3`     -> (B, K_eff) or (B, H, K_eff) block tables
+    `compute_page_jaccard_overlap_v3`       -> vectorized temporal Jaccard overlap on page tables
+    `build_hisparse_hot_page_mask_v3`       -> vectorized sticky hot-page membership mask
+    `select_hisparse_quest_block_tables_v3` -> JAX-traceable HiSparse + critical-layer dense bypass
+    `effective_far_pages_v3`                -> DuoAttention clamp of num_far_pages
+    `calibrate_duo_attention_heads_v3`      -> retrieval/streaming head masks from calibration
 
 Reference:
     `quest_sparse_far_attention_ref_v3` -> exact softmax attention over selected pages
@@ -50,17 +53,26 @@ QUEST_SINK_SCORE = jnp.float32(1e30)
 QUEST_NEG_INF = jnp.float32(-1e30)
 NEGATIVE_INF_F32 = -1e30
 POSITIVE_INF_F32 = 1e30
+DEFAULT_MIN_SPARSE_PAGES = 64  # 64 * 1024 = 65,536 tokens
 
 __all__ = [
+    "DEFAULT_MIN_SPARSE_PAGES",
     "DuoAttentionCalibrationV3",
+    "NEGATIVE_INF_F32",
+    "POSITIVE_INF_F32",
+    "QUEST_NEG_INF",
+    "QUEST_SINK_SCORE",
     "QuestPageBoundsV3",
     "alloc_quest_page_bounds_v3",
+    "build_hisparse_hot_page_mask_v3",
     "calibrate_duo_attention_heads_v3",
+    "compute_page_jaccard_overlap_v3",
     "compute_page_k_bounds_v3",
     "dequantize_kv_pages_v3",
     "effective_far_pages_v3",
     "quest_sparse_far_attention_ref_v3",
     "score_quest_far_pages_v3",
+    "select_hisparse_quest_block_tables_v3",
     "select_quest_topk_block_tables_v3",
     "update_quest_page_bounds_scatter_v3",
 ]
@@ -180,7 +192,8 @@ def update_quest_page_bounds_scatter_v3(
     Notes:
         Running min/max accumulates from `+inf`/`-inf`. Callers that recycle a physical page
         must reset its row to `+inf`/`-inf` themselves (pages are pool slots; the pool manager
-        owns lifetime). Dummy page `0` and masked tokens never touch the bounds.
+        owns lifetime). Dummy page `0`, out-of-range page IDs, non-finite keys, and masked
+        tokens never touch the bounds.
     """
     if k_scale is None:
         k = k_new.astype(jnp.float32)
@@ -190,21 +203,25 @@ def update_quest_page_bounds_scatter_v3(
         raise ValueError(f"k_scale {tuple(k_scale.shape)} must be per-token {tuple(k_new.shape[:-1])}")
     flat = k.reshape(-1, k.shape[-2], k.shape[-1])
     phys = jnp.reshape(jnp.asarray(write_phys, dtype=jnp.int32), -1)
+    pool_sz = int(bounds.k_min.shape[1])
     valid = jnp.ones(phys.shape, dtype=bool) if valid_mask is None else jnp.reshape(valid_mask, -1).astype(bool)
-    valid = valid & (phys > 0)
-    kmin_tok = jnp.where(valid[:, None, None], flat, jnp.float32(jnp.inf))
-    kmax_tok = jnp.where(valid[:, None, None], flat, jnp.float32(-jnp.inf))
+    valid = valid & (phys > 0) & (phys < pool_sz)
+    valid_elem = valid[:, None, None] & jnp.isfinite(flat)
+    safe_phys = jnp.where(valid, phys, jnp.int32(pool_sz))
+    kmin_tok = jnp.where(valid_elem, flat, jnp.float32(jnp.inf))
+    kmax_tok = jnp.where(valid_elem, flat, jnp.float32(-jnp.inf))
     cur_min = bounds.k_min[layer_idx].astype(jnp.float32)
     cur_max = bounds.k_max[layer_idx].astype(jnp.float32)
-    # .at[].min/.max reduces duplicate indices, so tokens sharing a page collapse correctly.
-    new_min = cur_min.at[phys].min(kmin_tok)
-    new_max = cur_max.at[phys].max(kmax_tok)
+    # .at[].min/.max with mode="drop" safely ignores invalid/dummy entries and collapses duplicate indices.
+    new_min = cur_min.at[safe_phys].min(kmin_tok, mode="drop")
+    new_max = cur_max.at[safe_phys].max(kmax_tok, mode="drop")
     k_min = bounds.k_min.at[layer_idx].set(new_min.astype(bounds.k_min.dtype))
     k_max = bounds.k_max.at[layer_idx].set(new_max.astype(bounds.k_max.dtype))
     return QuestPageBoundsV3(k_min=k_min, k_max=k_max)
 
+
 # ---------------------------------------------------------------------------
-# GQA-aware upper-bound page scorer
+# GQA-aware MXU-vectorized AABB upper-bound page scorer
 # ---------------------------------------------------------------------------
 def score_quest_far_pages_v3(
     q: jax.Array,
@@ -214,8 +231,12 @@ def score_quest_far_pages_v3(
     num_far_pages: jax.Array,
     *,
     always_keep_sink_pages: int = 1,
+    q_positions: jax.Array | None = None,
+    page_size: int = 1024,
+    hot_page_mask: jax.Array | None = None,
+    hot_page_boost: float = 0.0,
 ) -> jax.Array:
-    """Quest upper-bound score per `(batch, kv_head, page)`.
+    """MXU-vectorized Quest AABB upper-bound score per `(batch, kv_head, page)`.
 
     Args:
         q: `(B, Q_len, H, G, D)` — `G` GQA groups per kv head share each head's score
@@ -224,46 +245,79 @@ def score_quest_far_pages_v3(
             (RoPE or FWHT), float or bfloat16.
         block_tables: `(B, max_pages)` int32 logical->physical far-page map; `0` = dummy.
         num_far_pages: `(B,)` int — number of valid far pages per sequence.
-        always_keep_sink_pages: first this many pages score `+1e30` so they are always selected.
+        always_keep_sink_pages: first this many valid far pages score `+1e30` so they are kept.
+        q_positions: optional `(B,)` or `(B, Q_len)` int32 query token positions; when provided,
+            any page starting after `min(q_positions[b])` is strictly causally masked to `-1e30`.
+        page_size: tokens per KV page (used with `q_positions` causal masking).
+        hot_page_mask: optional `(B, max_pages)` or `(B, H, max_pages)` bool mask for HiSparse
+            sticky hot pages receiving `hot_page_boost`.
+        hot_page_boost: additive score bonus applied to valid pages marked in `hot_page_mask`.
 
     Returns:
-        `(B, H, max_pages)` float32. `-1e30` marks invalid pages (`p >= num_far_pages[b]`
-        or `phys <= 0`); sink pages score `+1e30`. Score is
-        `max_{q} sum_d max(q_d*kmin_d, q_d*kmax_d)` — an upper bound on the max true logit.
+        `(B, H, max_pages)` float32 with zero NaNs. `-1e30` marks invalid, unfilled, dummy, or
+        causally future pages; sink pages score `+1e30`. Score is
+        `max_{q} sum_d max(q_d*kmin_d, q_d*kmax_d)` — an exact upper bound on the max true logit.
     """
     bsz, q_len, h_kv, groups, head_dim = q.shape
     max_pages = block_tables.shape[1]
     page_pool = k_min.shape[0]
 
-    # (B, H, Q*G, D)
+    # (B, H, Q*G, D); sanitize non-finite padded query lanes so 0 * inf / NaN cannot propagate.
     q32 = q.transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, q_len * groups, head_dim).astype(jnp.float32)
+    q32 = jnp.where(jnp.isfinite(q32), q32, jnp.float32(0.0))
 
-    phys = jnp.clip(block_tables, 0, page_pool - 1)
-    kmin = k_min[phys].transpose(0, 2, 1, 3).astype(jnp.float32)  # (B, H, P, D)
-    kmax = k_max[phys].transpose(0, 2, 1, 3).astype(jnp.float32)
-    # A never-written page carries +/-inf bounds; clamp so it scores a finite value and lets
-    # the validity mask (not NaN roulette) decide.
-    kmin = jnp.where(jnp.isfinite(kmin), kmin, jnp.float32(0.0))
-    kmax = jnp.where(jnp.isfinite(kmax), kmax, jnp.float32(0.0))
+    phys = jnp.clip(block_tables.astype(jnp.int32), 0, page_pool - 1)
+    kmin_raw = k_min[phys].transpose(0, 2, 1, 3).astype(jnp.float32)  # (B, H, P, D)
+    kmax_raw = k_max[phys].transpose(0, 2, 1, 3).astype(jnp.float32)
 
-    # ub[b,h,g,p] = sum_d max(q[b,h,g,d]*kmin[b,h,p,d], q[b,h,g,d]*kmax[b,h,p,d])
-    prod_lo = jnp.maximum(
-        q32[:, :, :, None, :] * kmin[:, :, None, :, :],
-        q32[:, :, :, None, :] * kmax[:, :, None, :, :],
+    # Unfilled (+inf/-inf), NaN, or inverted bounds never produce NaNs and are masked out below.
+    bounds_valid = jnp.all(
+        jnp.isfinite(kmin_raw) & jnp.isfinite(kmax_raw) & (kmin_raw <= kmax_raw),
+        axis=-1,
+    )  # (B, H, P)
+    kmin_safe = jnp.where(jnp.isfinite(kmin_raw), kmin_raw, jnp.float32(0.0))
+    kmax_safe = jnp.where(jnp.isfinite(kmax_raw), kmax_raw, jnp.float32(0.0))
+    k_lo = jnp.minimum(kmin_safe, kmax_safe)
+    k_hi = jnp.maximum(kmin_safe, kmax_safe)
+
+    # Exact AABB upper bound via MXU matmul (eliminates 5D (B, H, Q*G, P, D) broadcast tensor):
+    #   sum_d max(q_d * k_lo_d, q_d * k_hi_d) = sum_d (q_pos_d * k_hi_d + q_neg_d * k_lo_d)
+    q_pos = jnp.maximum(q32, jnp.float32(0.0))
+    q_neg = jnp.minimum(q32, jnp.float32(0.0))
+    q_cat = jnp.concatenate([q_pos, q_neg], axis=-1)  # (B, H, Q*G, 2*D)
+    k_cat = jnp.concatenate([k_hi, k_lo], axis=-1)    # (B, H, P, 2*D)
+    ub = jnp.einsum(
+        "bhgd,bhpd->bhgp",
+        q_cat,
+        k_cat,
+        precision=jax.lax.Precision.HIGHEST,
     )
-    ub = jnp.sum(prod_lo, axis=-1)  # (B, H, Q*G, P)
     ub = jnp.max(ub, axis=2)  # (B, H, P)
+
+    if hot_page_mask is not None and hot_page_boost != 0.0:
+        hm = jnp.asarray(hot_page_mask, dtype=bool)
+        if hm.ndim == 2:
+            hm = hm[:, None, :]
+        ub = ub + jnp.where(hm, jnp.float32(hot_page_boost), jnp.float32(0.0))
 
     page_idx = jnp.arange(max_pages, dtype=jnp.int32)[None, :]
     n_far = jnp.clip(num_far_pages.astype(jnp.int32), 0, max_pages)[:, None]
-    valid = (page_idx < n_far) & (block_tables > 0)  # (B, P): one row per sequence, shared by its heads
-    sink = page_idx < always_keep_sink_pages
-    scores = jnp.where(sink[:, None, :], jnp.float32(QUEST_SINK_SCORE), ub)
-    scores = jnp.where((valid | sink)[:, None, :], scores, jnp.float32(QUEST_NEG_INF))
-    return scores
+    in_far = page_idx < n_far  # (B, P)
+
+    if q_positions is not None:
+        q_pos_arr = jnp.asarray(q_positions, dtype=jnp.int32)
+        q_min = jnp.min(q_pos_arr, axis=-1) if q_pos_arr.ndim >= 2 else q_pos_arr
+        causal_ok = (page_idx * jnp.int32(page_size)) <= q_min[:, None]
+        in_far = in_far & causal_ok
+
+    valid_bhp = (in_far & (block_tables > 0))[:, None, :] & bounds_valid
+    sink_bhp = ((page_idx < jnp.int32(always_keep_sink_pages)) & in_far)[:, None, :] & bounds_valid
+    scores = jnp.where(sink_bhp, jnp.float32(QUEST_SINK_SCORE), ub)
+    scores = jnp.where(valid_bhp | sink_bhp, scores, jnp.float32(QUEST_NEG_INF))
+    return jnp.where(jnp.isfinite(scores), scores, jnp.float32(QUEST_NEG_INF))
 
 
-def _gather_block_table(block_tables, idx):
+def _gather_block_table(block_tables: jax.Array, idx: jax.Array) -> jax.Array:
     """Gather `(B, ..., K)` logical->physical maps with per-head support."""
     if idx.ndim == 2:
         return jnp.take_along_axis(block_tables, idx, axis=1)
@@ -288,22 +342,25 @@ def select_quest_topk_block_tables_v3(
         block_tables: `(B, max_pages)` int32 logical->physical map (`0` = dummy).
         top_k_pages: requested pages (clamped to `max_pages`).
         num_far_pages: unused for shapes; accepted for call-site symmetry. Reserved.
-        per_kv_head: False (default) → unified across kv heads via max (drops straight into
+        per_kv_head: False (default) -> unified across kv heads via max (drops straight into
             `blockspec_far_splitk_pallas`'s `(B, K)` block table with zero kernel changes);
-            True → `(B, H, K)` per head.
+            True -> `(B, H, K)` per head.
         always_keep_sink_pages: pages `< this` are always kept first.
         retrieval_head_mask: optional `(H,)` bool — False = streaming head. When ALL heads are
             streaming, `effective` pages clamp to `always_keep_sink_pages` and the remaining
             entries are the dummy page `0` (pair with `effective_far_pages_v3`).
         Sink pages get score +1e30 so they survive `top_k`; selected pages are returned in
-        ascending page order. Invalid/dummy selections materialize as page `0`.
+        ascending page order. Invalid, unfilled, causally masked, or dummy selections
+        materialize cleanly as page `0`.
     """
     _ = num_far_pages  # scores already encode validity; kept for signature symmetry
     bsz, h_kv, max_pages = ub_scores.shape
+    _ = (bsz, h_kv)
     k = max(1, min(int(top_k_pages), max_pages))
     per_head = per_kv_head
 
-    s = ub_scores if per_head else jnp.max(ub_scores, axis=1)  # (B[, H], P)
+    clean_scores = jnp.where(jnp.isfinite(ub_scores), ub_scores, jnp.float32(QUEST_NEG_INF))
+    s = clean_scores if per_head else jnp.max(clean_scores, axis=1)  # (B[, H], P)
 
     # Effective pages per row: retrieval heads get K, streaming heads keep only sinks.
     if retrieval_head_mask is not None:
@@ -319,7 +376,8 @@ def select_quest_topk_block_tables_v3(
 
     rank = jnp.arange(k, dtype=jnp.int32)
     keep = (rank < eff[..., None]) if (per_head and retrieval_head_mask is not None) else (rank < eff)
-    valid_sel = keep & (phys > 0)
+    valid_score = vals > (jnp.float32(QUEST_NEG_INF) * jnp.float32(0.5))
+    valid_sel = keep & (phys > 0) & valid_score
     phys = jnp.where(valid_sel, phys, jnp.int32(0))
 
     # Stable ascending page order for all kept valid pages first, followed by trailing 0 pads.
@@ -327,6 +385,157 @@ def select_quest_topk_block_tables_v3(
     order = jnp.argsort(sort_key, axis=-1)
     phys = jnp.take_along_axis(phys, order, axis=-1)
     return jnp.where(phys > 0, phys, jnp.int32(0))
+
+
+def compute_page_jaccard_overlap_v3(
+    prev_block_tables: jax.Array,
+    curr_block_tables: jax.Array,
+) -> jax.Array:
+    """Vectorized JAX-traceable Jaccard overlap `|A ∩ B| / |A ∪ B|` across `(..., K)` page tables.
+
+    Ignores dummy/padded entries (`<= 0`) and deduplicates repeated positive page IDs with zero
+    Python loops and zero NaNs (returns `0.0` when both sets are empty).
+    """
+    prev = jnp.asarray(prev_block_tables, dtype=jnp.int32)
+    curr = jnp.asarray(curr_block_tables, dtype=jnp.int32)
+    k_prev = prev.shape[-1]
+    k_curr = curr.shape[-1]
+
+    # Self-dedup masks so even repeated physical IDs compute exact set cardinality.
+    prev_idx = jnp.arange(k_prev, dtype=jnp.int32)
+    curr_idx = jnp.arange(k_curr, dtype=jnp.int32)
+    prev_first = (jnp.argmax(prev[..., :, None] == prev[..., None, :], axis=-1) == prev_idx) & (prev > 0)
+    curr_first = (jnp.argmax(curr[..., :, None] == curr[..., None, :], axis=-1) == curr_idx) & (curr > 0)
+
+    in_curr = jnp.any((prev[..., :, None] == curr[..., None, :]) & (curr[..., None, :] > 0), axis=-1)
+    inter = jnp.sum(prev_first & in_curr, axis=-1).astype(jnp.float32)
+    n_prev = jnp.sum(prev_first, axis=-1).astype(jnp.float32)
+    n_curr = jnp.sum(curr_first, axis=-1).astype(jnp.float32)
+    union = n_prev + n_curr - inter
+    return jnp.where(union > 0.0, inter / jnp.maximum(union, jnp.float32(1.0)), jnp.float32(0.0))
+
+
+def build_hisparse_hot_page_mask_v3(
+    block_tables: jax.Array,
+    sticky_hot_pages: jax.Array,
+) -> jax.Array:
+    """Vectorized `(B, max_pages)` bool mask of physical pages present in `sticky_hot_pages`."""
+    bt = jnp.asarray(block_tables, dtype=jnp.int32)
+    hot = jnp.asarray(sticky_hot_pages, dtype=jnp.int32)
+    if hot.ndim == 1:
+        hot = jnp.broadcast_to(hot[None, :], (bt.shape[0], hot.shape[0]))
+    match = (bt[:, :, None] == hot[:, None, :]) & (bt[:, :, None] > 0) & (hot[:, None, :] > 0)
+    return jnp.any(match, axis=-1)
+
+
+def select_hisparse_quest_block_tables_v3(
+    q: jax.Array,
+    k_min: jax.Array,
+    k_max: jax.Array,
+    block_tables: jax.Array,
+    num_far_pages: jax.Array,
+    *,
+    top_k_pages: int,
+    q_positions: jax.Array | None = None,
+    page_size: int = 1024,
+    always_keep_sink_pages: int = 1,
+    min_sparse_pages: int = DEFAULT_MIN_SPARSE_PAGES,
+    is_critical_layer: bool | jax.Array = False,
+    layer_idx: int | jax.Array | None = None,
+    critical_layer_mask: jax.Array | None = None,
+    retrieval_head_mask: jax.Array | None = None,
+    sticky_hot_pages: jax.Array | None = None,
+    sticky_active: bool | jax.Array = False,
+    sticky_hot_boost: float = 1e6,
+    preserve_full_width: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """JAX-traceable HiSparse + Quest selector with causal masking & critical-layer dense bypass.
+
+    Executes with zero Python loops and zero NaNs, lowering cleanly to XLA/Pallas:
+      * Static `is_critical_layer=True` or `max_pages <= top_k_pages` or `max_pages < min_sparse_pages`
+        returns the dense `block_tables` immediately with zero scoring overhead.
+      * Traced `is_critical_layer` / `critical_layer_mask[layer_idx]` or per-sequence
+        `num_far_pages < min_sparse_pages` (`L < 65,536` by default) bypasses sparse pruning
+        dynamically via `jnp.where` when `preserve_full_width=True`, keeping static XLA shapes
+        across critical and non-critical layers.
+      * When `sticky_hot_pages` and `sticky_active` are supplied, HiSparse sticky hot pages
+        receive `sticky_hot_boost` while sink pages (`+1e30`) and masked/unfilled pages (`-1e30`)
+        retain strict priority invariants.
+
+    Returns:
+        `(selected_block_tables, effective_num_far_pages)` where `selected_block_tables` is
+        `(B, max_pages)` if `preserve_full_width=True` (or dense bypass) else `(B, top_k_pages)`,
+        and `effective_num_far_pages` is `(B,)` int32.
+    """
+    bt = jnp.asarray(block_tables, dtype=jnp.int32)
+    max_pages = int(bt.shape[1])
+    base_nfar = effective_far_pages_v3(
+        num_far_pages,
+        retrieval_head_mask,
+        always_keep_sink_pages=always_keep_sink_pages,
+    )
+    if q_positions is not None:
+        q_pos_arr = jnp.asarray(q_positions, dtype=jnp.int32)
+        q_min = jnp.min(q_pos_arr, axis=-1) if q_pos_arr.ndim >= 2 else q_pos_arr
+        causal_cap = jnp.maximum(jnp.int32(0), (q_min // jnp.int32(page_size)) + jnp.int32(1))
+        base_nfar = jnp.minimum(base_nfar, causal_cap)
+    base_nfar = jnp.minimum(base_nfar, jnp.int32(max_pages))
+    page_idx = jnp.arange(max_pages, dtype=jnp.int32)[None, :]
+    dense_bt = jnp.where((page_idx < base_nfar[:, None]) & (bt > 0), bt, jnp.int32(0))
+
+    static_dense = (
+        (isinstance(is_critical_layer, bool) and is_critical_layer)
+        or int(top_k_pages) <= 0
+        or max_pages <= int(top_k_pages)
+        or max_pages < int(min_sparse_pages)
+    )
+    if static_dense:
+        return dense_bt, base_nfar
+
+    crit_flag = jnp.asarray(is_critical_layer, dtype=bool)
+    if critical_layer_mask is not None and layer_idx is not None:
+        crit_mask = jnp.asarray(critical_layer_mask, dtype=bool)
+        crit_flag = crit_flag | crit_mask[jnp.asarray(layer_idx, dtype=jnp.int32)]
+
+    hot_mask: jax.Array | None = None
+    if sticky_hot_pages is not None:
+        raw_hot = build_hisparse_hot_page_mask_v3(bt, sticky_hot_pages)
+        act = jnp.asarray(sticky_active, dtype=bool)
+        hot_mask = raw_hot & (act[:, None] if act.ndim == 1 else act)
+
+    ub = score_quest_far_pages_v3(
+        q,
+        k_min,
+        k_max,
+        bt,
+        base_nfar,
+        always_keep_sink_pages=always_keep_sink_pages,
+        q_positions=q_positions,
+        page_size=page_size,
+        hot_page_mask=hot_mask,
+        hot_page_boost=(sticky_hot_boost if hot_mask is not None else 0.0),
+    )
+    k = max(1, min(int(top_k_pages), max_pages))
+    sparse_bt = select_quest_topk_block_tables_v3(
+        ub,
+        bt,
+        top_k_pages=k,
+        always_keep_sink_pages=always_keep_sink_pages,
+        retrieval_head_mask=retrieval_head_mask,
+    )
+    sparse_nfar = jnp.sum(sparse_bt > 0, axis=-1).astype(jnp.int32)
+
+    if not preserve_full_width:
+        return sparse_bt, sparse_nfar
+
+    dense_row = crit_flag | (base_nfar < jnp.int32(min_sparse_pages))
+    if dense_row.ndim == 0:
+        dense_row = jnp.broadcast_to(dense_row, (bt.shape[0],))
+    pad_w = max_pages - k
+    sparse_full = jnp.pad(sparse_bt, ((0, 0), (0, pad_w))) if pad_w > 0 else sparse_bt
+    out_bt = jnp.where(dense_row[:, None], dense_bt, sparse_full)
+    out_nfar = jnp.where(dense_row, base_nfar, sparse_nfar)
+    return out_bt, out_nfar
 
 
 def effective_far_pages_v3(
@@ -419,62 +628,61 @@ def quest_sparse_far_attention_ref_v3(
     """Exact softmax attention over the Quest-selected far pages (reference, not a kernel).
 
     `k_pages`/`v_pages` are `(num_pages, H, page_size, D)`, float or integer-quantized with
-    `k_scales`/`v_scales`. `k_min`/`k_max` are `(max_pages, H, D)` bounds *for the same layer*.
+    `k_scales`/`v_scales`. `k_min`/`k_max` are `(page_pool_size, H, D)` bounds *for the same layer*.
     `top_k_pages=None` attends to all valid far pages (full attention baseline).
-    Returns `(B, Q_len, H, G, D)` float32.
+    Returns `(B, Q_len, H, G, D)` float32 with zero Python loops.
     """
     bsz, q_len, h_kv, groups, head_dim = q.shape
     scale = scale if scale is not None else 1.0 / (head_dim**0.5)
     k = dequantize_kv_pages_v3(k_pages, k_scales)
     v = dequantize_kv_pages_v3(v_pages, v_scales)
     q32 = q.astype(jnp.float32)
+    max_pages = int(block_tables.shape[1])
 
     if top_k_pages is None:
-        max_pages = block_tables.shape[1]
-        top_k = max_pages
-        sel_scores = score_quest_far_pages_v3(
-            q, k_min, k_max, block_tables, num_far_pages,
-            always_keep_sink_pages=always_keep_sink_pages,
-        )
         block_sel = block_tables
         n_far = jnp.clip(num_far_pages.astype(jnp.int32), 0, max_pages)
     else:
         sel_scores = score_quest_far_pages_v3(
-            q, k_min, k_max, block_tables, num_far_pages,
+            q,
+            k_min,
+            k_max,
+            block_tables,
+            num_far_pages,
             always_keep_sink_pages=always_keep_sink_pages,
         )
         block_sel = select_quest_topk_block_tables_v3(
-            sel_scores, block_tables,
+            sel_scores,
+            block_tables,
             top_k_pages=top_k_pages,
             per_kv_head=per_kv_head,
             always_keep_sink_pages=always_keep_sink_pages,
             retrieval_head_mask=retrieval_head_mask,
         )
-        n_far = jnp.full((bsz,), block_sel.shape[1], dtype=jnp.int32)
+        n_far = jnp.full((bsz,), block_sel.shape[-1], dtype=jnp.int32)
 
-    # Gather selected pages: (B, K, H, S, D) -> (B, H, K*S, D)
+    # Gather selected pages with zero Python loops: (B, H, K*S, D)
     if block_sel.ndim == 2:
         phys = jnp.clip(block_sel, 0, k.shape[0] - 1)  # (B, K)
         k_sel = k[phys].transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, -1, head_dim)
         v_sel = v[phys].transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, -1, head_dim)
     else:  # per-head (B, H, K)
         phys = jnp.clip(block_sel, 0, k.shape[0] - 1)
-        k_sel = jnp.stack([k[phys[:, h]] for h in range(h_kv)], axis=1)  # (B,H,K,S,D)
-        k_sel = k_sel.reshape(bsz, h_kv, -1, head_dim)
-        v_sel = jnp.stack([v[phys[:, h]] for h in range(h_kv)], axis=1)
-        v_sel = v_sel.reshape(bsz, h_kv, -1, head_dim)
+        h_idx = jnp.arange(h_kv, dtype=jnp.int32)[None, :, None]
+        k_sel = k[phys, h_idx].reshape(bsz, h_kv, -1, head_dim)
+        v_sel = v[phys, h_idx].reshape(bsz, h_kv, -1, head_dim)
 
     qh = q32.transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, q_len * groups, head_dim)
     logits = jnp.einsum("bhqd,bhkd->bhqk", qh, k_sel) * scale
 
     if top_k_pages is None:
-        # mask invalid far pages in the full path
+        # Mask invalid far pages in the full path.
         page_size = k.shape[2]
-        valid_page = jnp.arange(k.shape[0])[None, :] < n_far[:, None]  # (B, K)
+        valid_page = jnp.arange(max_pages, dtype=jnp.int32)[None, :] < n_far[:, None]
         valid_tok = jnp.broadcast_to(
-            valid_page[:, :, None], (bsz, valid_page.shape[1], page_size)
+            valid_page[:, :, None], (bsz, max_pages, page_size)
         ).reshape(bsz, -1)
-        logits = jnp.where(valid_tok[:, None, None, :], logits, jnp.float32(-1e30))
+        logits = jnp.where(valid_tok[:, None, None, :], logits, jnp.float32(NEGATIVE_INF_F32))
 
     probs = jax.nn.softmax(logits, axis=-1)
     out = jnp.einsum("bhqk,bhkd->bhqd", probs, v_sel)

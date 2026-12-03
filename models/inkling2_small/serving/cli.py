@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """CLI entrypoint (`torad-tpu-serve`) for 4-chip Cloud TPU v5p-8 serving of Inkling 2 Small.
 
 Serves OpenAI (`/v1/models`, `/v1/chat/completions` JSON + SSE) and Anthropic (`/v1/messages`
@@ -21,6 +22,7 @@ from models.inkling2_small.serving.compaction_guard import (
 )
 
 KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
+KV_MODE_CLI_CHOICES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4", "auto")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
 DEFAULT_MAX_CONTEXT = DEFAULT_PHYSICAL_MAX_CONTEXT  # 320 * 1024 = 327,680 (+32K compaction headroom)
@@ -31,6 +33,12 @@ DEFAULT_IDLE_OFFLOAD_TTL_S = 1800.0  # 30 minutes
 DEFAULT_HOST_KV_GB = 128.0
 DEFAULT_KV_DISK_GB = 256.0
 DEFAULT_MODEL_ID = "inkling-2-small"
+DEFAULT_COMPACT_SNAPSHOTS = False
+DEFAULT_HICACHE_WRITE_THROUGH = True
+DEFAULT_QUEST_MIN_CONTEXT_TOKENS = 65_536
+
+_AUTO_HYBRID_MIN_BATCH = 12
+_AUTO_HYBRID_MIN_CONTEXT = 131_072
 
 
 @dataclass(frozen=True)
@@ -61,6 +69,9 @@ class ServerConfig:
     mmproj: Optional[str] = None
     disable_mmproj: bool = False
     batch_draft_depths: Optional[str] = None
+    compact_snapshots: bool = DEFAULT_COMPACT_SNAPSHOTS
+    hicache_write_through: bool = DEFAULT_HICACHE_WRITE_THROUGH
+    quest_min_context_tokens: int = DEFAULT_QUEST_MIN_CONTEXT_TOKENS
 
 
 def _env_int(env: Mapping[str, str], name: str, default: int) -> int:
@@ -75,6 +86,42 @@ def _env_float(env: Mapping[str, str], name: str, default: float) -> float:
     if raw is None or raw.strip() == "":
         return default
     return float(raw.strip())
+
+
+def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    norm = raw.strip().lower()
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean value (0/1/true/false/yes/no/on/off), got {raw!r}")
+
+
+def resolve_kv_mode(
+    raw_mode: str,
+    *,
+    max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
+    max_context: int = DEFAULT_MAX_CONTEXT,
+) -> str:
+    """Validate and resolve `--kv-mode` (`int8`, `int4`, `hybrid_int4`, or `auto`).
+
+    When `'auto'` is passed, selects `'hybrid_int4'` for high-concurrency long-context serving
+    (`max_batch_size >= 12` and `max_context >= 131,072`, saving ~38-45% KV HBM for ~1.6-1.8x
+    more resident pages on `v5p-8`) and `'int8'` otherwise.
+    """
+    norm = str(raw_mode).strip().lower()
+    if norm in KV_MODES:
+        return norm
+    if norm == "auto":
+        if int(max_batch_size) >= _AUTO_HYBRID_MIN_BATCH and int(max_context) >= _AUTO_HYBRID_MIN_CONTEXT:
+            return "hybrid_int4"
+        return "int8"
+    raise ValueError(
+        f"Unsupported --kv-mode={raw_mode!r}; supported modes are {KV_MODES} (or 'auto')."
+    )
 
 
 def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.ArgumentParser:
@@ -131,7 +178,13 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--kv-mode",
         dest="kv_mode",
         default=env.get("TORAD_TPU_KV_MODE") or "int8",
-        help=f"Global KV cache precision/layout mode {KV_MODES} (env TORAD_TPU_KV_MODE, default 'int8').",
+        help=(
+            f"Global KV cache precision/layout mode {KV_MODES} or 'auto' "
+            f"(env TORAD_TPU_KV_MODE, default 'int8'; 'hybrid_int4' saves ~38-45%% KV HBM "
+            f"with an exact 2048-token INT8 Near ring + FWHT-INT4 Far pages for ~1.6-1.8x "
+            f"more resident pages on v5p-8; 'auto' picks 'hybrid_int4' when "
+            f"--max-batch-size >= {_AUTO_HYBRID_MIN_BATCH} and --max-context >= {_AUTO_HYBRID_MIN_CONTEXT})."
+        ),
     )
     parser.add_argument(
         "--max-context",
@@ -226,6 +279,39 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         ),
     )
     parser.add_argument(
+        "--quest-min-context-tokens",
+        dest="quest_min_context_tokens",
+        type=int,
+        default=_env_int(env, "TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS", DEFAULT_QUEST_MIN_CONTEXT_TOKENS),
+        help=(
+            f"Minimum context length in tokens before HiSparse Quest sparse Far-KV activates "
+            f"(dense below threshold; env TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS, "
+            f"default {DEFAULT_QUEST_MIN_CONTEXT_TOKENS})."
+        ),
+    )
+    parser.add_argument(
+        "--compact-snapshots",
+        dest="compact_snapshots",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool(env, "TORAD_TPU_COMPACT_SNAPSHOTS", DEFAULT_COMPACT_SNAPSHOTS),
+        help=(
+            "Compress parked boundary snapshots on Host RAM (saves RAM at the cost of CPU "
+            "decompression latency on warm turn resume; env TORAD_TPU_COMPACT_SNAPSHOTS, "
+            f"default {DEFAULT_COMPACT_SNAPSHOTS})."
+        ),
+    )
+    parser.add_argument(
+        "--hicache-write-through",
+        dest="hicache_write_through",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool(env, "TORAD_TPU_HICACHE_WRITE_THROUGH", DEFAULT_HICACHE_WRITE_THROUGH),
+        help=(
+            "Asynchronously write-through committed KV pages into Tier-2 Host DDR5 HiCache "
+            "so evicted sessions resume without cold prefill (env TORAD_TPU_HICACHE_WRITE_THROUGH, "
+            f"default {DEFAULT_HICACHE_WRITE_THROUGH})."
+        ),
+    )
+    parser.add_argument(
         "--export-checkpoint",
         dest="export_checkpoint",
         default=env.get("TORAD_TPU_EXPORT_CHECKPOINT") or None,
@@ -304,9 +390,15 @@ def parse_server_args(
         raise ValueError(f"--max-batch-size must be positive, got {ns.max_batch_size}")
     if ns.draft_depth < 0 or ns.draft_depth > 15:
         raise ValueError(f"--draft-depth must be in [0, 15], got {ns.draft_depth}")
-    if ns.kv_mode not in KV_MODES:
+    resolved_kv_mode = resolve_kv_mode(
+        ns.kv_mode,
+        max_batch_size=int(ns.max_batch_size),
+        max_context=int(ns.max_context),
+    )
+
+    if int(ns.quest_min_context_tokens) < 0:
         raise ValueError(
-            f"Unsupported --kv-mode={ns.kv_mode!r}; supported modes are {KV_MODES}."
+            f"--quest-min-context-tokens must be >= 0, got {ns.quest_min_context_tokens}"
         )
 
     idle_ttl = float(ns.idle_offload_ttl_s)
@@ -332,7 +424,7 @@ def parse_server_args(
         tokenizer=ns.tokenizer,
         dspark=ns.dspark,
         draft_depth=int(ns.draft_depth),
-        kv_mode=str(ns.kv_mode),
+        kv_mode=resolved_kv_mode,
         max_context=int(ns.max_context),
         advertised_context=resolved_advertised,
         max_batch_size=int(ns.max_batch_size),
@@ -350,6 +442,9 @@ def parse_server_args(
         mmproj=ns.mmproj if ns.mmproj else None,
         disable_mmproj=bool(ns.disable_mmproj),
         batch_draft_depths=ns.batch_draft_depths if ns.batch_draft_depths else None,
+        compact_snapshots=bool(ns.compact_snapshots),
+        hicache_write_through=bool(ns.hicache_write_through),
+        quest_min_context_tokens=int(ns.quest_min_context_tokens),
     )
 
 
@@ -441,6 +536,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not config.model:
         raise ValueError("--model (or TORAD_TPU_MODEL) is required to start torad-tpu-serve.")
 
+    os.environ["TORAD_TPU_COMPACT_SNAPSHOTS"] = "1" if config.compact_snapshots else "0"
+    os.environ["TORAD_TPU_HICACHE_WRITE_THROUGH"] = "1" if config.hicache_write_through else "0"
+    os.environ["TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS"] = str(config.quest_min_context_tokens)
+
     import inspect
     from models.inkling2_small.serving.http_app import run_v3_gguf_server
 
@@ -452,6 +551,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         extra_kw["disable_mmproj"] = config.disable_mmproj
     if "batch_draft_depths" in sig_params:
         extra_kw["batch_draft_depths"] = config.batch_draft_depths
+    if "compact_snapshots" in sig_params:
+        extra_kw["compact_snapshots"] = config.compact_snapshots
+    if "hicache_write_through" in sig_params:
+        extra_kw["hicache_write_through"] = config.hicache_write_through
+    if "quest_min_context_tokens" in sig_params:
+        extra_kw["quest_min_context_tokens"] = config.quest_min_context_tokens
 
     return run_v3_gguf_server(
         model_source=config.model,
@@ -481,8 +586,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 __all__ = [
     "DEFAULT_ADVERTISED_CONTEXT",
+    "DEFAULT_COMPACT_SNAPSHOTS",
     "DEFAULT_DRAFT_DEPTH",
     "DEFAULT_GLOBAL_KV_PAGES",
+    "DEFAULT_HICACHE_WRITE_THROUGH",
     "DEFAULT_HOST",
     "DEFAULT_HOST_KV_GB",
     "DEFAULT_IDLE_OFFLOAD_TTL_S",
@@ -490,11 +597,14 @@ __all__ = [
     "DEFAULT_MAX_CONTEXT",
     "DEFAULT_MODEL_ID",
     "DEFAULT_PORT",
+    "DEFAULT_QUEST_MIN_CONTEXT_TOKENS",
     "KV_MODES",
+    "KV_MODE_CLI_CHOICES",
     "ServerConfig",
     "build_arg_parser",
     "main",
     "parse_server_args",
+    "resolve_kv_mode",
 ]
 
 
