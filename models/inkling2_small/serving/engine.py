@@ -275,23 +275,7 @@ _DSPARK_GLOBAL_LAYER: int = 2
 
 
 def _compile_arg(arr):
-    fmt = getattr(arr, "format", None)
-    layout = getattr(fmt, "layout", None)
-    sharding = (
-        fmt
-        if (arr.dtype == jnp.int4 and layout is not None and getattr(layout, "sub_byte_element_size_in_bits", 4) == 0)
-        else arr.sharding
-    )
-    return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=sharding, weak_type=arr.weak_type)
-
-
-def _lower_arg(x):
-    if hasattr(x, "dtype") and x.dtype == jnp.int4:
-        fmt = getattr(x, "format", None)
-        layout = getattr(fmt, "layout", None)
-        if layout is not None and getattr(layout, "sub_byte_element_size_in_bits", 4) == 0:
-            return jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=fmt, weak_type=getattr(x, "weak_type", False))
-    return x
+    return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=arr.sharding, weak_type=arr.weak_type)
 
 
 def _compiled_result(program):
@@ -6561,6 +6545,10 @@ class LiveTPUv3Engine:
 
         if executor is None and jax.config.jax_disable_jit:
             return get_fn(), False
+        if executor is None and sys.platform == "darwin" and self.devices and self.devices[0].platform == "cpu":
+            fn = get_fn()
+            self._prefill_compiled[key] = fn
+            return fn, False
         shape_desc = XLAShapeDescriptor(
             program_kind="prefill",
             batch_bucket=max(1, int(key[1])),
@@ -6571,11 +6559,7 @@ class LiveTPUv3Engine:
             has_vision=bool(has_vis),
         )
         return self._compile_once(
-            self._prefill_compiled,
-            key,
-            lambda: get_fn().lower(*jax.tree.map(_lower_arg, args)),
-            executor,
-            shape_desc=shape_desc,
+            self._prefill_compiled, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc,
         )
 
     def _uses_adaptive_verify(self) -> bool:
@@ -6635,8 +6619,12 @@ class LiveTPUv3Engine:
 
         if executor is None and jax.config.jax_disable_jit:
             return get_fn(), False
+        if executor is None and sys.platform == "darwin" and self.devices and self.devices[0].platform == "cpu":
+            fn = get_fn()
+            cache[key] = fn
+            return fn, False
         return self._compile_once(
-            cache, key, lambda: get_fn().lower(*jax.tree.map(_lower_arg, args)), executor, shape_desc=shape_desc
+            cache, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc
         )
 
     def _put_replicated(self, *args):

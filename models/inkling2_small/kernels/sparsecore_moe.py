@@ -871,6 +871,7 @@ def _moe_gather_reduce_sc_kernel(
     out_hbm_ref: jax.Ref,
     accum_vmem_ref: jax.Ref,
     out_tile_vmem_ref: jax.Ref,
+    send_sem_ref: jax.Ref,
     *,
     core_axis_name: str,
     subcore_axis_name: str,
@@ -1033,7 +1034,7 @@ def _moe_gather_reduce_sc_kernel(
                         pl.ds(output_row_packed, out_u32_rows),
                         pl.ds(col_start, col_size),
                     ],
-                    None,
+                    send_sem_ref.at[output_buffer],
                 )
                 copy.start()
                 copies.append(copy)
@@ -1205,6 +1206,7 @@ def sparsecore_moe_gather_reduce_top8_v3(
         scratch_types=(
             pltpu.VMEM((_TOKEN_BLOCK, col_size), jnp.float32),
             pltpu.VMEM((2, out_u32_rows, col_size), jnp.uint32),
+            pltpu.SemaphoreType.DMA((2,)),
         ),
         mesh=vector_mesh,
         name="sc_inkling2_moe_gather_reduce_top8_v3",

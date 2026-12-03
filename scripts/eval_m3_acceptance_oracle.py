@@ -310,6 +310,7 @@ def _build_remote_m3_tpu_script(
     vocab_eval: int = 4096,
     n_transcripts: int = 4,
     seed: int = 2026,
+    barrier_pre_moe: bool = False,
 ) -> str:
     """Build standalone TPU v5p M3 seam-invariance script using exact production kernels."""
     return f'''
@@ -384,6 +385,7 @@ Q_LEN = DRAFT_K + 1  # 8
 VOCAB_EVAL = {int(vocab_eval)}
 N_TRANSCRIPTS = {int(n_transcripts)}
 SEED = {int(seed)}
+BARRIER_PRE_MOE = {bool(barrier_pre_moe)!r}
 
 H_Q = Q_HEADS_PER_CHIP       # 12
 H_KV = KV_HEADS_PER_CHIP     # 2
@@ -611,8 +613,17 @@ def _make_batch_inputs(bsz: int, *, resumed: bool, transcript_seed: int):
 
 
 def _run_trunk_and_dspark_step(
-    toks, q_pos, seq_lens, slot_ids, bt, ring_pos, ds_ctx_pos, past_k, past_v, past_pc, f_rnn,
+    W, toks, q_pos, seq_lens, slot_ids, bt, ring_pos, ds_ctx_pos, past_k, past_v, past_pc, f_rnn,
 ):
+    (
+        tok_embd, w_qkvgr, w_o_swa, w_q_glob, w_kv_glob, w_o_glob,
+        k_conv_swa, v_conv_swa, q_clip_swa, rel_clip_swa, rel_rev_t_swa, rel_w_glob,
+        post_conv_w, router_w, router_b, moe_w, lm_head_w,
+        ds_qkv_i8, ds_qkv_sc, ds_o_i8, ds_o_sc, ds_qn, ds_kn,
+        ds_mask_embd, ds_joint_ctx_w, ds_joint_step_w, ds_joint_b, ds_markov_w1, ds_fold_w, ds_fold_b,
+        g_kp, g_vp, g_ks, g_vs, ds_kp, ds_vp, ds_ks, ds_vs,
+        swa_kr, swa_vr, swa_ks, swa_vs, ds_k_swa, ds_v_swa,
+    ) = W
     bsz, q_len = toks.shape
     n_tok = bsz * q_len
 
@@ -634,6 +645,8 @@ def _run_trunk_and_dspark_step(
 
     # 2. Trunk Router + MoE FFN (B=1 T=8 -> small_dedup; B=8 T=64 -> dedup_in_vmem!)
     x1_norm = _rms_norm(x1).reshape(n_tok, H_DIM)
+    if BARRIER_PRE_MOE:
+        x1_norm = jax.lax.optimization_barrier(x1_norm)
     topk_ids, topk_w = router_matmul_sigmoid_topk_pallas_v3(
         x1_norm, router_w, router_b, layer_idx=0, topk=NUM_EXPERTS_PER_TOK, route_scale=ROUTE_SCALE,
     )
@@ -755,6 +768,16 @@ def _run_trunk_and_dspark_step(
 
 step_jit = jax.jit(_run_trunk_and_dspark_step)
 
+W_ALL = (
+    tok_embd, w_qkvgr, w_o_swa, w_q_glob, w_kv_glob, w_o_glob,
+    k_conv_swa, v_conv_swa, q_clip_swa, rel_clip_swa, rel_rev_t_swa, rel_w_glob,
+    post_conv_w, router_w, router_b, moe_w, lm_head_w,
+    ds_qkv_i8, ds_qkv_sc, ds_o_i8, ds_o_sc, ds_qn, ds_kn,
+    ds_mask_embd, ds_joint_ctx_w, ds_joint_step_w, ds_joint_b, ds_markov_w1, ds_fold_w, ds_fold_b,
+    g_kp, g_vp, g_ks, g_vs, ds_kp, ds_vp, ds_ks, ds_vs,
+    swa_kr, swa_vr, swa_ks, swa_vs, ds_k_swa, ds_v_swa,
+)
+
 sampling_configs = [
     {{"name": "greedy_T0", "temperature": 0.0, "top_p": 1.0, "draft_top_k": 64}},
     {{"name": "full_vocab_T0.6", "temperature": 0.6, "top_p": 1.0, "draft_top_k": 64}},
@@ -768,6 +791,7 @@ report = {{
     "draft_k": DRAFT_K,
     "vocab_eval": VOCAB_EVAL,
     "n_transcripts": N_TRANSCRIPTS,
+    "barrier_pre_moe": BARRIER_PRE_MOE,
     "modes": {{}},
 }}
 
@@ -794,8 +818,8 @@ for mode_name, resumed in [("cold", False), ("resumed", True)]:
         t_seed = SEED + 1000 * (1 if resumed else 0) + 37 * tr_idx
         inp1 = _make_batch_inputs(1, resumed=resumed, transcript_seed=t_seed)
         inp8 = _make_batch_inputs(8, resumed=resumed, transcript_seed=t_seed)
-        out1 = jax.block_until_ready(step_jit(*inp1))
-        out8 = jax.block_until_ready(step_jit(*inp8))
+        out1 = jax.block_until_ready(step_jit(W_ALL, *inp1))
+        out8 = jax.block_until_ready(step_jit(W_ALL, *inp8))
 
         def _md(a, b):
             return float(jnp.max(jnp.abs(a.astype(jnp.float32) - b.astype(jnp.float32))))
@@ -874,6 +898,7 @@ def run_m3_tpu_seam_invariance(
     vocab_eval: int = 4096,
     n_transcripts: int = 4,
     seed: int = 2026,
+    barrier_pre_moe: bool = False,
     timeout: int = 600,
     local: bool = False,
 ) -> dict[str, Any]:
@@ -889,6 +914,7 @@ def run_m3_tpu_seam_invariance(
         vocab_eval=vocab_eval,
         n_transcripts=n_transcripts,
         seed=seed,
+        barrier_pre_moe=barrier_pre_moe,
     )
     if local:
         ns: dict[str, Any] = {"__name__": "__main__"}
@@ -1133,6 +1159,11 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--local", action="store_true", help="Run directly on local TPU VM instead of :8300.")
     parser.add_argument("--cpu-interpret", action="store_true", help="Run compact CPU/interpret seam check (off-server only).")
+    parser.add_argument(
+        "--barrier-pre-moe",
+        action="store_true",
+        help="Insert optimization_barrier on RMSNorm bf16 output before MoE to isolate XLA f32->bf16->f32 fusion seam.",
+    )
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1145,6 +1176,7 @@ def main() -> None:
             vocab_eval=args.vocab_eval,
             n_transcripts=args.transcripts,
             seed=args.seed,
+            barrier_pre_moe=args.barrier_pre_moe,
             timeout=args.timeout,
             local=args.local,
         )

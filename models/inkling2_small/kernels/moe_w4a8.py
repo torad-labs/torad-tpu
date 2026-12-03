@@ -3595,6 +3595,10 @@ def w4a8_moe_tp4_dedup_in_vmem_pallas(
     g_pad = ((n_tok + 127) // 128) * 128
     n_g_blks = g_pad // 128
 
+    # Materialize `x_bf16` at true bf16 precision before XLA dynamic quantization so XLA never
+    # fuses upstream `RMSNorm` f32->bf16->f32 casts across the kernel boundary (keeping `B>=2`
+    # `dedup_in_vmem` bit-aligned with `B=1` `small_dedup`'s VMEM bf16 input; M3/C4 seam fix).
+    x_bf16 = jax.lax.optimization_barrier(x_bf16.astype(jnp.bfloat16))
     x_i8, x_sc = dynamic_quantize_activations_i8(x_bf16)
     x_i8_pad = jnp.pad(x_i8, ((0, g_pad - n_tok), (0, 0))) if g_pad > n_tok else x_i8
     x_sc_pad = jnp.pad(x_sc.astype(jnp.float32), (0, g_pad - n_tok)) if g_pad > n_tok else x_sc.astype(jnp.float32)
@@ -4249,7 +4253,8 @@ def moe_tp4_w4a8_forward(
     worst_tiles = choose_moe_max_tiles(n_tok, k_top, n_experts, tile_rows=eff_tr)
     eff_max_tiles = worst_tiles if max_tiles is None else max(int(max_tiles), worst_tiles)
 
-    x_i8, x_sc = dynamic_quantize_activations_i8(x)
+    x_bf16_sealed = jax.lax.optimization_barrier(x.astype(jnp.bfloat16))
+    x_i8, x_sc = dynamic_quantize_activations_i8(x_bf16_sealed)
     (
         tile_x_i8,
         tile_x_sc,
