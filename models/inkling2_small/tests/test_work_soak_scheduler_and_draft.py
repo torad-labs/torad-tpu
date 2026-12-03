@@ -445,7 +445,14 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
         vq_built = dk_built + 1
 
         def _step_fn(*args):
-            gkv, slots, dw, dkv, packed_meta = args[-5], args[-4], args[-3], args[-2], args[-1]
+            if np.ndim(args[-1]) == 0:
+                gkv, slots, dw, dkv, packed_meta, anchor_only = (
+                    args[-6], args[-5], args[-4], args[-3], args[-2], bool(np.asarray(args[-1]))
+                )
+            else:
+                gkv, slots, dw, dkv, packed_meta, anchor_only = (
+                    args[-5], args[-4], args[-3], args[-2], args[-1], False
+                )
             pm = jnp.asarray(packed_meta, dtype=jnp.int32)
             # Validate `packed_meta` column layout against `vq_built` (derived from `_get_fused_dspark_fn`'s `draft_depth`!):
             # if `_get_fused_dspark_fn` passed global `draft_depth=7` instead of `dk_built`, `pm.shape[1]` mismatches!
@@ -458,7 +465,11 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
             valid_b = pm[:, 3] != 0
             # Simulate rejection on odd rows (accept 1 token) and multi-token accept on even rows (`min(3, vq_built)`)!
             even_mask = (jnp.arange(bsz, dtype=jnp.int32) % 2) == 0
-            n_acc = jnp.where(valid_b, jnp.where(even_mask, jnp.int32(min(3, vq_built)), jnp.int32(1)), jnp.int32(1))
+            n_acc = (
+                jnp.ones((bsz,), dtype=jnp.int32)
+                if anchor_only
+                else jnp.where(valid_b, jnp.where(even_mask, jnp.int32(min(3, vq_built)), jnp.int32(1)), jnp.int32(1))
+            )
             base_tok = jnp.arange(1, vq_built + 1, dtype=jnp.int32)[None, :] + (jnp.arange(bsz, dtype=jnp.int32)[:, None] * 10)
             emitted = jnp.where(valid_b[:, None], base_tok, jnp.int32(0))
             next_meta = engine_mod.advance_dspark_meta_on_device(
