@@ -537,7 +537,7 @@ def test_cli_kv_modes_and_new_production_flags_and_env_overrides():
     # Default stays strictly compatible with permanent fast-path invariants.
     default_cfg = cli_mod.parse_server_args(["--model", "gs://bucket/m.gguf"], environ={})
     assert default_cfg.kv_mode == "int8"
-    assert default_cfg.compact_snapshots is False
+    assert default_cfg.compact_snapshots is True
     assert default_cfg.hicache_write_through is True
     assert default_cfg.quest_min_context_tokens == 65_536
 

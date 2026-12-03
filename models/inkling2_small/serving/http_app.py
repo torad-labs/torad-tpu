@@ -13,10 +13,11 @@ Endpoints:
   - `POST /v1/messages`         (Anthropic Messages JSON + SSE with `thinking`, `text`, `tool_use`)
 """
 
+import array
 import asyncio
 import base64
 import binascii
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -35,13 +36,14 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.request
 import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+import numpy as np
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import ClientDisconnect
 
@@ -168,7 +170,12 @@ from models.inkling2_small.serving.tool_choice_and_parallel_calls_governor impor
 from models.inkling2_small.serving.turn_continuity import (
     TurnEncodingPlan,
     TurnTranscriptTokenCache,
+    _messages_have_encodable_images,
     _render_multimodal_messages_segment,
+    _vision_spans_token_weight,
+    canonical_message_digest,
+    compute_cumulative_transcript_digests,
+    render_inkling2_suffix_messages,
 )
 from models.inkling2_small.serving.utf8_byte_piece_and_surrogate_healer import sanitize_utf8_text_strict
 from models.inkling2_small.serving.w3c_traceparent_and_genai_spans import GenAITracePropagatorAndRecorderV3
@@ -177,10 +184,564 @@ V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
 # Thinking Machines' official recommended sampling for Inkling 2 Small (agentic non-greedy default)
 V3_DEFAULT_TEMPERATURE: float = 1.0
 V3_DEFAULT_TOP_P: float = 1.0
+DEFAULT_SSE_HEARTBEAT_S: float = 5.0
+DEFAULT_TURN_TOKEN_CACHE_MAX_TOKENS: int = 16_777_216  # 64 MiB ceiling at 4 B/token (array('I'))
+_TURN_CACHE_GIL_CHUNK: int = 4_096
+_MAX_UINT32_TOKEN: int = 0xFFFFFFFF
+_MIN_INT32_TOKEN: int = -2_147_483_648
+_MAX_INT32_TOKEN: int = 2_147_483_647
 
 # Zero-bubble off-thread detokenizing scheduler (`AsyncLiveTPUv3Scheduler`) is now the default
 # `LiveTPUv3Scheduler`, preserving 100% drop-in API & subclass compatibility (`_emit_token`, etc.).
 LiveTPUv3Scheduler = AsyncLiveTPUv3Scheduler
+
+
+# ---------------------------------------------------------------------------
+# Compact Untracked `array('I')` Turn Token Cache (`<= 64 MiB` by default)
+# ---------------------------------------------------------------------------
+def _to_uint32_token_array(token_ids: Any) -> Tuple[array.array, bool]:
+    """Pack token IDs into a fresh `array.array('I')` (`4 B/token`, zero `PyLong` referents).
+
+    Returns `(buf, signed_i32)`. Unsigned token IDs in `[0, 2^32 - 1]` are stored directly via
+    `array('I')`; multimodal prompts carrying negative signed-32-bit vision sentinel IDs
+    (`[-2^31, -1]`) are packed losslessly as 32-bit two's-complement words in `array('I')` with
+    `signed_i32=True`.
+    """
+    if isinstance(token_ids, array.array) and token_ids.typecode == "I":
+        return array.array("I", token_ids), False
+    if hasattr(token_ids, "dtype") and hasattr(token_ids, "ndim"):
+        if int(token_ids.ndim) != 1:
+            raise ValueError(f"token_ids must be 1D, got shape {getattr(token_ids, 'shape', None)}")
+        dt_str = str(token_ids.dtype)
+        if dt_str == "bool" or getattr(token_ids.dtype, "kind", "") not in ("i", "u"):
+            raise ValueError(f"token ID must be a 32-bit integer, got dtype {dt_str}")
+        n_arr = len(token_ids)
+        if n_arr == 0:
+            return array.array("I"), False
+        lo = int(token_ids.min())
+        hi = int(token_ids.max())
+        out_np = array.array("I")
+        if lo < 0:
+            if lo < _MIN_INT32_TOKEN or hi > _MAX_INT32_TOKEN:
+                raise ValueError(
+                    f"signed token ID outside int32 range [{_MIN_INT32_TOKEN}, {_MAX_INT32_TOKEN}]: "
+                    f"min={lo}, max={hi}"
+                )
+            i32_c = np.ascontiguousarray(token_ids, dtype=np.int32)
+            if out_np.itemsize == 4:
+                out_np.frombytes(i32_c.view(np.uint32).tobytes())
+            else:
+                out_np.extend(i32_c.view(np.uint32).tolist())
+            return out_np, True
+        if hi > _MAX_UINT32_TOKEN:
+            raise ValueError(f"token ID outside uint32 range [0, {_MAX_UINT32_TOKEN}]: max={hi}")
+        if (
+            out_np.itemsize == 4
+            and dt_str in ("int32", "uint32")
+            and bool(getattr(getattr(token_ids, "flags", None), "c_contiguous", False))
+        ):
+            out_np.frombytes(token_ids.tobytes())
+            return out_np, False
+        u32_c = np.ascontiguousarray(token_ids, dtype=np.uint32)
+        if out_np.itemsize == 4:
+            out_np.frombytes(u32_c.tobytes())
+        else:
+            out_np.extend(u32_c.tolist())
+        return out_np, False
+
+    seq = token_ids if isinstance(token_ids, (list, tuple)) else list(token_ids)
+    n = len(seq)
+    out = array.array("I")
+    if n == 0:
+        return out, False
+    try:
+        for off in range(0, n, _TURN_CACHE_GIL_CHUNK):
+            end = min(n, off + _TURN_CACHE_GIL_CHUNK)
+            chunk = seq[off:end] if (off > 0 or end < n) else seq
+            if any(type(x) is bool for x in chunk):
+                raise ValueError("token ID must be an integer, got bool")
+            out.extend(chunk)
+            if end < n:
+                time.sleep(0)
+        return out, False
+    except OverflowError:
+        # Handle negative signed-32-bit multimodal vision sentinel tokens cleanly.
+        out_signed = array.array("I")
+        try:
+            for off in range(0, n, _TURN_CACHE_GIL_CHUNK):
+                end = min(n, off + _TURN_CACHE_GIL_CHUNK)
+                chunk = seq[off:end] if (off > 0 or end < n) else seq
+                if any(type(x) is bool for x in chunk):
+                    raise ValueError("token ID must be an integer, got bool")
+                arr_c = np.asarray(chunk, dtype=np.int64)
+                lo_c = int(arr_c.min())
+                hi_c = int(arr_c.max())
+                if lo_c < _MIN_INT32_TOKEN or hi_c > _MAX_INT32_TOKEN:
+                    raise ValueError(
+                        f"token ID outside 32-bit range: min={lo_c}, max={hi_c}"
+                    )
+                u32_chunk = np.ascontiguousarray(arr_c, dtype=np.int32).view(np.uint32)
+                if out_signed.itemsize == 4:
+                    out_signed.frombytes(u32_chunk.tobytes())
+                else:
+                    out_signed.extend(u32_chunk.tolist())
+                if end < n:
+                    time.sleep(0)
+            return out_signed, True
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(f"token ID must be a 32-bit integer: {exc}") from exc
+    except TypeError as exc:
+        raise ValueError(f"token ID must be an integer: {exc}") from exc
+
+
+def _readonly_i32_view_from_uint32_array(
+    buf: array.array, *, signed_i32: bool = False
+) -> Optional[np.ndarray]:
+    """Return a zero-copy read-only `np.int32` view over `buf` so `compute_page_hashes` never walks `PyLong`s."""
+    if buf.itemsize != 4:
+        return None
+    if len(buf) == 0:
+        empty_v = np.empty(0, dtype=np.int32)
+        empty_v.flags.writeable = False
+        return empty_v
+    u32_v = np.frombuffer(buf, dtype=np.uint32)
+    if not signed_i32 and int(u32_v.max()) > _MAX_INT32_TOKEN:
+        return None
+    i32_v = u32_v.view(np.int32)
+    i32_v.flags.writeable = False
+    return i32_v
+
+
+def _uint32_token_slice_to_list(
+    buf: array.array,
+    start: int = 0,
+    stop: Optional[int] = None,
+    *,
+    signed_i32: bool = False,
+) -> list[int]:
+    """Unpack `buf[start:stop]` into a plain `list[int]`, yielding the GIL across large slices."""
+    if signed_i32 and buf.itemsize == 4:
+        i32_sub = np.frombuffer(buf, dtype=np.int32)[start:stop]
+        m = int(i32_sub.shape[0])
+        if m <= _TURN_CACHE_GIL_CHUNK:
+            return i32_sub.tolist()
+        out_s: list[int] = []
+        for off in range(0, m, _TURN_CACHE_GIL_CHUNK):
+            end = min(m, off + _TURN_CACHE_GIL_CHUNK)
+            out_s.extend(i32_sub[off:end].tolist())
+            if end < m:
+                time.sleep(0)
+        return out_s
+    sub = buf if (start == 0 and stop is None) else buf[start:stop]
+    n = len(sub)
+    if n <= _TURN_CACHE_GIL_CHUNK:
+        return sub.tolist()
+    out: list[int] = []
+    for off in range(0, n, _TURN_CACHE_GIL_CHUNK):
+        end = min(n, off + _TURN_CACHE_GIL_CHUNK)
+        out.extend(sub[off:end].tolist())
+        if end < n:
+            time.sleep(0)
+    return out
+
+
+class _UntrackedTurnCacheEntry:
+    """LRU entry storing `array.array('I')` (`4 B/token`, zero `PyLong` cyclic-GC referents)."""
+
+    __slots__ = ("tokens", "timestamp", "vision_spans", "weight", "signed_i32")
+
+    def __init__(
+        self,
+        tokens: array.array,
+        timestamp: float,
+        vision_spans: Tuple[Tuple[int, int, Any], ...] = (),
+        weight: Optional[int] = None,
+        *,
+        signed_i32: bool = False,
+    ) -> None:
+        self.tokens = tokens
+        self.timestamp = timestamp
+        self.vision_spans = vision_spans
+        self.signed_i32 = signed_i32
+        self.weight = (
+            int(weight)
+            if weight is not None
+            else len(tokens) + _vision_spans_token_weight(vision_spans)
+        )
+
+    def __len__(self) -> int:
+        return 2
+
+    def __iter__(self):
+        yield self.tokens
+        yield self.timestamp
+
+    def __getitem__(self, idx: int) -> Any:
+        if idx == 0:
+            return self.tokens
+        if idx == 1:
+            return self.timestamp
+        raise IndexError(idx)
+
+
+class _UntrackedTurnTokenCache:
+    """Thread-safe bounded LRU turn token cache backed by `array.array('I')` (`4 B/token`).
+
+    Replaces boxed Python `int` sequences in HTTP serving with flat `array('I')` C buffers
+    (`gc.is_tracked == False`) capped at `max_total_tokens = 16_777_216` (`64 MiB` ceiling)
+    with strict LRU eviction when `total_tokens > max_total_tokens`.
+    """
+
+    def __init__(
+        self,
+        max_entries: int = 512,
+        *,
+        max_total_tokens: int = DEFAULT_TURN_TOKEN_CACHE_MAX_TOKENS,
+        ttl_s: float = 3600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self.max_total_tokens = max(1, int(max_total_tokens))
+        self.ttl_s = float(ttl_s)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: "OrderedDict[bytes, _UntrackedTurnCacheEntry]" = OrderedDict()
+        self._total_tokens: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
+        self.evictions: int = 0
+        self.spliced_tokens_total: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        with self._lock:
+            return self._total_tokens
+
+    @property
+    def token_bytes(self) -> int:
+        with self._lock:
+            return sum(len(e.tokens) * e.tokens.itemsize for e in self._entries.values())
+
+    @staticmethod
+    def _normalize_key(key: Union[bytes, str]) -> bytes:
+        if isinstance(key, bytes):
+            return key
+        if isinstance(key, str):
+            return key.encode("utf-8")
+        raise TypeError(f"cache key must be bytes or str, got {type(key).__name__}")
+
+    def _evict_expired_and_over_budget_locked(self, now: float) -> None:
+        if self.ttl_s > 0:
+            stale = [k for k, entry in self._entries.items() if (now - entry.timestamp) > self.ttl_s]
+            for k in stale:
+                entry = self._entries.pop(k)
+                self._total_tokens -= entry.weight
+                self.evictions += 1
+        while self._entries and (
+            len(self._entries) > self.max_entries or self._total_tokens > self.max_total_tokens
+        ):
+            _, entry = self._entries.popitem(last=False)
+            self._total_tokens -= entry.weight
+            self.evictions += 1
+
+    def _record_buf(
+        self,
+        digest: Union[bytes, str],
+        buf: array.array,
+        signed_i32: bool,
+        *,
+        vision_spans: Sequence[Tuple[int, int, Any]] = (),
+    ) -> None:
+        n_toks = len(buf)
+        if n_toks == 0:
+            return
+        spans_tuple = tuple(vision_spans) if vision_spans else ()
+        entry_weight = n_toks + _vision_spans_token_weight(spans_tuple)
+        if entry_weight > self.max_total_tokens:
+            return
+        key = self._normalize_key(digest)
+        now = float(self._clock())
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total_tokens -= old.weight
+            self._entries[key] = _UntrackedTurnCacheEntry(
+                buf, now, spans_tuple, entry_weight, signed_i32=signed_i32
+            )
+            self._total_tokens += entry_weight
+            self._evict_expired_and_over_budget_locked(now)
+
+    def record_prefix_tokens(
+        self,
+        digest: bytes,
+        token_ids: Any,
+        *,
+        vision_spans: Sequence[Tuple[int, int, Any]] = (),
+    ) -> None:
+        buf, signed_i32 = _to_uint32_token_array(token_ids)
+        self._record_buf(digest, buf, signed_i32, vision_spans=vision_spans)
+
+    def get_prefix_tokens(
+        self,
+        digest: Union[bytes, str],
+        start: int = 0,
+        stop: Optional[int] = None,
+    ) -> Optional[list[int]]:
+        """Look up `digest` (updating LRU recency) and return `tokens[start:stop]` as `list[int]`."""
+        key = self._normalize_key(digest)
+        now = float(self._clock())
+        with self._lock:
+            self._evict_expired_and_over_budget_locked(now)
+            hit = self._entries.get(key)
+            if hit is None:
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key, last=True)
+            hit.timestamp = now
+            self.hits += 1
+            buf = hit.tokens
+            signed_i32 = hit.signed_i32
+        return _uint32_token_slice_to_list(buf, start, stop, signed_i32=signed_i32)
+
+    def put(self, key: Union[bytes, str], token_ids: Any) -> None:
+        self.record_prefix_tokens(self._normalize_key(key), token_ids)
+
+    def get(
+        self,
+        key: Union[bytes, str],
+        start: int = 0,
+        stop: Optional[int] = None,
+    ) -> Optional[list[int]]:
+        return self.get_prefix_tokens(key, start=start, stop=stop)
+
+    def record_completed_turn(
+        self,
+        messages: Sequence[dict[str, Any]],
+        assistant_message: dict[str, Any],
+        prompt_tokens: Any,
+        generated_tokens_before_eos: Any,
+        end_sampling_token_id: int,
+        *,
+        tools: Optional[Sequence[dict[str, Any]]] = None,
+        reasoning_effort: Any = None,
+        precomputed_input_digest: Optional[bytes] = None,
+        vision_spans: Sequence[Tuple[int, int, Any]] = (),
+    ) -> bytes:
+        if type(end_sampling_token_id) is bool or not isinstance(end_sampling_token_id, int):
+            eos_int = int(end_sampling_token_id)
+        else:
+            eos_int = end_sampling_token_id
+        if eos_int < 0 or eos_int > _MAX_UINT32_TOKEN:
+            raise ValueError(
+                f"end_sampling_token_id {eos_int} outside uint32 range [0, {_MAX_UINT32_TOKEN}]"
+            )
+        p_buf: Optional[array.array] = None
+        p_signed = False
+        has_input = False
+        if precomputed_input_digest is not None:
+            with self._lock:
+                cached_in = self._entries.get(precomputed_input_digest)
+            if cached_in is not None and len(cached_in.tokens) == len(prompt_tokens):
+                p_buf = cached_in.tokens
+                p_signed = cached_in.signed_i32
+                has_input = True
+        if p_buf is None:
+            p_buf, p_signed = _to_uint32_token_array(prompt_tokens)
+        if len(generated_tokens_before_eos) > 0:
+            g_buf, g_signed = _to_uint32_token_array(generated_tokens_before_eos)
+        else:
+            g_buf, g_signed = array.array("I"), False
+        full_signed = bool(p_signed or g_signed)
+        full_buf = array.array("I", p_buf)
+        if g_buf:
+            full_buf.extend(g_buf)
+        full_buf.append(eos_int)
+
+        if precomputed_input_digest is not None:
+            if not has_input:
+                with self._lock:
+                    has_input = precomputed_input_digest in self._entries
+            if not has_input and len(p_buf) > 0:
+                self._record_buf(
+                    precomputed_input_digest, p_buf, p_signed, vision_spans=vision_spans
+                )
+            a_dig = canonical_message_digest(assistant_message)
+            completed_digest = hashlib.blake2b(precomputed_input_digest + a_dig, digest_size=16).digest()
+            self._record_buf(completed_digest, full_buf, full_signed, vision_spans=vision_spans)
+            return completed_digest
+
+        combined = list(messages) + [assistant_message]
+        digests = compute_cumulative_transcript_digests(
+            combined, tools=tools, reasoning_effort=reasoning_effort
+        )
+        if len(digests) >= 2 and messages:
+            has_non_sys = any(
+                str(m.get("role", "user")) not in ("system", "developer") for m in messages
+            )
+            if has_non_sys:
+                self._record_buf(digests[-2], p_buf, p_signed, vision_spans=vision_spans)
+        self._record_buf(digests[-1], full_buf, full_signed, vision_spans=vision_spans)
+        return digests[-1]
+
+    def encode_with_continuity(
+        self,
+        tokenizer: Any,
+        messages: Sequence[dict[str, Any]],
+        *,
+        tools: Optional[Sequence[dict[str, Any]]] = None,
+        reasoning_effort: Any = None,
+        vision_encoder: Optional[Any] = None,
+    ) -> TurnEncodingPlan:
+        def _enc_text(txt: str) -> list[int]:
+            if len(txt) >= 16_384:
+                time.sleep(0)
+            ids = tokenizer.encode(txt, add_special_tokens=False).ids
+            out_ids = ids if type(ids) is list else list(ids)
+            if len(out_ids) >= _TURN_CACHE_GIL_CHUNK:
+                time.sleep(0)
+            return out_ids
+
+        if not messages:
+            prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
+            toks = _enc_text(prompt_str)
+            eff_toks = toks if toks else [0]
+            return TurnEncodingPlan(eff_toks, last_message_digest=None, plain_tokens=eff_toks)
+
+        has_venc = vision_encoder is not None
+        digests = compute_cumulative_transcript_digests(
+            messages, tools=tools, reasoning_effort=reasoning_effort
+        )
+        time.sleep(0)
+        last_digest = digests[-1]
+        now = float(self._clock())
+        matched_idx = -1
+        matched_entry: Optional[_UntrackedTurnCacheEntry] = None
+
+        with self._lock:
+            self._evict_expired_and_over_budget_locked(now)
+            for idx in range(len(digests) - 1, -1, -1):
+                has_non_sys = any(
+                    str(m.get("role", "user")) not in ("system", "developer")
+                    for m in messages[: idx + 1]
+                )
+                if not has_non_sys:
+                    continue
+                hit = self._entries.get(digests[idx])
+                if hit is not None:
+                    if (
+                        not hit.vision_spans
+                        and _messages_have_encodable_images(messages[: idx + 1], has_vision_encoder=has_venc)
+                    ):
+                        continue
+                    self._entries.move_to_end(digests[idx], last=True)
+                    hit.timestamp = now
+                    matched_idx = idx
+                    matched_entry = hit
+                    self.hits += 1
+                    self.spliced_tokens_total += len(hit.tokens)
+                    break
+            else:
+                self.misses += 1
+
+        if matched_entry is not None and matched_idx >= 0:
+            prefix_list = _uint32_token_slice_to_list(
+                matched_entry.tokens, signed_i32=matched_entry.signed_i32
+            )
+            prefix_spans = matched_entry.vision_spans
+            if matched_idx == len(messages) - 1:
+                return TurnEncodingPlan(
+                    prefix_list,
+                    last_message_digest=last_digest,
+                    vision_spans=prefix_spans,
+                    matched_messages=matched_idx + 1,
+                    token_array=_readonly_i32_view_from_uint32_array(
+                        matched_entry.tokens, signed_i32=matched_entry.signed_i32
+                    ),
+                    plain_tokens=prefix_list,
+                )
+
+            suffix_msgs = messages[matched_idx + 1 :]
+            if _messages_have_encodable_images(suffix_msgs, has_vision_encoder=has_venc):
+                suffix_ids, raw_suffix_spans = _render_multimodal_messages_segment(
+                    messages,
+                    matched_idx + 1,
+                    tools=tools,
+                    reasoning_effort=reasoning_effort,
+                    encode_text_fn=_enc_text,
+                    vision_encoder=vision_encoder,
+                )
+                off = len(prefix_list)
+                shifted_spans = tuple((s + off, e + off, emb) for s, e, emb in raw_suffix_spans)
+            else:
+                suffix_str = render_inkling2_suffix_messages(
+                    messages, matched_idx + 1, reasoning_effort=reasoning_effort
+                )
+                suffix_ids = _enc_text(suffix_str) if suffix_str else []
+                shifted_spans = ()
+
+            full_ids = prefix_list + suffix_ids
+            full_spans = prefix_spans + shifted_spans
+            spliced_view: Optional[np.ndarray] = None
+            if full_ids:
+                s_buf, s_signed = _to_uint32_token_array(full_ids)
+                self._record_buf(last_digest, s_buf, s_signed, vision_spans=full_spans)
+                spliced_view = _readonly_i32_view_from_uint32_array(s_buf, signed_i32=s_signed)
+            eff_full = full_ids if full_ids else [0]
+            return TurnEncodingPlan(
+                eff_full,
+                last_message_digest=last_digest,
+                vision_spans=full_spans,
+                matched_messages=matched_idx + 1,
+                token_array=spliced_view,
+                plain_tokens=eff_full,
+            )
+
+        if _messages_have_encodable_images(messages, has_vision_encoder=has_venc):
+            full_ids, full_spans = _render_multimodal_messages_segment(
+                messages,
+                0,
+                tools=tools,
+                reasoning_effort=reasoning_effort,
+                encode_text_fn=_enc_text,
+                vision_encoder=vision_encoder,
+            )
+        else:
+            prompt_str = render_inkling2_prompt(messages, tools=tools, reasoning_effort=reasoning_effort)
+            full_ids = _enc_text(prompt_str)
+            full_spans = ()
+
+        cold_view: Optional[np.ndarray] = None
+        if full_ids:
+            c_buf, c_signed = _to_uint32_token_array(full_ids)
+            if len(c_buf) >= _TURN_CACHE_GIL_CHUNK:
+                time.sleep(0)
+            cold_view = _readonly_i32_view_from_uint32_array(c_buf, signed_i32=c_signed)
+            if any(str(m.get("role", "user")) not in ("system", "developer") for m in messages):
+                self._record_buf(last_digest, c_buf, c_signed, vision_spans=full_spans)
+            if len(c_buf) >= _TURN_CACHE_GIL_CHUNK:
+                time.sleep(0)
+        eff_cold = full_ids if full_ids else [0]
+        return TurnEncodingPlan(
+            eff_cold,
+            last_message_digest=last_digest,
+            vision_spans=full_spans,
+            matched_messages=0,
+            token_array=cold_view,
+            plain_tokens=eff_cold,
+        )
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "total_tokens": self._total_tokens,
+                "max_total_tokens": self.max_total_tokens,
+                "token_bytes": sum(len(e.tokens) * e.tokens.itemsize for e in self._entries.values()),
+                "hits": self.hits,
+                "misses": self.misses,
+                "evictions": self.evictions,
+                "spliced_tokens_total": self.spliced_tokens_total,
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -1251,7 +1812,7 @@ def build_v3_app(
     if not 0 < batch_poll_interval_s < float("inf"):
         raise ValueError("batch_poll_interval_s must be finite and positive")
     eff_sse_heartbeat_s = (
-        float(os.environ.get("TORAD_TPU_SSE_HEARTBEAT_S", "5.0"))
+        float(os.environ.get("TORAD_TPU_SSE_HEARTBEAT_S", str(DEFAULT_SSE_HEARTBEAT_S)))
         if sse_heartbeat_s is None
         else float(sse_heartbeat_s)
     )
@@ -1705,7 +2266,20 @@ def build_v3_app(
             return JSONResponse(status_code=503, content=payload)
         return payload
 
-    turn_token_cache = TurnTranscriptTokenCache()
+    max_turn_cache_tokens = max(
+        1,
+        int(
+            os.environ.get(
+                "TORAD_TPU_TURN_TOKEN_CACHE_MAX_TOKENS",
+                str(DEFAULT_TURN_TOKEN_CACHE_MAX_TOKENS),
+            )
+        ),
+    )
+    turn_token_cache = _UntrackedTurnTokenCache(
+        max_total_tokens=max_turn_cache_tokens,
+        clock=clock_fn,
+    )
+    app.state.turn_token_cache = turn_token_cache
     auto_pin_detector = AutoSystemPrefixDetectorV3(
         tokenizer,
         min_prefix_tokens=int(os.environ.get("TORAD_TPU_AUTOPIN_MIN_TOKENS", "512")),
@@ -2672,12 +3246,21 @@ def build_v3_app(
                 raise ValueError("The active scheduler does not support logit_bias.")
         return options
 
+    def _extract_request_deadline(headers: Any) -> Any:
+        if headers is not None:
+            folded = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
+            if "x-torad-budget-ms" in folded and "x-torad-remaining-budget-ms" not in folded:
+                folded["x-torad-remaining-budget-ms"] = folded["x-torad-budget-ms"]
+                return deadline_propagator.extract_budget(folded)
+        return deadline_propagator.extract_budget(headers)
+
     def _prefill_budget_error(deadline: Any, *, anthropic: bool = False) -> Optional[JSONResponse]:
         if deadline.source == "default":
             return None
-        # At HTTP ingress, reject only already-expired deadlines; actual cold prefill
-        # token cost is assessed inside the scheduler after engine.begin_prefill()
-        # completes async snapshot/turn-parker drains and prefix/tiered/radix lookup.
+        # Only reject at ingress when the deadline has already expired, or when the caller
+        # explicitly opted into strict Torad budget gating (`x-torad-remaining-budget-ms`).
+        if deadline.source != "torad_budget_ms" and deadline_propagator.remaining_seconds(deadline) > 0.0:
+            return None
         viability = deadline_propagator.evaluate_prefill_viability(
             deadline, uncached_tokens=0, queued_prefill_tokens_ahead=0,
         )
@@ -2696,7 +3279,12 @@ def build_v3_app(
     def _make_deadline_gate(
         deadline: Any, loop: asyncio.AbstractEventLoop, *, wait_on_stream: bool = False
     ) -> Tuple[dict[str, Any], Optional[asyncio.Future[Optional[str]]]]:
-        if deadline.source == "default":
+        # Never block `StreamingResponse` (`200 OK` + initial SSE + `: keepalive\n\n`) or
+        # speculatively reject cold prefills on SDK `x-stainless-timeout` / `x-request-timeout-s`.
+        if deadline.source != "torad_budget_ms":
+            if deadline.source != "default" and "deadline_at" in submit_keywords:
+                rem_s = deadline_propagator.remaining_seconds(deadline)
+                return {"deadline_at": time.perf_counter() + rem_s}, None
             return {}, None
         if not ("prefill_viability_check" in submit_keywords or submit_accepts_kwargs):
             return {}, None
@@ -2834,8 +3422,6 @@ def build_v3_app(
         try:
             if deadline is not None:
                 wait_s = deadline_propagator.remaining_seconds(deadline)
-                if getattr(deadline, "source", "") not in ("torad_budget_ms", "default"):
-                    wait_s = max(0.0, wait_s - float(getattr(deadline, "network_margin_s", 0.0)))
                 if wait_s <= 0.0:
                     raise TimeoutError("deadline_already_expired")
                 await asyncio.wait_for(asyncio.shield(ready), timeout=wait_s)
@@ -3383,7 +3969,7 @@ def build_v3_app(
                 if body.get("logit_bias") is not None
                 else None
             )
-            deadline = deadline_propagator.extract_budget(call.headers)
+            deadline = _extract_request_deadline(call.headers)
         except (TypeError, ValueError, OverflowError) as exc:
             return _invalid_request(str(exc))
 
@@ -3976,7 +4562,7 @@ def build_v3_app(
 
     async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall) -> Any:
         try:
-            deadline_l = deadline_propagator.extract_budget(call.headers)
+            deadline_l = _extract_request_deadline(call.headers)
             resolved_l = legacy_completions_bridge.resolve_request(
                 body_l,
                 max_vocab_id=(_tok_vocab_n - 1 if _tok_vocab_n > 0 else 201_087),
@@ -4105,6 +4691,8 @@ def build_v3_app(
                             text_delta=echo_text_l,
                             logprobs_payload=await asyncio.to_thread(legacy_logprobs, echo_text_l, 0),
                         )
+                    else:
+                        yield b": keepalive\n\n"
                     seen_first_l = [False]
                     while True:
                         if pending_get_l is None:
@@ -4281,7 +4869,7 @@ def build_v3_app(
         venc_r = _active_vision_encoder()
 
         def _prep_responses() -> Tuple[Any, Any, Any, Any, float, float, dict[str, Any]]:
-            deadline_loc = deadline_propagator.extract_budget(call.headers)
+            deadline_loc = _extract_request_deadline(call.headers)
             rf_loc = (
                 response_format_coordinator.resolve_openai_responses(body.get("text"))
                 if body.get("text") is not None
@@ -4829,7 +5417,7 @@ def build_v3_app(
         venc_a = _active_vision_encoder()
 
         def _prep_anthropic_sync():
-            dl_a = deadline_propagator.extract_budget(call.headers)
+            dl_a = _extract_request_deadline(call.headers)
             b_a, docs_a, hint_a = _preprocess_anthropic_body(
                 body, include_pdf_images=(venc_a is not None)
             )
@@ -5718,8 +6306,17 @@ def run_v3_gguf_server(
     mmproj_source: Optional[str] = None,
     disable_mmproj: bool = False,
     batch_draft_depths: Optional[Any] = None,
+    compact_snapshots: Optional[bool] = None,
+    hicache_write_through: Optional[bool] = None,
+    quest_min_context_tokens: Optional[int] = None,
 ) -> int:
     """Boot the direct-GGUF 4-chip TPU v5p-8 v3 engine directly from a local `.gguf` or HTTPS URL."""
+    if compact_snapshots is not None:
+        os.environ["TORAD_TPU_COMPACT_SNAPSHOTS"] = "1" if compact_snapshots else "0"
+    if hicache_write_through is not None:
+        os.environ["TORAD_TPU_HICACHE_WRITE_THROUGH"] = "1" if hicache_write_through else "0"
+    if quest_min_context_tokens is not None:
+        os.environ["TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS"] = str(int(quest_min_context_tokens))
     if kv_mode not in V3_DIRECT_GGUF_KV_MODES:
         raise ValueError(
             f"Unsupported --kv-mode={kv_mode!r} for direct-GGUF v3 serving; "
@@ -5885,6 +6482,9 @@ def run_v3_gguf_server(
             fallback_pages=max(1280, int(global_kv_pages)),
             include_hybrid_near_ring=(kv_mode == "hybrid_int4"),
         )
+    from models.inkling2_small.serving.cli import clamp_host_kv_gb_to_available_ram
+
+    host_kv_gb = clamp_host_kv_gb_to_available_ram(host_kv_gb)
     engine_kw: dict[str, Any] = {
         "dspark_weights": dspark_w,
         "max_context": max_context,
@@ -6076,11 +6676,14 @@ def run_v3_gguf_server(
 
 
 __all__ = [
+    "DEFAULT_SSE_HEARTBEAT_S",
+    "DEFAULT_TURN_TOKEN_CACHE_MAX_TOKENS",
     "IncrementalTokenizerDecoder",
     "LiveTPUv3Scheduler",
     "V3_DEFAULT_TEMPERATURE",
     "V3_DEFAULT_TOP_P",
     "V3_DIRECT_GGUF_KV_MODES",
+    "_UntrackedTurnTokenCache",
     "build_v3_app",
     "run_v3_gguf_server",
 ]
