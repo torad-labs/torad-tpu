@@ -236,3 +236,144 @@ def test_directive_and_sample_are_frozen_and_stats_are_thread_safe():
         hot.hbm_used_pages = 0
     with pytest.raises(FrozenInstanceError):
         directive.state = "normal"
+
+
+def test_tiered_kv_bounds_snapshot_lru_and_evicts_host_bytes_on_pressure():
+    import numpy as np
+    from models.inkling2_small.serving.prefix_cache import BoundarySnapshot, V3PagePrefixCache
+    from models.inkling2_small.serving.tiered_kv_manager import KVPage, TieredKVManagerV3
+
+    clock_t = [100.0]
+
+    def _make_page():
+        return KVPage(
+            k=np.zeros((1, 2, 2, 4, 8), dtype=np.int8),
+            v=np.zeros((1, 2, 2, 4, 8), dtype=np.int8),
+            k_scales=np.ones((1, 2, 2, 4), dtype=np.float32).astype(np.uint16),
+            v_scales=np.ones((1, 2, 2, 4), dtype=np.float32).astype(np.uint16),
+        )
+
+    def _make_snap(nbytes_payload: int, btok: int = 4) -> BoundarySnapshot:
+        arr = np.zeros((nbytes_payload,), dtype=np.uint8)
+        return BoundarySnapshot(swa_state=(arr,), conv_state=(), boundary_tokens=btok)
+
+    # Cap Tier-2 snapshot storage to 250 bytes -> at most 2x 100-byte snapshots fit at once.
+    tier = TieredKVManagerV3(
+        num_chips=1,
+        page_size=4,
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=8,
+        kv_dtype="int8",
+        max_hbm_pages=8,
+        max_host_pages=8,
+        max_snapshot_bytes=250,
+        ttl_hot_s=90.0,
+        ttl_warm_s=3600.0,
+        global_layer_ids=(0, 1),
+        use_pinned_host=False,
+        clock=lambda: clock_t[0],
+    )
+    try:
+        hashes = [f"page-{i}".encode() for i in range(4)]
+        for i, h in enumerate(hashes):
+            clock_t[0] += 1.0
+            tier.insert_page(h, _make_page(), snapshot=None, boundary_tokens=(i + 1) * 4)
+            assert tier.attach_snapshot(h, _make_snap(100, (i + 1) * 4)) is True
+            tier.demote_to_host(h)
+
+        st = tier.stats()
+        assert st["snapshot_bytes"] <= 250
+        assert st["snapshot_count"] == 2
+        assert st["max_snapshot_bytes"] == 250
+        # Oldest 2 snapshots evicted via LRU; newest 2 retained.
+        assert tier.get_entry_metadata(hashes[0])[2] is None
+        assert tier.get_entry_metadata(hashes[1])[2] is None
+        assert tier.get_entry_metadata(hashes[2])[2] is not None
+        assert tier.get_entry_metadata(hashes[3])[2] is not None
+
+        # On-demand host RAM reclaim evicts snapshots + host pages immediately without waiting for TTL.
+        reclaimed = tier.evict_host_bytes(target_bytes=tier.host_pool.bytes_per_page * 2 + 200)
+        assert reclaimed["bytes_freed"] >= tier.host_pool.bytes_per_page * 2 + 200
+        assert reclaimed["snapshots_evicted"] >= 2
+        assert reclaimed["pages_evicted"] >= 2
+        assert tier.stats()["snapshot_count"] == 0
+        assert tier.stats()["host_slots_used"] <= 2
+    finally:
+        tier.close()
+
+    # Prefix cache snapshot trimming frees oldest snapshots down to target_bytes.
+    pc = V3PagePrefixCache(page_size=4, max_snapshots=8, max_snapshot_bytes=1024)
+    parent = None
+    for i in range(4):
+        h = f"pc-{i}".encode()
+        pc.insert_or_pin_page(parent, h, i, snapshot=_make_snap(100, (i + 1) * 4))
+        parent = h
+    assert pc.stats()["cached_snapshots"] == 4
+    freed = pc.trim_snapshots_to_bytes(200)
+    assert freed >= 200
+    assert pc.stats()["snapshot_bytes"] <= 200
+    assert pc.stats()["cached_snapshots"] == 2
+
+
+def test_engine_maybe_enforce_memory_pressure_reclaims_host_ram_on_critical():
+    import numpy as np
+    from models.inkling2_small.serving.engine import LiveTPUv3Engine
+    from models.inkling2_small.serving.prefix_cache import BoundarySnapshot, V3PagePrefixCache
+    from models.inkling2_small.serving.tiered_kv_manager import KVPage, TieredKVManagerV3
+
+    eng = object.__new__(LiveTPUv3Engine)
+    eng.global_kv_pages = 8
+    eng._free_pages = [4, 5, 6, 7]
+    eng.prefix_cache = V3PagePrefixCache(page_size=4, max_snapshots=8, max_snapshot_bytes=1000)
+    eng.tiered_kv = TieredKVManagerV3(
+        num_chips=1,
+        page_size=4,
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=8,
+        kv_dtype="int8",
+        max_hbm_pages=8,
+        max_host_pages=8,
+        max_snapshot_bytes=1000,
+        global_layer_ids=(0, 1),
+        use_pinned_host=False,
+    )
+    eng.memory_governor = UnifiedMemoryPressureGovernorV3(base_max_batch_size=16)
+    try:
+        parent = None
+        for i in range(4):
+            h = f"e-{i}".encode()
+            snap = BoundarySnapshot(swa_state=(np.zeros((200,), dtype=np.uint8),), conv_state=(), boundary_tokens=4)
+            eng.prefix_cache.insert_or_pin_page(parent, h, i, snapshot=snap)
+            page = KVPage(
+                k=np.zeros((1, 2, 2, 4, 8), dtype=np.int8),
+                v=np.zeros((1, 2, 2, 4, 8), dtype=np.int8),
+                k_scales=np.ones((1, 2, 2, 4), dtype=np.uint16),
+                v_scales=np.ones((1, 2, 2, 4), dtype=np.uint16),
+            )
+            eng.tiered_kv.insert_page(h, page, snapshot=snap, boundary_tokens=4)
+            eng.tiered_kv.demote_to_host(h)
+            parent = h
+
+        # Simulate critical Linux host_ram pressure (`MemAvailable` = 2% of 100 GiB).
+        eng._build_memory_telemetry_sample = lambda: MemoryTelemetrySample(
+            hbm_used_pages=4,
+            hbm_total_pages=8,
+            host_kv_used_bytes=eng.tiered_kv.stats()["host_bytes_used"] + eng.tiered_kv.stats()["snapshot_bytes"],
+            host_kv_max_bytes=eng.tiered_kv.max_host_bytes + eng.tiered_kv.max_snapshot_bytes,
+            snapshot_used_bytes=0,
+            snapshot_max_bytes=1000,
+            host_mem_available_bytes=2 * 1024**3,
+            host_mem_total_bytes=100 * 1024**3,
+        )
+
+        d1 = eng.maybe_enforce_memory_pressure(min_interval_s=5.0, now=100.0)
+        assert d1 is not None and d1.state == "critical" and d1.dominant_axis == "host_ram"
+        assert eng.tiered_kv.stats()["host_slots_used"] == 0
+        assert eng.tiered_kv.stats()["snapshot_count"] == 0
+        assert eng.prefix_cache.stats()["snapshot_bytes"] <= 250
+        # Rate-limited inside min_interval_s
+        assert eng.maybe_enforce_memory_pressure(min_interval_s=5.0, now=102.0) is None
+    finally:
+        eng.tiered_kv.close()

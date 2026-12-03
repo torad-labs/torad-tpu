@@ -3681,6 +3681,9 @@ class AsyncLiveTPUv3Scheduler:
                         and self._autopin_queue.empty()
                     ):
                         self._beat_watchdog("idle", active_work=0, loop_tick=True)
+                        enforce_mem_idle = getattr(self.engine, "maybe_enforce_memory_pressure", None)
+                        if callable(enforce_mem_idle):
+                            enforce_mem_idle()
                         if not self._pending and not self._preemptor.paused_sessions:
                             try:
                                 first = self._inbox.get(timeout=0.05)
@@ -3703,6 +3706,9 @@ class AsyncLiveTPUv3Scheduler:
                     refresh_hbm = getattr(self.engine, "maybe_refresh_cached_hbm", None)
                     if callable(refresh_hbm):
                         refresh_hbm()
+                    enforce_mem = getattr(self.engine, "maybe_enforce_memory_pressure", None)
+                    if callable(enforce_mem):
+                        enforce_mem()
                     max_ctx = int(getattr(self.engine, "max_context", 327_680))
 
                     # 0. Warm 1-step async host<->TPU decode pipeline steady-state fast path:

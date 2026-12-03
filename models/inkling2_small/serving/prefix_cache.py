@@ -567,6 +567,20 @@ class V3PagePrefixCache:
             if victim_entry is not None:
                 victim_entry.snapshot = None
 
+    def trim_snapshots_to_bytes(self, target_bytes: int) -> int:
+        """Evict oldest cached snapshots until `_snapshot_bytes <= target_bytes`. Returns bytes freed."""
+        goal = max(0, int(target_bytes))
+        freed = 0
+        with self._lock:
+            while self._snapshot_lru and self._snapshot_bytes > goal:
+                victim_hash, victim_bytes = self._snapshot_lru.popitem(last=False)
+                self._snapshot_bytes = max(0, self._snapshot_bytes - victim_bytes)
+                victim_entry = self._entries.get(victim_hash)
+                if victim_entry is not None:
+                    victim_entry.snapshot = None
+                freed += int(victim_bytes)
+        return freed
+
     def _attach_snapshot_locked(
         self,
         entry: PrefixCacheEntry,

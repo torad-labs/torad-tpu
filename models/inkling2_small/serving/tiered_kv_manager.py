@@ -27,6 +27,7 @@ inverse is :func:`unpack_kv_scales_8x`. KV with ``kv_dtype="int4"`` is stored ni
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import sys
 import threading
 import time
@@ -654,6 +655,7 @@ class TieredKVManagerV3:
         max_nvme_bytes: int = 256 * 1024**3,
         ttl_cold_s: float | None = 86400.0,
         include_dspark_global: bool = False,
+        max_snapshot_bytes: int | None = None,
     ) -> None:
         self.page_size = int(page_size)
         self.num_layers = int(num_layers)
@@ -708,12 +710,20 @@ class TieredKVManagerV3:
             include_dspark_global=include_dspark_global,
         )
         self.max_host_bytes: int = self.host_pool.max_host_pages * self.host_pool.bytes_per_page
+        if max_snapshot_bytes is None:
+            self.max_snapshot_bytes: int = min(
+                16 * 1024**3, max(256 * 1024**2, self.max_host_bytes // 4)
+            )
+        else:
+            self.max_snapshot_bytes = max(0, int(max_snapshot_bytes))
 
         self.max_hbm_pages = int(max_hbm_pages)
         self._hbm: dict[int, KVPage | None] = {}
         self._hbm_free: list[int] = list(range(self.max_hbm_pages - 1, -1, -1))
 
         self._entries: dict[bytes, _PageEntry] = {}
+        self._snapshot_lru: OrderedDict[bytes, int] = OrderedDict()
+        self._snapshot_bytes: int = 0
         self._swaps: dict[str, SessionSwapRecord] = {}
         self._clock = clock if clock is not None else time.monotonic
         self._lock = threading.RLock()
@@ -762,6 +772,56 @@ class TieredKVManagerV3:
         if entry is None:
             raise KeyError(f"unknown page {page_hash.hex()}")
         return entry
+
+    @staticmethod
+    def _estimate_snapshot_nbytes(snapshot: Any) -> int:
+        if snapshot is None:
+            return 0
+        raw_nb = getattr(snapshot, "nbytes", None)
+        if isinstance(raw_nb, (int, float)) and raw_nb >= 0:
+            return int(raw_nb)
+        try:
+            from models.inkling2_small.serving.prefix_cache import estimate_payload_nbytes
+
+            return max(0, int(estimate_payload_nbytes(snapshot)))
+        except Exception:
+            return 0
+
+    def _clear_entry_snapshot_locked(self, entry: _PageEntry) -> int:
+        old_bytes = self._snapshot_lru.pop(entry.page_hash, None)
+        if old_bytes is not None:
+            self._snapshot_bytes = max(0, self._snapshot_bytes - old_bytes)
+        entry.snapshot = None
+        return int(old_bytes or 0)
+
+    def _set_entry_snapshot_locked(
+        self,
+        entry: _PageEntry,
+        snapshot: Any,
+        *,
+        boundary_tokens: int | None = None,
+    ) -> bool:
+        if snapshot is None:
+            return False
+        snap_bytes = self._estimate_snapshot_nbytes(snapshot)
+        if self.max_snapshot_bytes <= 0 or snap_bytes > self.max_snapshot_bytes:
+            return False
+        if entry.snapshot is not None:
+            self._clear_entry_snapshot_locked(entry)
+        while self._snapshot_lru and self._snapshot_bytes + snap_bytes > self.max_snapshot_bytes:
+            victim_hash, victim_bytes = self._snapshot_lru.popitem(last=False)
+            self._snapshot_bytes = max(0, self._snapshot_bytes - victim_bytes)
+            victim_entry = self._entries.get(victim_hash)
+            if victim_entry is not None:
+                victim_entry.snapshot = None
+        entry.snapshot = snapshot
+        self._snapshot_lru[entry.page_hash] = snap_bytes
+        self._snapshot_bytes += snap_bytes
+        if boundary_tokens is not None and int(boundary_tokens) > 0:
+            entry.boundary_tokens = int(boundary_tokens)
+        elif entry.boundary_tokens <= 0:
+            entry.boundary_tokens = int(getattr(snapshot, "boundary_tokens", 0) or 0)
+        return True
 
     def normalize_page(self, page: KVPage) -> KVPage:
         """Use the same packed tensor layout for staging, host storage and CRCs."""
@@ -895,10 +955,16 @@ class TieredKVManagerV3:
                 self._hbm[entry.phys_page] = host_page
             if self._nvme_tier is not None and host_page is not None:
                 try:
+                    nvme_snap = entry.snapshot
+                    if nvme_snap is not None and not isinstance(nvme_snap, BoundarySnapshot):
+                        from models.inkling2_small.serving.compact_snapshot_and_autopin import (
+                            decompress_boundary_snapshot,
+                        )
+                        nvme_snap = decompress_boundary_snapshot(nvme_snap)
                     self._nvme_tier.put_page_async(
                         entry.page_hash,
                         host_page,
-                        snapshot=entry.snapshot,
+                        snapshot=nvme_snap,
                         boundary_tokens=entry.boundary_tokens,
                     )
                     self._nvme_spills += 1
@@ -906,7 +972,7 @@ class TieredKVManagerV3:
                     pass
             self.host_pool.free_slot(entry.host_slot)
             entry.host_slot = None
-        entry.snapshot = None
+        self._clear_entry_snapshot_locked(entry)
         if entry.phys_page is None:
             self._entries.pop(entry.page_hash, None)
 
@@ -935,8 +1001,9 @@ class TieredKVManagerV3:
                 existing.pinned = existing.pinned or bool(pinned)
                 existing.last_access = now
                 if snapshot is not None:
-                    existing.snapshot = snapshot
-                    existing.boundary_tokens = int(boundary_tokens)
+                    self._set_entry_snapshot_locked(
+                        existing, snapshot, boundary_tokens=int(boundary_tokens)
+                    )
                 if existing.phys_page is not None:
                     return existing.phys_page
                 # host-resident page being re-inserted: pull slot back into HBM without duplicating host RAM
@@ -946,15 +1013,20 @@ class TieredKVManagerV3:
                 return phys
             phys = self._alloc_hbm_locked()
             self._hbm[phys] = norm
-            self._entries[page_hash] = _PageEntry(
+            new_entry = _PageEntry(
                 page_hash=page_hash,
                 phys_page=phys,
                 refcount=int(refcount),
                 pinned=bool(pinned),
                 last_access=now,
-                snapshot=snapshot,
+                snapshot=None,
                 boundary_tokens=int(boundary_tokens),
             )
+            self._entries[page_hash] = new_entry
+            if snapshot is not None:
+                self._set_entry_snapshot_locked(
+                    new_entry, snapshot, boundary_tokens=int(boundary_tokens)
+                )
             return phys
 
     def touch_pages(self, page_hashes: Sequence[bytes]) -> int:
@@ -968,6 +1040,8 @@ class TieredKVManagerV3:
                 entry = self._entries.get(h)
                 if entry is not None:
                     entry.last_access = now
+                    if h in self._snapshot_lru:
+                        self._snapshot_lru.move_to_end(h, last=True)
                     touched += 1
         return touched
 
@@ -1006,12 +1080,7 @@ class TieredKVManagerV3:
             e = self._entries.get(page_hash)
             if e is None or e.snapshot is not None:
                 return False
-            e.snapshot = snapshot
-            if boundary_tokens is not None and int(boundary_tokens) > 0:
-                e.boundary_tokens = int(boundary_tokens)
-            elif e.boundary_tokens <= 0:
-                e.boundary_tokens = int(getattr(snapshot, "boundary_tokens", 0) or 0)
-            return True
+            return self._set_entry_snapshot_locked(e, snapshot, boundary_tokens=boundary_tokens)
 
     def record_nvme_promotion(self, count: int = 1) -> int:
         """Thread-safe increment of the Tier-3 NVMe promotion counter."""
@@ -1031,8 +1100,11 @@ class TieredKVManagerV3:
             entry.last_access = self._now()
             entry.pinned = entry.pinned or pinned
             if snapshot is not None and entry.snapshot is None:
-                entry.snapshot = snapshot
-                entry.boundary_tokens = int(boundary_tokens)
+                self._set_entry_snapshot_locked(
+                    entry, snapshot, boundary_tokens=int(boundary_tokens)
+                )
+            elif page_hash in self._snapshot_lru:
+                self._snapshot_lru.move_to_end(page_hash, last=True)
             return True
 
     def pin_page(self, page_hash: bytes) -> None:
@@ -1059,6 +1131,8 @@ class TieredKVManagerV3:
         with self._lock:
             entry = self._entries.get(page_hash)
             if entry is not None:
+                if page_hash in self._snapshot_lru:
+                    self._snapshot_lru.move_to_end(page_hash, last=True)
                 # The virtual HBM buffer can still be receiving streamed layers.
                 if entry.host_slot is not None:
                     return self.host_pool.read_page(entry.host_slot), entry.snapshot
@@ -1286,6 +1360,56 @@ class TieredKVManagerV3:
                 nvme_evicted = 0
         return {"demoted": demoted, "evicted": evicted, "nvme_evicted": nvme_evicted}
 
+    def evict_host_bytes(
+        self,
+        target_bytes: int,
+        *,
+        include_snapshots: bool = True,
+    ) -> dict[str, int]:
+        """Reclaim up to `target_bytes` of host RAM immediately under OS memory pressure.
+
+        Evicts oldest tracked snapshots first, then oldest unpinned `refcount == 0` host KV
+        slots (preferring host-only pages before mirrored HBM copies).
+        """
+        goal = max(0, int(target_bytes))
+        if goal <= 0:
+            return {"bytes_freed": 0, "pages_evicted": 0, "snapshots_evicted": 0}
+        bytes_freed = 0
+        pages_evicted = 0
+        snapshots_evicted = 0
+        page_sz = max(1, int(self.host_pool.bytes_per_page))
+        with self._lock:
+            if include_snapshots and self._snapshot_lru:
+                while self._snapshot_lru and bytes_freed < goal:
+                    victim_hash, victim_bytes = self._snapshot_lru.popitem(last=False)
+                    self._snapshot_bytes = max(0, self._snapshot_bytes - victim_bytes)
+                    victim_entry = self._entries.get(victim_hash)
+                    if victim_entry is not None:
+                        victim_entry.snapshot = None
+                    bytes_freed += max(0, int(victim_bytes))
+                    snapshots_evicted += 1
+            if bytes_freed < goal:
+                candidates = [
+                    e
+                    for e in self._entries.values()
+                    if e.host_slot is not None and e.refcount == 0 and not e.pinned
+                ]
+                candidates.sort(key=lambda e: (0 if e.phys_page is None else 1, e.last_access))
+                for entry in candidates:
+                    if bytes_freed >= goal:
+                        break
+                    snap_b = int(self._snapshot_lru.get(entry.page_hash, 0))
+                    self._evict_host_locked(entry)
+                    bytes_freed += page_sz + snap_b
+                    pages_evicted += 1
+                    if snap_b > 0:
+                        snapshots_evicted += 1
+        return {
+            "bytes_freed": bytes_freed,
+            "pages_evicted": pages_evicted,
+            "snapshots_evicted": snapshots_evicted,
+        }
+
     # --------------------------------------------------------------
     # session swap-out / swap-in
     # --------------------------------------------------------------
@@ -1381,6 +1505,9 @@ class TieredKVManagerV3:
                 "host_slots_used": self.host_pool.bytes_used // self.host_pool.bytes_per_page,
                 "host_slots_free": self.host_pool.num_free,
                 "host_bytes_used": self.host_pool.bytes_used,
+                "snapshot_count": len(self._snapshot_lru),
+                "snapshot_bytes": self._snapshot_bytes,
+                "max_snapshot_bytes": self.max_snapshot_bytes,
                 "swaps_outstanding": len(self._swaps),
                 "nvme_spills": self._nvme_spills,
                 "nvme_promotions": self._nvme_promotions,

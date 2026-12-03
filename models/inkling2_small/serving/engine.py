@@ -3935,16 +3935,14 @@ class LiveTPUv3Engine:
             )
             if self.prefix_cache is not None:
                 def _on_prefix_snapshot_attached(h: bytes, snap: Any) -> None:
-                    mat = (
-                        decompress_boundary_snapshot(snap)
-                        if (snap is not None and not isinstance(snap, BoundarySnapshot))
-                        else snap
-                    )
+                    # Share the exact snapshot reference (whether BoundarySnapshot or
+                    # CompactBoundarySnapshotV3) instead of decompressing a duplicate ~113 MiB
+                    # copy per page; `_verified_tier_restore_page` materializes on restore.
                     wt_cur = getattr(self, "_write_through_worker", None)
                     if wt_cur is not None:
-                        wt_cur.attach_snapshot_if_inflight(h, mat)
+                        wt_cur.attach_snapshot_if_inflight(h, snap)
                     if self.tiered_kv is not None:
-                        self.tiered_kv.attach_snapshot(h, mat)
+                        self.tiered_kv.attach_snapshot(h, snap)
 
                 self.prefix_cache.set_on_snapshot_attached(_on_prefix_snapshot_attached)
 
@@ -4751,12 +4749,10 @@ class LiveTPUv3Engine:
         )
 
     def _store_host_mirror(
-        self, page_hash: bytes, host_page: Any, *, snapshot: BoundarySnapshot | None,
+        self, page_hash: bytes, host_page: Any, *, snapshot: Any,
         boundary_tokens: int, pinned: bool = False,
     ) -> None:
         tier = self.tiered_kv
-        if snapshot is not None and not isinstance(snapshot, BoundarySnapshot):
-            snapshot = decompress_boundary_snapshot(snapshot)
         if tier is None or tier.refresh_resident_page(
             page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
         ) or host_page is None:
@@ -4870,8 +4866,6 @@ class LiveTPUv3Engine:
             return 0
         refresh_fn = getattr(tier, "refresh_resident_page", None)
         for h, phys, snap, b_toks, _par in evicted:
-            if snap is not None and not isinstance(snap, BoundarySnapshot):
-                snap = decompress_boundary_snapshot(snap)
             if callable(refresh_fn):
                 try:
                     refresh_fn(h, snapshot=snap, boundary_tokens=b_toks)
@@ -4945,8 +4939,12 @@ class LiveTPUv3Engine:
         nvme_max = 0
         if self.tiered_kv is not None:
             t_stats = self.tiered_kv.stats()
-            host_kv_used = int(t_stats.get("host_bytes_used", 0) or 0)
-            host_kv_max = int(getattr(self.tiered_kv, "max_host_bytes", 0) or 0)
+            host_kv_used = int(t_stats.get("host_bytes_used", 0) or 0) + int(
+                t_stats.get("snapshot_bytes", 0) or 0
+            )
+            host_kv_max = int(getattr(self.tiered_kv, "max_host_bytes", 0) or 0) + int(
+                getattr(self.tiered_kv, "max_snapshot_bytes", 0) or 0
+            )
             nvme_tier = getattr(self.tiered_kv, "_nvme_tier", None)
             if nvme_tier is not None:
                 n_stats = nvme_tier.stats()
@@ -4956,9 +4954,11 @@ class LiveTPUv3Engine:
         snap_max = 0
         if self.prefix_cache is not None:
             p_stats = self.prefix_cache.stats()
-            snap_used = int(p_stats.get("snapshot_bytes", 0) or 0) + int(
-                p_stats.get("parked_tail_bytes", 0) or 0
-            )
+            # `snapshot_bytes` (`_snapshot_lru`) is 100% LRU-evictable cache on demand
+            # (identical to `evictable_page_count` on HBM above); counting warm LRU fill
+            # as un-reclaimable pressure permanently pinned `host_cache` >= 0.94 ("critical")
+            # and clamped `effective_max_batch_size` to 2. Count only active parked turn tails.
+            snap_used = int(p_stats.get("parked_tail_bytes", 0) or 0)
             snap_max = int(getattr(self.prefix_cache, "max_snapshot_bytes", 0) or 0) + int(
                 getattr(self.prefix_cache, "max_parked_tail_bytes", 0) or 0
             )
@@ -5009,7 +5009,34 @@ class LiveTPUv3Engine:
                     self._free_pages.extend(evicted_ids)
             if self.tiered_kv is not None and directive.proactive_host_demote_bytes > 0:
                 self.tiered_kv.sweep_ttls(now)
+                evict_fn = getattr(self.tiered_kv, "evict_host_bytes", None)
+                if callable(evict_fn):
+                    evict_fn(int(directive.proactive_host_demote_bytes))
+            if (
+                directive.dominant_axis == "host_ram"
+                and directive.state in ("high", "critical")
+                and self.prefix_cache is not None
+            ):
+                trim_fn = getattr(self.prefix_cache, "trim_snapshots_to_bytes", None)
+                if callable(trim_fn):
+                    max_sb = int(getattr(self.prefix_cache, "max_snapshot_bytes", 0) or 0)
+                    target_sb = (max_sb // 4) if directive.state == "critical" else (max_sb // 2)
+                    trim_fn(target_sb)
         return directive
+
+    def maybe_enforce_memory_pressure(
+        self,
+        *,
+        min_interval_s: float = 5.0,
+        now: float | None = None,
+    ) -> GovernorDirectiveV3 | None:
+        """Rate-limited scheduler hook that enforces active host-RAM and HBM reclaim."""
+        now_t = time.monotonic() if now is None else float(now)
+        last_t = float(getattr(self, "_last_mem_pressure_eval_ts", -1e9))
+        if (now_t - last_t) < max(0.25, float(min_interval_s)):
+            return None
+        self._last_mem_pressure_eval_ts = now_t
+        return self.evaluate_memory_pressure(apply_reclaim=True, now=now_t)
 
     def _uses_paged_dspark_kv(self) -> bool:
         """True iff this engine holds a real paged DSpark Layer-2 KV pool."""
@@ -5057,6 +5084,8 @@ class LiveTPUv3Engine:
         if restored is None:
             return None
         page, snap = restored
+        if snap is not None and not isinstance(snap, BoundarySnapshot):
+            snap = decompress_boundary_snapshot(snap)
         has_paged_dspark = self._uses_paged_dspark_kv()
         if has_paged_dspark:
             if (
@@ -5993,8 +6022,6 @@ class LiveTPUv3Engine:
             last_full_h = all_h[full_pages - 1]
             aligned_bt = full_pages * BLOCKSPEC_PAGE_SIZE
             last_snap_mat = end_snap if aligned_bt == total else aligned_snap_existing
-            if last_snap_mat is not None and not isinstance(last_snap_mat, BoundarySnapshot):
-                last_snap_mat = decompress_boundary_snapshot(last_snap_mat)
             if last_snap_mat is not None:
                 wt = getattr(self, "_write_through_worker", None)
                 if wt is not None:
@@ -6229,8 +6256,6 @@ class LiveTPUv3Engine:
             return []
         freed_phys: list[int] = [int(item[1]) for item in evicted]
         for h_p, phys_p, snap_p, bt_p, _par_p in demoted_pins:
-            if snap_p is not None and not isinstance(snap_p, BoundarySnapshot):
-                snap_p = decompress_boundary_snapshot(snap_p)
             refresh_fn(h_p, snapshot=snap_p, boundary_tokens=bt_p, pinned=True)
             self._demote_tier_page_preserving_pin(tier, h_p)
             freed_phys.append(int(phys_p))
@@ -6246,8 +6271,6 @@ class LiveTPUv3Engine:
         for item in ordered_victims:
             h, phys, snap, b_toks = item[0], int(item[1]), item[2], item[3]
             par_h = item[4] if len(item) >= 5 else None
-            if snap is not None and not isinstance(snap, BoundarySnapshot):
-                snap = decompress_boundary_snapshot(snap)
             if wt is not None and wt.mark_evicted_if_inflight(
                 h, snapshot=snap, boundary_tokens=b_toks
             ):
@@ -6818,11 +6841,7 @@ class LiveTPUv3Engine:
                 bt_p = (p_idx + 1) * BLOCKSPEC_PAGE_SIZE
                 ent_cur = self.prefix_cache.get_entry(h) if self.prefix_cache is not None else None
                 if snap_p is None and ent_cur is not None and ent_cur.snapshot is not None:
-                    snap_p = (
-                        ent_cur.snapshot
-                        if isinstance(ent_cur.snapshot, BoundarySnapshot)
-                        else decompress_boundary_snapshot(ent_cur.snapshot)
-                    )
+                    snap_p = ent_cur.snapshot
                 if tier.refresh_resident_page(h, snapshot=snap_p, boundary_tokens=bt_p):
                     try:
                         tier.mirror_page_async(h)
