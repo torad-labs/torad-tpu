@@ -496,9 +496,11 @@ def _make_cpu_parallel_moe_tp4_quantizer(
     num_chips: int,
     group_size: int,
     *,
-    num_threads: int = 48,
+    num_threads: int | None = None,
 ):
     """Multi-threaded L3-local NumPy MoE dequant+W4A8 packer (10x lower RSS & 3x faster than XLA CPU gather)."""
+    if num_threads is None:
+        num_threads = min(24, max(1, os.cpu_count() or 8))
     i_loc = inter // num_chips
     k_groups = w4a8_padded_num_groups(hidden, group_size)
     n_g_full = inter // group_size
