@@ -47,7 +47,7 @@ from models.inkling2_small.kernels.inplace_kv_router import (
     update_swa_ring_jax_v3,
     update_swa_ring_v3,
 )
-from models.inkling2_small.spec import HIDDEN_SIZE, N_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOK
+from models.inkling2_small.spec import HIDDEN_SIZE, N_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOK, ROUTE_SCALE
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +59,7 @@ def _runner_router_ref(
     valid_tok: jax.Array | None = None,
     *,
     topk: int = NUM_EXPERTS_PER_TOK,
-    route_scale: float = 2.5,
+    route_scale: float = ROUTE_SCALE,
     invalid_expert_id: int = -1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact lines 481-487 of `live_tpu_v3_runner.py` (with NaN-safe invalid-token masking)."""
@@ -206,9 +206,9 @@ def test_router_exact_tie_breaking_and_non_128_experts():
     bias = np.zeros((N_ROUTED_EXPERTS,), dtype=np.float32)
     bias[tied_cols] = 0.25  # exact 10-way tie at top!
 
-    ref_ids, ref_w = _runner_router_ref(jnp.asarray(logits), jnp.asarray(bias))
+    ref_ids, ref_w = _runner_router_ref(jnp.asarray(logits), jnp.asarray(bias), route_scale=ROUTE_SCALE)
     got_ids, got_w = router_sigmoid_topk_v3(
-        jnp.asarray(logits), jnp.asarray(bias), interpret=True
+        jnp.asarray(logits), jnp.asarray(bias), route_scale=ROUTE_SCALE, interpret=True
     )
     np.testing.assert_array_equal(np.asarray(got_ids), ref_ids)
     np.testing.assert_array_equal(np.asarray(got_ids)[0], np.array(tied_cols[:8], dtype=np.int32))
@@ -223,8 +223,8 @@ def test_router_exact_tie_breaking_and_non_128_experts():
     v_300 = jnp.asarray(rng.random(24) > 0.25, dtype=jnp.bool_)
 
     res = check_interpret(
-        lambda l, b, v: router_sigmoid_topk_v3(l, b, v),
-        lambda l, b, v: router_sigmoid_topk_jax_v3(l, b, v),
+        lambda l, b, v: router_sigmoid_topk_v3(l, b, v, route_scale=ROUTE_SCALE),
+        lambda l, b, v: router_sigmoid_topk_jax_v3(l, b, v, route_scale=ROUTE_SCALE),
         (l_300, b_300, v_300),
         rtol=1e-6,
         atol=1e-6,
@@ -544,6 +544,14 @@ def test_update_global_kv_pages_v3_int8_and_int4_parity(kv_dtype: jnp.dtype):
 # 4. $0 Real Mosaic TPU `v5p` AOT Compilation & Zero-Pool-Copy Verification
 # ===========================================================================
 def test_v5p_mosaic_aot_router_and_inplace_pool_updaters():
+    try:
+        from jax.experimental import topologies
+
+        topologies.get_topology_desc(platform="tpu", topology_name="v5p", chips_per_host_bounds=(1, 1, 1), num_slices=1)
+    except RuntimeError as exc:
+        if "TPU support not installed" in str(exc):
+            pytest.skip("Requires libtpu / JAX TPU topology support")
+        raise
     # 1. Router across all target token buckets T in {1, 8, 16, 64, 192}
     for t_tok in (1, 8, 16, 64, 192):
         aot_r = check_aot(

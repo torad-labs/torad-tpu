@@ -32,18 +32,14 @@ def test_first_traffic_waits_only_for_essential_shapes():
     plan = build_tiered_warmup_plan()
     assert plan.essential.slot_page_helpers
     assert not plan.secondary.slot_page_helpers
-    # Boot waits for one prefill width (B=1 prefill pads up to it), essential (1, 32)
-    # DSpark decode programs, and (1, 32) plain fallback programs so live decode & canary never compile.
+    # Boot waits for one prefill width (B=1 prefill pads up to it) and essential (1, 32)
+    # decode programs (K6 folds plain fallback into the fused verify program via anchor_only).
     assert _prefill(plan.essential) == {(1, 2048, "last")}
     assert _decode(plan.essential) == {
         (1, "full_vocab", False, False),
         (1, "top_p", False, False),
         (32, "full_vocab", True, False),
         (32, "top_p", True, False),
-        (1, "full_vocab", False, True),
-        (1, "top_p", False, True),
-        (32, "full_vocab", True, True),
-        (32, "top_p", True, True),
     }
 
 
@@ -58,10 +54,10 @@ def test_secondary_covers_every_other_reachable_shape():
     assert sec_prefill_qs.index(512) < sec_prefill_qs.index(16)
     assert sec_prefill_qs.index(256) < sec_prefill_qs.index(16)
     every_decode = {
-        (b, mode, b >= 2, plain) for b in DEFAULT_BUCKETS for mode in MODES for plain in (False, True)
+        (b, mode, b >= 2, False) for b in DEFAULT_BUCKETS for mode in MODES
     }
     assert _decode(plan.secondary) == every_decode - _decode(plan.essential)
-    assert len(plan.secondary.decode) == len(_decode(plan.secondary))
+    assert len(plan.secondary.decode) == len(_decode(plan.secondary)) == 12
     combined = plan.select("all")
     assert combined.prefill == plan.essential.prefill + plan.secondary.prefill
     assert combined.decode == plan.essential.decode + plan.secondary.decode
@@ -113,7 +109,7 @@ def test_explicit_buckets_are_respected():
     )
     combined = plan.select("all")
     assert _prefill(combined) == {(1, 64, "last"), (1, 256, "last")}
-    assert len(combined.decode) == len(_decode(combined)) == 8
+    assert len(combined.decode) == len(_decode(combined)) == 4
     assert _decode(plan.essential) == {
         (2, "full_vocab", True, False),
         (2, "top_p", True, False),
@@ -181,18 +177,28 @@ def tiny_engine():
         return dkv + jnp.sum(mask, dtype=jnp.int32)
 
     def get_decode(*args, plain=False, **kwargs):
-        @jax.jit(donate_argnums=(0, 1, 3), out_shardings=(
-            state_sharding, state_sharding, state_sharding,
-            *((engine._sharding_rep,) * (2 if plain else 3)),
-        ))
-        def decode(gkv, slots, dw, dkv, meta):
-            if plain:
+        if plain:
+            @jax.jit(donate_argnums=(0, 1, 3), out_shardings=(
+                state_sharding, state_sharding, state_sharding,
+                engine._sharding_rep, engine._sharding_rep,
+            ))
+            def decode_plain(gkv, slots, dw, dkv, meta):
                 step = jnp.sum(meta[:, 3], dtype=jnp.int32)
                 return gkv + step, slots + step, dkv + step, meta[:, 0], meta
-            step = jnp.sum(meta[:, 3], dtype=jnp.int32)
-            return gkv + step, slots + step, dkv + step, meta[:, 0], meta[:, 1], meta
 
-        return decode
+            return decode_plain
+
+        @jax.jit(donate_argnums=(0, 1, 3), out_shardings=(
+            state_sharding, state_sharding, state_sharding,
+            engine._sharding_rep, engine._sharding_rep, engine._sharding_rep,
+        ))
+        def decode_fused(gkv, slots, dw, dkv, meta, anchor_only):
+            step = jnp.sum(meta[:, 3], dtype=jnp.int32)
+            emitted = jnp.broadcast_to(meta[:, 0:1], (meta.shape[0], 8))
+            n_acc = jnp.where(anchor_only, jnp.ones((meta.shape[0],), jnp.int32), jnp.full((meta.shape[0],), 2, jnp.int32))
+            return gkv + step, slots + step, dkv + step, emitted, n_acc, meta
+
+        return decode_fused
 
     engine._get_fwd_fn = get_prefill
     engine._get_plain_decode_fn = lambda *a, **kw: get_decode(*a, plain=True, **kw)
@@ -214,13 +220,14 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
         m.setattr(engine, "_put_replicated", unexpected_device_work)
         m.setattr(engine, "_warmup_slot_page_helpers", unexpected_device_work)
         first = engine.warmup_shapes(run_dummy_exec=False)
-        # Prefill and its commit, then fused and plain decode at B=1,2 in both sampling modes.
-        assert first["compiled"] == 10
+        # Prefill and its commit, then fused decode at B=1,2 in both sampling modes (0 plain programs!).
+        assert first["compiled"] == 6
         assert first["workers"] == 1
+        assert engine._plain_decode_compiled == {}
         m.setenv("TORAD_TPU_WARMUP_WORKERS", "2")
         again = engine.warmup_shapes(run_dummy_exec=False)
         assert again["compiled"] == 0
-        assert again["skipped_cached"] == 10
+        assert again["skipped_cached"] == 6
         assert again["workers"] == 2
 
     for before, after in zip(original, (engine.gkv, engine.slots, engine.dkv), strict=True):
@@ -229,6 +236,7 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
     with monkeypatch.context() as m:
         m.setattr(engine, "_get_fwd_fn", unexpected_device_work)
         m.setattr(engine, "_get_plain_decode_fn", unexpected_device_work)
+        m.setattr(engine, "_get_fused_dspark_fn", unexpected_device_work)
         positions = np.arange(16, dtype=np.int32)[None]
         slot_ids = np.zeros(1, dtype=np.int32)
         valid_mask = np.ones((1, 16), dtype=np.bool_)
@@ -245,10 +253,13 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
         )
         assert int(engine.dkv[0]) == 16
 
-        meta = np.zeros((1, 13), dtype=np.int32)
+        # K6: `_dispatch_plain_meta` folds into the already-warmed fused program (width 25 + 2 = 27)
+        # with `anchor_only=True`, compiling ZERO `_plain_decode_compiled` programs.
+        meta = np.zeros((1, 27), dtype=np.int32)
         meta[0, 0] = 37
         tokens, _ = engine._dispatch_plain_meta(1, 2, "full_vocab", *engine._put_replicated(meta))
         np.testing.assert_array_equal(tokens, [37])
+        assert engine._plain_decode_compiled == {}
 
 
 def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_engine, monkeypatch):
@@ -313,7 +324,7 @@ def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_
             assert joined.wait(10)
             release[2].set()
             tokens, _, _ = live.result(timeout=10)
-            np.testing.assert_array_equal(tokens, [17, 42])
+            np.testing.assert_array_equal(tokens[:, 0], [17, 42])
             assert not warming.done()  # Live decode does not wait for the other bucket.
         finally:
             for event in release.values():
@@ -335,8 +346,9 @@ def test_essential_dummy_dispatch_warms_helpers_and_leaves_reserved_state_unchan
     assert helpers == [True]
     assert summary["ran_slot_page_helpers"]
     assert summary["workers"] == 1
-    # The widest reachable prefill width + commit, plus B=1 and ceiling B=2 fused & plain decode in both modes.
-    assert summary["compiled"] == 10
+    # The widest reachable prefill width + commit, plus B=1 and ceiling B=2 fused decode in both modes (0 plain!).
+    assert summary["compiled"] == 6
+    assert engine._plain_decode_compiled == {}
     assert tuple(int(arr[0]) for arr in (engine.gkv, engine.slots, engine.dkv)) == (0, 0, 0)
 
 
@@ -448,7 +460,7 @@ def _fake_program(kind, key):
             return gkv, slots, state_and_meta[1], meta[:, 0], meta
         return gkv, slots, meta[:, 0], meta
 
-    def fused(gkv, slots, dw, dkv, meta):
+    def fused(gkv, slots, dw, dkv, meta, anchor_only=False):
         meta_arr = np.asarray(meta)
         b = meta_arr.shape[0]
         pb = int(key[1]) if isinstance(key, tuple) and len(key) >= 2 else 0

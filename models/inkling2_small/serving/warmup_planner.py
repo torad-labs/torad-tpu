@@ -183,7 +183,12 @@ class PrefillShape:
 
 @dataclass(frozen=True)
 class DecodeShape:
-    """A decode program. `plain` marks the plain kernel run while speculative decode is on.
+    """A decode program. `plain` marks a legacy/explicit standalone plain kernel shape.
+
+    With DSpark enabled, plain-decode fallback is folded into the fused verify program via
+    a traced `anchor_only` boolean scalar (K6), so `build_tiered_warmup_plan` emits only
+    the primary decode shapes (`plain=False`). When DSpark is off, those primary shapes
+    compile `_plain_decode_fns` directly.
 
     `shared_prefix` follows from the batch size (`uses_shared_prefix_program`); any
     value passed in is replaced, so a shape dispatch cannot reach cannot be built.
@@ -238,14 +243,15 @@ def build_tiered_warmup_plan(
     Which shapes exist comes from the dispatch functions above, so once both tiers
     have compiled, live dispatch compiles nothing. The essential tier gates readiness
     and holds the widest reachable B=1 prefill chunk (live B=1 prefill pads up to
-    it meanwhile), the full_vocab/top_p programs of `essential_decode_batches` (plus
-    the ceiling batch bucket so every `n_active` has an already-warm bucket `>= n_active`
-    to pad into), and the `(1, ceiling)` plain fallback programs. The secondary tier
-    compiles in the background, most-requested shapes first.
+    it meanwhile) and the full_vocab/top_p decode programs of `essential_decode_batches`
+    (plus the ceiling batch bucket so every `n_active` has an already-warm bucket
+    `>= n_active` to pad into). The secondary tier compiles in the background,
+    most-requested shapes first.
 
     `decode_batches` defaults to every bucket `max_slots` active rows can pad to. With
-    speculative decode off the engine skips the `plain` shapes, whose primary twins
-    already run the plain kernel.
+    DSpark enabled, plain-decode fallback runs inside the fused decode program via the
+    traced `anchor_only` boolean scalar, so no separate `plain=True` programs are emitted.
+    With speculative decode off, these primary decode shapes compile `_plain_decode_fns`.
     """
     reachable_prefill = prefill_chunk_buckets(max_context, prefill_chunks)
     # The widest reachable width holds every chunk, so B=1 prefill always has a
@@ -285,10 +291,8 @@ def build_tiered_warmup_plan(
         hot = set(ESSENTIAL_DECODE_BUCKETS)
         if batches:
             hot.add(batches[-1])
-        essential_plain = ({1, batches[-1]} & set(batches)) if batches else set()
     else:
         hot = set(essential_decode_batches)
-        essential_plain = set()
     decode_rank = {b: i for i, b in enumerate(_SECONDARY_DECODE_PRIORITY)}
 
     def background_order(b: int) -> tuple[int, int, int]:
@@ -300,24 +304,10 @@ def build_tiered_warmup_plan(
         for b in batches
         if b in hot
         for mode in SAMPLING_MODES
-    ] + [
-        DecodeShape(b, mode, plain=True)
-        for b in batches
-        if b in essential_plain
-        for mode in SAMPLING_MODES
     ]
     essential_set = set(essential_decode)
-    # The plain kernel also runs beside speculative decode: for rows too close to the
-    # context limit to verify a draft, and for whole batches the draft controller turns
-    # speculation off for. When B=1 plain isn't already in essential, B=1 leads.
-    lead_plain = (
-        [DecodeShape(1, "full_vocab", plain=True)]
-        if (1 in batches and DecodeShape(1, "full_vocab", plain=True) not in essential_set)
-        else []
-    )
     secondary_decode = (
-        lead_plain
-        + [
+        [
             DecodeShape(b, "full_vocab")
             for b in sorted(batches, key=background_order)
             if DecodeShape(b, "full_vocab") not in essential_set
@@ -326,13 +316,6 @@ def build_tiered_warmup_plan(
             DecodeShape(b, "top_p")
             for b in sorted(batches, key=background_order)
             if DecodeShape(b, "top_p") not in essential_set
-        ]
-        + [
-            DecodeShape(b, mode, plain=True)
-            for b in sorted(batches, key=background_order)
-            for mode in SAMPLING_MODES
-            if DecodeShape(b, mode, plain=True) not in essential_set
-            and DecodeShape(b, mode, plain=True) not in lead_plain
         ]
     )
 

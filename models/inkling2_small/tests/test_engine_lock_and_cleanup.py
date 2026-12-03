@@ -6,7 +6,7 @@ Covers the Seat-3 changes:
 - Waits on async parker/snapshotter run OUTSIDE `_exec_lock` (`_exec_lock_released`).
 - `MultiSourceDraftArbitratorV3` keeps per-session state bounded by an LRU `max_sessions`
   cap and drops it on `clear_session`.
-- Router kernels default `route_scale` to the spec's `ROUTE_SCALE` (8.0), not 2.5.
+- Router kernels require explicit keyword-only `route_scale` (no default; callers pass `ROUTE_SCALE` = 8.0).
 """
 
 from __future__ import annotations
@@ -96,7 +96,10 @@ def test_wait_for_hashes_default_timeout_is_bounded():
 def test_route_scale_defaults_match_spec():
     import inspect
 
+    import jax.numpy as jnp
+
     assert ROUTE_SCALE == 8.0
+    checked = set()
     for name in dir(router_mod):
         obj = getattr(router_mod, name)
         fn = obj.__func__ if isinstance(obj, (staticmethod, classmethod)) else obj
@@ -105,8 +108,36 @@ def test_route_scale_defaults_match_spec():
         except (TypeError, ValueError):
             continue
         param = sig.parameters.get("route_scale")
-        if param is not None and param.default is not inspect.Parameter.empty:
-            assert param.default == pytest.approx(ROUTE_SCALE), f"{name} route_scale default"
+        if param is not None:
+            checked.add(name)
+            assert param.default is inspect.Parameter.empty, f"{name} route_scale must have no default"
+            assert param.kind is inspect.Parameter.KEYWORD_ONLY, f"{name} route_scale must be keyword-only"
+
+    expected_entrypoints = {
+        "router_sigmoid_topk_jax_v3",
+        "router_sigmoid_topk_pallas_v3",
+        "router_sigmoid_topk_sortfree_jax_v3",
+        "router_sigmoid_topk_v3",
+        "router_matmul_sigmoid_topk_pallas_v3",
+    }
+    assert expected_entrypoints.issubset(checked)
+
+    r_logits = jnp.zeros((2, 16), dtype=jnp.float32)
+    r_bias = jnp.zeros((16,), dtype=jnp.float32)
+    for fn_name in (
+        "router_sigmoid_topk_jax_v3",
+        "router_sigmoid_topk_pallas_v3",
+        "router_sigmoid_topk_sortfree_jax_v3",
+        "router_sigmoid_topk_v3",
+    ):
+        with pytest.raises(TypeError, match="route_scale"):
+            getattr(router_mod, fn_name)(r_logits, r_bias)
+    with pytest.raises(TypeError, match="route_scale"):
+        router_mod.router_matmul_sigmoid_topk_pallas_v3(
+            jnp.zeros((2, 16), dtype=jnp.bfloat16),
+            jnp.zeros((16, 16), dtype=jnp.bfloat16),
+            r_bias,
+        )
 
 
 def test_arbitrator_session_lrb_cap_and_clear():

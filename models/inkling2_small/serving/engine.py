@@ -275,7 +275,23 @@ _DSPARK_GLOBAL_LAYER: int = 2
 
 
 def _compile_arg(arr):
-    return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=arr.sharding, weak_type=arr.weak_type)
+    fmt = getattr(arr, "format", None)
+    layout = getattr(fmt, "layout", None)
+    sharding = (
+        fmt
+        if (arr.dtype == jnp.int4 and layout is not None and getattr(layout, "sub_byte_element_size_in_bits", 4) == 0)
+        else arr.sharding
+    )
+    return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=sharding, weak_type=arr.weak_type)
+
+
+def _lower_arg(x):
+    if hasattr(x, "dtype") and x.dtype == jnp.int4:
+        fmt = getattr(x, "format", None)
+        layout = getattr(fmt, "layout", None)
+        if layout is not None and getattr(layout, "sub_byte_element_size_in_bits", 4) == 0:
+            return jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=fmt, weak_type=getattr(x, "weak_type", False))
+    return x
 
 
 def _compiled_result(program):
@@ -2960,6 +2976,7 @@ def _make_fused_dspark_step_fn(
         dw,
         dkv,
         packed_meta,      # (B, meta_hdr + max_pages) i32 (single host->TPU transfer!)
+        anchor_only,      # () bool scalar: True folds plain 1-token anchor-only decode into fused verify!
     ):
         token_embd = token_embd[0]
         token_embd_norm = token_embd_norm[0]
@@ -2974,6 +2991,7 @@ def _make_fused_dspark_step_fn(
         slots = jax.tree.map(lambda a: a[0], slots)
         dw = jax.tree.map(lambda a: a[0], dw)
         dkv = jax.tree.map(lambda a: a[0], dkv)
+        anchor_only_b = jnp.asarray(anchor_only, dtype=jnp.bool_)
 
         anchor_tokens = packed_meta[:, 0]
         anchor_pos = packed_meta[:, 1]
@@ -3040,17 +3058,24 @@ def _make_fused_dspark_step_fn(
             draft_depth=draft_k,
         )  # draft7: (B, draft_k) i32
 
+        anchor_slot_mask = (jnp.arange(verify_q, dtype=jnp.int32) == jnp.int32(0))[None, :]
+        anchor_valid_tok = valid_batch[:, None] & anchor_slot_mask
         if enable_adaptive_verify and conf7 is not None:
-            valid_verify_tok = build_in_graph_verify_mask(
+            adaptive_verify_tok = build_in_graph_verify_mask(
                 valid_batch, conf7, min_survival=min_survival
             )  # (B, verify_q) bool
+            valid_verify_tok = jnp.where(anchor_only_b, anchor_valid_tok, adaptive_verify_tok)
         else:
-            valid_verify_tok = None
+            valid_verify_tok = jnp.where(
+                anchor_only_b,
+                anchor_valid_tok,
+                jnp.broadcast_to(valid_batch[:, None], (bsz, verify_q)),
+            )
 
         # 2. Assemble `verify_q`-token target verification inputs directly on-device
         toks8 = jnp.concatenate([anchor_tokens[:, None], draft7], axis=1)           # (B, verify_q)
         qpos8 = anchor_pos[:, None] + jnp.arange(verify_q, dtype=jnp.int32)[None, :]  # (B, verify_q)
-        seq_lens = jnp.where(valid_batch, anchor_pos + verify_q, anchor_pos + verify_q)  # (B,)
+        seq_lens = anchor_pos + jnp.where(anchor_only_b, jnp.int32(1), jnp.int32(verify_q))  # (B,)
 
         # 3. 48-layer target verify-8 (`update_conv_slots=False`, `update_swa_slots=False`!)
         (
@@ -3103,18 +3128,15 @@ def _make_fused_dspark_step_fn(
         )
 
         # 4. On-device exact verification (greedy OR zero-top_k full_vocab OR top-256 top_p Leviathan!)
+        # When `anchor_only_b` is True, `valid_verify_tok[:, 1:]` is False so `accepted_drafts` is
+        # forced to 0 (`n_accepts == 1`) and `has_rej` is False -> slot 0 emits the exact unmodified
+        # target token (greedy / full_vocab / top_p) and KV/ShortConv/DSpark commit only slot 0!
         if stochastic_mode == "greedy":
             matches = (greedy8[:, :draft_k] == draft7)                                  # (B, draft_k)
-            if valid_verify_tok is not None:
-                matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
-                accepted_drafts = n_accepts - 1
-                emitted8 = jnp.concatenate([draft7, jnp.zeros((bsz, 1), dtype=jnp.int32)], axis=1)
-                emitted8 = emitted8.at[b_1d, accepted_drafts].set(greedy8[b_1d, accepted_drafts])
-            else:
-                prefix_ok = jnp.cumprod(matches.astype(jnp.int32), axis=1).astype(jnp.bool_)
-                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..draft_k]
-                n_accepts = jnp.where(valid_batch, jnp.int32(1) + accepted_drafts, jnp.int32(1))
-                emitted8 = greedy8
+            matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
+            accepted_drafts = n_accepts - 1
+            emitted8 = jnp.concatenate([draft7, jnp.zeros((bsz, 1), dtype=jnp.int32)], axis=1)
+            emitted8 = emitted8.at[b_1d, accepted_drafts].set(greedy8[b_1d, accepted_drafts])
         elif stochastic_mode == "full_vocab":
             # Full-200,058-vocab distributed Gumbel-max Leviathan verification against Top-64 candidate `q_64`!
             assert (
@@ -3157,15 +3179,9 @@ def _make_fused_dspark_step_fn(
             matches_stoch = u_acc < acc_prob
             matches_greedy = (greedy8[:, :draft_k] == draft7)
             matches = jnp.where(is_greedy[:, None], matches_greedy, matches_stoch)      # (B, draft_k)
-            if valid_verify_tok is not None:
-                matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
-                accepted_drafts = n_accepts - 1
-                has_rej = is_residual_rejection_v3(accepted_drafts, valid_verify_tok)
-            else:
-                prefix_ok = jnp.cumprod(matches.astype(jnp.int32), axis=1).astype(jnp.bool_)
-                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..draft_k]
-                n_accepts = jnp.where(valid_batch, jnp.int32(1) + accepted_drafts, jnp.int32(1))
-                has_rej = accepted_drafts < draft_k
+            matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
+            accepted_drafts = n_accepts - 1
+            has_rej = is_residual_rejection_v3(accepted_drafts, valid_verify_tok)
 
             # Exact Leviathan residual (`max(0, p_k(v) - q_64(v))` on rejection, `p_k(v)` on full accept):
             # Tokens outside DSpark's top-64 have `q_64(v) = 0` and keep 100% of `p_k(v)` (`sampling.cpp:1287`).
@@ -3234,15 +3250,9 @@ def _make_fused_dspark_step_fn(
             matches_stoch = u_acc < acc_prob
             matches_greedy = (greedy8[:, :draft_k] == draft7)
             matches = jnp.where(is_greedy[:, None], matches_greedy, matches_stoch)      # (B, draft_k)
-            if valid_verify_tok is not None:
-                matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
-                accepted_drafts = n_accepts - 1
-                has_rej = is_residual_rejection_v3(accepted_drafts, valid_verify_tok)
-            else:
-                prefix_ok = jnp.cumprod(matches.astype(jnp.int32), axis=1).astype(jnp.bool_)
-                accepted_drafts = jnp.sum(prefix_ok.astype(jnp.int32), axis=1)          # (B,) in [0..draft_k]
-                n_accepts = jnp.where(valid_batch, jnp.int32(1) + accepted_drafts, jnp.int32(1))
-                has_rej = accepted_drafts < draft_k
+            matches, n_accepts = apply_trimmed_verify_rejection(matches, valid_verify_tok)
+            accepted_drafts = n_accepts - 1
+            has_rej = is_residual_rejection_v3(accepted_drafts, valid_verify_tok)
 
             p_k = p_nuc[b_1d, accepted_drafts, :]                                       # (B, K)
             ids_k = ids_s[b_1d, accepted_drafts, :]                                     # (B, K)
@@ -3425,12 +3435,91 @@ def _make_fused_dspark_step_fn(
 
     sh = P("tp")
     rep = P()
-    in_specs = (sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, rep)
+    in_specs = (sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, rep, rep)
     out_specs = (sh, sh, sh, rep, rep, rep)
+    _sharded = jax.shard_map(_run_fused, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False)
+
+    def _entry(
+        token_embd,
+        token_embd_norm,
+        output_res_query,
+        output_norm,
+        lm_head_i8,
+        lm_head_sc,
+        swa_w,
+        glob_w,
+        moe_w,
+        gkv,
+        slots,
+        dw,
+        dkv,
+        packed_meta,
+        anchor_only=False,
+    ):
+        return _sharded(
+            token_embd,
+            token_embd_norm,
+            output_res_query,
+            output_norm,
+            lm_head_i8,
+            lm_head_sc,
+            swa_w,
+            glob_w,
+            moe_w,
+            gkv,
+            slots,
+            dw,
+            dkv,
+            packed_meta,
+            jnp.asarray(anchor_only, dtype=jnp.bool_),
+        )
+
     return jax.jit(
-        jax.shard_map(_run_fused, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+        _entry,
         donate_argnums=(9, 10, 12),
     )
+
+
+class _AnchorTokenView:
+    """Zero-XLA-compile 1D `(B,)` view of slot-0 anchor tokens from `(B, verify_q)` DSpark output."""
+
+    __slots__ = ("_emitted",)
+
+    def __init__(self, emitted: Any) -> None:
+        self._emitted = emitted
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        sh = getattr(self._emitted, "shape", ())
+        return (int(sh[0]),) if len(sh) >= 1 else ()
+
+    @property
+    def ndim(self) -> int:
+        return 1 if len(getattr(self._emitted, "shape", ())) >= 1 else 0
+
+    @property
+    def dtype(self) -> Any:
+        return getattr(self._emitted, "dtype", np.int32)
+
+    def __len__(self) -> int:
+        sh = self.shape
+        return sh[0] if sh else 0
+
+    def block_until_ready(self) -> _AnchorTokenView:
+        fn = getattr(self._emitted, "block_until_ready", None)
+        if fn is not None:
+            fn()
+        return self
+
+    def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+        arr = np.asarray(self._emitted)
+        col = arr[:, 0] if arr.ndim >= 2 else arr
+        if dtype is not None:
+            return np.asarray(col, dtype=dtype)
+        return np.array(col, copy=True) if copy else np.asarray(col)
+
+    def __getitem__(self, idx: Any) -> Any:
+        return np.asarray(self)[idx]
 
 
 # ---------------------------------------------------------------------------
@@ -3533,6 +3622,14 @@ class LiveTPUv3Engine:
         self.draft_depth = int(draft_depth)
         if self.draft_depth < 0 or self.draft_depth > 15:
             raise ValueError(f"draft_depth must be in [0, 15], got {self.draft_depth}")
+        ici_wire_mode_norm = str(ici_wire_mode).strip().lower()
+        if bool(shard_post_conv) and ici_wire_mode_norm != "bf16":
+            raise ValueError(
+                f"Incompatible configuration: shard_post_conv=True requires ici_wire_mode='bf16' "
+                f"(got ici_wire_mode={ici_wire_mode!r}); sharded post-conv uses native bf16 "
+                f"psum_scatter/all_gather and would silently ignore ici_wire_mode."
+            )
+        self.ici_wire_mode = ici_wire_mode_norm
         self._verify_q = self.draft_depth + 1
         self._dspark_meta_c_base = 4 + 2 * self._verify_q
         self._dspark_meta_hdr = self._dspark_meta_c_base + 5
@@ -3615,7 +3712,6 @@ class LiveTPUv3Engine:
         eff_kv_dtype = jnp.int4 if self.global_kv_mode in ("int4", "hybrid_int4") else jnp.int8
         self.dspark_ctx_len = int(dspark_ctx_len)
         self.dspark_swa_len = min(DSPARK_SWA_RING_SIZE, self.dspark_ctx_len)
-        self.ici_wire_mode = str(ici_wire_mode).strip().lower()
         # None = auto-enable lossless confidence-trimmed verify for batched decode (b_pad >= 4),
         # keeping B=1..2 free of 7 extra pmax ICI collectives!
         self.enable_adaptive_verify: bool | None = enable_adaptive_verify
@@ -6475,7 +6571,11 @@ class LiveTPUv3Engine:
             has_vision=bool(has_vis),
         )
         return self._compile_once(
-            self._prefill_compiled, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc,
+            self._prefill_compiled,
+            key,
+            lambda: get_fn().lower(*jax.tree.map(_lower_arg, args)),
+            executor,
+            shape_desc=shape_desc,
         )
 
     def _uses_adaptive_verify(self) -> bool:
@@ -6536,7 +6636,7 @@ class LiveTPUv3Engine:
         if executor is None and jax.config.jax_disable_jit:
             return get_fn(), False
         return self._compile_once(
-            cache, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc
+            cache, key, lambda: get_fn().lower(*jax.tree.map(_lower_arg, args)), executor, shape_desc=shape_desc
         )
 
     def _put_replicated(self, *args):
@@ -7551,7 +7651,8 @@ class LiveTPUv3Engine:
             vq_b = 1 if plain else self.verify_q_for_batch(b)
             width = (_PLAIN_META_HDR if plain else dspark_meta_layout(vq_b)[1]) + pb
             state_args = (dw, dkv) if has_dspark else ()
-            args = (*weights, gkv, slots, *state_args, spec(np.int32, b, width))
+            anchor_args = () if plain else (spec(np.bool_),)
+            args = (*weights, gkv, slots, *state_args, spec(np.int32, b, width), *anchor_args)
             request = self._decode_program(
                 plain=plain, batch=b, pages=pb, mode=shape.stochastic_mode,
                 has_dspark=has_dspark, args=args, executor=executor,
@@ -7667,8 +7768,14 @@ class LiveTPUv3Engine:
                 meta[:, c_base] = np.float32(1.0).view(np.int32)  # temps
                 meta[:, c_base + 1] = np.float32(0.95).view(np.int32)  # top_ps
                 live_dspark = (self._dspark_arrs, self.dkv) if has_dspark else ()
+                anchor_args = () if plain else (self._anchor_only_flag(False),)
                 result = _compiled_result(program)(
-                    *self._w_common, self.gkv, self.slots, *live_dspark, *self._put_replicated(meta),
+                    *self._w_common,
+                    self.gkv,
+                    self.slots,
+                    *live_dspark,
+                    *self._put_replicated(meta),
+                    *anchor_args,
                 )
                 self.gkv, self.slots = result[:2]
                 if has_dspark:
@@ -7846,6 +7953,26 @@ class LiveTPUv3Engine:
             if first_tok is not None:
                 return first_tok
 
+    def _uses_folded_plain_dspark(self) -> bool:
+        """True when plain-decode fallback folds into `_fused_dspark_fns` via `anchor_only=True` (K6)."""
+        return (
+            getattr(self, "dspark_weights", None) is not None
+            and getattr(self, "dkv", None) is not None
+            and getattr(self, "_dspark_arrs", None) is not None
+            and int(getattr(self, "draft_depth", 0) or 0) > 0
+        )
+
+    def _anchor_only_flag(self, anchor_only: bool) -> jax.Array:
+        """Cached replicated scalar bool `anchor_only` device array (zero per-step H2D)."""
+        attr = "_anchor_only_true_arr" if anchor_only else "_anchor_only_false_arr"
+        arr = getattr(self, attr, None)
+        if arr is None:
+            val = np.bool_(bool(anchor_only))
+            sharding = getattr(self, "_sharding_rep", None)
+            arr = jax.device_put(val, sharding) if sharding is not None else jnp.asarray(val, dtype=jnp.bool_)
+            setattr(self, attr, arr)
+        return arr
+
     def _resolve_warm_decode_bucket(
         self,
         active_sess: list[LiveSession],
@@ -7857,9 +7984,10 @@ class LiveTPUv3Engine:
         n_act = max(1, len(active_sess))
         buckets = getattr(self, "BATCH_BUCKETS", DECODE_BATCH_BUCKETS)
         b_nom = decode_batch_bucket(n_act, buckets)
+        use_plain_prog = bool(plain) and not self._uses_folded_plain_dspark()
         cache = (
             getattr(self, "_plain_decode_compiled", None)
-            if plain
+            if use_plain_prog
             else getattr(self, "_fused_dspark_compiled", None)
         )
         if not cache:
@@ -7869,7 +7997,7 @@ class LiveTPUv3Engine:
             and getattr(self, "dkv", None) is not None
             and getattr(self, "_dspark_arrs", None) is not None
         )
-        use_adaptive = (not plain) and self._uses_adaptive_verify()
+        use_adaptive = (not use_plain_prog) and self._uses_adaptive_verify()
 
         def _is_warm(b: int) -> bool:
             step_q = 1 if plain else self.verify_q_for_batch(b)
@@ -7887,7 +8015,7 @@ class LiveTPUv3Engine:
             shared_b = uses_shared_prefix_program(b)
             key = (
                 (b, pb_b, stochastic_mode, shared_b, has_dspark)
-                if plain
+                if use_plain_prog
                 else (b, pb_b, stochastic_mode, use_adaptive, shared_b)
             )
             return key in cache
@@ -7914,8 +8042,13 @@ class LiveTPUv3Engine:
         pb: int,
         stochastic_mode: str,
         meta_j: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[Any, jax.Array]:
         """Dispatch one compiled Plain decode step asynchronously on TPU without blocking."""
+        if self._uses_folded_plain_dspark():
+            emitted8, _, next_meta = self._dispatch_dspark_meta(
+                b_pad, pb, stochastic_mode, meta_j, anchor_only=True,
+            )
+            return _AnchorTokenView(emitted8), next_meta
         has_dspark = (
             self.dspark_weights is not None
             and self.dkv is not None
@@ -7945,7 +8078,7 @@ class LiveTPUv3Engine:
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
         preallocate_lookahead: bool = True,
-    ) -> tuple[PipelineBatchSignature, jax.Array, jax.Array]:
+    ) -> tuple[PipelineBatchSignature, Any, jax.Array]:
         """Pack metadata and dispatch a Plain decode step asynchronously (returns device futures)."""
         n_act = len(session_ids)
         temps = list(temperatures) if temperatures is not None else [0.0] * n_act
@@ -7983,41 +8116,78 @@ class LiveTPUv3Engine:
                         break
 
         pb = self._choose_page_bucket(sess_list)
-        meta = np.zeros((b_pad, _PLAIN_META_HDR + pb), dtype=np.int32)
-        meta[:, 4] = 1  # default seq_lens = 1 for padded rows
-        one_bits = int(np.float32(1.0).view(np.int32))
-        meta[:, 8] = one_bits  # default top_ps = 1.0
+        if self._uses_folded_plain_dspark():
+            verify_q = self.verify_q_for_batch(b_pad)
+            c_base, meta_hdr = dspark_meta_layout(verify_q)
+            meta = np.zeros((b_pad, meta_hdr + pb), dtype=np.int32)
+            meta[:, c_base + 1] = int(np.float32(1.0).view(np.int32))  # default top_ps = 1.0
 
-        for i in range(n_act):
-            s = active_sess[i]
-            p = len(s.token_ids)
-            meta[i, 0] = int(input_tokens[i])
-            meta[i, 1] = p
-            meta[i, 2] = s.slot_id
-            meta[i, 3] = 1
-            meta[i, 4] = p + 1
-            meta[i, 5] = s.page_table[p // BLOCKSPEC_PAGE_SIZE]
-            meta[i, 6] = p % BLOCKSPEC_PAGE_SIZE
-            meta[i, 7] = int(np.float32(temps[i]).view(np.int32))
-            meta[i, 8] = int(np.float32(tps[i]).view(np.int32))
-            n_pt = min(len(s.page_table), pb)
-            if n_pt:
-                meta[i, _PLAIN_META_HDR : _PLAIN_META_HDR + n_pt] = s.page_table[:n_pt]
+            for i in range(n_act):
+                s = active_sess[i]
+                p = len(s.token_ids)
+                meta[i, 0] = int(input_tokens[i])
+                meta[i, 1] = p
+                meta[i, 2] = s.slot_id
+                meta[i, 3] = 1
+                # Only slot 0 is valid/written under `anchor_only=True`; slots 1..verify_q-1 stay 0.
+                meta[i, 4] = s.page_table[p // BLOCKSPEC_PAGE_SIZE]
+                meta[i, 4 + verify_q] = p % BLOCKSPEC_PAGE_SIZE
+                meta[i, c_base + 0] = int(np.float32(temps[i]).view(np.int32))
+                meta[i, c_base + 1] = int(np.float32(tps[i]).view(np.int32))
+                n_pt = min(len(s.page_table), pb)
+                if n_pt:
+                    meta[i, meta_hdr : meta_hdr + n_pt] = s.page_table[:n_pt]
 
-        shared_p = self._compute_shared_far_pages(active_sess)
-        use_shared_prefix = shared_p > 0
-        if use_shared_prefix and b_pad > n_act:
-            pad_pos = (shared_p + 1) * BLOCKSPEC_PAGE_SIZE
-            for i in range(n_act, b_pad):
-                meta[i, _PLAIN_META_HDR : _PLAIN_META_HDR + shared_p] = meta[
-                    0, _PLAIN_META_HDR : _PLAIN_META_HDR + shared_p
-                ]
-                meta[i, 1] = pad_pos
-                meta[i, 4] = pad_pos + 1
+            shared_p = self._compute_shared_far_pages(active_sess)
+            use_shared_prefix = shared_p > 0
+            if use_shared_prefix and b_pad > n_act:
+                pad_pos = (shared_p + 1) * BLOCKSPEC_PAGE_SIZE
+                for i in range(n_act, b_pad):
+                    meta[i, meta_hdr : meta_hdr + shared_p] = meta[
+                        0, meta_hdr : meta_hdr + shared_p
+                    ]
+                    meta[i, 1] = pad_pos
 
-        rng_seed = int(self._rng.integers(0, 2**31 - 1))
-        meta[0, 9] = int(np.uint32(rng_seed).view(np.int32))
-        meta[0, 10] = int(shared_p)
+            rng_seed = int(self._rng.integers(0, 2**31 - 1))
+            meta[0, c_base + 2] = int(np.uint32(rng_seed).view(np.int32))
+            meta[0, c_base + 3] = int(np.float32(self.adaptive_min_survival).view(np.int32))
+            meta[0, c_base + 4] = int(shared_p)
+        else:
+            meta = np.zeros((b_pad, _PLAIN_META_HDR + pb), dtype=np.int32)
+            meta[:, 4] = 1  # default seq_lens = 1 for padded rows
+            one_bits = int(np.float32(1.0).view(np.int32))
+            meta[:, 8] = one_bits  # default top_ps = 1.0
+
+            for i in range(n_act):
+                s = active_sess[i]
+                p = len(s.token_ids)
+                meta[i, 0] = int(input_tokens[i])
+                meta[i, 1] = p
+                meta[i, 2] = s.slot_id
+                meta[i, 3] = 1
+                meta[i, 4] = p + 1
+                meta[i, 5] = s.page_table[p // BLOCKSPEC_PAGE_SIZE]
+                meta[i, 6] = p % BLOCKSPEC_PAGE_SIZE
+                meta[i, 7] = int(np.float32(temps[i]).view(np.int32))
+                meta[i, 8] = int(np.float32(tps[i]).view(np.int32))
+                n_pt = min(len(s.page_table), pb)
+                if n_pt:
+                    meta[i, _PLAIN_META_HDR : _PLAIN_META_HDR + n_pt] = s.page_table[:n_pt]
+
+            shared_p = self._compute_shared_far_pages(active_sess)
+            use_shared_prefix = shared_p > 0
+            if use_shared_prefix and b_pad > n_act:
+                pad_pos = (shared_p + 1) * BLOCKSPEC_PAGE_SIZE
+                for i in range(n_act, b_pad):
+                    meta[i, _PLAIN_META_HDR : _PLAIN_META_HDR + shared_p] = meta[
+                        0, _PLAIN_META_HDR : _PLAIN_META_HDR + shared_p
+                    ]
+                    meta[i, 1] = pad_pos
+                    meta[i, 4] = pad_pos + 1
+
+            rng_seed = int(self._rng.integers(0, 2**31 - 1))
+            meta[0, 9] = int(np.uint32(rng_seed).view(np.int32))
+            meta[0, 10] = int(shared_p)
 
         sig = make_batch_signature(
             mode="plain",
@@ -8040,7 +8210,7 @@ class LiveTPUv3Engine:
         self,
         sig: PipelineBatchSignature,
         meta_dev: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[Any, jax.Array]:
         """Dispatch a chained Plain decode step directly from on-device `next_meta` (zero H2D!)."""
         return self._dispatch_plain_meta(sig.b_pad, sig.pb, sig.stochastic_mode, meta_dev)
 
@@ -8290,12 +8460,15 @@ class LiveTPUv3Engine:
         pb: int,
         stochastic_mode: str,
         meta_j: jax.Array,
+        *,
+        anchor_only: bool = False,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Dispatch one compiled DSpark step asynchronously on TPU without blocking."""
         ts_map = getattr(self, "_dspark_last_dispatch_ts", None)
-        if isinstance(ts_map, dict):
+        if not anchor_only and isinstance(ts_map, dict):
             ts_map[int(b_pad)] = time.perf_counter()
-        args = (*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j)
+        anchor_only_j = self._anchor_only_flag(anchor_only)
+        args = (*self._w_common, self.gkv, self.slots, self._dspark_arrs, self.dkv, meta_j, anchor_only_j)
         program, _ = self._decode_program(
             plain=False, batch=b_pad, pages=pb, mode=stochastic_mode, has_dspark=True, args=args,
         )
