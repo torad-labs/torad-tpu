@@ -2440,6 +2440,36 @@ def build_v3_app(
         out_metrics["slo"] = slo_recorder.snapshot()
         return out_metrics
 
+    def _build_llama_compat_timings(
+        *,
+        prompt_total: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        accounting: Optional[dict[str, Any]],
+    ) -> dict[str, Any]:
+        p_tot = max(0, int(prompt_total))
+        c_n = min(p_tot, max(0, int(cached_tokens)))
+        p_n = max(0, p_tot - c_n)
+        pred_n = max(0, int(completion_tokens))
+        acct = accounting if isinstance(accounting, dict) else {}
+        p_ms = max(0.0, float(acct.get("prefilling_ms", 0.0) or 0.0))
+        d_ms = max(0.0, float(acct.get("decoding_ms", 0.0) or 0.0))
+        if pred_n > 1 and d_ms > 0.0:
+            pred_pps = (pred_n - 1) / (d_ms / 1000.0)
+        elif pred_n == 1 and d_ms > 0.0:
+            pred_pps = 1.0 / (d_ms / 1000.0)
+        else:
+            pred_pps = 0.0
+        return {
+            "cache_n": c_n,
+            "prompt_n": p_n,
+            "prompt_ms": round(p_ms, 3),
+            "prompt_per_second": round((p_n / (p_ms / 1000.0)), 3) if (p_n > 0 and p_ms > 0.0) else 0.0,
+            "predicted_n": pred_n,
+            "predicted_ms": round(d_ms, 3),
+            "predicted_per_second": round(pred_pps, 3),
+        }
+
     # Metrics name every tenant (taken from clients' `user` fields) with its usage,
     # so they take the same key as inference.
     @app.get("/metrics")
@@ -2448,6 +2478,39 @@ def build_v3_app(
         if auth_err is not None:
             return auth_err
         return await asyncio.to_thread(_collect_metrics_snapshot)
+
+    @app.get("/props")
+    async def llama_compat_props(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        return {
+            "model_alias": model_id,
+            "model_path": model_id,
+            "default_generation_settings": {
+                "n_ctx": int(max_context),
+            },
+        }
+
+    @app.post("/tokenize")
+    async def llama_compat_tokenize(request: Request):
+        auth_err = _check_api_key(request, api_key)
+        if auth_err is not None:
+            return auth_err
+        body, error = await _parse_json_body(request)
+        if error is not None or body is None:
+            return error
+        content = body.get("content")
+        if not isinstance(content, str):
+            return _invalid_request("`content` must be a string.")
+        add_special = bool(body.get("add_special", False))
+
+        def _do_tokenize() -> list[int]:
+            enc = tokenizer.encode(content, add_special_tokens=add_special)
+            return [int(x) for x in (enc.ids if hasattr(enc, "ids") else enc)]
+
+        toks = await asyncio.to_thread(_do_tokenize)
+        return {"tokens": toks}
 
     @app.get("/internal/canary/status")
     async def canary_status(request: Request):
@@ -4040,6 +4103,7 @@ def build_v3_app(
             if isinstance(raw_stop, list)
             else ()
         )
+        ignore_eos = bool(body.get("ignore_eos", False))
 
         pre_est = await _estimate_prompt(messages, tools, call)
         if _allow_early_pretoken_400 and pre_est.guaranteed_over_context:
@@ -4152,6 +4216,8 @@ def build_v3_app(
                 opts["precomputed_page_hashes"] = page_hashes_c
             if "background" in submit_keywords or submit_accepts_kwargs:
                 opts["background"] = call.qos_tier == "background"
+            if ignore_eos and ("ignore_eos" in submit_keywords or submit_accepts_kwargs):
+                opts["ignore_eos"] = True
             return scheduler.submit(
                 prompt_tokens,
                 max_tokens=max_tokens,
@@ -4318,6 +4384,12 @@ def build_v3_app(
                                     "total_tokens": item["prompt_tokens"] + item["completion_tokens"],
                                     "prompt_tokens_details": {"cached_tokens": cached_n},
                                 },
+                                "timings": _build_llama_compat_timings(
+                                    prompt_total=item["prompt_tokens"],
+                                    cached_tokens=cached_n,
+                                    completion_tokens=item["completion_tokens"],
+                                    accounting=item.get("request_accounting") if isinstance(item.get("request_accounting"), dict) else item,
+                                ),
                             }
                             yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n".encode("utf-8")
                             break
@@ -4521,6 +4593,12 @@ def build_v3_app(
                 "total_tokens": prompt_n + comp_n,
                 "prompt_tokens_details": {"cached_tokens": cached_n},
             },
+            "timings": _build_llama_compat_timings(
+                prompt_total=prompt_n,
+                cached_tokens=cached_n,
+                completion_tokens=comp_n,
+                accounting=merged_acct,
+            ),
         }
 
     @app.post("/v1/completions")

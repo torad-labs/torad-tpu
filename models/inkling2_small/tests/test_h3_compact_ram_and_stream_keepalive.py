@@ -509,3 +509,78 @@ def test_expired_stainless_timeout_and_strict_torad_budget_ms_still_return_504()
                     assert r_strict_500ms.json()["error"]["code"] == "insufficient_budget_for_prefill"
     finally:
         sched.stop()
+
+
+def test_llama_compat_ignore_eos_timings_props_and_tokenize():
+    from fastapi.testclient import TestClient
+
+    class _EarlyEosEngine(_SingleSlotColdBurstEngine):
+        def decode_step_plain(self, active_sessions: list[str], input_tokens: Any = None, **_kw: Any) -> list[int]:
+            # Emit END_SAMPLING (200_001) on decode step 1, then 'Z' thereafter.
+            out: list[int] = []
+            for sid in active_sessions:
+                sess = self.sessions[sid]
+                step_n = int(getattr(sess, "decode_steps", 0))
+                sess.decode_steps = step_n + 1
+                out.append(200_001 if step_n == 0 else ord("Z"))
+            return out
+
+    tok = _BurstColdTokenizer()
+    eng = _EarlyEosEngine()
+    eng.release_first_prefill.set()
+    sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=2)
+    app = http_mod.build_v3_app(
+        sched,
+        tok,
+        model_id="Inkling-2-Small-abliterated-W4A8-TPU",
+        max_context=327_680,
+        enable_preemption_watcher=False,
+    )
+    try:
+        with TestClient(app) as client:
+            r_props = client.get("/props")
+            assert r_props.status_code == 200
+            assert r_props.json()["default_generation_settings"]["n_ctx"] == 327_680
+            assert r_props.json()["model_alias"] == "Inkling-2-Small-abliterated-W4A8-TPU"
+
+            r_tok = client.post("/tokenize", json={"content": "hello"})
+            assert r_tok.status_code == 200
+            assert r_tok.json()["tokens"] == [ord(c) for c in "hello"]
+
+            # Normal turn stops at END_SAMPLING on step 1 -> 2 tokens ("O" + EOS), finish_reason == "stop".
+            r_stop = client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "stream": False},
+            )
+            assert r_stop.status_code == 200
+            j_stop = r_stop.json()
+            assert j_stop["choices"][0]["finish_reason"] == "stop"
+            assert j_stop["usage"]["completion_tokens"] == 2
+            assert j_stop["timings"]["predicted_n"] == 2
+            assert j_stop["timings"]["prompt_n"] >= 1
+
+            # Streaming turn with ignore_eos=True continues past END_SAMPLING to max_tokens=5 -> finish_reason == "length".
+            r_ign = client.post(
+                "/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 5,
+                    "ignore_eos": True,
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                },
+            )
+            assert r_ign.status_code == 200
+            events = [
+                json.loads(line[6:])
+                for line in r_ign.text.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+            term = events[-1]
+            assert term["choices"][0]["finish_reason"] == "length"
+            assert term["usage"]["completion_tokens"] == 5
+            assert term["timings"]["predicted_n"] == 5
+            assert term["timings"]["prompt_ms"] >= 0.0
+            assert term["timings"]["predicted_ms"] >= 0.0
+    finally:
+        sched.stop()

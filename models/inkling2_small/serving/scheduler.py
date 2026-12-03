@@ -443,6 +443,7 @@ class _PendingRequest:
     # Background work (offline batches) admits after every interactive request and
     # is the first to be paused when an interactive one needs its slot.
     background: bool = False
+    ignore_eos: bool = False
     deadline_monotonic: Optional[float] = None
     last_estimated_cold_tokens: Optional[int] = None
     last_estimated_cold_sig: Optional[Tuple[int, int]] = None
@@ -1027,6 +1028,7 @@ class AsyncLiveTPUv3Scheduler:
         tenant_id: str = "default",
         prefill_viability_check: Optional[Callable[[int], Optional[str]]] = None,
         background: bool = False,
+        ignore_eos: bool = False,
         vision_spans: Tuple[Tuple[int, int, Any], ...] = (),
         precomputed_page_hashes: Optional[Tuple[bytes, ...]] = None,
         deadline_at: Optional[float] = None,
@@ -1068,6 +1070,7 @@ class AsyncLiveTPUv3Scheduler:
             page_hashes=pre_hashes,
             vision_spans=tuple(vision_spans),
             background=bool(background),
+            ignore_eos=bool(ignore_eos),
             deadline_monotonic=(float(deadline_monotonic) if deadline_monotonic is not None else None),
         )
         if deadline_at is not None:
@@ -2697,18 +2700,19 @@ class AsyncLiveTPUv3Scheduler:
             job.req.resumed = True
         job.req.decoded_tokens = max(job.req.decoded_tokens, 1)
         job.req.transition_state("decoding", progressed=True)
+        req_stop_ids = frozenset() if job.req.ignore_eos else self._stop_token_ids
         act = _ActiveDecode(
             req=job.req,
             session_id=job.session_id,
             next_input_token=ti,
-            decoder=IncrementalTokenizerDecoder(self.tokenizer, stop_ids=self._stop_token_ids),
+            decoder=IncrementalTokenizerDecoder(self.tokenizer, stop_ids=req_stop_ids),
             parser=Inkling2StreamParser(),
             is_stochastic=(job.req.temperature > 1e-5),
             cached_tokens=job.cached_tokens,
             tpu_emitted_tokens=1,
             active_since=time.monotonic(),
         )
-        if ti in self._stop_token_ids:
+        if ti in req_stop_ids:
             act.finished = True
             act.finish_reason = "stop"
         elif act.tpu_emitted_tokens >= act.req.max_tokens:
@@ -2719,9 +2723,9 @@ class AsyncLiveTPUv3Scheduler:
             act.finish_reason = "length"
 
         if act.finished:
-            gen_before_eos: Optional[Tuple[int, ...]] = () if ti in self._stop_token_ids else None
-            stopped_tid: Optional[int] = ti if ti in self._stop_token_ids else None
-            if ti in self._stop_token_ids:
+            gen_before_eos: Optional[Tuple[int, ...]] = () if ti in req_stop_ids else None
+            stopped_tid: Optional[int] = ti if ti in req_stop_ids else None
+            if ti in req_stop_ids:
                 act.req.transition_state("parked")
                 try:
                     self._try_close_engine_session(act.session_id, commit_turn=True)
@@ -3384,7 +3388,7 @@ class AsyncLiveTPUv3Scheduler:
             ))
             return False
 
-        stop_ids = self._stop_token_ids
+        stop_ids = frozenset() if act.req.ignore_eos else self._stop_token_ids
         max_toks = act.req.max_tokens
         act.req.transition_state("decoding", progressed=True)
         kept: list[int] = []
