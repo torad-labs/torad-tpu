@@ -329,6 +329,9 @@ class V3PagePrefixCache:
         self._think_window_forced_evictions: int = 0
         self._matched_tokens_total: int = 0
         self._deduped_inserts: int = 0
+        self._demoted_pin_counts: dict[bytes, int] = {}
+        self._pinned_demotions: int = 0
+        self._mirrored_only_evictions: int = 0
 
     def compute_page_hashes(self, token_ids: Sequence[int]) -> list[bytes]:
         """Compute the chain of `len(token_ids) // page_size` full-page SHA-256 hashes."""
@@ -756,6 +759,18 @@ class V3PagePrefixCache:
                 children=set(),
                 snapshot=None,
             )
+            if self._demoted_pin_counts.pop(page_hash, 0) > 0:
+                restored_pins = 0
+                pinned_prefixes = getattr(self, "_pinned_prefixes", None)
+                if isinstance(pinned_prefixes, dict) and pinned_prefixes:
+                    for pin_obj in pinned_prefixes.values():
+                        if page_hash in getattr(pin_obj, "page_hashes", ()):
+                            restored_pins += 1
+                if restored_pins > 0:
+                    entry.refcount += restored_pins
+                    pinned_counts = getattr(self, "_pinned_page_counts", None)
+                    if isinstance(pinned_counts, dict):
+                        pinned_counts[page_hash] = pinned_counts.get(page_hash, 0) + restored_pins
             self._entries[page_hash] = entry
             self._phys_to_hash[phys_id] = page_hash
             self._entry_seq[page_hash] = op_seq
@@ -843,6 +858,8 @@ class V3PagePrefixCache:
         *,
         max_last_access: Optional[float] = None,
         allow_think_window_eviction: bool = True,
+        allow_mirrored_pinned_fallback: bool = False,
+        is_mirrored_fn: Optional[Callable[[bytes], bool]] = None,
     ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
         """Evict up to `num_needed` unreferenced (`refcount == 0`) leaves in KVFlow/Continuum order.
 
@@ -911,7 +928,251 @@ class V3PagePrefixCache:
                     self._think_window_forced_evictions += 1
                 else:
                     self._stop_or_expired_evictions += 1
-            return evicted
+
+        if (
+            allow_mirrored_pinned_fallback
+            and max_last_access is None
+            and is_mirrored_fn is not None
+            and len(evicted) < target
+        ):
+            evicted.extend(
+                self.demote_pinned_pages_with_meta(target - len(evicted), is_mirrored_fn)
+            )
+        return evicted
+
+    @staticmethod
+    def _materialize_evicted_snapshots(
+        items: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]],
+    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
+        out: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
+        for h, phys, snap, b_toks, par_h in items:
+            if snap is not None and not isinstance(snap, BoundarySnapshot) and hasattr(snap, "to_boundary_snapshot"):
+                snap = snap.to_boundary_snapshot()
+            out.append((h, phys, snap, b_toks, par_h))
+        return out
+
+    def evict_mirrored_only_with_meta(
+        self,
+        num_needed: int,
+        is_mirrored_fn: Callable[[bytes], bool],
+        *,
+        candidate_hashes: Optional[Sequence[bytes]] = None,
+    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
+        """Evict up to `num_needed` unreferenced (`refcount == 0`, not pinned) leaves where `is_mirrored_fn(h)` is True."""
+        target = int(num_needed)
+        if target <= 0:
+            return []
+
+        evicted: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
+        with self._lock:
+            now = float(self._clock())
+            pinned_counts = getattr(self, "_pinned_page_counts", None)
+
+            def _evict_one_leaf_locked(entry: PrefixCacheEntry) -> tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]:
+                h = entry.page_hash
+                snap = entry.snapshot
+                b_toks = int(getattr(snap, "boundary_tokens", 0) or 0) if snap is not None else 0
+                from_think = entry.effective_think_deadline > now
+                if entry.snapshot is not None:
+                    self._detach_snapshot_locked(entry)
+                self._unqueue_leaf_locked(h)
+                self._entries.pop(h, None)
+                self._phys_to_hash.pop(entry.phys_page, None)
+                self._entry_seq.pop(h, None)
+                if entry.parent_hash is not None:
+                    parent = self._entries.get(entry.parent_hash)
+                    if parent is not None:
+                        parent.children.discard(h)
+                        if parent.refcount == 0 and not parent.children:
+                            p_now = now if parent.effective_think_deadline > 0.0 else None
+                            self._enqueue_evictable_leaf_locked(parent, now=p_now)
+                self._evictions += 1
+                self._mirrored_only_evictions += 1
+                if from_think:
+                    self._think_window_forced_evictions += 1
+                else:
+                    self._stop_or_expired_evictions += 1
+                return (h, entry.phys_page, snap, b_toks, entry.parent_hash)
+
+            if candidate_hashes is not None:
+                for h_cand in candidate_hashes:
+                    if len(evicted) >= target:
+                        break
+                    ent_c = self._entries.get(h_cand)
+                    if ent_c is None or ent_c.refcount != 0 or ent_c.children:
+                        continue
+                    if isinstance(pinned_counts, dict) and pinned_counts.get(h_cand, 0) > 0:
+                        continue
+                    if not is_mirrored_fn(h_cand):
+                        continue
+                    evicted.append(_evict_one_leaf_locked(ent_c))
+            else:
+                def _leaf_rank(ent: PrefixCacheEntry) -> Tuple[int, int, float, int, bytes]:
+                    h_e = ent.page_hash
+                    in_think = 1 if ent.effective_think_deadline > now else 0
+                    shared_t = 1 if ent.is_shared_prefix else 0
+                    return (in_think, shared_t, ent.last_access, self._entry_seq.get(h_e, 0), h_e)
+
+                cand_heap: list[Tuple[int, int, float, int, bytes]] = []
+                for ent in self._entries.values():
+                    if ent.refcount == 0 and not ent.children:
+                        if isinstance(pinned_counts, dict) and pinned_counts.get(ent.page_hash, 0) > 0:
+                            continue
+                        cand_heap.append(_leaf_rank(ent))
+                heapq.heapify(cand_heap)
+
+                while cand_heap and len(evicted) < target:
+                    _it, _sh, _la, _sq, h_cand = heapq.heappop(cand_heap)
+                    ent_c = self._entries.get(h_cand)
+                    if ent_c is None or ent_c.refcount != 0 or ent_c.children:
+                        continue
+                    if isinstance(pinned_counts, dict) and pinned_counts.get(h_cand, 0) > 0:
+                        continue
+                    if not is_mirrored_fn(h_cand):
+                        continue
+                    par_hash = ent_c.parent_hash
+                    evicted.append(_evict_one_leaf_locked(ent_c))
+                    if par_hash is not None:
+                        par_ent = self._entries.get(par_hash)
+                        if par_ent is not None and par_ent.refcount == 0 and not par_ent.children:
+                            if not (isinstance(pinned_counts, dict) and pinned_counts.get(par_hash, 0) > 0):
+                                heapq.heappush(cand_heap, _leaf_rank(par_ent))
+
+        if getattr(self, "compact_snapshots", False) and evicted:
+            return self._materialize_evicted_snapshots(evicted)
+        return evicted
+
+    def evict_mirrored_only(
+        self,
+        num_needed: int,
+        is_mirrored_fn: Callable[[bytes], bool],
+    ) -> list[int]:
+        """Evict up to `num_needed` unreferenced (`refcount == 0`, not pinned) already-mirrored leaves."""
+        return [
+            phys
+            for _h, phys, _snap, _bt, _par in self.evict_mirrored_only_with_meta(
+                num_needed, is_mirrored_fn
+            )
+        ]
+
+    def count_demotable_pinned_pages(self, is_mirrored_fn: Callable[[bytes], bool]) -> int:
+        """Count idle pinned pages (`active_session_refs == 0`) backed by Tier-2 DDR5 mirrors."""
+        with self._lock:
+            pinned_counts = getattr(self, "_pinned_page_counts", None)
+            if not isinstance(pinned_counts, dict) or not pinned_counts:
+                return 0
+            parked_counts = getattr(self, "_parked_page_counts", None)
+            rem_children: dict[bytes, int] = {
+                h: len(ent.children) for h, ent in self._entries.items()
+            }
+            ready: list[bytes] = [h for h, cnt in rem_children.items() if cnt == 0]
+            count = 0
+            while ready:
+                h = ready.pop()
+                ent = self._entries.get(h)
+                if ent is None:
+                    continue
+                if ent.refcount == 0:
+                    if ent.parent_hash is not None and ent.parent_hash in rem_children:
+                        rem_children[ent.parent_hash] -= 1
+                        if rem_children[ent.parent_hash] == 0:
+                            ready.append(ent.parent_hash)
+                    continue
+                pin_cnt = pinned_counts.get(h, 0)
+                park_cnt = parked_counts.get(h, 0) if isinstance(parked_counts, dict) else 0
+                if pin_cnt > 0 and park_cnt == 0 and ent.refcount == pin_cnt and is_mirrored_fn(h):
+                    count += 1
+                    if ent.parent_hash is not None and ent.parent_hash in rem_children:
+                        rem_children[ent.parent_hash] -= 1
+                        if rem_children[ent.parent_hash] == 0:
+                            ready.append(ent.parent_hash)
+                elif park_cnt > 0 and ent.refcount == park_cnt:
+                    if ent.parent_hash is not None and ent.parent_hash in rem_children:
+                        rem_children[ent.parent_hash] -= 1
+                        if rem_children[ent.parent_hash] == 0:
+                            ready.append(ent.parent_hash)
+            return count
+
+    def demote_pinned_pages_with_meta(
+        self,
+        num_needed: int,
+        is_mirrored_fn: Callable[[bytes], bool],
+    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
+        """Last-resort HBM demotion of idle pinned leaves (`active_session_refs == 0`) mirrored in Tier-2.
+
+        Preserves `PinnedPrefix` metadata and records demoted pin counts so future Tier-2 restores
+        re-attach pin protection automatically without re-prefilling.
+        """
+        target = int(num_needed)
+        if target <= 0:
+            return []
+
+        demoted: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
+        with self._lock:
+            pinned_counts = getattr(self, "_pinned_page_counts", None)
+            if not isinstance(pinned_counts, dict) or not pinned_counts:
+                return []
+            parked_counts = getattr(self, "_parked_page_counts", None)
+            now = float(self._clock())
+
+            def _idle_pin_count(ent: PrefixCacheEntry) -> int:
+                if ent.children:
+                    return 0
+                h_e = ent.page_hash
+                pin_c = pinned_counts.get(h_e, 0)
+                park_c = parked_counts.get(h_e, 0) if isinstance(parked_counts, dict) else 0
+                if pin_c > 0 and park_c == 0 and ent.refcount == pin_c:
+                    return pin_c
+                return 0
+
+            cand_heap: list[Tuple[float, int, bytes]] = []
+            for ent in self._entries.values():
+                if _idle_pin_count(ent) > 0:
+                    h_e = ent.page_hash
+                    cand_heap.append((ent.last_access, self._entry_seq.get(h_e, 0), h_e))
+            heapq.heapify(cand_heap)
+
+            while cand_heap and len(demoted) < target:
+                _la, _sq, h_cand = heapq.heappop(cand_heap)
+                ent_c = self._entries.get(h_cand)
+                if ent_c is None:
+                    continue
+                pin_c = _idle_pin_count(ent_c)
+                if pin_c <= 0 or not is_mirrored_fn(h_cand):
+                    continue
+                snap = ent_c.snapshot
+                b_toks = int(getattr(snap, "boundary_tokens", 0) or 0) if snap is not None else 0
+                if ent_c.snapshot is not None:
+                    self._detach_snapshot_locked(ent_c)
+                self._unqueue_leaf_locked(h_cand)
+                self._entries.pop(h_cand, None)
+                self._phys_to_hash.pop(ent_c.phys_page, None)
+                self._entry_seq.pop(h_cand, None)
+                self._pinned_pages = max(0, self._pinned_pages - 1)
+                pinned_counts.pop(h_cand, None)
+                self._demoted_pin_counts[h_cand] = pin_c
+
+                par_h = ent_c.parent_hash
+                if par_h is not None:
+                    par_ent = self._entries.get(par_h)
+                    if par_ent is not None:
+                        par_ent.children.discard(h_cand)
+                        if par_ent.refcount == 0 and not par_ent.children:
+                            p_now = now if par_ent.effective_think_deadline > 0.0 else None
+                            self._enqueue_evictable_leaf_locked(par_ent, now=p_now)
+                        elif _idle_pin_count(par_ent) > 0:
+                            heapq.heappush(
+                                cand_heap,
+                                (par_ent.last_access, self._entry_seq.get(par_h, 0), par_h),
+                            )
+
+                demoted.append((h_cand, ent_c.phys_page, snap, b_toks, par_h))
+                self._evictions += 1
+                self._pinned_demotions += 1
+
+        if getattr(self, "compact_snapshots", False) and demoted:
+            return self._materialize_evicted_snapshots(demoted)
+        return demoted
 
     def evict_pages(self, num_needed: int) -> list[int]:
         """Evict up to `num_needed` unreferenced (`refcount == 0`) leaf-first LRU pages.
@@ -946,6 +1207,7 @@ class V3PagePrefixCache:
             self._snapshot_lru.clear()
             self._snapshot_bytes = 0
             self._pinned_pages = 0
+            self._demoted_pin_counts.clear()
             return freed
 
     def get_entry(self, page_hash: bytes) -> Optional[PrefixCacheEntry]:
@@ -1009,6 +1271,8 @@ class V3PagePrefixCache:
                 "snapshot_bytes": self._snapshot_bytes,
                 "matched_tokens": self._matched_tokens_total,
                 "deduped_inserts": self._deduped_inserts,
+                "pinned_demotions": self._pinned_demotions,
+                "mirrored_only_evictions": self._mirrored_only_evictions,
             }
 
 
