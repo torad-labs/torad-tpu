@@ -337,6 +337,18 @@ def test_streaming_safetensors_converter_roundtrips_bit_exact_with_sharded_loade
     assert compute_weights_digest(w3, ds3) == digest_1
 
 
+def test_resume_recomputes_every_layer_of_a_partly_cached_slice() -> None:
+    from models.inkling2_small.loader.safetensors_stream_loader import _whole_slice_cached_layers
+
+    slices = {"i4": [(0, 1), (1, 2), (2, 3), (3, 4)], "sc": [(0, 2), (2, 4)]}
+    # A run stopped inside layer 3: its one-layer chunks are missing, the two-layer [2:4] scale slice is not.
+    assert _whole_slice_cached_layers([True, True, True, False], slices) == [True, True, False, False]
+    assert _whole_slice_cached_layers([True, True, True, True], slices) == [True, True, True, True]
+    # Demotion follows overlapping boundaries until every slice is all-or-nothing.
+    chained = {"a": [(0, 2), (2, 4), (4, 6)], "b": [(0, 1), (1, 3), (3, 5), (5, 6)]}
+    assert _whole_slice_cached_layers([True, True, True, True, True, False], chained) == [False] * 6
+
+
 def test_manifest_tamper_detected(tmp_path: Path) -> None:
     st_dir = tmp_path / "tamper"
     st_dir.mkdir()

@@ -719,6 +719,27 @@ def _extract_layer_tensor_names(
 _RESUME_LEDGER_FILENAME = "_resume_hashes.json"
 
 
+def _whole_slice_cached_layers(
+    layer_cached: list[bool], slices_by_leaf: dict[str, list[tuple[int, int]]]
+) -> list[bool]:
+    """Keep a layer cached only if every slice that holds it is cached end to end.
+
+    Leaves are cut at different layer boundaries (one-layer INT4 slices, two-layer scale slices), so a
+    run stopped mid-layer can leave one layer cached and its slice-mate not. A slice is rebuilt from
+    all its layers, so both are recomputed.
+    """
+    out = list(layer_cached)
+    changed = True
+    while changed:
+        changed = False
+        for slices in slices_by_leaf.values():
+            for lo, hi in slices:
+                if any(out[lo:hi]) and not all(out[lo:hi]):
+                    out[lo:hi] = [False] * (hi - lo)
+                    changed = True
+    return out
+
+
 def _load_resume_state(dest_prefix: str) -> tuple[dict[str, int], dict[str, str]]:
     """Return `(existing_sizes_by_rel, existing_sha256_by_rel)` from `dest_prefix` if any."""
     sizes: dict[str, int] = {}
@@ -1444,6 +1465,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                 if not all_ok:
                     break
             layer_moe_cached[l_i] = all_ok
+        layer_moe_cached = _whole_slice_cached_layers(layer_moe_cached, moe_slices)
         if any(layer_moe_cached):
             print(
                 f"[st_convert] Resuming: {sum(layer_moe_cached)}/{num_layers} layers already have verified MoE chunks in {dest_prefix}",
