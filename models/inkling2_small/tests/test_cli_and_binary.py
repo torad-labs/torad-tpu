@@ -23,8 +23,8 @@ from scripts.build_binary import (
 
 def test_cli_defaults_and_env_overrides():
     cfg = parse_server_args([], environ={})
-    assert cfg.max_context == DEFAULT_MAX_CONTEXT == 327680
-    assert cfg.advertised_context == DEFAULT_ADVERTISED_CONTEXT == 294912
+    assert cfg.max_context == DEFAULT_MAX_CONTEXT == 442368
+    assert cfg.advertised_context == DEFAULT_ADVERTISED_CONTEXT == 409600
     assert cfg.draft_depth == DEFAULT_DRAFT_DEPTH == 7
     assert cfg.kv_mode == "int8"
     assert cfg.idle_offload_ttl_s == DEFAULT_IDLE_OFFLOAD_TTL_S == 1800.0

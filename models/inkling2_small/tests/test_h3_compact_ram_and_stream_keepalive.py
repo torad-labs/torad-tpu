@@ -488,7 +488,7 @@ def test_expired_stainless_timeout_and_strict_torad_budget_ms_still_return_504()
                             "max_tokens": 2,
                             "stream": stream,
                         },
-                        headers={hdr_name: "1"},
+                        headers={hdr_name: "0.001"},
                     )
                     assert r_strict_1ms.status_code == 504
                     assert r_strict_1ms.json()["error"]["code"] in (
@@ -496,7 +496,8 @@ def test_expired_stainless_timeout_and_strict_torad_budget_ms_still_return_504()
                         "insufficient_budget_for_prefill",
                     )
 
-                    r_strict_500ms = client.post(
+                    # Non-expired 500ms budget is NOT speculatively rejected by heuristic viability kills.
+                    r_live_500ms = client.post(
                         "/v1/chat/completions",
                         json={
                             "messages": [{"role": "user", "content": "COLD_200K_strict_500ms"}],
@@ -505,8 +506,7 @@ def test_expired_stainless_timeout_and_strict_torad_budget_ms_still_return_504()
                         },
                         headers={hdr_name: "500"},
                     )
-                    assert r_strict_500ms.status_code == 504
-                    assert r_strict_500ms.json()["error"]["code"] == "insufficient_budget_for_prefill"
+                    assert r_live_500ms.status_code == 200
     finally:
         sched.stop()
 

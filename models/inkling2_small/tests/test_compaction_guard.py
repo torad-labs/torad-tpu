@@ -28,15 +28,18 @@ def _word_encode(messages: Sequence[dict[str, Any]]) -> list[int]:
 
 
 def test_resolve_advertised_context_gives_32k_landing_strip():
-    assert DEFAULT_PHYSICAL_MAX_CONTEXT == 327_680
-    assert DEFAULT_ADVERTISED_CONTEXT == 294_912
-    # Default 320K physical advertises 288K -> 32K invisible landing strip for compactions
+    assert DEFAULT_PHYSICAL_MAX_CONTEXT == 442_368
+    assert DEFAULT_ADVERTISED_CONTEXT == 409_600
+    # Default 432K physical advertises 400K (409,600) -> 32K invisible landing strip for compactions
+    assert resolve_advertised_context(442_368) == 409_600
+    # Explicit 320K physical also preserves the 32K landing strip (288K = 294,912)
     assert resolve_advertised_context(327_680) == 294_912
     # Smaller physical context advertises itself verbatim
     assert resolve_advertised_context(131_072) == 131_072
     # Explicit override respected and clamped to physical max
     assert resolve_advertised_context(327_680, 262_144) == 262_144
     assert resolve_advertised_context(327_680, 400_000) == 327_680
+    assert resolve_advertised_context(442_368, 409_600) == 409_600
 
 
 def test_is_compaction_request_respects_dr141_no_history_false_positives():

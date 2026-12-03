@@ -39,8 +39,8 @@ def test_permanent_production_cli_and_server_defaults():
     """Starting `torad-tpu-serve` with only `--model` MUST apply every production fast-path default."""
     cfg = cli_mod.parse_server_args(["--model", "gs://bucket/inkling2-small-v5p-w4a8"], environ={})
     assert cfg.kv_mode == "int8"
-    assert cfg.max_context == 327_680
-    assert cfg.advertised_context == 294_912
+    assert cfg.max_context == 442_368
+    assert cfg.advertised_context == 409_600
     assert cfg.max_batch_size == 32
     assert cfg.draft_depth == 7
     assert cfg.host_kv_gb == pytest.approx(128.0)

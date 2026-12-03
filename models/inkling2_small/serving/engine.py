@@ -3567,7 +3567,7 @@ class LiveTPUv3Engine:
     # `blockspec_far_splitk_pallas` drives its loop dynamically via SMEM `active_pages_per_split`
     # and skips far attention entirely when `num_far_pages == 0`, so eliminating smaller buckets
     # prevents mid-conversation XLA compile stalls across 4K/16K/64K/128K->320K at zero runtime cost.
-    PAGE_BUCKETS: tuple[int, ...] = (320,)
+    PAGE_BUCKETS: tuple[int, ...] = (432,)
     supports_stochastic_dspark: bool = True
 
     def __init__(
@@ -3576,7 +3576,7 @@ class LiveTPUv3Engine:
         *,
         dspark_weights: TunedDSparkWeightsV3 | None = None,
         mesh: Mesh | None = None,
-        max_context: int = 327_680,
+        max_context: int = 442_368,
         max_slots: int = 32,
         global_kv_pages: int = 1280,
         global_kv_dtype: jnp.dtype = jnp.int8,

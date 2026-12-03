@@ -17,8 +17,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
-DEFAULT_PHYSICAL_MAX_CONTEXT: int = 327_680  # 320 * 1024 tokens
-DEFAULT_ADVERTISED_CONTEXT: int = 294_912  # 288 * 1024 tokens
+DEFAULT_PHYSICAL_MAX_CONTEXT: int = 442_368  # 432 * 1024 tokens (400K + 32K compaction headroom)
+DEFAULT_ADVERTISED_CONTEXT: int = 409_600  # 400 * 1024 tokens
+DEFAULT_COMPACTION_HEADROOM: int = 32_768  # 32 * 1024 tokens
 DEFAULT_COMPACTION_OUTPUT_RESERVE: int = 16_384  # 16K output tokens reserved for summary
 
 # Verbatim Claude Code compaction/summarization instructions (matched against system
@@ -51,8 +52,8 @@ def resolve_advertised_context(
     phys = max(1, int(physical_max_context))
     if advertised_context is not None and int(advertised_context) > 0:
         return min(phys, int(advertised_context))
-    if phys > DEFAULT_ADVERTISED_CONTEXT:
-        return DEFAULT_ADVERTISED_CONTEXT
+    if phys >= 327_680:
+        return phys - DEFAULT_COMPACTION_HEADROOM
     return phys
 
 
