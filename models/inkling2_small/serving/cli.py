@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import math
 import os
 import shutil
+import sys
 from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 from models.inkling2_small.serving.compaction_guard import (
@@ -33,9 +34,12 @@ DEFAULT_IDLE_OFFLOAD_TTL_S = 1800.0  # 30 minutes
 DEFAULT_HOST_KV_GB = 128.0
 DEFAULT_KV_DISK_GB = 256.0
 DEFAULT_MODEL_ID = "inkling-2-small"
-DEFAULT_COMPACT_SNAPSHOTS = False
+DEFAULT_COMPACT_SNAPSHOTS = True
 DEFAULT_HICACHE_WRITE_THROUGH = True
 DEFAULT_QUEST_MIN_CONTEXT_TOKENS = 65_536
+DEFAULT_HOST_RAM_RESERVE_GIB = 48.0
+_MIN_CLAMPED_HOST_KV_GB = 8.0
+_MIN_HOST_RAM_FOR_AUTO_CLAMP_GIB = 64.0
 
 _AUTO_HYBRID_MIN_BATCH = 12
 _AUTO_HYBRID_MIN_CONTEXT = 131_072
@@ -98,6 +102,64 @@ def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
     if norm in ("0", "false", "no", "off"):
         return False
     raise ValueError(f"{name} must be a boolean value (0/1/true/false/yes/no/on/off), got {raw!r}")
+
+
+def _read_linux_mem_available_bytes(meminfo_path: str = "/proc/meminfo") -> Optional[int]:
+    """Read Linux `MemAvailable` from `/proc/meminfo` in bytes, or return `None` when unavailable."""
+    try:
+        with open(meminfo_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kib = int(parts[1])
+                        if kib > 0:
+                            return kib * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def clamp_host_kv_gb_to_available_ram(
+    requested_gb: float,
+    *,
+    mem_available_bytes: int | None = None,
+    reserve_gib: float = DEFAULT_HOST_RAM_RESERVE_GIB,
+) -> float:
+    """Clamp `requested_gb` on large-RAM hosts (`>= 64 GiB` available) to leave `reserve_gib` headroom.
+
+    Reads `/proc/meminfo` `MemAvailable` on Linux when `mem_available_bytes` is `None`. Returns
+    `requested_gb` unchanged when disabled (`<= 0`), when `/proc/meminfo` is unavailable, or when
+    available RAM is `< 64 GiB` (so 16-32 GB laptops and CI hosts are unaffected).
+    """
+    req = float(requested_gb)
+    if req <= 0.0 or not math.isfinite(req):
+        return req
+    avail_bytes: Optional[int]
+    if mem_available_bytes is None:
+        if not sys.platform.startswith("linux"):
+            return req
+        avail_bytes = _read_linux_mem_available_bytes()
+    else:
+        avail_bytes = int(mem_available_bytes)
+    if avail_bytes is None or avail_bytes <= 0:
+        return req
+    avail_gib = avail_bytes / float(1024**3)
+    if avail_gib < _MIN_HOST_RAM_FOR_AUTO_CLAMP_GIB:
+        return req
+    raw_cap = max(_MIN_CLAMPED_HOST_KV_GB, avail_gib - float(reserve_gib))
+    if req <= raw_cap:
+        return req
+    clamped = round(raw_cap, 2)
+    if clamped >= req:
+        return req
+    print(
+        f"[torad-tpu-serve] Clamping --host-kv-gb from {req:.2f} GiB to {clamped:.2f} GiB "
+        f"(MemAvailable={avail_gib:.1f} GiB, reserve={float(reserve_gib):.1f} GiB) to prevent Host RAM OOM.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return clamped
 
 
 def resolve_kv_mode(
@@ -558,6 +620,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if "quest_min_context_tokens" in sig_params:
         extra_kw["quest_min_context_tokens"] = config.quest_min_context_tokens
 
+    eff_host_kv_gb = clamp_host_kv_gb_to_available_ram(config.host_kv_gb)
+
     return run_v3_gguf_server(
         model_source=config.model,
         tokenizer_source=config.tokenizer,
@@ -574,7 +638,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         log_level=config.log_level,
         draft_depth=config.draft_depth,
         idle_offload_ttl_s=config.idle_offload_ttl_s,
-        host_kv_gb=config.host_kv_gb,
+        host_kv_gb=eff_host_kv_gb,
         kv_disk_cache_dir=config.kv_disk_cache_dir,
         kv_disk_gb=config.kv_disk_gb,
         system_prefix_file=config.system_prefix_file,
@@ -602,6 +666,7 @@ __all__ = [
     "KV_MODE_CLI_CHOICES",
     "ServerConfig",
     "build_arg_parser",
+    "clamp_host_kv_gb_to_available_ram",
     "main",
     "parse_server_args",
     "resolve_kv_mode",
