@@ -80,10 +80,12 @@ from models.inkling2_small.loader.gguf_stream_loader import (
 from models.inkling2_small.loader.sharded_checkpoint import (
     BUNDLE_ALIGN_BYTES,
     CHECKPOINT_FORMAT_VERSION,
-     CheckpointSaveReport,
+    CheckpointSaveReport,
     DEFAULT_BUNDLE_THRESHOLD_BYTES,
     DEFAULT_MAX_CHUNK_BYTES,
+    LAYOUT_VERSION,
     MANIFEST_FILENAME,
+    QUANTIZER_REVISION,
     TOKENIZER_FILENAME,
     _DSPARK_SCALAR_FIELDS,
     _MAIN_SCALAR_FIELDS,
@@ -93,6 +95,10 @@ from models.inkling2_small.loader.sharded_checkpoint import (
     _split_gcs_uri,
     _write_object,
     pack_int4_to_u8_jax,
+)
+from models.inkling2_small.serving.moe_expert_load_tracker import (
+    IDENTITY_EXPERT_PERMUTATION_SHA256,
+    resolve_expert_permutation,
 )
 
 UNCENSORED_HF_REPO = "benthecarman/Inkling-2-Small-uncensored"
@@ -717,7 +723,40 @@ def _extract_layer_tensor_names(
 
 
 _RESUME_LEDGER_FILENAME = "_resume_hashes.json"
+_RESUME_PERM_KEY = "__expert_permutation_sha256__"
 
+
+def permute_safetensors_router_weights(
+    router_w: np.ndarray,
+    router_b: np.ndarray,
+    layer_perm: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Permute `(D, E)` router weight columns and `(E,)` bias by `layer_perm`."""
+    if layer_perm is None:
+        return router_w, router_b
+    idx = np.asarray(layer_perm, dtype=np.intp)
+    if router_w.ndim != 2 or router_w.shape[1] != idx.shape[0]:
+        raise ValueError(
+            f"router_w shape {router_w.shape} incompatible with layer_perm shape {idx.shape}"
+        )
+    if router_b.ndim != 1 or router_b.shape[0] != idx.shape[0]:
+        raise ValueError(
+            f"router_b shape {router_b.shape} incompatible with layer_perm shape {idx.shape}"
+        )
+    return np.ascontiguousarray(router_w[:, idx]), np.ascontiguousarray(router_b[idx])
+
+
+def select_safetensors_permuted_experts(
+    arr: np.ndarray,
+    start_e: int,
+    end_e: int,
+    layer_perm: np.ndarray | None,
+) -> np.ndarray:
+    """Select expert batch `[start_e:end_e]` along axis 0, gathering through `layer_perm` when set."""
+    if layer_perm is None:
+        return arr[start_e:end_e]
+    idx = np.asarray(layer_perm[start_e:end_e], dtype=np.intp)
+    return np.ascontiguousarray(arr[idx])
 
 def _whole_slice_cached_layers(
     layer_cached: list[bool], slices_by_leaf: dict[str, list[tuple[int, int]]]
@@ -740,7 +779,11 @@ def _whole_slice_cached_layers(
     return out
 
 
-def _load_resume_state(dest_prefix: str) -> tuple[dict[str, int], dict[str, str]]:
+def _load_resume_state(
+    dest_prefix: str,
+    *,
+    expected_perm_sha: str = IDENTITY_EXPERT_PERMUTATION_SHA256,
+) -> tuple[dict[str, int], dict[str, str]]:
     """Return `(existing_sizes_by_rel, existing_sha256_by_rel)` from `dest_prefix` if any."""
     sizes: dict[str, int] = {}
     shas: dict[str, str] = {}
@@ -774,7 +817,14 @@ def _load_resume_state(dest_prefix: str) -> tuple[dict[str, int], dict[str, str]
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     raw_j = json.loads(resp.read().decode("utf-8"))
                 if isinstance(raw_j, dict):
-                    shas = {str(k): str(v) for k, v in raw_j.items() if isinstance(v, str) and len(v) == 64}
+                    ledger_perm = str(raw_j.get(_RESUME_PERM_KEY) or IDENTITY_EXPERT_PERMUTATION_SHA256)
+                    if ledger_perm != expected_perm_sha:
+                        return {}, {}
+                    shas = {
+                        str(k): str(v)
+                        for k, v in raw_j.items()
+                        if k != _RESUME_PERM_KEY and isinstance(v, str) and len(v) == 64
+                    }
         else:
             root = Path(dest_prefix)
             if root.is_dir():
@@ -785,7 +835,14 @@ def _load_resume_state(dest_prefix: str) -> tuple[dict[str, int], dict[str, str]
                 if lp.is_file():
                     raw_j = json.loads(lp.read_text(encoding="utf-8"))
                     if isinstance(raw_j, dict):
-                        shas = {str(k): str(v) for k, v in raw_j.items() if isinstance(v, str) and len(v) == 64}
+                        ledger_perm = str(raw_j.get(_RESUME_PERM_KEY) or IDENTITY_EXPERT_PERMUTATION_SHA256)
+                        if ledger_perm != expected_perm_sha:
+                            return {}, {}
+                        shas = {
+                            str(k): str(v)
+                            for k, v in raw_j.items()
+                            if k != _RESUME_PERM_KEY and isinstance(v, str) and len(v) == 64
+                        }
     except Exception as exc:
         print(f"[st_convert] Resume probe warning (starting fresh where needed): {exc}", flush=True)
     return sizes, shas
@@ -802,6 +859,7 @@ def _convert_dense_layer_per_chip(
     num_chips: int,
     swa_fields: dict[str, list[list[np.ndarray]]],
     glob_fields: dict[str, list[list[np.ndarray]]],
+    layer_perm: np.ndarray | None = None,
 ) -> None:
     """Convert all non-MoE tensors of layer `layer_idx` into per-chip raw NumPy arrays.
 
@@ -834,12 +892,13 @@ def _convert_dense_layer_per_chip(
     ffn_norm = _f32(p + "mlp_norm.weight").astype(np.float32)                     # (D,)
     ffn_res_q = _f32(f"model.llm.attn_res.mlp_queries.{layer_idx}").astype(np.float32)
     router_w_f32 = _f32(p + "mlp.gate.weight").T.astype(np.float32)               # (D, 384)
-    router_w_u16 = _f32_to_bf16_u16_np(router_w_f32)
     router_b = (
         _f32(p + "mlp.gate.bias").astype(np.float32)
         if (p + "mlp.gate.bias") in raw_map
         else np.zeros((n_experts,), dtype=np.float32)
     )
+    router_w_f32, router_b = permute_safetensors_router_weights(router_w_f32, router_b, layer_perm)
+    router_w_u16 = _f32_to_bf16_u16_np(router_w_f32)
 
     q_cols = w_q.shape[1] // num_chips
     kv_cols = w_k.shape[1] // num_chips
@@ -1166,6 +1225,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
     max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
     verify_manifest: bool = True,
     resume: bool = True,
+    expert_permutation: np.ndarray | str | Path | None = None,
 ) -> CheckpointSaveReport:
     """Stream-quantize Safetensors directly into a 4-chip `torad-tpu-sharded-v1` checkpoint.
 
@@ -1191,6 +1251,13 @@ def stream_convert_safetensors_to_sharded_checkpoint(
     if inter % num_chips != 0 or (inter // num_chips) % group_size != 0 or vocab % num_chips != 0:
         raise ValueError(f"Incompatible TP={num_chips} dimensions: inter={inter}, vocab={vocab}, G={group_size}")
 
+    perm_arr, perm_sha = resolve_expert_permutation(
+        expert_permutation,
+        num_layers=num_layers,
+        num_experts=n_experts,
+    )
+    eff_perm_arr = None if perm_sha == IDENTITY_EXPERT_PERMUTATION_SHA256 else perm_arr
+
     local_ids = set(tcfg.get("local_layer_ids") or [i for i in range(num_layers) if (i + 1) % 6 != 0])
     is_swa_by_layer = [i in local_ids for i in range(num_layers)]
     i_loc = inter // num_chips
@@ -1202,17 +1269,20 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         eff_exp_batch //= 2
 
     accel_dev = jax.devices()[0]
+    perm_note = "" if perm_sha == IDENTITY_EXPERT_PERMUTATION_SHA256 else f", expert_perm={perm_sha[:12]}"
     print(
         f"[st_convert] Indexed {source}: {num_layers}L ({sum(is_swa_by_layer)} SWA + "
         f"{num_layers - sum(is_swa_by_layer)} Global), D={hidden}, I={inter} (TP={num_chips} I_loc={i_loc}), "
         f"E={n_experts}, V={vocab}, manifest_sha_entries={len(repo_idx.manifest_sha256)}, "
-        f"accel={accel_dev.device_kind}",
+        f"accel={accel_dev.device_kind}{perm_note}",
         flush=True,
     )
 
     total_bytes = 0
     num_objects = 0
-    existing_sizes, resume_shas = _load_resume_state(dest_prefix) if resume else ({}, {})
+    existing_sizes, resume_shas = (
+        _load_resume_state(dest_prefix, expected_perm_sha=perm_sha) if resume else ({}, {})
+    )
     if resume_shas:
         print(
             f"[st_convert] Found resume ledger with {len(resume_shas)} verified chunk hashes "
@@ -1224,7 +1294,9 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         if not resume_shas:
             return
         try:
-            payload = json.dumps(resume_shas, sort_keys=True).encode("utf-8")
+            ledger_doc = dict(resume_shas)
+            ledger_doc[_RESUME_PERM_KEY] = perm_sha
+            payload = json.dumps(ledger_doc, sort_keys=True).encode("utf-8")
             _write_object(dest_prefix, _RESUME_LEDGER_FILENAME, payload, content_type="application/json")
         except Exception:
             pass
@@ -1533,6 +1605,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                     next_fut = None
 
                 t_q0 = time.perf_counter()
+                layer_perm = eff_perm_arr[l_idx] if eff_perm_arr is not None else None
                 _convert_dense_layer_per_chip(
                     repo_idx,
                     raw_map,
@@ -1543,6 +1616,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                     num_chips=num_chips,
                     swa_fields=swa_fields,
                     glob_fields=glob_fields,
+                    layer_perm=layer_perm,
                 )
 
                 if layer_moe_cached[l_idx]:
@@ -1633,8 +1707,14 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                     for e0 in range(0, n_experts, eff_exp_batch):
                         e1 = e0 + eff_exp_batch
                         gu_b, gusc_b, dn_b, dnsc_b = q_fn(
-                            w13_u8[e0:e1], w13_sc[e0:e1], w13_am[e0:e1], w13_dn,
-                            w2_u8[e0:e1], w2_sc[e0:e1], w2_am[e0:e1], w2_dn,
+                            select_safetensors_permuted_experts(w13_u8, e0, e1, layer_perm),
+                            select_safetensors_permuted_experts(w13_sc, e0, e1, layer_perm),
+                            select_safetensors_permuted_experts(w13_am, e0, e1, layer_perm),
+                            w13_dn,
+                            select_safetensors_permuted_experts(w2_u8, e0, e1, layer_perm),
+                            select_safetensors_permuted_experts(w2_sc, e0, e1, layer_perm),
+                            select_safetensors_permuted_experts(w2_am, e0, e1, layer_perm),
+                            w2_dn,
                         )
                         for c in range(num_chips):
                             gu_u8_batches[c].append(gu_b[c])
@@ -1653,7 +1733,10 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                     for e0 in range(0, n_experts, eff_exp_batch):
                         e1 = e0 + eff_exp_batch
                         gu_b, gusc_b, dn_b, dnsc_b = q_fn(
-                            w13_u8[e0:e1], w13_sc[e0:e1], w2_u8[e0:e1], w2_sc[e0:e1]
+                            select_safetensors_permuted_experts(w13_u8, e0, e1, layer_perm),
+                            select_safetensors_permuted_experts(w13_sc, e0, e1, layer_perm),
+                            select_safetensors_permuted_experts(w2_u8, e0, e1, layer_perm),
+                            select_safetensors_permuted_experts(w2_sc, e0, e1, layer_perm),
                         )
                         for c in range(num_chips):
                             gu_u8_batches[c].append(gu_b[c])
@@ -1665,7 +1748,10 @@ def stream_convert_safetensors_to_sharded_checkpoint(
                     w2_f = _decode_st_f32(raw_map[w2_name], w2_ent)
                     for e0 in range(0, n_experts, eff_exp_batch):
                         e1 = e0 + eff_exp_batch
-                        gu_b, gusc_b, dn_b, dnsc_b = q_fn(w13_f[e0:e1], w2_f[e0:e1])
+                        gu_b, gusc_b, dn_b, dnsc_b = q_fn(
+                            select_safetensors_permuted_experts(w13_f, e0, e1, layer_perm),
+                            select_safetensors_permuted_experts(w2_f, e0, e1, layer_perm),
+                        )
                         for c in range(num_chips):
                             gu_u8_batches[c].append(gu_b[c])
                             gu_sc_batches[c].append(gusc_b[c])
@@ -1799,6 +1885,9 @@ def stream_convert_safetensors_to_sharded_checkpoint(
 
     manifest: dict[str, Any] = {
         "format_version": CHECKPOINT_FORMAT_VERSION,
+        "layout_version": LAYOUT_VERSION,
+        "quantizer_revision": QUANTIZER_REVISION,
+        "expert_permutation_sha256": perm_sha,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "num_chips": num_chips,
         "moe_sharding": "tp4",
@@ -1832,6 +1921,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         num_objects=num_objects,
         elapsed_seconds=elapsed,
         throughput_mb_s=tp_mb_s,
+        expert_permutation_sha256=perm_sha,
     )
 
 

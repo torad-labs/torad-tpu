@@ -67,6 +67,10 @@ from models.inkling2_small.loader.ggml_dequant import (
     ggml_row_nbytes,
     ggml_tensor_nbytes,
 )
+from models.inkling2_small.serving.moe_expert_load_tracker import (
+    IDENTITY_EXPERT_PERMUTATION_SHA256,
+    resolve_expert_permutation,
+)
 
 # Verified Cloudflare R2 public pack URLs (abliterated Inkling 2 Small + Claude-Code-tuned DSpark)
 ABLITERATED_MAIN_GGUF_URL = (
@@ -767,6 +771,7 @@ class Inkling2WeightsV3(NamedTuple):
     route_scale: float
     final_logit_softcapping: float
     unpadded_vocab_size: int
+    expert_permutation_sha256: str = IDENTITY_EXPERT_PERMUTATION_SHA256
 
 
 class TunedDSparkWeightsV3(NamedTuple):
@@ -900,6 +905,49 @@ def _fetch_layer_bundle(
     return out
 
 
+def permute_gguf_router_weights(
+    router_w: np.ndarray,
+    router_b: np.ndarray,
+    layer_perm: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Permute `(D, E)` router columns and `(E,)` bias so slot `new_e` holds `layer_perm[new_e]`."""
+    if layer_perm is None:
+        return router_w, router_b
+    idx = np.asarray(layer_perm, dtype=np.intp)
+    if router_w.ndim != 2 or router_w.shape[1] != idx.shape[0]:
+        raise ValueError(
+            f"router_w shape {router_w.shape} incompatible with layer_perm shape {idx.shape}"
+        )
+    if router_b.ndim != 1 or router_b.shape[0] != idx.shape[0]:
+        raise ValueError(
+            f"router_b shape {router_b.shape} incompatible with layer_perm shape {idx.shape}"
+        )
+    return np.ascontiguousarray(router_w[:, idx]), np.ascontiguousarray(router_b[idx])
+
+
+def gather_gguf_permuted_expert_bytes(
+    raw_mv: memoryview,
+    exp_bytes: int,
+    start_e: int,
+    count: int,
+    layer_perm: np.ndarray | None,
+) -> memoryview | bytearray:
+    """Return contiguous GGML bytes for logical experts `[start_e : start_e + count]`."""
+    if layer_perm is None:
+        return raw_mv[start_e * exp_bytes : (start_e + count) * exp_bytes]
+    out = bytearray(count * exp_bytes)
+    out_mv = memoryview(out)
+    try:
+        for slot in range(count):
+            orig_e = int(layer_perm[start_e + slot])
+            out_mv[slot * exp_bytes : (slot + 1) * exp_bytes] = raw_mv[
+                orig_e * exp_bytes : (orig_e + 1) * exp_bytes
+            ]
+    finally:
+        out_mv.release()
+    return out
+
+
 def stream_load_inkling2_v3(
     source: str = ABLITERATED_MAIN_GGUF_URL,
     *,
@@ -909,6 +957,7 @@ def stream_load_inkling2_v3(
     max_http_workers: int = 64,
     progress_cb: Callable[[int, int, float, float], None] | None = None,
     moe_sharding: str = "tp4",
+    expert_permutation: np.ndarray | str | Path | None = None,
 ) -> Inkling2WeightsV3:
     """Stream abliterated Inkling 2 Small from R2/local GGUF directly into 4-chip TPU HBM3.
 
@@ -940,6 +989,12 @@ def stream_load_inkling2_v3(
     swa_pattern = md.get("inkling2.attention.sliding_window_pattern") or [
         ((i + 1) % 6 != 0) for i in range(num_layers)
     ]
+    perm_arr, perm_sha = resolve_expert_permutation(
+        expert_permutation,
+        num_layers=num_layers,
+        num_experts=n_experts,
+    )
+    eff_perm_arr = None if perm_sha == IDENTITY_EXPERT_PERMUTATION_SHA256 else perm_arr
 
     use_tp4_moe = (
         moe_sharding == "tp4"
@@ -951,11 +1006,12 @@ def stream_load_inkling2_v3(
     )
     i_loc = inter // num_chips
 
+    perm_note = "" if perm_sha == IDENTITY_EXPERT_PERMUTATION_SHA256 else f", expert_perm={perm_sha[:12]}"
     print(
         f"[r2_loader] Parsed {source.split('/')[-1]}: {num_layers}L, D={hidden}, I={inter}, "
         f"E={n_experts} ({'TP=4 I_loc=' + str(i_loc) if use_tp4_moe else 'EP=4 ' + str(e_loc) + '/chip'}), "
         f"V={vocab} ({v_loc}/chip), "
-        f"log_scale_floor={md.get('inkling2.attention.log_scale_floor', 128000)}",
+        f"log_scale_floor={md.get('inkling2.attention.log_scale_floor', 128000)}{perm_note}",
         flush=True,
     )
 
@@ -1209,7 +1265,7 @@ def stream_load_inkling2_v3(
                 required += _SWA_LAYER_TENSORS
             else:
                 required += _GLOBAL_LAYER_TENSORS
-            missing = [name for name in required if name not in raw_map]
+            missing = [name for name in required if (p + name) not in raw_map]
             if missing:
                 raise ValueError(
                     f"layer {l_idx}: missing required tensor(s): {', '.join(sorted(p + m for m in missing))}"
@@ -1244,6 +1300,8 @@ def stream_load_inkling2_v3(
                 router_b = _dq("exp_probs_b.bias").astype(np.float32)
             else:
                 router_b = np.zeros((n_experts,), dtype=np.float32)
+            layer_perm = eff_perm_arr[l_idx] if eff_perm_arr is not None else None
+            router_w, router_b = permute_gguf_router_weights(router_w, router_b, layer_perm)
 
             q_cols = w_q.shape[1] // num_chips       # 1536
             kv_cols = w_k.shape[1] // num_chips      # 256
@@ -1380,14 +1438,18 @@ def stream_load_inkling2_v3(
                 # Prepare all 4 chips' host slices in parallel, then dispatch to all 4 TPU chips!
                 gu_slices = [
                     _split_ggml_blocks_np(
-                        gu_raw[(c * e_loc + e_off) * gu_exp_bytes : (c * e_loc + e_off + exp_batch) * gu_exp_bytes],
+                        gather_gguf_permuted_expert_bytes(
+                            gu_raw, gu_exp_bytes, c * e_loc + e_off, exp_batch, layer_perm
+                        ),
                         gu_info.ggml_type,
                     )
                     for c in range(num_chips)
                 ]
                 dn_slices = [
                     _split_ggml_blocks_np(
-                        dn_raw[(c * e_loc + e_off) * dn_exp_bytes : (c * e_loc + e_off + exp_batch) * dn_exp_bytes],
+                        gather_gguf_permuted_expert_bytes(
+                            dn_raw, dn_exp_bytes, c * e_loc + e_off, exp_batch, layer_perm
+                        ),
                         dn_info.ggml_type,
                     )
                     for c in range(num_chips)
@@ -1454,7 +1516,8 @@ def stream_load_inkling2_v3(
             if progress_cb is not None:
                 progress_cb(l_idx + 1, num_layers, t_dl, t_q)
             elapsed = time.perf_counter() - t_total
-            m_gib = devices[0].memory_stats()["bytes_in_use"] / 1024**3
+            m_stats = devices[0].memory_stats() or {}
+            m_gib = m_stats.get("bytes_in_use", 0) / 1024**3
             print(
                 f"[r2_loader] Layer {l_idx + 1:2d}/{num_layers} done "
                 f"(fetch={t_dl:.2f}s, tpu_quant={t_q:.2f}s, elapsed={elapsed:.1f}s, "
@@ -1511,10 +1574,12 @@ def stream_load_inkling2_v3(
     jax.clear_caches()
 
     total_s = time.perf_counter() - t_total
-    m_final = devices[0].memory_stats()["bytes_in_use"] / 1024**3
+    m_final_stats = devices[0].memory_stats() or {}
+    m_final = m_final_stats.get("bytes_in_use", 0) / 1024**3
+    m_limit = m_final_stats.get("bytes_limit", 0) / 1024**3
     print(
         f"[r2_loader] COMPLETE: {num_layers}L abliterated Inkling 2 Small loaded in {total_s:.1f}s "
-        f"(chip0 HBM in use: {m_final:.2f} / {devices[0].memory_stats()['bytes_limit']/1024**3:.2f} GiB)",
+        f"(chip0 HBM in use: {m_final:.2f} / {m_limit:.2f} GiB)",
         flush=True,
     )
 
@@ -1538,6 +1603,7 @@ def stream_load_inkling2_v3(
         route_scale=float(md.get("inkling2.expert_weights_scale", 8.0)),
         final_logit_softcapping=float(md.get("inkling2.final_logit_softcapping", 30.0)),
         unpadded_vocab_size=unpadded_vocab,
+        expert_permutation_sha256=perm_sha,
     )
 
 

@@ -69,6 +69,9 @@ from models.inkling2_small.loader.gguf_stream_loader import (
     download_file_parallel,
     fetch_bytes_parallel,
 )
+from models.inkling2_small.serving.moe_expert_load_tracker import (
+    IDENTITY_EXPERT_PERMUTATION_SHA256,
+)
 
 CHECKPOINT_FORMAT_VERSION = "torad-tpu-sharded-v1"
 LAYOUT_VERSION = "torad-layout-v1"
@@ -787,6 +790,18 @@ def _iter_named_leaves(
     return leaves
 
 
+def _normalize_expert_permutation_sha256(value: Any) -> str:
+    """Normalize and validate an `expert_permutation_sha256` tag (`'identity'` or 64-hex SHA-256)."""
+    if value is None:
+        return IDENTITY_EXPERT_PERMUTATION_SHA256
+    s = str(value).strip().lower()
+    if not s or s == IDENTITY_EXPERT_PERMUTATION_SHA256:
+        return IDENTITY_EXPERT_PERMUTATION_SHA256
+    if len(s) != 64 or any(c not in "0123456789abcdef" for c in s):
+        raise ValueError(f"Invalid expert_permutation_sha256: {value!r}")
+    return s
+
+
 def _reconstruct_pytrees(
     arrays_by_name: dict[str, jax.Array | None],
     manifest: dict[str, Any],
@@ -809,6 +824,11 @@ def _reconstruct_pytrees(
     moe = moe_cls(**{f: arrays_by_name[f"main.moe.{f}"] for f in moe_cls._fields})
 
     ms = manifest["main_scalars"]
+    perm_sha = _normalize_expert_permutation_sha256(
+        manifest.get("expert_permutation_sha256")
+        if "expert_permutation_sha256" in manifest
+        else ms.get("expert_permutation_sha256")
+    )
     weights = Inkling2WeightsV3(
         token_embd=arrays_by_name["main.token_embd"],
         token_embd_norm=arrays_by_name["main.token_embd_norm"],
@@ -829,6 +849,7 @@ def _reconstruct_pytrees(
         route_scale=float(ms["route_scale"]),
         final_logit_softcapping=float(ms["final_logit_softcapping"]),
         unpadded_vocab_size=int(ms["unpadded_vocab_size"]),
+        expert_permutation_sha256=perm_sha,
     )
 
     dspark_w: TunedDSparkWeightsV3 | None = None
@@ -876,6 +897,7 @@ class CheckpointSaveReport:
     num_objects: int
     elapsed_seconds: float
     throughput_mb_s: float
+    expert_permutation_sha256: str = IDENTITY_EXPERT_PERMUTATION_SHA256
 
 
 def _choose_axis0_slices(per_chip_shape: tuple[int, ...], total_nbytes: int, max_chunk_bytes: int) -> list[tuple[int, int]]:
@@ -901,6 +923,7 @@ def save_sharded_checkpoint(
     tokenizer_path: str | Path | None = None,
     source_main: str | None = None,
     source_dspark: str | None = None,
+    expert_permutation_sha256: str | None = None,
     bundle_threshold_bytes: int = DEFAULT_BUNDLE_THRESHOLD_BYTES,
     max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
     max_upload_workers: int = 32,
@@ -912,6 +935,11 @@ def save_sharded_checkpoint(
     Writes `manifest.json` LAST so an interrupted upload is never treated as a valid checkpoint.
     """
     t0 = time.perf_counter()
+    perm_sha = _normalize_expert_permutation_sha256(
+        expert_permutation_sha256
+        if expert_permutation_sha256 is not None
+        else getattr(weights, "expert_permutation_sha256", IDENTITY_EXPERT_PERMUTATION_SHA256)
+    )
     num_chips = int(weights.token_embd.shape[0])
     moe_sharding = "tp4" if isinstance(weights.moe, W4A8TP4ExpertWeights) else "ep4"
     leaves = _iter_named_leaves(weights, dspark_weights)
@@ -1061,6 +1089,7 @@ def save_sharded_checkpoint(
         "format_version": CHECKPOINT_FORMAT_VERSION,
         "layout_version": LAYOUT_VERSION,
         "quantizer_revision": QUANTIZER_REVISION,
+        "expert_permutation_sha256": perm_sha,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "num_chips": num_chips,
         "moe_sharding": moe_sharding,
@@ -1094,6 +1123,7 @@ def save_sharded_checkpoint(
         num_objects=num_objects,
         elapsed_seconds=elapsed,
         throughput_mb_s=tp_mb_s,
+        expert_permutation_sha256=perm_sha,
     )
 
 
@@ -1579,6 +1609,7 @@ class CheckpointLoadReport:
     total_bytes: int
     elapsed_seconds: float
     throughput_mb_s: float
+    expert_permutation_sha256: str = IDENTITY_EXPERT_PERMUTATION_SHA256
 
 
 def load_sharded_checkpoint(
@@ -1597,6 +1628,7 @@ def load_sharded_checkpoint(
     cache_tag: Optional[str] = None,
     allow_legacy_cache_fallback: bool = False,
     large_tensor_isolate_bytes: int = _DEFAULT_LARGE_TENSOR_ISOLATE_BYTES,
+    expected_expert_permutation_sha256: str | None = None,
 ) -> tuple[Inkling2WeightsV3, TunedDSparkWeightsV3 | None, Path | None, CheckpointLoadReport]:
     """Stream weights from a checkpoint directly to TPU HBM without staging them on disk.
 
@@ -1617,6 +1649,7 @@ def load_sharded_checkpoint(
             prefix, mesh, load_dspark, tokenizer_dst, max_chunk_workers,
             range_workers_per_chunk, max_prefetch_chunks, verify_sha256,
             use_multiproc_shm, shm_min_total_bytes, large_tensor_isolate_bytes,
+            expected_expert_permutation_sha256,
         )
 
 
@@ -1632,6 +1665,7 @@ def _load_sharded_weights(
     use_multiproc_shm: bool,
     shm_min_total_bytes: int,
     large_tensor_isolate_bytes: int = _DEFAULT_LARGE_TENSOR_ISOLATE_BYTES,
+    expected_expert_permutation_sha256: str | None = None,
 ) -> tuple[Inkling2WeightsV3, TunedDSparkWeightsV3 | None, Path | None, CheckpointLoadReport]:
     t0 = time.perf_counter()
     manifest_raw = _read_small_object(prefix, MANIFEST_FILENAME)
@@ -1656,6 +1690,18 @@ def _load_sharded_weights(
             f"Incompatible checkpoint quantizer_revision={quantizer!r} at {prefix!r}; "
             f"expected {QUANTIZER_REVISION!r}."
         )
+    manifest_perm_sha = _normalize_expert_permutation_sha256(
+        manifest.get("expert_permutation_sha256")
+    )
+    if expected_expert_permutation_sha256 is not None:
+        expected_perm = _normalize_expert_permutation_sha256(
+            expected_expert_permutation_sha256
+        )
+        if manifest_perm_sha != expected_perm:
+            raise ValueError(
+                f"Incompatible checkpoint expert_permutation_sha256={manifest_perm_sha!r} "
+                f"at {prefix!r}; expected {expected_perm!r}."
+            )
 
     devices = list(jax.devices())
     num_chips = int(manifest["num_chips"])
@@ -2056,6 +2102,7 @@ def _load_sharded_weights(
             total_bytes=bytes_loaded,
             elapsed_seconds=elapsed,
             throughput_mb_s=tp_mb_s,
+            expert_permutation_sha256=manifest_perm_sha,
         ),
     )
 
@@ -2569,6 +2616,8 @@ def maybe_restore_compile_cache_from_checkpoint(
 def compute_weights_digest(
     weights: Inkling2WeightsV3,
     dspark_weights: TunedDSparkWeightsV3 | None = None,
+    *,
+    expert_permutation_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Compute a zero-HBM-spike per-leaf bit-sensitive fingerprint across all chips.
 
@@ -2577,8 +2626,14 @@ def compute_weights_digest(
     squares, each leaf also carries a position-weighted sum
     `sum(bit_pattern[i] * (((i * 2654435761) & 0xFFFF) + 1))` with the index running over the
     flattened logical order across all chips, so any permutation, transpose, or nibble swap
-    changes the digest.
+    changes the digest. Also mixes `expert_permutation_sha256` into the top-level canonical
+    `digest_sha256` so prefix-cache snapshots invalidate whenever the expert permutation changes.
     """
+    perm_sha = _normalize_expert_permutation_sha256(
+        expert_permutation_sha256
+        if expert_permutation_sha256 is not None
+        else getattr(weights, "expert_permutation_sha256", IDENTITY_EXPERT_PERMUTATION_SHA256)
+    )
     num_chips = int(weights.token_embd.shape[0])
     leaves = _iter_named_leaves(weights, dspark_weights)
     out: dict[str, Any] = {}
@@ -2675,11 +2730,12 @@ def compute_weights_digest(
             "chip_stats": chip_stats,
             "pos_digest": pos_stats,
         }
-    return {
+    digest: dict[str, Any] = {
         "digest_version": 2,
         "position_weight": "((i * 2654435761) & 0xFFFF) + 1",
         "layout_version": LAYOUT_VERSION,
         "quantizer_revision": QUANTIZER_REVISION,
+        "expert_permutation_sha256": perm_sha,
         "leaves": out,
         "main_scalars": {f: getattr(weights, f) for f in _MAIN_SCALAR_FIELDS},
         "dspark_scalars": (
@@ -2688,6 +2744,178 @@ def compute_weights_digest(
             else None
         ),
     }
+    canonical = json.dumps(digest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest["digest_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return digest
+
+
+def compute_prefix_snapshot_root_hash(
+    *,
+    expert_permutation_sha256: str | None = None,
+    weights_digest: dict[str, Any] | str | None = None,
+    layout_version: str = LAYOUT_VERSION,
+    quantizer_revision: str = QUANTIZER_REVISION,
+) -> bytes:
+    """Derive a 32-byte prefix-cache root hash bound to checkpoint layout & expert permutation.
+
+    Salting `V3PagePrefixCache` / `hash_page` chains with this root ensures any change in
+    `expert_permutation_sha256` (which alters MoE `psum` reduction order) or checkpoint weights
+    automatically misses and invalidates stale prefix KV pages and `CompactBoundarySnapshotV3`s.
+    """
+    if isinstance(weights_digest, dict):
+        perm_raw = (
+            expert_permutation_sha256
+            if expert_permutation_sha256 is not None
+            else weights_digest.get("expert_permutation_sha256")
+        )
+        perm_sha = _normalize_expert_permutation_sha256(perm_raw)
+        wd_sha = str(weights_digest.get("digest_sha256") or "")
+        if not wd_sha:
+            wd_sha = hashlib.sha256(
+                json.dumps(weights_digest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+        layout_v = str(weights_digest.get("layout_version") or layout_version)
+        quant_v = str(weights_digest.get("quantizer_revision") or quantizer_revision)
+    elif isinstance(weights_digest, str):
+        perm_sha = _normalize_expert_permutation_sha256(expert_permutation_sha256)
+        wd_sha = weights_digest.strip()
+        layout_v = str(layout_version)
+        quant_v = str(quantizer_revision)
+    else:
+        perm_sha = _normalize_expert_permutation_sha256(expert_permutation_sha256)
+        wd_sha = ""
+        layout_v = str(layout_version)
+        quant_v = str(quantizer_revision)
+
+    payload = json.dumps(
+        {
+            "domain": "torad-prefix-snapshot-root-v1",
+            "layout_version": layout_v,
+            "quantizer_revision": quant_v,
+            "expert_permutation_sha256": perm_sha,
+            "weights_digest_sha256": wd_sha,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).digest()
+
+
+def build_snapshot_checkpoint_metadata(
+    weights_or_digest: Inkling2WeightsV3 | dict[str, Any],
+    *,
+    expert_permutation_sha256: str | None = None,
+) -> dict[str, str]:
+    """Return canonical checkpoint metadata to attach to prefix-cache / boundary snapshots."""
+    if isinstance(weights_or_digest, dict):
+        perm_raw = (
+            expert_permutation_sha256
+            if expert_permutation_sha256 is not None
+            else weights_or_digest.get("expert_permutation_sha256")
+        )
+        perm_sha = _normalize_expert_permutation_sha256(perm_raw)
+        layout_v = str(weights_or_digest.get("layout_version") or LAYOUT_VERSION)
+        quant_v = str(weights_or_digest.get("quantizer_revision") or QUANTIZER_REVISION)
+        wd_sha = str(
+            weights_or_digest.get("digest_sha256")
+            or weights_or_digest.get("weights_digest_sha256")
+            or ""
+        )
+        root = compute_prefix_snapshot_root_hash(
+            expert_permutation_sha256=perm_sha,
+            weights_digest=wd_sha or None,
+            layout_version=layout_v,
+            quantizer_revision=quant_v,
+        )
+    else:
+        perm_raw = (
+            expert_permutation_sha256
+            if expert_permutation_sha256 is not None
+            else getattr(weights_or_digest, "expert_permutation_sha256", IDENTITY_EXPERT_PERMUTATION_SHA256)
+        )
+        perm_sha = _normalize_expert_permutation_sha256(perm_raw)
+        layout_v = LAYOUT_VERSION
+        quant_v = QUANTIZER_REVISION
+        wd_sha = ""
+        root = compute_prefix_snapshot_root_hash(
+            expert_permutation_sha256=perm_sha,
+            layout_version=layout_v,
+            quantizer_revision=quant_v,
+        )
+
+    meta = {
+        "layout_version": layout_v,
+        "quantizer_revision": quant_v,
+        "expert_permutation_sha256": perm_sha,
+        "prefix_root_sha256": root.hex(),
+    }
+    if wd_sha:
+        meta["weights_digest_sha256"] = wd_sha
+    return meta
+
+
+def validate_snapshot_checkpoint_compatibility(
+    snapshot_meta: dict[str, Any] | None,
+    active_checkpoint: dict[str, Any],
+) -> None:
+    """Raise `ValueError` if a cached prefix/boundary snapshot is incompatible with `active_checkpoint`.
+
+    Legacy snapshots lacking `expert_permutation_sha256` default to `'identity'`, so loading them
+    against a permuted checkpoint raises immediately instead of silently reusing mismatched `psum`
+    boundary states.
+    """
+    snap = snapshot_meta if isinstance(snapshot_meta, dict) else {}
+    active_perm = _normalize_expert_permutation_sha256(
+        active_checkpoint.get("expert_permutation_sha256")
+    )
+    snap_perm = _normalize_expert_permutation_sha256(
+        snap.get("expert_permutation_sha256")
+    )
+    if snap_perm != active_perm:
+        raise ValueError(
+            f"Stale snapshot expert_permutation_sha256={snap_perm!r} does not match "
+            f"active checkpoint {active_perm!r}"
+        )
+
+    for key in ("layout_version", "quantizer_revision"):
+        active_val = active_checkpoint.get(key)
+        snap_val = snap.get(key)
+        if active_val is not None and snap_val is not None and str(snap_val) != str(active_val):
+            raise ValueError(
+                f"Stale snapshot {key}={snap_val!r} does not match active checkpoint {active_val!r}"
+            )
+
+    active_wd = str(
+        active_checkpoint.get("digest_sha256")
+        or active_checkpoint.get("weights_digest_sha256")
+        or ""
+    )
+    snap_wd = str(snap.get("weights_digest_sha256") or snap.get("digest_sha256") or "")
+    if active_wd and snap_wd and snap_wd != active_wd:
+        raise ValueError(
+            f"Stale snapshot weights_digest_sha256={snap_wd!r} does not match "
+            f"active checkpoint {active_wd!r}"
+        )
+
+    active_root = str(active_checkpoint.get("prefix_root_sha256") or "")
+    snap_root = str(snap.get("prefix_root_sha256") or "")
+    if active_root and snap_root and snap_root != active_root:
+        raise ValueError(
+            f"Stale snapshot prefix_root_sha256={snap_root!r} does not match "
+            f"active checkpoint {active_root!r}"
+        )
+
+
+def is_snapshot_compatible_with_checkpoint(
+    snapshot_meta: dict[str, Any] | None,
+    active_checkpoint: dict[str, Any],
+) -> bool:
+    """Return True iff `snapshot_meta` matches `active_checkpoint` layout, digest, and permutation."""
+    try:
+        validate_snapshot_checkpoint_compatibility(snapshot_meta, active_checkpoint)
+        return True
+    except ValueError:
+        return False
 
 
 def verify_weights_exact_parity(
@@ -2720,6 +2948,14 @@ def verify_weights_exact_parity(
     for f in _MAIN_SCALAR_FIELDS:
         if getattr(ref_weights, f) != getattr(cand_weights, f):
             raise AssertionError(f"Scalar mismatch main.{f}: {getattr(ref_weights, f)} != {getattr(cand_weights, f)}")
+    ref_perm = _normalize_expert_permutation_sha256(
+        getattr(ref_weights, "expert_permutation_sha256", IDENTITY_EXPERT_PERMUTATION_SHA256)
+    )
+    cand_perm = _normalize_expert_permutation_sha256(
+        getattr(cand_weights, "expert_permutation_sha256", IDENTITY_EXPERT_PERMUTATION_SHA256)
+    )
+    if ref_perm != cand_perm:
+        raise AssertionError(f"expert_permutation_sha256 mismatch: {ref_perm!r} != {cand_perm!r}")
     if ref_dspark is not None and cand_dspark is not None:
         for f in _DSPARK_SCALAR_FIELDS:
             if getattr(ref_dspark, f) != getattr(cand_dspark, f):
@@ -2734,13 +2970,17 @@ __all__ = [
     "COMPILE_CACHE_META_NAME",
     "CheckpointLoadReport",
     "CheckpointSaveReport",
+    "IDENTITY_EXPERT_PERMUTATION_SHA256",
     "LAYOUT_VERSION",
     "MANIFEST_FILENAME",
     "QUANTIZER_REVISION",
     "TOKENIZER_FILENAME",
+    "build_snapshot_checkpoint_metadata",
+    "compute_prefix_snapshot_root_hash",
     "compute_weights_digest",
     "count_compile_cache_entries",
     "is_sharded_checkpoint_source",
+    "is_snapshot_compatible_with_checkpoint",
     "load_sharded_checkpoint",
     "maybe_restore_compile_cache_from_checkpoint",
     "pack_int4_to_u8_jax",
@@ -2748,5 +2988,6 @@ __all__ = [
     "snapshot_compile_cache_keys",
     "unpack_u8_to_int4_jax",
     "upload_compile_cache_to_checkpoint",
+    "validate_snapshot_checkpoint_compatibility",
     "verify_weights_exact_parity",
 ]
