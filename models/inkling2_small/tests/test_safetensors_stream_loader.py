@@ -301,6 +301,41 @@ def test_streaming_safetensors_converter_roundtrips_bit_exact_with_sharded_loade
         for f1 in sorted((out_ckpt / f"chip{c}").glob("*.bin")):
             assert f1.read_bytes() == (resaved_ckpt / f"chip{c}" / f1.name).read_bytes()
 
+    # Verify Spot-resilient `--resume`: simulate interrupted checkpoint with static + Layer 0 MoE chunks cached
+    resume_ckpt = tmp_path / "ckpt_resume"
+    stream_convert_safetensors_to_sharded_checkpoint(
+        source=str(st_dir),
+        dest_prefix=str(resume_ckpt),
+        dspark_source=None,
+        mmproj_source=None,
+        num_chips=4,
+        group_size=96,
+        exp_batch=4,
+        bundle_threshold_bytes=8 * 1024,    # forces token_embd & lm_head_i8 AND all MoE leaves into chunked slices
+        max_chunk_bytes=2 * 1024 * 1024,
+    )
+    # Delete manifest, bundles, and Layer 1 MoE chunks (`_s0001_0002.bin` / `_s0000_0002.bin` for 2-layer slices)
+    (resume_ckpt / "manifest.json").unlink()
+    for c in range(4):
+        (resume_ckpt / f"chip{c}" / "bundle.bin").unlink()
+        for p_bin in (resume_ckpt / f"chip{c}").glob("*_s0001_0002.bin"):
+            p_bin.unlink()
+
+    stream_convert_safetensors_to_sharded_checkpoint(
+        source=str(st_dir),
+        dest_prefix=str(resume_ckpt),
+        dspark_source=None,
+        mmproj_source=None,
+        num_chips=4,
+        group_size=96,
+        exp_batch=4,
+        bundle_threshold_bytes=8 * 1024,
+        max_chunk_bytes=2 * 1024 * 1024,
+        resume=True,
+    )
+    w3, ds3, _tok3, _rep3 = load_sharded_checkpoint(str(resume_ckpt), mesh=mesh, verify_sha256=True)
+    assert compute_weights_digest(w3, ds3) == digest_1
+
 
 def test_manifest_tamper_detected(tmp_path: Path) -> None:
     st_dir = tmp_path / "tamper"

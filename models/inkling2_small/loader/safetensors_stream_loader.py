@@ -535,6 +535,8 @@ def _make_cpu_parallel_moe_tp4_quantizer(
             dn_sc_u16 = np.ascontiguousarray(dn_sc_raw)
         return gu_u8_4, gu_sc_u16, dn_u8_4, dn_sc_u16
 
+    worker_pool = ThreadPoolExecutor(max_workers=min(24, num_threads), thread_name_prefix="moe-q4")
+
     def _run_batch(*args: np.ndarray):
         total_e = int(args[0].shape[0])
         sub = max(1, min(2, total_e))
@@ -576,10 +578,7 @@ def _make_cpu_parallel_moe_tp4_quantizer(
 
         if len(ranges) == 1:
             return _do_range(ranges[0])
-        # Cap concurrent L3-local workers to 24 (2 experts/worker -> <16 GiB RSS, zero NUMA thrash)
-        eff_workers = min(24, num_threads, len(ranges))
-        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-            parts = list(pool.map(_do_range, ranges))
+        parts = list(worker_pool.map(_do_range, ranges))
         return tuple(np.concatenate([p[idx] for p in parts], axis=1) for idx in range(4))
 
     return _run_batch
@@ -1265,6 +1264,7 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         per_chip_shape: tuple[int, ...],
         per_chip_raw_arrays: list[np.ndarray] | None,
     ) -> None:
+        nonlocal total_bytes, num_objects
         if per_chip_raw_arrays is None:
             null_entries.append({"name": name, "present": False})
             return
