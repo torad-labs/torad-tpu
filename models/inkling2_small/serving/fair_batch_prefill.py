@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Per-tenant fair scheduling, ragged packed prefill, and adaptive speculative decoding (TPU v3).
 
 Three scheduler-side pieces for the multi-tenant `v3` serving stack, designed to plug
@@ -37,6 +38,13 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
+from models.inkling2_small.serving.adaptive_chunked_prefill_planner import (
+    DEFAULT_DYNAMIC_CHUNK_SMOOTH_FACTOR,
+    QuadraticPrefillCostModel,
+    WARM_PREFILL_CHUNK_BUCKETS,
+    compute_dynamic_prefill_chunk_budget,
+)
+
 __all__ = [
     "PreemptionCandidate",
     "FairRequest",
@@ -45,6 +53,7 @@ __all__ = [
     "RaggedSessionSlice",
     "RaggedPrefillBatchV3",
     "pack_ragged_prefill_chunks_v3",
+    "dynamic_ragged_prefill_token_budget_v3",
     "RAGGED_PREFILL_BUCKETS",
     "BatchAwareDraftControllerV3",
     "expected_accepted_tokens",
@@ -351,11 +360,48 @@ class RaggedPrefillBatchV3:
         return out
 
 
-def _bucket_for(n: int) -> int:
-    for b in RAGGED_PREFILL_BUCKETS:
+def _bucket_for(n: int, buckets: Sequence[int] = RAGGED_PREFILL_BUCKETS) -> int:
+    ordered = tuple(sorted(set(int(b) for b in buckets)))
+    for b in ordered:
         if n <= b:
             return b
-    return RAGGED_PREFILL_BUCKETS[-1]
+    return ordered[-1]
+
+
+def dynamic_ragged_prefill_token_budget_v3(
+    requests: Sequence[RaggedPrefillRequest],
+    *,
+    max_total_tokens: int = 2048,
+    has_active_decode: bool = True,
+    active_decode_count: int = 1,
+    previous_token_budget: Optional[int] = None,
+    smooth_factor: float = DEFAULT_DYNAMIC_CHUNK_SMOOTH_FACTOR,
+    itl_budget_ms: Optional[float] = None,
+    decode_step_ms: Optional[float] = None,
+    cost_model: Optional[QuadraticPrefillCostModel] = None,
+    warm_buckets: Sequence[int] = WARM_PREFILL_CHUNK_BUCKETS,
+) -> int:
+    """Compute an SGLang context-depth-aware warm token budget for a ragged prefill batch.
+
+    Uses the deepest non-empty request's `start_pos` as the KV scan depth `L` so a single ragged
+    forward pass never violates the active decode ITL SLO on 200K-300K prompts while allowing full
+    `2048`-token chunks when decode is idle.
+    """
+    if max_total_tokens < 1:
+        raise ValueError(f"max_total_tokens must be >= 1, got {max_total_tokens}")
+    deepest_pos = max((max(0, int(r.start_pos)) for r in requests if len(r.token_ids) > 0), default=0)
+    return compute_dynamic_prefill_chunk_budget(
+        deepest_pos,
+        has_active_decode=bool(has_active_decode),
+        active_decode_count=max(0, int(active_decode_count)) if has_active_decode else 0,
+        base_budget=min(int(max_total_tokens), int(RAGGED_PREFILL_BUCKETS[-1])),
+        previous_budget=previous_token_budget,
+        smooth_factor=smooth_factor,
+        itl_budget_ms=itl_budget_ms,
+        decode_step_ms=decode_step_ms,
+        cost_model=cost_model,
+        warm_buckets=warm_buckets,
+    )
 
 
 def pack_ragged_prefill_chunks_v3(
@@ -363,21 +409,53 @@ def pack_ragged_prefill_chunks_v3(
     *,
     max_total_tokens: int = 2048,
     page_size: int = 1024,
+    has_active_decode: bool = False,
+    active_decode_count: int = 0,
+    previous_token_budget: Optional[int] = None,
+    smooth_factor: float = DEFAULT_DYNAMIC_CHUNK_SMOOTH_FACTOR,
+    itl_budget_ms: Optional[float] = None,
+    decode_step_ms: Optional[float] = None,
+    cost_model: Optional[QuadraticPrefillCostModel] = None,
+    allow_chunk_truncation: bool = False,
+    warm_buckets: Sequence[int] = WARM_PREFILL_CHUNK_BUCKETS,
 ) -> RaggedPrefillBatchV3:
     """Pack up to `max_total_tokens` tokens from `requests` into one ragged prefill batch.
 
     Requests are packed greedily in input order; ones that do not fit within
-    `max_total_tokens` are returned in `skipped_sessions` for the next step. Padding
-    fills up to the next bucket in `(16, 32, ..., 2048)`.
+    `max_total_tokens` are returned in `skipped_sessions` for the next step (or truncated
+    in-place to the remaining budget when `allow_chunk_truncation=True`). When
+    `has_active_decode=True` (or `active_decode_count > 0`), dynamically clamps the packing
+    budget to a context-depth-safe warm hardware bucket in `warm_buckets`.
     """
     if max_total_tokens < 1:
         raise ValueError(f"max_total_tokens must be >= 1, got {max_total_tokens}")
     if page_size < 1:
         raise ValueError(f"page_size must be >= 1, got {page_size}")
-    max_bucket = min(max_total_tokens, RAGGED_PREFILL_BUCKETS[-1])
+
+    active_dec = bool(has_active_decode) or int(active_decode_count) > 0
+    if active_dec:
+        eff_dec_count = max(1, int(active_decode_count))
+        effective_max_total = dynamic_ragged_prefill_token_budget_v3(
+            requests,
+            max_total_tokens=max_total_tokens,
+            has_active_decode=True,
+            active_decode_count=eff_dec_count,
+            previous_token_budget=previous_token_budget,
+            smooth_factor=smooth_factor,
+            itl_budget_ms=itl_budget_ms,
+            decode_step_ms=decode_step_ms,
+            cost_model=cost_model,
+            warm_buckets=warm_buckets,
+        )
+        max_bucket = min(int(max_total_tokens), effective_max_total, RAGGED_PREFILL_BUCKETS[-1])
+        pad_buckets: Sequence[int] = warm_buckets
+    else:
+        effective_max_total = int(max_total_tokens)
+        max_bucket = min(effective_max_total, RAGGED_PREFILL_BUCKETS[-1])
+        pad_buckets = RAGGED_PREFILL_BUCKETS
 
     # Place greedily: alignment padding comes from the pad region, not the budget.
-    placements: list[tuple[RaggedPrefillRequest, int]] = []
+    placements: list[tuple[RaggedPrefillRequest, int, int]] = []
     skipped: list[str] = []
     cursor = 0
     total = 0
@@ -389,20 +467,26 @@ def pack_ragged_prefill_chunks_v3(
         start = cursor
         if req.align_to_page_boundary:
             start = -(-cursor // page_size) * page_size
-        if start + n > max_bucket:
-            if not req.align_to_page_boundary and cursor + n <= max_bucket:
-                start = cursor
-            elif req.align_to_page_boundary and cursor + n <= max_bucket:
+        take = n
+        if start + take > max_bucket:
+            if cursor + take <= max_bucket:
                 # Alignment overflowed but the raw tokens fit; place unaligned.
                 start = cursor
+            elif allow_chunk_truncation and cursor < max_bucket:
+                if start >= max_bucket:
+                    start = cursor
+                take = max_bucket - start
             else:
                 skipped.append(req.session_id)
                 continue
-        placements.append((req, start))
-        cursor = start + n
-        total += n
+        if take <= 0:
+            skipped.append(req.session_id)
+            continue
+        placements.append((req, start, take))
+        cursor = start + take
+        total += take
 
-    padded = _bucket_for(max(cursor, 1))
+    padded = _bucket_for(max(cursor, 1), buckets=pad_buckets)
 
     tok = np.zeros((1, padded), dtype=np.int32)
     qpos = np.zeros((1, padded), dtype=np.int32)
@@ -413,17 +497,16 @@ def pack_ragged_prefill_chunks_v3(
     vmask = np.zeros((1, padded), dtype=bool)
 
     slices: list[RaggedSessionSlice] = []
-    for seg_id, (req, start) in enumerate(placements):
-        n = len(req.token_ids)
-        end = start + n
-        tok[0, start:end] = np.asarray(req.token_ids, dtype=np.int32)
-        qpos[0, start:end] = np.arange(req.start_pos, req.start_pos + n, dtype=np.int32)
+    for seg_id, (req, start, take) in enumerate(placements):
+        end = start + take
+        tok[0, start:end] = np.asarray(req.token_ids[:take], dtype=np.int32)
+        qpos[0, start:end] = np.arange(req.start_pos, req.start_pos + take, dtype=np.int32)
         slots[0, start:end] = int(req.slot_id)
         seg[0, start:end] = seg_id
         vmask[0, start:end] = True
 
         page_table = req.page_table
-        for j in range(n):
+        for j in range(take):
             gpos = req.start_pos + j
             logical_page = gpos // page_size
             if page_table is None:
@@ -441,15 +524,15 @@ def pack_ragged_prefill_chunks_v3(
         prompt_total = (
             req.prompt_total_tokens
             if req.prompt_total_tokens is not None
-            else req.start_pos + n
+            else req.start_pos + len(req.token_ids)
         )
         slices.append(
             RaggedSessionSlice(
                 session_id=req.session_id,
                 start_idx=start,
-                count=n,
+                count=take,
                 last_idx=end - 1,
-                completes_prompt=req.start_pos + n >= prompt_total,
+                completes_prompt=req.start_pos + take >= prompt_total,
             )
         )
 
@@ -472,7 +555,7 @@ def pack_ragged_prefill_chunks_v3(
         session_slices=tuple(slices),
         padded_chunk=padded,
         n_sessions=len(slices),
-        max_total_tokens=max_total_tokens,
+        max_total_tokens=effective_max_total,
         skipped_sessions=tuple(skipped),
         page_size=page_size,
     )
