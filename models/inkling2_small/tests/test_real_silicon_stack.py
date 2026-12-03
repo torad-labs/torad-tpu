@@ -773,7 +773,7 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
     for _ in range(9):
         tp = eng.decode_step_plain(["par-plain"], [tp])[0]
         plain_seq.append(tp)
-    assert (1, 1, "greedy") in eng._plain_decode_fns
+    assert (1, 1, "full_vocab") in eng._plain_decode_fns
     eng.close_session("par-plain")
 
     td = eng.prefill("par-dspark", prompt, temperature=0.0)
@@ -782,7 +782,7 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
         em = eng.decode_step_dspark(["par-dspark"], [td])[0]
         dspark_seq.extend(em)
         td = em[-1]
-    assert (1, 1, "greedy") in eng._fused_dspark_fns
+    assert (1, 1, "full_vocab") in eng._fused_dspark_fns
     eng.close_session("par-dspark")
     assert dspark_seq[: len(plain_seq)] == plain_seq, (
         f"Plain vs fused DSpark greedy mismatch!\nplain ={plain_seq}\ndspark={dspark_seq[:len(plain_seq)]}"

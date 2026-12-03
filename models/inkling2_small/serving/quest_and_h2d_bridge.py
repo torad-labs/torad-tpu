@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Batched Host->HBM KV page restore & Quest sparse Far-KV lifecycle bridge (`quest_and_h2d_bridge.py`).
 
 Provides two high-leverage serving primitives ready for `LiveTPUv3Engine`:
@@ -240,6 +241,35 @@ def reset_quest_page_bounds_v3(
     return QuestPageBoundsV3(k_min=k_min, k_max=k_max)
 
 
+def _outward_round_bounds(
+    k_min_f32: jax.Array,
+    k_max_f32: jax.Array,
+    out_dtype: jnp.dtype,
+) -> tuple[jax.Array, jax.Array]:
+    """Round bounding boxes OUTWARD to `out_dtype` (round-to-nearest-even can otherwise pull a bound inward).
+
+    `k_min` is rounded toward `-inf` (decremented one ulp when nearest-even rounded it upward past the f32
+    value), `k_max` toward `+inf`. Only moves a bound when the plain cast landed strictly inside the true
+    f32 interval, so exactly-representable bounds are unchanged and the result is always a superset of
+    the true f32 interval — a true mathematical upper bound is preserved for the Quest sum.
+    """
+    k_min_lo = k_min_f32.astype(out_dtype)
+    k_max_hi = k_max_f32.astype(out_dtype)
+    neg_inf = jnp.full(k_min_lo.shape, -jnp.inf, dtype=out_dtype)
+    pos_inf = jnp.full(k_max_hi.shape, jnp.inf, dtype=out_dtype)
+    k_min_out = jnp.where(
+        k_min_lo.astype(jnp.float32) > k_min_f32,
+        jnp.nextafter(k_min_lo, neg_inf),
+        k_min_lo,
+    )
+    k_max_out = jnp.where(
+        k_max_hi.astype(jnp.float32) < k_max_f32,
+        jnp.nextafter(k_max_hi, pos_inf),
+        k_max_hi,
+    )
+    return k_min_out, k_max_out
+
+
 def restored_page_quest_bounds_v3(
     g: Any,
     layer_idx: jax.Array,
@@ -254,7 +284,9 @@ def restored_page_quest_bounds_v3(
     basis with per-token `k_tok_scales` `(..., H_kv, P)`; `layer_idx`/`phys_idx` index the leading
     axes of `g.quest_k_min` exactly as the page scatter indexes `g.k_pages` (`mode="drop"` honoured).
     """
-    k_min, k_max = compute_page_k_bounds_v3(k_pages, k_tok_scales, dtype=g.quest_k_min.dtype)
+    k_min_f32, k_max_f32 = compute_page_k_bounds_v3(k_pages, k_tok_scales, dtype=jnp.float32)
+    dt = getattr(g.quest_k_min, "dtype", jnp.float32)
+    k_min, k_max = _outward_round_bounds(k_min_f32, k_max_f32, dt)
     return {
         "quest_k_min": g.quest_k_min.at[layer_idx, phys_idx].set(k_min, mode="drop"),
         "quest_k_max": g.quest_k_max.at[layer_idx, phys_idx].set(k_max, mode="drop"),

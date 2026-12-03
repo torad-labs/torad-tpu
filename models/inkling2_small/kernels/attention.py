@@ -53,19 +53,20 @@ def quantize_kv_tokens(
     v: jax.Array,
     *,
     dtype: jnp.dtype = jnp.int8,
+    scale_dtype: jnp.dtype = jnp.bfloat16,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Per-token per-head symmetric quantization of K and V to `int8` (`[-127,127]`) or `int4` (`[-7,7]`).
 
     Args:
         k, v: `(..., H_kv, HEAD_DIM)` float/bf16.
     Returns:
-        `(k_q, k_sc, v_q, v_sc)` where `k_sc, v_sc` have shape `(..., H_kv)` `bf16`.
+        `(k_q, k_sc, v_q, v_sc)` where `k_sc, v_sc` have shape `(..., H_kv)` and dtype `scale_dtype`.
     """
     qmax = 7.0 if dtype == jnp.int4 else 127.0
     k_f = k.astype(jnp.float32)
     v_f = v.astype(jnp.float32)
-    k_sc = jnp.maximum(jnp.max(jnp.abs(k_f), axis=-1) / qmax, 1e-12).astype(jnp.bfloat16)
-    v_sc = jnp.maximum(jnp.max(jnp.abs(v_f), axis=-1) / qmax, 1e-12).astype(jnp.bfloat16)
+    k_sc = jnp.maximum(jnp.max(jnp.abs(k_f), axis=-1) / qmax, 1e-12).astype(scale_dtype)
+    v_sc = jnp.maximum(jnp.max(jnp.abs(v_f), axis=-1) / qmax, 1e-12).astype(scale_dtype)
     k_q = jnp.clip(jnp.rint(k_f / k_sc.astype(jnp.float32)[..., None]), -qmax, qmax).astype(dtype)
     v_q = jnp.clip(jnp.rint(v_f / v_sc.astype(jnp.float32)[..., None]), -qmax, qmax).astype(dtype)
     return k_q, k_sc, v_q, v_sc
@@ -126,7 +127,7 @@ def global_num_far_pages_v3(q_pos_min: jax.Array, *, page_size: int = BLOCKSPEC_
 
 
 # ---------------------------------------------------------------------------
-# BlockSpec Far-Page Split-K Pallas Kernel (Dynamic Grid Bound + Shared Prefix)
+# Far-Page Split-K Pallas Kernel (Per-Split DMA + Shared Prefix)
 # ---------------------------------------------------------------------------
 def _far_splitk_ref(
     q_padded: jax.Array,
@@ -212,17 +213,13 @@ def blockspec_far_splitk_pallas(
     use_pallas: bool | None = None,
     n_valid_q_rows: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """BlockSpec-pipelined strided Split-K Pallas attention over full far pages (`211-213 us` @ 291K!).
+    """Strided Split-K attention with a per-split loop over live far pages only.
 
-    Uses a dynamic `int32` scalar `active_pages_per_split` grid bound on axis 3 so a single compiled
-    kernel with static `max_pages = 288` (`294,912` tokens) executes only the active far-page iterations
-    without `PAGE_BUCKETS` recompilations or empty-page grid loops.
-
-    Supports either 4D `(num_pages, H_kv, P, D)` per-layer buffers (`layer_idx=None`) OR
-    5D `(L_glob, num_pages, H_kv, P, D)` stacked global KV pools (`layer_idx=l`) with zero copy!
-    Groups large `q_pad > 128` into up to `4` `128`-row MXU sub-tiles (`512` query rows per Pallas
-    program step, each with its own `(acc, m, l)` VMEM accumulator) so every streamed historical K/V
-    page is reused across 4 Q-tiles in VMEM — cutting cold 250K prefill KV HBM3 reads by **4x**!
+    At B=1, even and odd split IDs run on separate TensorCores; each split still visits
+    pages in order p * num_splits + split_id. Larger batches parallelize over rows.
+    KV DMA uses two VMEM slots to overlap the next live page load with the current page.
+    Both per-layer and stacked KV pools are supported, and up to four query tiles reuse
+    each streamed page.
     """
     is_5d = k_pages.ndim == 5
     if is_5d and layer_idx is None:
@@ -306,106 +303,126 @@ def blockspec_far_splitk_pallas(
 
     bt_i32 = block_tables.astype(jnp.int32)                             # (B, max_pages) in SMEM
     nfar_i32 = jnp.clip(num_far_pages.astype(jnp.int32), 0, max_pages)  # (B,) in SMEM
-    active_pages_per_split = jnp.maximum(
-        jnp.int32(1), (jnp.max(nfar_i32) + num_splits - 1) // num_splits
-    )                                                                   # dynamic scalar i32 >= 1
     layer_arr = jnp.asarray([0 if layer_idx is None else layer_idx], dtype=jnp.int32)
-    active_pps_arr = active_pages_per_split.reshape(1)                  # (1,) i32 in SMEM
     q_bf16 = q_padded.astype(jnp.bfloat16)
     scale_log2 = float(scale * LOG2E)
 
+    split_across_cores = bsz == 1 and num_splits > 1
+    splits_per_core = (num_splits + 1) // 2 if split_across_cores else num_splits
+    # For an odd split count the extra slot has its own output block, sliced off below.
+    # Mapping it onto a real split would race even if the kernel skipped the store.
+    out_splits = 2 * splits_per_core if split_across_cores else num_splits
+
+    def _batch_and_split(lead, split):
+        if split_across_cores:
+            return 0, split * 2 + lead
+        return lead, split
+
     def kernel_fn(
-        bt_smem,
-        nfar_smem,
-        layer_smem,
-        active_pps_smem,
-        q_ref,
-        k_ref,
-        v_ref,
-        ks_ref,
-        vs_ref,
-        acc_out_ref,
-        m_out_ref,
-        l_out_ref,
+        bt_smem, nfar_smem, layer_smem,
+        q_ref, k_hbm, v_hbm, ks_hbm, vs_hbm,
+        acc_out_ref, m_out_ref, l_out_ref,
+        k_vmem, v_vmem, ks_vmem, vs_vmem,
+        k_sem, v_sem, ks_sem, vs_sem,
         *scratches,
     ):
         acc_scrs = scratches[0:n_sub]
         m_scrs = scratches[n_sub : 2 * n_sub]
         l_scrs = scratches[2 * n_sub : 3 * n_sub]
+        b, split = _batch_and_split(pl.program_id(0), pl.program_id(2))
+        h = pl.program_id(1)
+        nfar = nfar_smem[b]
+        rem_pages = jnp.maximum(nfar - split, jnp.int32(0))
+        n_pages = jnp.where(
+            split < num_splits,
+            jax.lax.div(rem_pages + jnp.int32(num_splits - 1), jnp.int32(num_splits)),
+            jnp.int32(0),
+        )
 
-        b_idx = pl.program_id(0)
-        s_idx = pl.program_id(2)
-        p_idx = pl.program_id(3)
-        global_p = p_idx * num_splits + s_idx
-        nfar = nfar_smem[b_idx]
+        def _page_copies(i):
+            slot = i & 1
+            phys = bt_smem[b, i * num_splits + split]
+            index = (layer_smem[0], phys, h) if is_5d else (phys, h)
+            return (
+                pltpu.make_async_copy(k_hbm.at[index], k_vmem.at[slot], k_sem.at[slot]),
+                pltpu.make_async_copy(v_hbm.at[index], v_vmem.at[slot], v_sem.at[slot]),
+                pltpu.make_async_copy(ks_hbm.at[index], ks_vmem.at[slot], ks_sem.at[slot]),
+                pltpu.make_async_copy(vs_hbm.at[index], vs_vmem.at[slot], vs_sem.at[slot]),
+            )
 
-        @pl.when(p_idx == 0)
-        def _init():
+        @pl.when(n_pages > 0)
+        def _prefetch_first():
+            for copy in _page_copies(jnp.int32(0)):
+                copy.start()
+
+
+        for u in range(n_sub):
+            acc_scrs[u][...] = jnp.zeros((sub_rows, head_dim), dtype=jnp.float32)
+            m_scrs[u][...] = jnp.full((sub_rows, 128), NEG_INF, dtype=jnp.float32)
+            l_scrs[u][...] = jnp.zeros((sub_rows, 128), dtype=jnp.float32)
+
+        def _page_step(i, _):
+            slot = i & 1
+            for copy in _page_copies(i):
+                copy.wait()
+
+            @pl.when(i + 1 < n_pages)
+            def _prefetch_next():
+                for copy in _page_copies(i + 1):
+                    copy.start()
+
+            k_tile = k_vmem[slot].astype(jnp.bfloat16)
+            v_tile = v_vmem[slot].astype(jnp.bfloat16)
+            ks_tile = ks_vmem[slot, 0:1, :].astype(jnp.float32) * scale_log2
+            vs_tile = vs_vmem[slot, 0:1, :].astype(jnp.float32)
+
             for u in range(n_sub):
-                acc_scrs[u][...] = jnp.zeros((sub_rows, head_dim), dtype=jnp.float32)
-                m_scrs[u][...] = jnp.full((sub_rows, 128), NEG_INF, dtype=jnp.float32)
-                l_scrs[u][...] = jnp.zeros((sub_rows, 128), dtype=jnp.float32)
-
-        @pl.when(global_p < nfar)
-        def _body():
-            # Upcast streamed K/V page + scales ONCE in VMEM and reuse across all `n_sub` Q-tiles!
-            k_tile = (k_ref[0, 0, 0] if is_5d else k_ref[0, 0]).astype(jnp.bfloat16)
-            ks_tile = (ks_ref[0, 0, 0, 0:1, :] if is_5d else ks_ref[0, 0, 0:1, :]).astype(jnp.float32) * scale_log2
-            vs_tile = (vs_ref[0, 0, 0, 0:1, :] if is_5d else vs_ref[0, 0, 0:1, :]).astype(jnp.float32)
-            v_tile = (v_ref[0, 0, 0] if is_5d else v_ref[0, 0]).astype(jnp.bfloat16)
-
-            for u in range(n_sub):
-                q_tile = q_ref[0, 0] if n_sub == 1 else q_ref[0, 0, u * sub_rows : (u + 1) * sub_rows, :]
+                q_tile = q_ref[0, 0, u * sub_rows : (u + 1) * sub_rows, :]
                 logits2 = jax.lax.dot_general(
                     q_tile, k_tile, dimension_numbers=(((1,), (1,)), ((), ())),
                     preferred_element_type=jnp.float32,
-                ) * ks_tile  # (sub_rows, page_size)
+                ) * ks_tile
 
                 m_prev = m_scrs[u][:, 0:1]
-                p_max = jnp.max(logits2, axis=1, keepdims=True)
-                m_new = jnp.maximum(m_prev, p_max)
+                m_new = jnp.maximum(m_prev, jnp.max(logits2, axis=1, keepdims=True))
                 alpha = jnp.exp2(m_prev - m_new)
-                probs = jnp.exp2(logits2 - m_new)  # (sub_rows, page_size)
-
-                probs_vs = (probs * vs_tile).astype(jnp.bfloat16)
+                probs = jnp.exp2(logits2 - m_new)
                 pv = jax.lax.dot_general(
-                    probs_vs, v_tile, dimension_numbers=(((1,), (0,)), ((), ())),
+                    (probs * vs_tile).astype(jnp.bfloat16),
+                    v_tile, dimension_numbers=(((1,), (0,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
-
                 acc_scrs[u][...] = acc_scrs[u][...] * alpha + pv
                 l_new = l_scrs[u][:, 0:1] * alpha + jnp.sum(probs, axis=1, keepdims=True)
                 m_scrs[u][...] = jnp.broadcast_to(m_new, (sub_rows, 128))
                 l_scrs[u][...] = jnp.broadcast_to(l_new, (sub_rows, 128))
+            return None
 
-        @pl.when(p_idx == active_pps_smem[0] - 1)
-        def _store():
-            if n_sub == 1:
-                acc_out_ref[0, 0, 0] = acc_scrs[0][...]
-                l_0 = l_scrs[0][...]
-                m_out_ref[0, 0, 0] = jnp.where(l_0 > 0.0, m_scrs[0][...] * (1.0 / LOG2E), NEG_INF)
-                l_out_ref[0, 0, 0] = l_0
-            else:
-                acc_cat = jnp.concatenate([acc_scrs[u][...] for u in range(n_sub)], axis=0)
-                l_cat = jnp.concatenate([l_scrs[u][...] for u in range(n_sub)], axis=0)
-                m_cat = jnp.concatenate([m_scrs[u][...] for u in range(n_sub)], axis=0)
-                acc_out_ref[0, 0, 0] = acc_cat
-                m_out_ref[0, 0, 0] = jnp.where(l_cat > 0.0, m_cat * (1.0 / LOG2E), NEG_INF)
-                l_out_ref[0, 0, 0] = l_cat
+        jax.lax.fori_loop(jnp.int32(0), n_pages, _page_step, None)
+        # l=0 and acc=0 make the finite NEG_INF sentinel neutral in all-empty reductions.
+        if n_sub == 1:
+            l = l_scrs[0][...]
+            acc_out_ref[0, 0, 0] = acc_scrs[0][...]
+            m_out_ref[0, 0, 0] = jnp.where(l > 0, m_scrs[0][...] * (1.0 / LOG2E), NEG_INF)
+            l_out_ref[0, 0, 0] = l
+        else:
+            acc_cat = jnp.concatenate([acc_scrs[u][...] for u in range(n_sub)], axis=0)
+            l_cat = jnp.concatenate([l_scrs[u][...] for u in range(n_sub)], axis=0)
+            m_cat = jnp.concatenate([m_scrs[u][...] for u in range(n_sub)], axis=0)
+            acc_out_ref[0, 0, 0] = acc_cat
+            m_out_ref[0, 0, 0] = jnp.where(l_cat > 0, m_cat * (1.0 / LOG2E), NEG_INF)
+            l_out_ref[0, 0, 0] = l_cat
 
-    def _k_v_idx(b, h, s, p, bt_s, nfar_s, l_s, pps_s):
-        gp = p * num_splits + s
-        safe_p = jnp.minimum(gp, max_pages - 1)
-        phys = jnp.where(gp < nfar_s[b], bt_s[b, safe_p], 0)
-        return (l_s[0], phys, h, 0, 0) if is_5d else (phys, h, 0, 0)
+    def out_idx(lead, h, split, *_):
+        b, s = _batch_and_split(lead, split)
+        return b, s, h, 0, 0
 
-    kv_shape = (1, 1, 1, page_size, head_dim) if is_5d else (1, 1, page_size, head_dim)
-    sc_shape = (1, 1, 1, 8, page_size) if is_5d else (1, 1, 8, page_size)
-    out_idx = lambda b, h, s, p, bt_s, nf_s, l_s, pps_s: (b, s, h, 0, 0)
     scratch_list = (
-        [pltpu.VMEM((sub_rows, head_dim), jnp.float32) for _ in range(n_sub)]
-        + [pltpu.VMEM((sub_rows, 128), jnp.float32) for _ in range(n_sub)]
-        + [pltpu.VMEM((sub_rows, 128), jnp.float32) for _ in range(n_sub)]
+        [pltpu.VMEM((2, page_size, head_dim), a.dtype) for a in (k_pages, v_pages)]
+        + [pltpu.VMEM((2, 8, page_size), a.dtype) for a in (k_scales, v_scales)]
+        + [pltpu.SemaphoreType.DMA((2,)) for _ in range(4)]
+        + [pltpu.VMEM((sub_rows, head_dim), jnp.float32) for _ in range(n_sub)]
+        + [pltpu.VMEM((sub_rows, 128), jnp.float32) for _ in range(2 * n_sub)]
     )
 
     kv_bits = (
@@ -425,19 +442,16 @@ def blockspec_far_splitk_pallas(
     acc_s, m_s_128, l_s_128 = pl.pallas_call(
         kernel_fn,
         out_shape=(
-            jax.ShapeDtypeStruct((bsz, num_splits, h_kv, q_pad, head_dim), jnp.float32),
-            jax.ShapeDtypeStruct((bsz, num_splits, h_kv, q_pad, 128), jnp.float32),
-            jax.ShapeDtypeStruct((bsz, num_splits, h_kv, q_pad, 128), jnp.float32),
+            jax.ShapeDtypeStruct((bsz, out_splits, h_kv, q_pad, head_dim), jnp.float32),
+            jax.ShapeDtypeStruct((bsz, out_splits, h_kv, q_pad, 128), jnp.float32),
+            jax.ShapeDtypeStruct((bsz, out_splits, h_kv, q_pad, 128), jnp.float32),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=4,
-            grid=(bsz, h_kv, num_splits, active_pages_per_split),
+            num_scalar_prefetch=3,
+            grid=(2 if split_across_cores else bsz, h_kv, splits_per_core),
             in_specs=[
-                pl.BlockSpec((1, 1, q_pad, head_dim), lambda b, h, s, p, bt_s, nf_s, l_s, pps_s: (b, h, 0, 0)),
-                pl.BlockSpec(kv_shape, _k_v_idx),
-                pl.BlockSpec(kv_shape, _k_v_idx),
-                pl.BlockSpec(sc_shape, _k_v_idx),
-                pl.BlockSpec(sc_shape, _k_v_idx),
+                pl.BlockSpec((1, 1, q_pad, head_dim), lambda lead, h, s, *_: (_batch_and_split(lead, s)[0], h, 0, 0)),
+                *(pl.BlockSpec(memory_space=pltpu.HBM) for _ in range(4)),
             ],
             out_specs=(
                 pl.BlockSpec((1, 1, 1, q_pad, head_dim), out_idx),
@@ -446,15 +460,15 @@ def blockspec_far_splitk_pallas(
             ),
             scratch_shapes=scratch_list,
         ),
-        compiler_params=_mosaic_cparams(("parallel", "parallel", "parallel", "arbitrary")),
+        compiler_params=_mosaic_cparams(("parallel", "parallel", "parallel")),
         cost_estimate=pl.CostEstimate(
             flops=far_flops,
             transcendentals=far_trans,
             bytes_accessed=far_bytes,
         ),
-    )(bt_i32, nfar_i32, layer_arr, active_pps_arr, q_bf16, k_pages, v_pages, k_scales, v_scales)
+    )(bt_i32, nfar_i32, layer_arr, q_bf16, k_pages, v_pages, k_scales, v_scales)
 
-    return acc_s, m_s_128[..., 0], l_s_128[..., 0]
+    return acc_s[:, :num_splits], m_s_128[:, :num_splits, ..., 0], l_s_128[:, :num_splits, ..., 0]
 
 
 def blockspec_shared_prefix_splitk_pallas(
@@ -777,12 +791,14 @@ def global_paged_attention_v3(
     )
     if use_shared_prefix:
         sp_i32 = jnp.asarray(shared_prefix_pages, dtype=jnp.int32)
-        n_shared = jnp.clip(sp_i32, 0, jnp.min(num_far_pages))
+        has_far = num_far_pages > 0
+        min_positive = jnp.min(jnp.where(has_far, num_far_pages, far_max_pages))
+        n_shared = jnp.where(jnp.any(has_far), jnp.clip(sp_i32, 0, min_positive), 0)
         acc_sh, m_sh, l_sh = jax.lax.cond(
             n_shared > 0,
             lambda _: blockspec_shared_prefix_splitk_pallas(
                 q_h, k_pages, v_pages, k_scales, v_scales,
-                far_bt[0], n_shared,
+                far_bt[jnp.argmax(has_far)], n_shared,
                 layer_idx=layer_idx, num_splits=num_splits, scale=scale, use_pallas=use_pallas,
             ),
             _empty_far,
@@ -797,6 +813,10 @@ def global_paged_attention_v3(
             _empty_far,
             None,
         )
+        # Zero-far rows did not contribute to n_shared and must not attend that prefix.
+        m_sh = jnp.where(has_far[:, None, None], m_sh, NEG_INF)
+        l_sh = jnp.where(has_far[:, None, None], l_sh, 0)
+        acc_sh = jnp.where(has_far[:, None, None, None], acc_sh, 0)
         m_far = jnp.maximum(m_sh, m_pr)
         w_sh = jnp.exp2((m_sh - m_far) * LOG2E)
         w_pr = jnp.exp2((m_pr - m_far) * LOG2E)

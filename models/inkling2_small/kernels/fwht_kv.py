@@ -2147,8 +2147,8 @@ def run_mixed_trunk_swa_moe_layer_v3(
         dr_h = _l2_clip_v3(dr.reshape(bsz, q_d, h_q, D_REL), rel_clip_scale, REL_L2_CLIP_THRESHOLD)
 
         dkq, dksc, dvq, dvsc = quantize_kv_tokens(dk_h, dv_h, dtype=jnp.int8)
-        dk_new = dkq.astype(jnp.bfloat16) * dksc.astype(jnp.bfloat16)[..., None]
-        dv_new = dvq.astype(jnp.bfloat16) * dvsc.astype(jnp.bfloat16)[..., None]
+        dk_new = (dkq.astype(jnp.float32) * dksc.astype(jnp.float32)[..., None]).astype(jnp.bfloat16)
+        dv_new = (dvq.astype(jnp.float32) * dvsc.astype(jnp.float32)[..., None]).astype(jnp.bfloat16)
 
         d_attn = _local_causal_rel_sink_attention(
             dq_h, dr_h, ds, rel_bias_w,
@@ -2181,8 +2181,8 @@ def run_mixed_trunk_swa_moe_layer_v3(
         pr_h = _l2_clip_v3(pr.reshape(1, c_p, h_q, D_REL), rel_clip_scale, REL_L2_CLIP_THRESHOLD)
 
         pkq, pksc, pvq, pvsc = quantize_kv_tokens(pk_h, pv_h, dtype=jnp.int8)
-        pk_new = pkq.astype(jnp.bfloat16) * pksc.astype(jnp.bfloat16)[..., None]
-        pv_new = pvq.astype(jnp.bfloat16) * pvsc.astype(jnp.bfloat16)[..., None]
+        pk_new = (pkq.astype(jnp.float32) * pksc.astype(jnp.float32)[..., None]).astype(jnp.bfloat16)
+        pv_new = (pvq.astype(jnp.float32) * pvsc.astype(jnp.float32)[..., None]).astype(jnp.bfloat16)
 
         p_attn = _local_causal_rel_sink_attention(
             pq_h, pr_h, ps, rel_bias_w,
