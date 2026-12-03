@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Production 4-Chip TPU v5p-8 Live Inference Engine (v3: W4A8 MoE + BlockSpec 291K + Tuned DSpark).
 
 Executes the exact 48-layer Inkling 2 Small architecture (abliterated `Q3_K_M-imatrix` streamed
@@ -136,8 +137,15 @@ from models.inkling2_small.serving.memory_pressure_governor import (
     UnifiedMemoryPressureGovernorV3,
     probe_linux_host_memory_and_vmas,
 )
+from models.inkling2_small.serving.chat_format import CONTENT_TOOL_JSON
+from models.inkling2_small.serving.compact_snapshot_and_autopin import (
+    decompress_boundary_snapshot,
+)
 from models.inkling2_small.serving.moe_expert_load_tracker import EP4ExpertLoadAnalyzerV3
 from models.inkling2_small.serving.multi_source_draft_arbitrator import MultiSourceDraftArbitratorV3
+from models.inkling2_small.serving.multi_turn_session_affinity_predictor import (
+    AgentThinkTimePredictorV3,
+)
 from models.inkling2_small.serving.quest_page_budget_calibrator import AdaptiveQuestBudgetCalibratorV3
 from models.inkling2_small.serving.repo_span_drafter import SharedRepoSpanCorpusV3
 from models.inkling2_small.serving.spec_depth_autotuner import OnlineSpecDepthAutotunerV3
@@ -201,6 +209,7 @@ from models.inkling2_small.serving.quest_and_h2d_bridge import (
     update_quest_page_bounds_scatter_v3,
 )
 from models.inkling2_small.serving.session_parking import (
+    AsyncWriteThroughMirrorWorker,
     SubPageTailSnapshot,
     TurnAwarePrefixCacheV3,
     build_hybrid_extract_slot_boundary_tuple_fn,
@@ -3446,6 +3455,7 @@ class LiveSession:
     vision_spans: tuple[tuple[int, int, Any], ...] = ()
     pending_tier2_hashes: tuple[bytes, ...] = ()
     staged_tier2_pins: list[bytes] = field(default_factory=list)
+    prompt_token_count: int = 0
 
 
 def _serialize_engine_execution(method):
@@ -3718,11 +3728,17 @@ class LiveTPUv3Engine:
             else None
         )
         self._prefix_snapshot_stride = max(1, int(prefix_snapshot_stride_pages))
-        # Default compact_snapshots=False on high-RAM TPU hosts (avoids ~100ms CPU float32
-        # decompression freeze on every warm turn restore); opt-in via TORAD_TPU_COMPACT_SNAPSHOTS=1.
-        compact_snaps = os.environ.get("TORAD_TPU_COMPACT_SNAPSHOTS", "").strip().lower() in (
-            "1", "true", "yes", "on",
-        )
+        # Default compact_snapshots=True & enable_radix_subpage=True (escape hatches:
+        # TORAD_TPU_COMPACT_SNAPSHOTS=0 / TORAD_TPU_RADIX_SUBPAGE=0).
+        raw_compact_env = os.environ.get("TORAD_TPU_COMPACT_SNAPSHOTS", "").strip().lower()
+        compact_snaps = raw_compact_env not in ("0", "false", "no", "off")
+        raw_radix_env = os.environ.get("TORAD_TPU_RADIX_SUBPAGE", "").strip().lower()
+        enable_radix = raw_radix_env not in ("0", "false", "no", "off")
+        self.think_time_predictor = AgentThinkTimePredictorV3()
+        self._pending_turn_think_meta: dict[int, tuple[str, float]] = {}
+        self._tool_invoke_token_id_cache: int | None = None
+        self._tool_invoke_token_id_resolved: bool = False
+        self._write_through_worker: AsyncWriteThroughMirrorWorker | None = None
         self.prefix_cache: TurnAwarePrefixCacheV3 | None = (
             TurnAwarePrefixCacheV3(
                 page_size=BLOCKSPEC_PAGE_SIZE,
@@ -3730,6 +3746,8 @@ class LiveTPUv3Engine:
                 max_snapshot_bytes=prefix_cache_max_snapshot_bytes,
                 park_ttl_s=self.idle_offload_ttl_s,
                 compact_snapshots=compact_snaps,
+                enable_radix_subpage=enable_radix,
+                think_time_predictor=self.think_time_predictor,
             )
             if enable_prefix_cache
             else None
@@ -3762,7 +3780,19 @@ class LiveTPUv3Engine:
                 include_dspark_global=(dspark_weights is not None),
             )
             if self.prefix_cache is not None:
-                self.prefix_cache.set_on_snapshot_attached(self.tiered_kv.attach_snapshot)
+                def _on_prefix_snapshot_attached(h: bytes, snap: Any) -> None:
+                    mat = (
+                        decompress_boundary_snapshot(snap)
+                        if (snap is not None and not isinstance(snap, BoundarySnapshot))
+                        else snap
+                    )
+                    wt_cur = getattr(self, "_write_through_worker", None)
+                    if wt_cur is not None:
+                        wt_cur.attach_snapshot_if_inflight(h, mat)
+                    if self.tiered_kv is not None:
+                        self.tiered_kv.attach_snapshot(h, mat)
+
+                self.prefix_cache.set_on_snapshot_attached(_on_prefix_snapshot_attached)
 
         # Compiled caches:
         #   - `_fwd_fns`: `(is_prefill, B, Q, page_bucket, logits_mode)` (padded prefill chunks)
@@ -3855,6 +3885,17 @@ class LiveTPUv3Engine:
             if (self.enable_turn_parking and isinstance(self.prefix_cache, TurnAwarePrefixCacheV3) and async_turn_parking)
             else None
         )
+        if self.tiered_kv is not None and self._hicache_write_through_enabled():
+            try:
+                wt_depth = max(1, int(os.environ.get("TORAD_TPU_HICACHE_WRITE_THROUGH_QUEUE_DEPTH", "32")))
+            except ValueError:
+                wt_depth = 32
+            self._write_through_worker = AsyncWriteThroughMirrorWorker(
+                self.tiered_kv,
+                store_host_mirror_fn=self._store_host_mirror,
+                prefix_cache=self.prefix_cache,
+                max_pending=wt_depth,
+            )
 
         # Live telemetry & Prompt-Lookup Drafter (PLD) state
         self.total_prefill_tokens = 0
@@ -4490,6 +4531,8 @@ class LiveTPUv3Engine:
         boundary_tokens: int, pinned: bool = False,
     ) -> None:
         tier = self.tiered_kv
+        if snapshot is not None and not isinstance(snapshot, BoundarySnapshot):
+            snapshot = decompress_boundary_snapshot(snapshot)
         if tier is None or tier.refresh_resident_page(
             page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
         ) or host_page is None:
@@ -4661,8 +4704,21 @@ class LiveTPUv3Engine:
         """Verify cached boundary/tail snapshots match the active paged DSpark Layer-2 layout."""
         if not self._uses_paged_dspark_kv():
             return True
-        if snap is None or snap.dspark_state is None or len(snap.dspark_state) != 4:
+        if snap is None or snap.dspark_state is None:
             return False
+        ds = snap.dspark_state
+        if isinstance(snap, BoundarySnapshot):
+            if len(ds) != 4:
+                return False
+        elif hasattr(ds, "k_glob_q"):
+            if ds.k_glob_q is not None:
+                return False
+        else:
+            try:
+                if len(ds) != 4:
+                    return False
+            except TypeError:
+                return False
         if tail is not None and (
             tail.dspark_k_tail is None
             or tail.dspark_v_tail is None
@@ -4722,7 +4778,9 @@ class LiveTPUv3Engine:
             return (), 0
         nvme = getattr(self.tiered_kv, "_nvme_tier", None)
         raw_entries = getattr(self.tiered_kv, "_entries", None)
-        if isinstance(raw_entries, dict) and not raw_entries and nvme is None:
+        wt = getattr(self, "_write_through_worker", None)
+        wt_pending = wt is not None and wt.pending_count > 0
+        if isinstance(raw_entries, dict) and not raw_entries and nvme is None and not wt_pending:
             return (), 0
         n_tok = len(prompt_tokens)
         max_pages = (n_tok - 1) // BLOCKSPEC_PAGE_SIZE if n_tok > BLOCKSPEC_PAGE_SIZE else 0
@@ -4734,6 +4792,8 @@ class LiveTPUv3Engine:
             cand_hashes = self.prefix_cache.compute_page_hashes(
                 prompt_tokens[: max_pages * BLOCKSPEC_PAGE_SIZE]
             )
+        if wt_pending and wt is not None:
+            wt.wait_for_hashes(cand_hashes, timeout_s=0.050)
         best_tier2_idx = -1
         for idx, h in enumerate(cand_hashes):
             if self.prefix_cache.get_entry(h) is not None:
@@ -5026,12 +5086,15 @@ class LiveTPUv3Engine:
         return snap
 
     def flush_prefix_snapshots(self, timeout: float | None = None) -> None:
-        """Wait for any in-flight async `BoundarySnapshot` and `AsyncTurnParker` D2H copies."""
+        """Wait for any in-flight async `BoundarySnapshot`, `AsyncTurnParker`, and write-through D2H copies."""
         if self._async_snapshotter is not None:
             self._async_snapshotter.flush(timeout=timeout)
         if self._async_turn_parker is not None:
             self._async_turn_parker.flush(timeout=timeout)
             self._drain_async_reclaims()
+        wt = getattr(self, "_write_through_worker", None)
+        if wt is not None:
+            wt.flush(timeout=timeout)
 
     def clear_idle_prefix_cache(self) -> list[int]:
         """Clear all cached prefix pages + snapshots when no sessions are active and recycle pages."""
@@ -5042,6 +5105,9 @@ class LiveTPUv3Engine:
         if self._async_turn_parker is not None:
             self._async_turn_parker.flush()
             self._drain_async_reclaims()
+        wt = getattr(self, "_write_through_worker", None)
+        if wt is not None:
+            wt.flush()
         if self.prefix_cache is None:
             return []
         freed = self.prefix_cache.clear()
@@ -5051,6 +5117,8 @@ class LiveTPUv3Engine:
 
     def _restore_slot_boundary(self, slot_id: int, snapshot: BoundarySnapshot) -> None:
         """Restore a host-RAM `BoundarySnapshot` back into TPU slot `slot_id` (zero ICI traffic)."""
+        if not isinstance(snapshot, BoundarySnapshot):
+            snapshot = decompress_boundary_snapshot(snapshot)
         raw_swa = snapshot.swa_state
         if isinstance(raw_swa, tuple) and len(raw_swa) == 10:
             swa_host, near_host = raw_swa[:5], raw_swa[5:]
@@ -5322,6 +5390,12 @@ class LiveTPUv3Engine:
             out["async_turn_parker"] = self._async_turn_parker.stats()
         if self.tiered_kv is not None:
             out["tiered_kv"] = self.tiered_kv.stats()
+        wt = getattr(self, "_write_through_worker", None)
+        if wt is not None:
+            out["hicache_write_through"] = wt.stats()
+        ttp = getattr(self, "think_time_predictor", None)
+        if ttp is not None:
+            out["think_time_predictor"] = ttp.stats()
         return out
 
     @_serialize_engine_execution
@@ -5448,6 +5522,10 @@ class LiveTPUv3Engine:
             if last_ent is not None and last_ent.snapshot is not None:
                 aligned_snap_existing = last_ent.snapshot
 
+        pending_meta = getattr(self, "_pending_turn_think_meta", None)
+        finish_reason, think_deadline = (
+            pending_meta.pop(id(job), ("stop", 0.0)) if isinstance(pending_meta, dict) else ("stop", 0.0)
+        )
         reclaimed_dups, private_tail = self.prefix_cache.commit_completed_turn(
             job.token_ids,
             job.page_table[:expected_pages],
@@ -5456,7 +5534,25 @@ class LiveTPUv3Engine:
             tail_snapshot=tail_snap,
             aligned_boundary_snapshot=aligned_snap_existing,
             release_caller_pins=True,
+            finish_reason=finish_reason,
+            tool_think_deadline=think_deadline,
         )
+        if full_pages > 0:
+            last_full_h = all_h[full_pages - 1]
+            aligned_bt = full_pages * BLOCKSPEC_PAGE_SIZE
+            last_snap_mat = end_snap if aligned_bt == total else aligned_snap_existing
+            if last_snap_mat is not None and not isinstance(last_snap_mat, BoundarySnapshot):
+                last_snap_mat = decompress_boundary_snapshot(last_snap_mat)
+            if last_snap_mat is not None:
+                wt = getattr(self, "_write_through_worker", None)
+                if wt is not None:
+                    wt.attach_snapshot_if_inflight(
+                        last_full_h, last_snap_mat, boundary_tokens=aligned_bt
+                    )
+                if self.tiered_kv is not None:
+                    self.tiered_kv.attach_snapshot(
+                        last_full_h, last_snap_mat, boundary_tokens=aligned_bt
+                    )
         for p_idx, host_page in job.host_mirror_pages:
             try:
                 h = all_h[p_idx]
@@ -5496,14 +5592,149 @@ class LiveTPUv3Engine:
             return 0
 
     @staticmethod
+    def _hicache_write_through_enabled() -> bool:
+        raw = os.environ.get("TORAD_TPU_HICACHE_WRITE_THROUGH", "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
+    @staticmethod
     def _evict_mirror_budget() -> int:
-        # Cap synchronous on-eviction D2H mirroring per engine lock hold so emergency bulk
-        # evictions can never stall active decode for seconds (normal incremental prefill only
-        # evicts 1-2 pages per chunk, so 100% of evicted pages mirror well within this budget).
+        # Cap unmirrored on-eviction backup pages per eviction batch (default 64, batched in 16-page
+        # slices or queued asynchronously via AsyncWriteThroughMirrorWorker) so evicted 285K sessions
+        # preserve their contiguous prefix chain when Host DDR5 has free slots.
         try:
-            return max(0, int(os.environ.get("TORAD_TPU_MAX_MIRROR_PAGES_PER_EVICT", "8")))
+            return max(0, int(os.environ.get("TORAD_TPU_MAX_MIRROR_PAGES_PER_EVICT", "64")))
         except ValueError:
-            return 8
+            return 64
+
+    def _resolve_tool_invoke_token_id(self) -> int | None:
+        if getattr(self, "_tool_invoke_token_id_resolved", False):
+            return getattr(self, "_tool_invoke_token_id_cache", None)
+        tok = getattr(self, "tokenizer", None)
+        if tok is None:
+            return None
+        tid: int | None = None
+        gv = getattr(tok, "get_vocab", None)
+        if callable(gv):
+            try:
+                voc = gv()
+                if isinstance(voc, dict) and CONTENT_TOOL_JSON in voc:
+                    tid = int(voc[CONTENT_TOOL_JSON])
+            except Exception:
+                tid = None
+        self._tool_invoke_token_id_cache = tid
+        self._tool_invoke_token_id_resolved = True
+        return tid
+
+    def _infer_turn_completion_signal(
+        self,
+        sess: LiveSession,
+        *,
+        finish_reason: str | None = None,
+        assistant_tool_names: Sequence[str] = (),
+    ) -> tuple[str, tuple[str, ...]]:
+        names = tuple(str(n) for n in assistant_tool_names if n)
+        if finish_reason is not None and str(finish_reason).strip():
+            return str(finish_reason).strip().lower(), names
+        if names:
+            return "tool_calls", names
+        prompt_n = int(getattr(sess, "prompt_token_count", 0) or 0)
+        if prompt_n <= 0 or len(sess.token_ids) <= prompt_n:
+            return "stop", ()
+        tool_tid = self._resolve_tool_invoke_token_id()
+        if tool_tid is None:
+            return "stop", ()
+        gen = sess.token_ids[prompt_n:]
+        if tool_tid not in gen:
+            return "stop", ()
+        inferred_names: list[str] = []
+        tok = getattr(self, "tokenizer", None)
+        dec_fn = getattr(tok, "decode", None) if tok is not None else None
+        if callable(dec_fn):
+            try:
+                for idx, t in enumerate(gen):
+                    if t == tool_tid:
+                        win = gen[max(0, idx - 6) : idx]
+                        if win:
+                            txt = str(dec_fn(win)).strip()
+                            for sep in ("<|message_model|>", "|>"):
+                                if sep in txt:
+                                    txt = txt.rsplit(sep, 1)[-1].strip()
+                            if txt:
+                                inferred_names.append(txt)
+            except Exception:
+                pass
+        return "tool_calls", tuple(inferred_names)
+
+    def _observe_turn_think_window_on_close(
+        self,
+        sess: LiveSession,
+        *,
+        page_hashes: Sequence[bytes],
+        finish_reason: str | None = None,
+        assistant_tool_names: Sequence[str] = (),
+    ) -> tuple[str, float]:
+        eff_finish, eff_tools = self._infer_turn_completion_signal(
+            sess, finish_reason=finish_reason, assistant_tool_names=assistant_tool_names
+        )
+        ttp = getattr(self, "think_time_predictor", None)
+        if ttp is None:
+            return eff_finish, 0.0
+        try:
+            s_key = (
+                f"prefix:{page_hashes[-1].hex()[:16]}"
+                if page_hashes
+                else f"sess:{sess.session_id}"
+            )
+            _, _, deadline = ttp.observe_completed_turn_and_deadline(
+                s_key,
+                tenant_id=getattr(sess, "tenant_id", "default") or "default",
+                assistant_tool_names=eff_tools,
+                finish_reason=eff_finish,
+                page_hashes=page_hashes,
+            )
+            return eff_finish, float(deadline)
+        except Exception:
+            return eff_finish, 0.0
+
+    def _enqueue_write_through_pages_locked(
+        self,
+        sess: LiveSession,
+        *,
+        hashes: Sequence[bytes],
+        end_snapshot: BoundarySnapshot | None = None,
+    ) -> int:
+        """Submit unmirrored full pages of `sess` to `AsyncWriteThroughMirrorWorker` (0 sync D2H)."""
+        wt = getattr(self, "_write_through_worker", None)
+        if (
+            wt is None
+            or self.tiered_kv is None
+            or getattr(self, "_extract_gkv_page_fn", None) is None
+            or not hashes
+        ):
+            return 0
+        total = len(sess.token_ids)
+        queued = 0
+        for p_idx, h in enumerate(hashes):
+            if p_idx >= len(sess.page_table):
+                break
+            phys = int(sess.page_table[p_idx])
+            ent = self.prefix_cache.get_entry(h) if self.prefix_cache is not None else None
+            if ent is not None and ent.phys_page != phys:
+                phys = int(ent.phys_page)
+            boundary_tokens = (p_idx + 1) * BLOCKSPEC_PAGE_SIZE
+            snap = (
+                end_snapshot
+                if (end_snapshot is not None and boundary_tokens == total)
+                else (ent.snapshot if ent is not None else None)
+            )
+            if wt.submit_page(
+                h,
+                lambda _p=phys: self._extract_tier_page_dev(_p),
+                snapshot=snap,
+                boundary_tokens=boundary_tokens,
+            ):
+                queued += 1
+        return queued
 
     def _evict_prefix_pages_with_tier2_mirror(
         self,
@@ -5512,7 +5743,7 @@ class LiveTPUv3Engine:
         mirror_budget_ref: list[int] | None = None,
         max_last_access: float | None = None,
     ) -> list[int]:
-        """Evict HBM prefix pages and lazily mirror evicted pages to Tier-2 within a latency budget."""
+        """Evict HBM prefix pages, O(1)-demoting mirrored pages and backing up unmirrored pages."""
         if self.prefix_cache is None or num_needed <= 0:
             return []
         tier = self.tiered_kv
@@ -5529,14 +5760,22 @@ class LiveTPUv3Engine:
             return []
         freed_phys: list[int] = [int(item[1]) for item in evicted]
         # `evict_pages_with_meta` evicts leaves first (child before parent). Reversing yields strict
-        # topological ancestor-before-descendant order so capping sync D2H mirroring preserves
-        # contiguous prefix roots and NEVER leaves a mirrored snapshot whose ancestor was dropped!
+        # topological ancestor-before-descendant order so capping D2H mirroring preserves contiguous
+        # prefix roots and NEVER leaves a mirrored snapshot whose ancestor was dropped!
         ordered_victims = list(reversed(evicted))
+        wt = getattr(self, "_write_through_worker", None)
         to_extract: list[tuple[bytes, int, BoundarySnapshot | None, int, bytes | None]] = []
         already_in_tier: set[bytes] = set()
         for item in ordered_victims:
             h, phys, snap, b_toks = item[0], int(item[1]), item[2], item[3]
             par_h = item[4] if len(item) >= 5 else None
+            if snap is not None and not isinstance(snap, BoundarySnapshot):
+                snap = decompress_boundary_snapshot(snap)
+            if wt is not None and wt.mark_evicted_if_inflight(
+                h, snapshot=snap, boundary_tokens=b_toks
+            ):
+                already_in_tier.add(h)
+                continue
             if refresh_fn(h, snapshot=snap, boundary_tokens=b_toks):
                 already_in_tier.add(h)
                 try:
@@ -5551,33 +5790,62 @@ class LiveTPUv3Engine:
                 if mirror_budget_ref is not None
                 else self._evict_mirror_budget()
             )
+            host_pool = getattr(tier, "host_pool", None)
+            free_host_slots = (
+                int(host_pool.num_free)
+                if (host_pool is not None and hasattr(host_pool, "num_free"))
+                else None
+            )
+            eff_cap = budget if free_host_slots is None else min(budget, max(0, free_host_slots))
             selected: list[tuple[bytes, int, BoundarySnapshot | None, int, bytes | None]] = []
             dropped_hashes: set[bytes] = set()
             for item in to_extract:
                 h, _phys, _snap, _bt, par_h = item
-                if (par_h is not None and par_h in dropped_hashes) or len(selected) >= budget:
+                if (par_h is not None and par_h in dropped_hashes) or len(selected) >= eff_cap:
                     dropped_hashes.add(h)
                 else:
                     selected.append(item)
             if mirror_budget_ref is not None:
                 mirror_budget_ref[0] = max(0, budget - len(selected))
             if selected:
-                try:
-                    dev_pages = [
-                        self._extract_tier_page_dev(phys)
-                        for _h, phys, _s, _bt, _par in selected
-                    ]
-                    host_pages = jax.device_get(dev_pages)
-                    for (h, _phys, snap, b_toks, _par), host_page in zip(selected, host_pages):
-                        self._store_host_mirror(
-                            h, host_page, snapshot=snap, boundary_tokens=b_toks
+                sync_fallback: list[tuple[bytes, int, BoundarySnapshot | None, int, bytes | None]] = []
+                if wt is not None:
+                    for item in selected:
+                        h, phys, snap, b_toks, _par = item
+                        queued = wt.submit_page(
+                            h,
+                            lambda _p=phys: self._extract_tier_page_dev(_p),
+                            snapshot=snap,
+                            boundary_tokens=b_toks,
+                            demote_after_store=True,
+                            timeout_s=0.010,
                         )
-                        try:
-                            tier.demote_to_host(h)
-                        except Exception:
-                            pass
-                except Exception as exc:
-                    print(f"[kv mirror] on-evict mirror failed: {exc}", file=sys.stderr)
+                        if not queued:
+                            sync_fallback.append(item)
+                else:
+                    sync_fallback = selected
+                if sync_fallback:
+                    try:
+                        # Batched 16-page D2H slices bound peak temporary HBM slice memory!
+                        slice_sz = 16
+                        for s_start in range(0, len(sync_fallback), slice_sz):
+                            chunk = sync_fallback[s_start : s_start + slice_sz]
+                            dev_pages = [
+                                self._extract_tier_page_dev(phys)
+                                for _h, phys, _s, _bt, _par in chunk
+                            ]
+                            host_pages = jax.device_get(dev_pages)
+                            del dev_pages
+                            for (h, _phys, snap, b_toks, _par), host_page in zip(chunk, host_pages):
+                                self._store_host_mirror(
+                                    h, host_page, snapshot=snap, boundary_tokens=b_toks
+                                )
+                                try:
+                                    tier.demote_to_host(h)
+                                except Exception:
+                                    pass
+                    except Exception as exc:
+                        print(f"[kv mirror] on-evict mirror failed: {exc}", file=sys.stderr)
         return freed_phys
 
     def _capture_turn_mirrors(self, sess: LiveSession) -> tuple[tuple[int, Any], ...]:
@@ -5652,7 +5920,14 @@ class LiveTPUv3Engine:
             print(f"[kv mirror] post-close mirror failed: {exc}", file=sys.stderr)
 
     @_serialize_engine_execution
-    def close_session(self, session_id: str, *, commit_turn: bool = True) -> None:
+    def close_session(
+        self,
+        session_id: str,
+        *,
+        commit_turn: bool = True,
+        finish_reason: str | None = None,
+        assistant_tool_names: Sequence[str] = (),
+    ) -> None:
         is_probe = session_id == self._numerical_canary_probe_sid
         if not is_probe:
             self._drain_async_reclaims()
@@ -5674,8 +5949,33 @@ class LiveTPUv3Engine:
                 quest_cal.close_session(session_id)
             if not commit_turn or not sess.token_ids or getattr(sess, "pending_tier2_hashes", ()):
                 return
+            full_pages_close = len(sess.token_ids) // BLOCKSPEC_PAGE_SIZE
+            if self.prefix_cache is not None and full_pages_close > 0:
+                if len(sess.cached_page_hashes) >= full_pages_close:
+                    turn_hashes: Sequence[bytes] = sess.cached_page_hashes[:full_pages_close]
+                elif len(sess.precomputed_page_hashes) >= full_pages_close:
+                    turn_hashes = sess.precomputed_page_hashes[:full_pages_close]
+                else:
+                    turn_hashes = self.prefix_cache.compute_page_hashes(sess.token_ids)
+            else:
+                turn_hashes = ()
+            eff_finish, think_deadline = self._observe_turn_think_window_on_close(
+                sess,
+                page_hashes=turn_hashes,
+                finish_reason=finish_reason,
+                assistant_tool_names=assistant_tool_names,
+            )
             if not self.enable_turn_parking or not isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
-                self._mirror_closed_pages(sess)
+                if self.prefix_cache is not None and turn_hashes and hasattr(
+                    self.prefix_cache, "set_turn_think_window"
+                ):
+                    self.prefix_cache.set_turn_think_window(
+                        turn_hashes, deadline=think_deadline, finish_reason=eff_finish
+                    )
+                if getattr(self, "_write_through_worker", None) is not None and self._close_mirror_batch_size() == 0:
+                    self._enqueue_write_through_pages_locked(sess, hashes=turn_hashes)
+                else:
+                    self._mirror_closed_pages(sess)
                 return
 
             try:
@@ -5689,15 +5989,26 @@ class LiveTPUv3Engine:
                         self._extract_tier_page_dev(tail_phys)
                         if tail_phys is not None else None
                     )
-                    self._async_turn_parker.submit(PendingTurnParkJob(
+                    if getattr(self, "_write_through_worker", None) is not None and self._close_mirror_batch_size() == 0:
+                        self._enqueue_write_through_pages_locked(sess, hashes=turn_hashes)
+                        host_mirrors: tuple[tuple[int, Any], ...] = ()
+                    else:
+                        host_mirrors = self._capture_turn_mirrors(sess)
+                    park_job = PendingTurnParkJob(
                         session_id=session_id, slot_id=sess.slot_id,
                         token_ids=list(sess.token_ids), page_table=list(sess.page_table),
                         cached_page_hashes=list(sess.cached_page_hashes),
                         device_boundary_tuple=dev_boundary,
                         device_tail_tuple=tail_dev,
                         tail_phys_page=tail_phys, submitted_at=time.monotonic(),
-                        host_mirror_pages=self._capture_turn_mirrors(sess),
-                    ))
+                        host_mirror_pages=host_mirrors,
+                    )
+                    pending_meta = getattr(self, "_pending_turn_think_meta", None)
+                    if isinstance(pending_meta, dict):
+                        if len(pending_meta) > 1024:
+                            pending_meta.clear()
+                        pending_meta[id(park_job)] = (eff_finish, think_deadline)
+                    self._async_turn_parker.submit(park_job)
                     handed_off = True
                     return
 
@@ -5710,9 +6021,7 @@ class LiveTPUv3Engine:
                 )
                 aligned_snap_existing = None
                 if full_pages > 0:
-                    last_ent = self.prefix_cache.get_entry(
-                        self.prefix_cache.compute_page_hashes(sess.token_ids)[-1]
-                    )
+                    last_ent = self.prefix_cache.get_entry(turn_hashes[-1])
                     if last_ent is not None:
                         aligned_snap_existing = last_ent.snapshot
                 reclaimed_dups, private_tail = self.prefix_cache.commit_completed_turn(
@@ -5720,12 +6029,18 @@ class LiveTPUv3Engine:
                     already_cached_hashes=sess.cached_page_hashes,
                     boundary_snapshot=end_snap, tail_snapshot=tail_snap,
                     aligned_boundary_snapshot=aligned_snap_existing, release_caller_pins=True,
+                    finish_reason=eff_finish, tool_think_deadline=think_deadline,
                 )
                 caller_pins_released = True
                 self._free_pages.extend(reclaimed_dups)
                 self._free_pages.extend(private_tail)
                 self._free_pages.extend(sess.page_table[expected_pages:])
-                self._mirror_closed_pages(sess, end_snapshot=end_snap)
+                if getattr(self, "_write_through_worker", None) is not None and self._close_mirror_batch_size() == 0:
+                    self._enqueue_write_through_pages_locked(
+                        sess, hashes=turn_hashes, end_snapshot=end_snap
+                    )
+                else:
+                    self._mirror_closed_pages(sess, end_snapshot=end_snap)
             except Exception as exc:
                 print(f"[turn parking] close failed for {session_id}: {exc}", file=sys.stderr)
         finally:
@@ -5812,12 +6127,7 @@ class LiveTPUv3Engine:
                         with self.prefix_cache._lock:
                             if self.prefix_cache._parked:
                                 now_c = float(self.prefix_cache._clock())
-                                v_key = min(
-                                    self.prefix_cache._parked,
-                                    key=lambda k: self.prefix_cache._entry_utility(
-                                        self.prefix_cache._parked[k], now_c
-                                    ),
-                                )
+                                v_key = self.prefix_cache._select_parked_victim_key_locked(now_c)
                                 unparked = self.prefix_cache._unpark_entry_locked(v_key)
                         if unparked is None:
                             break
@@ -5862,12 +6172,7 @@ class LiveTPUv3Engine:
                     with self.prefix_cache._lock:
                         if self.prefix_cache._parked:
                             now_c = float(self.prefix_cache._clock())
-                            v_key = min(
-                                self.prefix_cache._parked,
-                                key=lambda k: self.prefix_cache._entry_utility(
-                                    self.prefix_cache._parked[k], now_c
-                                ),
-                            )
+                            v_key = self.prefix_cache._select_parked_victim_key_locked(now_c)
                             self.prefix_cache._unpark_entry_locked(v_key)
                     reclaimed = self._evict_prefix_pages_with_tier2_mirror(
                         need - len(sess.page_table), mirror_budget_ref=sync_budget
@@ -6438,6 +6743,9 @@ class LiveTPUv3Engine:
                             sess.cached_page_hashes = list(pmatch.page_hashes)
                             if self.tiered_kv is not None:
                                 self.tiered_kv.touch_pages(sess.cached_page_hashes)
+                            ttp = getattr(self, "think_time_predictor", None)
+                            if ttp is not None and sess.cached_page_hashes:
+                                ttp.record_next_turn_arrived_for_prefix(sess.cached_page_hashes)
                             self._ensure_initial_prefill_pages(
                                 sess, len(prompt_tokens), start_pos=pmatch.matched_tokens
                             )
@@ -6463,6 +6771,9 @@ class LiveTPUv3Engine:
                             sess.cached_page_hashes = list(match.page_hashes)
                             if self.tiered_kv is not None:
                                 self.tiered_kv.touch_pages(sess.cached_page_hashes)
+                            ttp = getattr(self, "think_time_predictor", None)
+                            if ttp is not None and sess.cached_page_hashes:
+                                ttp.record_next_turn_arrived_for_prefix(sess.cached_page_hashes)
                             self._restore_slot_boundary(sess.slot_id, match.snapshot)
                             sess.prefill_pos = match.matched_tokens
                             sess.dspark_pos = match.matched_tokens
@@ -6496,6 +6807,7 @@ class LiveTPUv3Engine:
         sess = self.open_session(session_id)
         eff_tenant = (tenant_id or "default").strip() or "default"
         sess.tenant_id = eff_tenant
+        sess.prompt_token_count = len(prompt_tokens)
         sess.grammar_observed_count = len(prompt_tokens)
         sess.vision_spans = tuple(vision_spans)
         kv_router = getattr(self, "kv_precision_router", None)
@@ -6800,6 +7112,21 @@ class LiveTPUv3Engine:
             if want_snap and (pending is None or not getattr(pending, "dropped", False)):
                 sess.last_snapshot_committed_page = cur_p_idx + 1
             sess.cached_page_hashes.append(page_hash)
+            wt = getattr(self, "_write_through_worker", None)
+            if (
+                wt is not None
+                and self.tiered_kv is not None
+                and getattr(self, "_extract_gkv_page_fn", None) is not None
+            ):
+                phys_to_mirror = int(sess.page_table[cur_p_idx])
+                ent_cur = self.prefix_cache.get_entry(page_hash)
+                ent_snap = ent_cur.snapshot if ent_cur is not None else None
+                wt.submit_page(
+                    page_hash,
+                    lambda _p=phys_to_mirror: self._extract_tier_page_dev(_p),
+                    snapshot=ent_snap,
+                    boundary_tokens=end_pos,
+                )
 
     def can_coalesce_prefill_sessions(self, session_ids: Sequence[str]) -> bool:
         """Return True iff `session_ids` can execute as ONE warm `B=4` text coalesced prefill pass."""

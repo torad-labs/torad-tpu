@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Learn per-tenant agent pauses and recommend bounded just-in-time KV promotions.
 
 This planner does not allocate pages. The caller supplies currently free HBM
@@ -27,6 +28,9 @@ _TOOL_PARTS = re.compile(r"[^a-zA-Z0-9]+|(?<=[a-z0-9])(?=[A-Z])")
 _SHELL_TOOLS = frozenset(("bash", "exec", "execute", "run", "terminal"))
 _WAIT_TOOLS = frozenset(("agent", "subagent", "thread", "wait", "await", "sleep", "schedule"))
 _TOOL_FINISHES = frozenset(("tool_calls", "tool_use", "function_call"))
+DEFAULT_TOOL_SOFT_TTL_S: float = 15.0
+DEFAULT_MAX_TOOL_SOFT_TTL_S: float = 60.0
+DEFAULT_STOP_SOFT_TTL_S: float = 0.0
 
 
 def classify_turn_pause_category(
@@ -114,19 +118,28 @@ class AgentThinkTimePredictorV3:
         max_history_per_bucket: int = 128,
         max_watched_sessions: int = 256,
         lead_time_s: float = 1.5,
+        default_tool_ttl_s: float = DEFAULT_TOOL_SOFT_TTL_S,
+        max_tool_ttl_s: float = DEFAULT_MAX_TOOL_SOFT_TTL_S,
         clock: Callable[[], float] = time.monotonic,
     ):
         if max_history_per_bucket < 1 or max_watched_sessions < 1:
             raise ValueError("history and watch limits must be positive")
         if not math.isfinite(lead_time_s) or lead_time_s < 0:
             raise ValueError("lead_time_s must be finite and nonnegative")
+        if not math.isfinite(default_tool_ttl_s) or default_tool_ttl_s < 0:
+            raise ValueError("default_tool_ttl_s must be finite and nonnegative")
+        if not math.isfinite(max_tool_ttl_s) or max_tool_ttl_s < 0:
+            raise ValueError("max_tool_ttl_s must be finite and nonnegative")
 
         self._clock = clock
         self._lead_time = lead_time_s
+        self._default_tool_ttl_s = float(default_tool_ttl_s)
+        self._max_tool_ttl_s = float(max_tool_ttl_s)
         self._max_history = max_history_per_bucket
         self._max_watched = max_watched_sessions
         self._warmup_samples = min(8, max_history_per_bucket)
         self._watch: OrderedDict[str, _Watch] = OrderedDict()
+        self._page_hash_to_session: dict[bytes, str] = {}
         self._global: dict[str, deque[float]] = {
             category: deque(maxlen=max_history_per_bucket) for category in _PRIORS
         }
@@ -139,6 +152,47 @@ class AgentThinkTimePredictorV3:
         self._prediction_hits = 0
         self._prediction_early = 0
         self._prediction_late = 0
+        self._tool_call_turns = 0
+        self._terminal_stop_turns = 0
+        self._soft_ttl_windows_granted = 0
+
+    def _drop_watch_index_locked(self, watch: _Watch | None) -> None:
+        if watch is None:
+            return
+        pages = watch.entry.page_hashes
+        if pages:
+            leaf_h = pages[-1]
+            if self._page_hash_to_session.get(leaf_h) == watch.entry.session_key:
+                self._page_hash_to_session.pop(leaf_h, None)
+
+    def _compute_soft_ttl_locked(self, *, tenant_id: str, category: str) -> float:
+        """Continuum bounded soft-retention window: 0s for terminal stop, adaptive bounded TTL for tool pauses."""
+        if category == "human_idle" or self._max_tool_ttl_s <= 0.0:
+            return DEFAULT_STOP_SOFT_TTL_S
+        global_history = self._global[category]
+        local_history = self._tenant.get((tenant_id, category), ())
+        prior = _PRIORS[category]
+        cold_ttl = min(self._max_tool_ttl_s, max(self._default_tool_ttl_s, prior[1]))
+        if not local_history and not global_history:
+            return max(0.0, cold_ttl)
+        global_delays = _blend(prior, global_history, self._warmup_samples)
+        _p25, _p50, p90 = _blend(global_delays, local_history, self._warmup_samples)
+        weight = min(1.0, (len(local_history) + 0.5 * len(global_history)) / self._warmup_samples)
+        learned_ttl = min(self._max_tool_ttl_s, max(self._lead_time, p90 + self._lead_time))
+        ttl = cold_ttl * (1.0 - weight) + learned_ttl * weight
+        return max(0.0, min(self._max_tool_ttl_s, ttl))
+
+    def compute_soft_retention_ttl_s(
+        self,
+        *,
+        tenant_id: str = "default",
+        assistant_tool_names: Sequence[str] = (),
+        finish_reason: str = "stop",
+    ) -> float:
+        """Compute bounded Continuum soft-retention priority window (seconds) for a completed turn."""
+        category = classify_turn_pause_category(assistant_tool_names, finish_reason=finish_reason)
+        with self._lock:
+            return self._compute_soft_ttl_locked(tenant_id=tenant_id, category=category)
 
     def record_turn_completed(
         self,
@@ -162,38 +216,94 @@ class AgentThinkTimePredictorV3:
             confidence = (0.5 + 0.5 * evidence) * (scale / (scale + p90 - p25))
 
             entry = ParkedSessionWatchEntry(session_key, tenant_id, category, now, p25, p50, pages, confidence)
-            self._watch.pop(session_key, None)
+            prev = self._watch.pop(session_key, None)
+            self._drop_watch_index_locked(prev)
             self._watch[session_key] = _Watch(entry, p90)
+            if pages:
+                self._page_hash_to_session[pages[-1]] = session_key
             if len(self._watch) > self._max_watched:
-                self._watch.popitem(last=False)
+                _, evicted_watch = self._watch.popitem(last=False)
+                self._drop_watch_index_locked(evicted_watch)
                 self._watches_evicted += 1
             self._turns_completed += 1
+            if category == "human_idle":
+                self._terminal_stop_turns += 1
+            else:
+                self._tool_call_turns += 1
             return entry
+
+    def observe_completed_turn_and_deadline(
+        self,
+        session_key: str,
+        *,
+        tenant_id: str = "default",
+        assistant_tool_names: Sequence[str] = (),
+        finish_reason: str = "stop",
+        page_hashes: Sequence[bytes] = (),
+    ) -> tuple[ParkedSessionWatchEntry, float, float]:
+        """Record a completed turn and return `(watch_entry, soft_ttl_s, think_deadline)`.
+
+        Terminal `stop` turns return `(entry, 0.0, 0.0)`. Tool-call pauses return a bounded
+        positive `soft_ttl_s` and `deadline = entry.parked_at + soft_ttl_s`.
+        """
+        category = classify_turn_pause_category(assistant_tool_names, finish_reason=finish_reason)
+        entry = self.record_turn_completed(
+            session_key,
+            tenant_id=tenant_id,
+            assistant_tool_names=assistant_tool_names,
+            finish_reason=finish_reason,
+            page_hashes=page_hashes,
+        )
+        with self._lock:
+            soft_ttl_s = self._compute_soft_ttl_locked(tenant_id=tenant_id, category=category)
+            if soft_ttl_s > 0.0:
+                self._soft_ttl_windows_granted += 1
+                deadline = float(entry.parked_at) + soft_ttl_s
+            else:
+                deadline = 0.0
+            return entry, soft_ttl_s, deadline
+
+    def _observe_arrival_locked(self, session_key: str) -> float | None:
+        watch = self._watch.pop(session_key, None)
+        if watch is None:
+            return None
+        self._drop_watch_index_locked(watch)
+        entry = watch.entry
+        elapsed = max(0.0, self._clock() - entry.parked_at)
+        category = entry.pause_category
+        self._global[category].append(elapsed)
+        bucket_key = (entry.tenant_id, category)
+        bucket = self._tenant.get(bucket_key)
+        if bucket is None:
+            bucket = self._tenant[bucket_key] = deque(maxlen=self._max_history)
+        bucket.append(elapsed)
+        self._turns_observed += 1
+
+        if watch.promoted:
+            if elapsed < entry.predicted_return_p25_s:
+                self._prediction_late += 1
+            elif elapsed > watch.p90:
+                self._prediction_early += 1
+            else:
+                self._prediction_hits += 1
+        return elapsed
 
     def record_next_turn_arrived(self, session_key: str) -> float | None:
         with self._lock:
-            watch = self._watch.pop(session_key, None)
-            if watch is None:
-                return None
-            entry = watch.entry
-            elapsed = max(0.0, self._clock() - entry.parked_at)
-            category = entry.pause_category
-            self._global[category].append(elapsed)
-            bucket_key = (entry.tenant_id, category)
-            bucket = self._tenant.get(bucket_key)
-            if bucket is None:
-                bucket = self._tenant[bucket_key] = deque(maxlen=self._max_history)
-            bucket.append(elapsed)
-            self._turns_observed += 1
+            return self._observe_arrival_locked(session_key)
 
-            if watch.promoted:
-                if elapsed < entry.predicted_return_p25_s:
-                    self._prediction_late += 1
-                elif elapsed > watch.p90:
-                    self._prediction_early += 1
-                else:
-                    self._prediction_hits += 1
-            return elapsed
+    def record_next_turn_arrived_for_prefix(self, page_hashes: Sequence[bytes]) -> float | None:
+        """Observe a returning multi-turn session matched by its deepest watched prefix page hash."""
+        if not page_hashes:
+            return None
+        with self._lock:
+            if not self._page_hash_to_session:
+                return None
+            for h in reversed(page_hashes):
+                skey = self._page_hash_to_session.get(h)
+                if skey is not None:
+                    return self._observe_arrival_locked(skey)
+            return None
 
     def recommend_jit_promotions(
         self, *, free_hbm_pages: int, hbm_reserve_pages: int = 32, max_sessions: int = 2,
@@ -255,6 +365,11 @@ class AgentThinkTimePredictorV3:
                 "prediction_hits": self._prediction_hits,
                 "prediction_early": self._prediction_early,
                 "prediction_late": self._prediction_late,
+                "tool_call_turns": self._tool_call_turns,
+                "terminal_stop_turns": self._terminal_stop_turns,
+                "soft_ttl_windows_granted": self._soft_ttl_windows_granted,
+                "default_tool_ttl_s": self._default_tool_ttl_s,
+                "max_tool_ttl_s": self._max_tool_ttl_s,
                 "global_quantiles": {
                     category: _summary(delays, len(self._global[category]))
                     for category, delays in global_delays.items()

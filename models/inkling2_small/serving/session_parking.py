@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Session parking for `LiveTPUv3Engine`: park whole decode turns so resume is free.
 
 `V3PagePrefixCache` resumes prefill at page boundaries, but two gaps remain:
@@ -34,10 +35,13 @@ so all public methods are thread-safe and may call base-class helpers internally
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import hashlib
 import os
 import sys
+import threading
+import time
 from typing import Any, Callable, Literal, Optional, Sequence
 
 import jax
@@ -214,6 +218,8 @@ class ParkedTurnEntry:
     hits: int = 0
     created_at: float = 0.0
     last_access: float = 0.0
+    finish_reason: str = "stop"
+    tool_think_deadline: float = 0.0
 
     @property
     def nbytes(self) -> int:
@@ -274,11 +280,12 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         max_parked_turns: int = DEFAULT_MAX_PARKED_TURNS,
         max_parked_tail_bytes: int = DEFAULT_MAX_PARKED_TAIL_BYTES,
         park_ttl_s: float | None = None,
-        compact_snapshots: bool = True,
+        compact_snapshots: bool | None = None,
         compact_min_bytes: int = 65_536,
         enable_radix_subpage: bool | None = None,
         max_radix_nodes: int = 1024,
         max_radix_bytes: int = 4 * 1024**3,
+        think_time_predictor: Any = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         super().__init__(
@@ -289,8 +296,6 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         )
         # Base class uses a plain Lock; upgrade to RLock so our methods can compose
         # base-class helpers while holding the lock.
-        import threading
-
         self._lock = threading.RLock()
 
         if int(max_parked_turns) < 0:
@@ -299,13 +304,18 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             raise ValueError(f"max_parked_tail_bytes must be >= 0, got {max_parked_tail_bytes}")
         self.max_parked_turns = int(max_parked_turns)
         self.max_parked_tail_bytes = int(max_parked_tail_bytes)
-        self.compact_snapshots = bool(compact_snapshots)
+        if compact_snapshots is None:
+            raw_compact_env = os.environ.get("TORAD_TPU_COMPACT_SNAPSHOTS", "").strip().lower()
+            self.compact_snapshots = raw_compact_env not in ("0", "false", "no", "off")
+        else:
+            self.compact_snapshots = bool(compact_snapshots)
         self.compact_min_bytes = max(0, int(compact_min_bytes))
         if enable_radix_subpage is None:
             raw_radix_env = os.environ.get("TORAD_TPU_RADIX_SUBPAGE", "").strip().lower()
-            self.enable_radix_subpage = raw_radix_env in ("1", "true", "yes", "on")
+            self.enable_radix_subpage = raw_radix_env not in ("0", "false", "no", "off")
         else:
             self.enable_radix_subpage = bool(enable_radix_subpage)
+        self._think_time_predictor: Any = think_time_predictor
         if park_ttl_s is not None and float(park_ttl_s) <= 0:
             raise ValueError(f"park_ttl_s must be > 0 or None, got {park_ttl_s}")
         self.park_ttl_s = None if park_ttl_s is None else float(park_ttl_s)
@@ -453,7 +463,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                 raise KeyError(f"Cannot pin unknown page_hash {h.hex()}")
             if entry.refcount == 0:
                 self._pinned_pages += 1
-                self._leaf_heap_gen.pop(h, None)
+                self._unqueue_leaf_locked(h)
             entry.refcount += 1
             self._pinned_page_counts[h] = self._pinned_page_counts.get(h, 0) + 1
             if parked:
@@ -672,11 +682,12 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                 self._entries.pop(victim_hash, None)
                 self._phys_to_hash.pop(victim.phys_page, None)
                 self._entry_seq.pop(victim_hash, None)
+                self._unqueue_leaf_locked(victim_hash)
                 parent = victim.parent_hash and self._entries.get(victim.parent_hash)
                 if parent is not None:
                     parent.children.discard(victim_hash)
                     if parent.refcount == 0 and not parent.children:
-                        self._enqueue_evictable_leaf_locked(parent)
+                        self._enqueue_evictable_leaf_locked(parent, now=now)
                 self._reclaimed_pages.append(victim.phys_page)
                 self._evictions += 1
                 self._snapshot_zombie_evictions += 1
@@ -752,6 +763,11 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         tail_snapshot: "SubPageTailSnapshot | None" = None,
         aligned_boundary_snapshot: BoundarySnapshot | None = None,
         release_caller_pins: bool = False,
+        finish_reason: str = "stop",
+        tool_think_deadline: float | None = None,
+        assistant_tool_names: Sequence[str] = (),
+        tenant_id: str = "default",
+        session_key: str | None = None,
     ) -> tuple[list[int], list[int]]:
         """Register decode-generated pages and park the completed turn.
 
@@ -851,6 +867,40 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                     del self._parked[key]
 
                 now = float(self._clock())
+                eff_finish = (str(finish_reason or "stop").strip().lower()) or "stop"
+                if tool_think_deadline is not None:
+                    eff_deadline = max(0.0, float(tool_think_deadline))
+                elif self._think_time_predictor is not None:
+                    s_key = session_key or (f"turn:{key.hex()[:16]}")
+                    obs_fn = getattr(
+                        self._think_time_predictor, "observe_completed_turn_and_deadline", None
+                    )
+                    if callable(obs_fn):
+                        _, _, eff_deadline = obs_fn(
+                            s_key,
+                            tenant_id=tenant_id,
+                            assistant_tool_names=assistant_tool_names,
+                            finish_reason=eff_finish,
+                            page_hashes=hashes,
+                        )
+                    else:
+                        ttl_fn = getattr(
+                            self._think_time_predictor, "compute_soft_retention_ttl_s", None
+                        )
+                        ttl_s = (
+                            float(
+                                ttl_fn(
+                                    tenant_id=tenant_id,
+                                    assistant_tool_names=assistant_tool_names,
+                                    finish_reason=eff_finish,
+                                )
+                            )
+                            if callable(ttl_fn)
+                            else 0.0
+                        )
+                        eff_deadline = (now + ttl_s) if ttl_s > 0.0 else 0.0
+                else:
+                    eff_deadline = 0.0
                 entry = ParkedTurnEntry(
                     key=key,
                     page_hashes=tuple(hashes),
@@ -864,10 +914,16 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                     tail_snapshot=comp_tail,
                     created_at=now,
                     last_access=now,
+                    finish_reason=eff_finish,
+                    tool_think_deadline=eff_deadline,
                 )
                 self._parked[key] = entry
                 self._parked_tail_bytes += entry.nbytes
                 self._pin_hashes_locked(entry.page_hashes, parked=True)
+                if hashes:
+                    self._set_turn_think_window_locked(
+                        hashes, deadline=eff_deadline, finish_reason=eff_finish
+                    )
                 parked_added = True
                 self._enforce_parked_budget(now)
                 if release_caller_pins and hashes:
@@ -882,7 +938,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                     self._detach_snapshot_locked(entry)
                     self._phys_to_hash.pop(entry.phys_page)
                     self._entry_seq.pop(h, None)
-                    self._leaf_heap_gen.pop(h, None)
+                    self._unqueue_leaf_locked(h)
                     if entry.parent_hash is not None:
                         parent = self._entries[entry.parent_hash]
                         parent.children.discard(h)
@@ -970,12 +1026,24 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             age_s=age,
         )
 
+    def _parked_eviction_sort_key(self, entry: ParkedTurnEntry, now: float) -> tuple[int, float, float]:
+        """Continuum / MARCONI parked-turn victim key: terminal/expired turns BEFORE active tool pauses."""
+        in_think_window = 1 if entry.tool_think_deadline > now else 0
+        return (
+            in_think_window,
+            entry.tool_think_deadline if in_think_window else 0.0,
+            self._entry_utility(entry, now),
+        )
+
+    def _select_parked_victim_key_locked(self, now: float) -> bytes:
+        return min(self._parked, key=lambda k: self._parked_eviction_sort_key(self._parked[k], now))
+
     def _enforce_parked_budget(self, now: float) -> None:
         while self._parked and (
             len(self._parked) > self.max_parked_turns
             or self._parked_tail_bytes > self.max_parked_tail_bytes
         ):
-            victim_key = min(self._parked, key=lambda k: self._entry_utility(self._parked[k], now))
+            victim_key = self._select_parked_victim_key_locked(now)
             self._unpark_entry_locked(victim_key)
             self._parked_evictions += 1
 
@@ -1274,7 +1342,7 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
             return
         if entry.refcount == 0:
             self._pinned_pages += 1
-            self._leaf_heap_gen.pop(h, None)
+            self._unqueue_leaf_locked(h)
         entry.refcount += 1
         now = float(self._clock())
         entry.last_access = now
@@ -1283,6 +1351,9 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
     def _page_hits_update(self, hashes: Sequence[bytes]) -> None:
         for h in hashes:
             self._page_hits[h] = self._page_hits.get(h, 0) + 1
+            ent = self._entries.get(h)
+            if ent is not None:
+                ent.session_hit_count += 1
 
     def _page_prefix_candidate(
         self, cand_hashes: list[bytes], n: int
@@ -1321,32 +1392,86 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         num_needed: int,
         *,
         max_last_access: Optional[float] = None,
+        allow_think_window_eviction: bool = True,
     ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
-        """Evict up to `num_needed` pages with metadata, unparking lowest-utility completed turns if needed.
+        """Evict up to `num_needed` pages with metadata in KVFlow / Continuum cost-aware order.
+
+        Eviction order:
+          1. Unpinned terminal `stop` and expired soft-TTL leaves (unshared before shared).
+          2. Expired and terminal `stop` parked turns (unparked lowest MARCONI utility first).
+          3. Active tool-call think-window leaves and parked turns ONLY when nothing else
+             can satisfy `num_needed` (so allocations NEVER starve!).
 
         Active sessions and explicitly pinned system prefixes (`pin_prefix`) are never evicted.
         When `max_last_access` is given (idle TTL offload), only already-unreferenced idle leaves
-        with `last_access <= max_last_access` are evicted; non-expired parked turns stay intact.
+        with `last_access <= max_last_access` are evicted; active think-window leaves and
+        non-expired parked turns stay intact. Any compacted `BoundarySnapshot` is decompressed
+        outside `self._lock` before returning so Tier-2 / NVMe mirrors always receive lossless
+        `BoundarySnapshot` payloads.
         """
         target = int(num_needed)
         if target <= 0:
             return []
         with self._lock:
-            evicted = super().evict_pages_with_meta(target, max_last_access=max_last_access)
-            if max_last_access is not None or len(evicted) >= target or not self._parked:
-                return evicted
-            now = float(self._clock())
-            self._expire_parked(now)
-            if len(evicted) < target:
-                evicted.extend(super().evict_pages_with_meta(target - len(evicted)))
-            while len(evicted) < target and self._parked:
-                victim_key = min(self._parked, key=lambda k: self._entry_utility(self._parked[k], now))
-                self._unpark_entry_locked(victim_key)
-                self._parked_evictions += 1
-                more = super().evict_pages_with_meta(target - len(evicted))
-                if more:
-                    evicted.extend(more)
-            return evicted
+            # Pass 1: Evict unpinned terminal `stop` / expired soft-TTL leaves first.
+            evicted = super().evict_pages_with_meta(
+                target,
+                max_last_access=max_last_access,
+                allow_think_window_eviction=False,
+            )
+            if max_last_access is None and len(evicted) < target:
+                now = float(self._clock())
+                # Pass 2: Expire TTL parked turns and unpark expired/terminal `stop` parked turns
+                # BEFORE touching any leaf inside an active tool-call think-time window.
+                if self._parked:
+                    self._expire_parked(now)
+                    if len(evicted) < target:
+                        evicted.extend(
+                            super().evict_pages_with_meta(
+                                target - len(evicted),
+                                allow_think_window_eviction=False,
+                            )
+                        )
+                    while len(evicted) < target and self._parked:
+                        victim_key = self._select_parked_victim_key_locked(now)
+                        if self._parked[victim_key].tool_think_deadline > now:
+                            break
+                        self._unpark_entry_locked(victim_key)
+                        self._parked_evictions += 1
+                        more = super().evict_pages_with_meta(
+                            target - len(evicted),
+                            allow_think_window_eviction=False,
+                        )
+                        if more:
+                            evicted.extend(more)
+                # Pass 3: Anti-starvation fallback — if only active think-window leaves/turns remain,
+                # evict soonest-expiring think-window leaves, then soonest-expiring parked turns.
+                if allow_think_window_eviction and len(evicted) < target:
+                    more_think = super().evict_pages_with_meta(
+                        target - len(evicted),
+                        allow_think_window_eviction=True,
+                    )
+                    if more_think:
+                        evicted.extend(more_think)
+                    while len(evicted) < target and self._parked:
+                        victim_key = self._select_parked_victim_key_locked(now)
+                        self._unpark_entry_locked(victim_key)
+                        self._parked_evictions += 1
+                        more = super().evict_pages_with_meta(
+                            target - len(evicted),
+                            allow_think_window_eviction=True,
+                        )
+                        if more:
+                            evicted.extend(more)
+        # Decompress any compacted snapshots outside the cache lock for downstream Tier-2/NVMe safety.
+        if self.compact_snapshots and evicted:
+            out: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
+            for h, phys, snap, b_toks, par_h in evicted:
+                if snap is not None and not isinstance(snap, BoundarySnapshot):
+                    snap = decompress_boundary_snapshot(snap)
+                out.append((h, phys, snap, b_toks, par_h))
+            return out
+        return evicted
 
     def evict_pages(self, num_needed: int) -> list[int]:
         """Evict up to `num_needed` pages, unparking lowest-utility completed turns if needed.
@@ -1394,8 +1519,15 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                     "compact_snapshots": self.compact_snapshots,
                     "compacted_snapshots": self._compacted_snapshots,
                     "compacted_bytes_saved": self._compacted_bytes_saved,
+                    "parked_tool_turns": sum(
+                        1 for e in self._parked.values() if e.tool_think_deadline > 0.0
+                    ),
                     "radix_subpage_hits": self._radix_hits,
-                    "radix_subpage": self._radix.stats() if self._radix is not None else {"enabled": False},
+                    "radix_subpage": (
+                        {**self._radix.stats(), "enabled": True}
+                        if self._radix is not None
+                        else {"enabled": False}
+                    ),
                 }
             )
         return base
@@ -1505,12 +1637,473 @@ def build_hybrid_extract_slot_boundary_tuple_fn(
     return extract
 
 
+# --------------------------------------------------------------------------- #
+# HiCache Asynchronous Write-Through DDR5 Mirror Worker
+# --------------------------------------------------------------------------- #
+@dataclass
+class WriteThroughMirrorJob:
+    """One detached device KV page slice queued for asynchronous Tier-2 Host DDR5 backup."""
+
+    page_hash: bytes
+    device_page: Any
+    snapshot: Any = None
+    boundary_tokens: int = 0
+    pinned: bool = False
+    demote_after_store: bool = False
+    is_host_ready: bool = False
+
+
+class AsyncWriteThroughMirrorWorker:
+    """Bounded background D2H write-through worker backing full KV pages up to Host DDR5.
+
+    Design invariants:
+      1. **Zero `_exec_lock` hold for host transfers**: callers invoke `submit_page` with a
+         lightweight device-slice extractor (`_extract_tier_page_dev`) that allocates a detached
+         per-page TPU slice in stream order and kicks `.copy_to_host_async()`, then returns
+         immediately. The worker thread runs `jax.device_get` -> `normalize_page` ->
+         `tiered_kv.insert_page` completely outside the engine execution lock.
+      2. **Zero-drop eviction handoff**: if a page is evicted from HBM while its write-through
+         transfer is still in flight, `mark_evicted_if_inflight` attaches its latest boundary
+         snapshot and instructs the worker to `demote_to_host` right after storing (0 extra D2H).
+      3. **Bounded HBM & DDR5 backpressure**: caps pending slices at `max_pending` and skips
+         extraction when `tiered_kv.host_pool` has no remaining free DDR5 slots.
+    """
+
+    def __init__(
+        self,
+        tiered_kv: Any,
+        *,
+        store_host_mirror_fn: Callable[..., Any],
+        prefix_cache: Optional[V3PagePrefixCache] = None,
+        max_pending: int = 32,
+        device_get_fn: Optional[Callable[[Any], Any]] = None,
+        before_device_get_hook: Optional[Callable[[], None]] = None,
+    ) -> None:
+        if int(max_pending) < 1:
+            raise ValueError(f"max_pending must be >= 1, got {max_pending}")
+        self._tiered_kv = tiered_kv
+        self._store_host_mirror_fn = store_host_mirror_fn
+        self._prefix_cache = prefix_cache
+        self.max_pending = int(max_pending)
+        self._device_get = device_get_fn if device_get_fn is not None else jax.device_get
+        self._before_device_get_hook = before_device_get_hook
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._queue: deque[Optional[WriteThroughMirrorJob]] = deque()
+        self._inflight: dict[bytes, WriteThroughMirrorJob] = {}
+        self._submitted_seq: int = 0
+        self._completed_seq: int = 0
+        self._stored_count: int = 0
+        self._deduped_count: int = 0
+        self._already_mirrored_count: int = 0
+        self._demoted_after_store_count: int = 0
+        self._dropped_queue_full_count: int = 0
+        self._dropped_host_full_count: int = 0
+        self._errors: int = 0
+        self._last_error: Optional[BaseException] = None
+        self._closed: bool = False
+
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name="tpu-hicache-write-through",
+            daemon=True,
+        )
+        self._worker.start()
+
+    @staticmethod
+    def _kick_async_d2h(tree: Any) -> None:
+        if tree is None:
+            return
+        if isinstance(tree, (tuple, list)):
+            for item in tree:
+                AsyncWriteThroughMirrorWorker._kick_async_d2h(item)
+            return
+        fn = getattr(tree, "copy_to_host_async", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _has_free_host_capacity_locked(self) -> bool:
+        host_pool = getattr(self._tiered_kv, "host_pool", None)
+        if host_pool is None or not hasattr(host_pool, "num_free"):
+            return True
+        tier_q = getattr(self._tiered_kv, "_queue", ())
+        pending_tier = len(tier_q) if isinstance(tier_q, (list, tuple, deque)) else 0
+        avail = int(host_pool.num_free) - len(self._inflight) - pending_tier
+        return avail > 0
+
+    def submit_page(
+        self,
+        page_hash: bytes,
+        extract_or_dev_page: Any,
+        *,
+        snapshot: Any = None,
+        boundary_tokens: int = 0,
+        pinned: bool = False,
+        demote_after_store: bool = False,
+        is_host_ready: bool = False,
+        block: bool = False,
+        timeout_s: Optional[float] = 0.0,
+    ) -> bool:
+        """Enqueue a full KV page for background D2H backup. Returns True if covered/queued."""
+        if not isinstance(page_hash, bytes) or not page_hash:
+            raise ValueError("page_hash must be non-empty bytes")
+
+        # 1. Fast path: already in flight -> merge metadata without re-extracting.
+        with self._cond:
+            if self._closed:
+                return False
+            existing = self._inflight.get(page_hash)
+            if existing is not None:
+                if snapshot is not None and existing.snapshot is None:
+                    existing.snapshot = snapshot
+                    if boundary_tokens > 0:
+                        existing.boundary_tokens = int(boundary_tokens)
+                existing.pinned = existing.pinned or bool(pinned)
+                existing.demote_after_store = existing.demote_after_store or bool(demote_after_store)
+                self._deduped_count += 1
+                return True
+
+        # 2. Fast path: already backed up in tiered_kv -> O(1) refresh (+ optional demote), 0 D2H.
+        refresh_fn = getattr(self._tiered_kv, "refresh_resident_page", None)
+        if callable(refresh_fn):
+            snap_ref = (
+                decompress_boundary_snapshot(snapshot)
+                if (snapshot is not None and not isinstance(snapshot, BoundarySnapshot))
+                else snapshot
+            )
+            if refresh_fn(
+                page_hash,
+                snapshot=snap_ref,
+                boundary_tokens=int(boundary_tokens),
+                pinned=bool(pinned),
+            ):
+                if demote_after_store:
+                    demote_fn = getattr(self._tiered_kv, "demote_to_host", None)
+                    if callable(demote_fn):
+                        try:
+                            demote_fn(page_hash)
+                        except Exception:
+                            pass
+                with self._cond:
+                    self._already_mirrored_count += 1
+                return True
+
+        # 3. Check bounded queue & DDR5 host capacity BEFORE slicing on device.
+        eff_timeout = None if (block and timeout_s is None) else max(0.0, float(timeout_s or 0.0))
+        deadline = None if eff_timeout is None else (time.monotonic() + eff_timeout)
+        with self._cond:
+            if self._closed:
+                return False
+            if page_hash in self._inflight:
+                existing = self._inflight[page_hash]
+                if snapshot is not None and existing.snapshot is None:
+                    existing.snapshot = snapshot
+                    if boundary_tokens > 0:
+                        existing.boundary_tokens = int(boundary_tokens)
+                existing.pinned = existing.pinned or bool(pinned)
+                existing.demote_after_store = existing.demote_after_store or bool(demote_after_store)
+                self._deduped_count += 1
+                return True
+            while len(self._queue) >= self.max_pending and not self._closed:
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        self._dropped_queue_full_count += 1
+                        return False
+                    self._cond.wait(timeout=rem)
+                else:
+                    self._cond.wait()
+            if self._closed:
+                return False
+            if not self._has_free_host_capacity_locked():
+                self._dropped_host_full_count += 1
+                return False
+
+        # 4. Slice detached device buffer on caller stream and initiate async D2H DMA.
+        dev_page = extract_or_dev_page() if callable(extract_or_dev_page) else extract_or_dev_page
+        if dev_page is None:
+            return False
+        if not is_host_ready:
+            self._kick_async_d2h(dev_page)
+
+        with self._cond:
+            if self._closed:
+                return False
+            existing = self._inflight.get(page_hash)
+            if existing is not None:
+                if snapshot is not None and existing.snapshot is None:
+                    existing.snapshot = snapshot
+                    if boundary_tokens > 0:
+                        existing.boundary_tokens = int(boundary_tokens)
+                existing.pinned = existing.pinned or bool(pinned)
+                existing.demote_after_store = existing.demote_after_store or bool(demote_after_store)
+                self._deduped_count += 1
+                return True
+            job = WriteThroughMirrorJob(
+                page_hash=page_hash,
+                device_page=dev_page,
+                snapshot=snapshot,
+                boundary_tokens=int(boundary_tokens),
+                pinned=bool(pinned),
+                demote_after_store=bool(demote_after_store),
+                is_host_ready=bool(is_host_ready),
+            )
+            self._inflight[page_hash] = job
+            self._queue.append(job)
+            self._submitted_seq += 1
+            self._cond.notify_all()
+            return True
+
+    def is_inflight(self, page_hash: bytes) -> bool:
+        if not page_hash:
+            return False
+        with self._cond:
+            return page_hash in self._inflight
+
+    def mark_evicted_if_inflight(
+        self,
+        page_hash: bytes,
+        *,
+        snapshot: Any = None,
+        boundary_tokens: int = 0,
+    ) -> bool:
+        """If `page_hash` is already queued/in-flight, mark it for immediate host demotion after store."""
+        if not page_hash:
+            return False
+        with self._cond:
+            job = self._inflight.get(page_hash)
+            if job is None:
+                return False
+            job.demote_after_store = True
+            if snapshot is not None and job.snapshot is None:
+                job.snapshot = snapshot
+                bt = int(boundary_tokens) if boundary_tokens > 0 else int(
+                    getattr(snapshot, "boundary_tokens", 0) or 0
+                )
+                if bt > 0:
+                    job.boundary_tokens = bt
+            return True
+
+    def attach_snapshot_if_inflight(
+        self,
+        page_hash: bytes,
+        snapshot: Any,
+        *,
+        boundary_tokens: int = 0,
+    ) -> bool:
+        """Attach a late-arriving `BoundarySnapshot` onto an in-flight write-through page."""
+        if not page_hash or snapshot is None:
+            return False
+        with self._cond:
+            job = self._inflight.get(page_hash)
+            if job is None or job.snapshot is not None:
+                return False
+            job.snapshot = snapshot
+            bt = int(boundary_tokens) if boundary_tokens > 0 else int(
+                getattr(snapshot, "boundary_tokens", 0) or 0
+            )
+            if bt > 0:
+                job.boundary_tokens = bt
+            return True
+
+    def wait_for_hashes(
+        self,
+        page_hashes: Sequence[bytes],
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> int:
+        """Wait for any in-flight write-through jobs matching `page_hashes` (returns count completed)."""
+        if not page_hashes:
+            return 0
+        deadline = None if timeout_s is None else (time.monotonic() + max(0.0, float(timeout_s)))
+        with self._cond:
+            targets = [h for h in page_hashes if h in self._inflight]
+            if not targets:
+                return 0
+            target_set = set(targets)
+            while not self._closed and any(h in self._inflight for h in target_set):
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._cond.wait(timeout=rem)
+                else:
+                    self._cond.wait()
+            return sum(1 for h in target_set if h not in self._inflight)
+
+    def flush(self, timeout: Optional[float] = None) -> bool:
+        """Block until all write-through mirror jobs submitted so far have completed."""
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        with self._cond:
+            target = self._submitted_seq
+            while self._completed_seq < target and not self._closed:
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        return False
+                    self._cond.wait(timeout=rem)
+                else:
+                    self._cond.wait()
+            return self._completed_seq >= target
+
+    @property
+    def pending_count(self) -> int:
+        with self._cond:
+            return max(0, self._submitted_seq - self._completed_seq)
+
+    def stats(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "enabled": not self._closed,
+                "max_pending": self.max_pending,
+                "submitted": self._submitted_seq,
+                "completed": self._completed_seq,
+                "pending": max(0, self._submitted_seq - self._completed_seq),
+                "inflight": len(self._inflight),
+                "stored": self._stored_count,
+                "deduped": self._deduped_count,
+                "already_mirrored": self._already_mirrored_count,
+                "demoted_after_store": self._demoted_after_store_count,
+                "dropped_queue_full": self._dropped_queue_full_count,
+                "dropped_host_full": self._dropped_host_full_count,
+                "errors": self._errors,
+            }
+
+    def close(self, *, wait: bool = True, timeout: float = 5.0) -> None:
+        if wait:
+            self.flush(timeout=timeout)
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._queue.append(None)
+            self._cond.notify_all()
+        if self._worker.is_alive():
+            self._worker.join(timeout=timeout)
+
+    def __enter__(self) -> "AsyncWriteThroughMirrorWorker":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close(wait=(exc_type is None))
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue:
+                    self._cond.wait()
+                job = self._queue.popleft()
+                self._cond.notify_all()
+            if job is None:
+                return
+
+            finished_inflight = False
+            try:
+                if self._before_device_get_hook is not None:
+                    self._before_device_get_hook()
+                dev = job.device_page
+                job.device_page = None
+                host_page = dev if job.is_host_ready else self._device_get(dev)
+                del dev
+
+                with self._cond:
+                    snap = job.snapshot
+                    b_toks = job.boundary_tokens
+                    pinned = job.pinned
+                if snap is None and self._prefix_cache is not None:
+                    ent = self._prefix_cache.get_entry(job.page_hash)
+                    if ent is not None and ent.snapshot is not None:
+                        snap = ent.snapshot
+                if snap is not None and not isinstance(snap, BoundarySnapshot):
+                    snap = decompress_boundary_snapshot(snap)
+                if b_toks <= 0 and snap is not None:
+                    b_toks = int(getattr(snap, "boundary_tokens", 0) or 0)
+
+                self._store_host_mirror_fn(
+                    job.page_hash,
+                    host_page,
+                    snapshot=snap,
+                    boundary_tokens=b_toks,
+                    pinned=pinned,
+                )
+                del host_page
+
+                stored_snap = snap
+                demoted_done = False
+                while True:
+                    with self._cond:
+                        need_demote = job.demote_after_store and not demoted_done
+                        late_snap = job.snapshot if (stored_snap is None and job.snapshot is not None) else None
+                        late_bt = job.boundary_tokens
+                        if not need_demote and late_snap is None:
+                            if self._inflight.get(job.page_hash) is job:
+                                self._inflight.pop(job.page_hash, None)
+                            self._stored_count += 1
+                            self._completed_seq += 1
+                            finished_inflight = True
+                            self._cond.notify_all()
+                            break
+                    if late_snap is not None:
+                        if not isinstance(late_snap, BoundarySnapshot):
+                            late_snap = decompress_boundary_snapshot(late_snap)
+                        refresh_fn = getattr(self._tiered_kv, "refresh_resident_page", None)
+                        if callable(refresh_fn):
+                            refresh_fn(
+                                job.page_hash,
+                                snapshot=late_snap,
+                                boundary_tokens=(
+                                    late_bt
+                                    if late_bt > 0
+                                    else int(getattr(late_snap, "boundary_tokens", 0) or 0)
+                                ),
+                            )
+                        stored_snap = late_snap
+                    if need_demote:
+                        demote_fn = getattr(self._tiered_kv, "demote_to_host", None)
+                        if callable(demote_fn):
+                            try:
+                                demote_fn(job.page_hash)
+                            except Exception:
+                                pass
+                        demoted_done = True
+                        with self._cond:
+                            self._demoted_after_store_count += 1
+            except Exception as exc:
+                print(
+                    f"[hicache write-through] mirror failed for {job.page_hash.hex()[:16]}: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                with self._cond:
+                    self._errors += 1
+                    self._last_error = exc
+                    if not finished_inflight:
+                        if self._inflight.get(job.page_hash) is job:
+                            self._inflight.pop(job.page_hash, None)
+                        self._completed_seq += 1
+                        finished_inflight = True
+                        self._cond.notify_all()
+            finally:
+                if not finished_inflight:
+                    with self._cond:
+                        if self._inflight.get(job.page_hash) is job:
+                            self._inflight.pop(job.page_hash, None)
+                        self._completed_seq += 1
+                        self._cond.notify_all()
+
+
 __all__ = [
+    "AsyncWriteThroughMirrorWorker",
     "PinnedPrefix",
     "ParkedTurnEntry",
     "ParkedTurnMatch",
     "SubPageTailSnapshot",
     "TurnAwarePrefixCacheV3",
+    "WriteThroughMirrorJob",
     "build_hybrid_extract_slot_boundary_tuple_fn",
     "compute_entry_utility",
 ]

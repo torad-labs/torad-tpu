@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Page-Aligned (1024-token) Prefix Cache for LiveTPUv3Engine (4-Chip TPU v5p-8).
 
 Caches full `BLOCKSPEC_PAGE_SIZE = 1024` global KV physical pages across multi-turn
@@ -231,6 +232,23 @@ class PrefixCacheEntry:
     parent_hash: Optional[bytes] = None
     children: set[bytes] = field(default_factory=set)
     snapshot: Optional[BoundarySnapshot] = None
+    tool_think_deadline: float = 0.0
+    inherited_think_deadline: float = 0.0
+    finish_reason: str = "stop"
+    session_hit_count: int = 0
+    shared_branch_peak: int = 0
+
+    @property
+    def effective_think_deadline(self) -> float:
+        return (
+            self.tool_think_deadline
+            if self.tool_think_deadline >= self.inherited_think_deadline
+            else self.inherited_think_deadline
+        )
+
+    @property
+    def is_shared_prefix(self) -> bool:
+        return self.shared_branch_peak > 1 or len(self.children) > 1 or self.session_hit_count > 1
 
 
 @dataclass
@@ -284,11 +302,19 @@ class V3PagePrefixCache:
         self._access_seq: int = 0
         self._entry_seq: dict[bytes, int] = {}
 
-        # Min-heap of evictable leaves: `(last_access, entry_seq, push_gen, page_hash)`.
-        # `_leaf_heap_gen` maps each currently evictable leaf hash to its active `push_gen`.
+        # KVFlow / Continuum cost-aware leaf eviction heaps (all lazily invalidated by `_leaf_heap_gen`):
+        #   - Tier 0 (`_leaf_heap`): unshared terminal `stop` or expired soft-TTL leaves `(last_access, seq, gen, h)`
+        #   - Tier 1 (`_shared_leaf_heap`): shared (`child_count > 1` or multi-session) expired/stop leaves
+        #   - Tier 2 (`_think_evict_heap`): active tool-call think-window leaves (`now < effective_think_deadline`),
+        #     ordered `(shared_tier, eff_deadline, last_access, seq, gen, h)` so allocations NEVER starve.
+        #   - `_think_expiry_heap`: `(eff_deadline, gen, h)` promotes expired Tier-2 leaves back to Tier 0/1 in O(log N).
         self._leaf_push_gen: int = 0
         self._leaf_heap: list[Tuple[float, int, int, bytes]] = []
+        self._shared_leaf_heap: list[Tuple[float, int, int, bytes]] = []
+        self._think_expiry_heap: list[Tuple[float, int, bytes]] = []
+        self._think_evict_heap: list[Tuple[int, float, float, int, int, bytes]] = []
         self._leaf_heap_gen: dict[bytes, int] = {}
+        self._think_leaf_hashes: set[bytes] = set()
 
         # Bounded host-RAM snapshot LRU: `page_hash -> snapshot.nbytes` (oldest at front).
         self._snapshot_lru: "OrderedDict[bytes, int]" = OrderedDict()
@@ -299,6 +325,8 @@ class V3PagePrefixCache:
         self._misses: int = 0
         self._pinned_pages: int = 0
         self._evictions: int = 0
+        self._stop_or_expired_evictions: int = 0
+        self._think_window_forced_evictions: int = 0
         self._matched_tokens_total: int = 0
         self._deduped_inserts: int = 0
 
@@ -310,27 +338,201 @@ class V3PagePrefixCache:
         self._access_seq += 1
         return self._access_seq
 
-    def _enqueue_evictable_leaf_locked(self, entry: PrefixCacheEntry) -> None:
+    def _unqueue_leaf_locked(self, h: bytes) -> None:
+        self._leaf_heap_gen.pop(h, None)
+        self._think_leaf_hashes.discard(h)
+
+    def _push_unprotected_leaf_locked(self, entry: PrefixCacheEntry) -> None:
         h = entry.page_hash
-        if entry.refcount != 0 or entry.children:
-            self._leaf_heap_gen.pop(h, None)
-            return
         self._leaf_push_gen += 1
         gen = self._leaf_push_gen
         seq = self._entry_seq.get(h, 0)
         self._leaf_heap_gen[h] = gen
-        heapq.heappush(self._leaf_heap, (entry.last_access, seq, gen, h))
-        if len(self._leaf_heap) > 4 * len(self._entries) + 64:
+        self._think_leaf_hashes.discard(h)
+        target_heap = self._shared_leaf_heap if entry.is_shared_prefix else self._leaf_heap
+        heapq.heappush(target_heap, (entry.last_access, seq, gen, h))
+        self._maybe_compact_leaf_heaps_locked()
+
+    def _enqueue_evictable_leaf_locked(
+        self, entry: PrefixCacheEntry, *, now: Optional[float] = None
+    ) -> None:
+        h = entry.page_hash
+        if entry.refcount != 0 or entry.children:
+            self._unqueue_leaf_locked(h)
+            return
+        eff_deadline = entry.effective_think_deadline
+        if eff_deadline > 0.0:
+            cur_now = float(self._clock()) if now is None else float(now)
+            if eff_deadline > cur_now:
+                self._leaf_push_gen += 1
+                gen = self._leaf_push_gen
+                seq = self._entry_seq.get(h, 0)
+                shared_tier = 1 if entry.is_shared_prefix else 0
+                self._leaf_heap_gen[h] = gen
+                self._think_leaf_hashes.add(h)
+                heapq.heappush(self._think_expiry_heap, (eff_deadline, gen, h))
+                heapq.heappush(
+                    self._think_evict_heap,
+                    (shared_tier, eff_deadline, entry.last_access, seq, gen, h),
+                )
+                self._maybe_compact_leaf_heaps_locked()
+                return
+        self._push_unprotected_leaf_locked(entry)
+
+    def _maybe_compact_leaf_heaps_locked(self) -> None:
+        limit = 4 * len(self._entries) + 64
+        if (
+            len(self._leaf_heap) > limit
+            or len(self._shared_leaf_heap) > limit
+            or len(self._think_expiry_heap) > limit
+            or len(self._think_evict_heap) > limit
+        ):
             self._compact_leaf_heap_locked()
 
     def _compact_leaf_heap_locked(self) -> None:
-        live: list[Tuple[float, int, int, bytes]] = []
-        for item in self._leaf_heap:
-            h = item[3]
-            if self._leaf_heap_gen.get(h) == item[2]:
-                live.append(item)
-        heapq.heapify(live)
-        self._leaf_heap = live
+        live_unshared: list[Tuple[float, int, int, bytes]] = [
+            item for item in self._leaf_heap if self._leaf_heap_gen.get(item[3]) == item[2]
+        ]
+        heapq.heapify(live_unshared)
+        self._leaf_heap = live_unshared
+
+        live_shared: list[Tuple[float, int, int, bytes]] = [
+            item for item in self._shared_leaf_heap if self._leaf_heap_gen.get(item[3]) == item[2]
+        ]
+        heapq.heapify(live_shared)
+        self._shared_leaf_heap = live_shared
+
+        live_exp: list[Tuple[float, int, bytes]] = [
+            item for item in self._think_expiry_heap if self._leaf_heap_gen.get(item[2]) == item[1]
+        ]
+        heapq.heapify(live_exp)
+        self._think_expiry_heap = live_exp
+
+        live_think: list[Tuple[int, float, float, int, int, bytes]] = [
+            item for item in self._think_evict_heap if self._leaf_heap_gen.get(item[5]) == item[4]
+        ]
+        heapq.heapify(live_think)
+        self._think_evict_heap = live_think
+
+    def _promote_expired_think_leaves_locked(self, now: float) -> None:
+        while self._think_expiry_heap:
+            deadline, gen, h = self._think_expiry_heap[0]
+            if self._leaf_heap_gen.get(h) != gen:
+                heapq.heappop(self._think_expiry_heap)
+                continue
+            if deadline > now:
+                break
+            heapq.heappop(self._think_expiry_heap)
+            self._think_leaf_hashes.discard(h)
+            entry = self._entries.get(h)
+            if entry is None or entry.refcount != 0 or entry.children:
+                self._leaf_heap_gen.pop(h, None)
+                continue
+            self._push_unprotected_leaf_locked(entry)
+
+    def _pop_from_unprotected_heap_locked(
+        self,
+        heap: list[Tuple[float, int, int, bytes]],
+        max_last_access: Optional[float],
+    ) -> Optional[PrefixCacheEntry]:
+        while heap:
+            last_acc, seq, gen, h = heapq.heappop(heap)
+            if self._leaf_heap_gen.get(h) != gen:
+                continue
+            if max_last_access is not None and last_acc > max_last_access:
+                heapq.heappush(heap, (last_acc, seq, gen, h))
+                return None
+            self._unqueue_leaf_locked(h)
+            entry = self._entries.get(h)
+            if entry is None or entry.refcount != 0 or entry.children:
+                continue
+            return entry
+        return None
+
+    def _pop_from_think_heap_locked(self) -> Optional[PrefixCacheEntry]:
+        while self._think_evict_heap:
+            _shared, _deadline, _last_acc, _seq, gen, h = heapq.heappop(self._think_evict_heap)
+            if self._leaf_heap_gen.get(h) != gen:
+                continue
+            self._unqueue_leaf_locked(h)
+            entry = self._entries.get(h)
+            if entry is None or entry.refcount != 0 or entry.children:
+                continue
+            return entry
+        return None
+
+    def _set_turn_think_window_locked(
+        self,
+        page_hashes: Sequence[bytes],
+        *,
+        deadline: float,
+        finish_reason: str = "stop",
+    ) -> None:
+        if not page_hashes:
+            return
+        d = max(0.0, float(deadline))
+        fr = (str(finish_reason or "stop").strip().lower()) or "stop"
+        now_val = float(self._clock()) if d > 0.0 else None
+
+        deepest: Optional[PrefixCacheEntry] = None
+        for h in reversed(page_hashes):
+            ent = self._entries.get(h)
+            if ent is not None:
+                deepest = ent
+                break
+        if deepest is None:
+            return
+
+        deepest.finish_reason = fr
+        if d > 0.0:
+            if d > deepest.tool_think_deadline:
+                deepest.tool_think_deadline = d
+        elif not deepest.children:
+            deepest.tool_think_deadline = 0.0
+        if deepest.refcount == 0 and not deepest.children:
+            self._enqueue_evictable_leaf_locked(deepest, now=now_val)
+
+        par_h = deepest.parent_hash
+        while par_h is not None:
+            anc = self._entries.get(par_h)
+            if anc is None:
+                break
+            child_max = 0.0
+            for ch in anc.children:
+                ch_ent = self._entries.get(ch)
+                if ch_ent is not None:
+                    ch_d = ch_ent.effective_think_deadline
+                    if ch_d > child_max:
+                        child_max = ch_d
+            if d > 0.0:
+                anc.inherited_think_deadline = max(anc.inherited_think_deadline, child_max, d)
+            else:
+                anc.inherited_think_deadline = child_max
+                if child_max <= 0.0 and len(anc.children) <= 1 and not anc.is_shared_prefix:
+                    anc.tool_think_deadline = 0.0
+                    anc.finish_reason = fr
+            if anc.refcount == 0 and not anc.children:
+                self._enqueue_evictable_leaf_locked(anc, now=now_val)
+            par_h = anc.parent_hash
+
+    def set_turn_think_window(
+        self,
+        page_hashes: Sequence[bytes],
+        *,
+        deadline: float,
+        finish_reason: str = "stop",
+    ) -> None:
+        """Apply a Continuum tool-call think-time deadline (or terminal stop) along a prefix chain.
+
+        Shared internal nodes (`child_count > 1` or multi-session hit count) inherit the maximum
+        active protection across their descendants.
+        """
+        if not page_hashes:
+            return
+        with self._lock:
+            self._set_turn_think_window_locked(
+                page_hashes, deadline=deadline, finish_reason=finish_reason
+            )
 
     def _detach_snapshot_locked(self, entry: PrefixCacheEntry) -> None:
         old_bytes = self._snapshot_lru.pop(entry.page_hash, None)
@@ -456,8 +658,9 @@ class V3PagePrefixCache:
             for entry in matched_entries:
                 if entry.refcount == 0:
                     self._pinned_pages += 1
-                    self._leaf_heap_gen.pop(entry.page_hash, None)
+                    self._unqueue_leaf_locked(entry.page_hash)
                 entry.refcount += 1
+                entry.session_hit_count += 1
                 entry.last_access = now
                 self._entry_seq[entry.page_hash] = op_seq
                 matched_hashes.append(entry.page_hash)
@@ -520,8 +723,9 @@ class V3PagePrefixCache:
                     )
                 if existing.refcount == 0:
                     self._pinned_pages += 1
-                    self._leaf_heap_gen.pop(page_hash, None)
+                    self._unqueue_leaf_locked(page_hash)
                 existing.refcount += 1
+                existing.session_hit_count += 1
                 existing.last_access = now
                 self._entry_seq[page_hash] = op_seq
                 if snapshot is not None:
@@ -559,9 +763,11 @@ class V3PagePrefixCache:
 
             if parent_entry is not None:
                 parent_entry.children.add(page_hash)
+                if len(parent_entry.children) > parent_entry.shared_branch_peak:
+                    parent_entry.shared_branch_peak = len(parent_entry.children)
                 parent_entry.last_access = now
                 self._entry_seq[parent_entry.page_hash] = op_seq
-                self._leaf_heap_gen.pop(parent_entry.page_hash, None)
+                self._unqueue_leaf_locked(parent_entry.page_hash)
 
             if snapshot is not None:
                 self._attach_snapshot_locked(entry, snapshot, overwrite=False)
@@ -586,7 +792,13 @@ class V3PagePrefixCache:
                 raise KeyError(f"Unknown page_hash {page_hash.hex()}")
             return self._attach_snapshot_locked(entry, snapshot, overwrite=overwrite)
 
-    def release_pages(self, page_hashes: Sequence[bytes]) -> None:
+    def release_pages(
+        self,
+        page_hashes: Sequence[bytes],
+        *,
+        tool_think_deadline: Optional[float] = None,
+        finish_reason: Optional[str] = None,
+    ) -> None:
         """Decrement `refcount` on pinned pages when a session closes, leaving them cached."""
         if not page_hashes:
             return
@@ -609,6 +821,12 @@ class V3PagePrefixCache:
 
             now = float(self._clock())
             op_seq = self._next_access_seq_locked()
+            if tool_think_deadline is not None or finish_reason is not None:
+                self._set_turn_think_window_locked(
+                    page_hashes,
+                    deadline=(0.0 if tool_think_deadline is None else float(tool_think_deadline)),
+                    finish_reason=(finish_reason or "stop"),
+                )
             for h, dec in decrements.items():
                 entry = self._entries[h]
                 entry.refcount -= dec
@@ -617,42 +835,58 @@ class V3PagePrefixCache:
                 if entry.refcount == 0:
                     self._pinned_pages -= 1
                     if not entry.children:
-                        self._enqueue_evictable_leaf_locked(entry)
+                        self._enqueue_evictable_leaf_locked(entry, now=now)
 
     def evict_pages_with_meta(
         self,
         num_needed: int,
         *,
         max_last_access: Optional[float] = None,
+        allow_think_window_eviction: bool = True,
     ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
-        """Evict up to `num_needed` unreferenced (`refcount == 0`) leaf-first LRU pages.
+        """Evict up to `num_needed` unreferenced (`refcount == 0`) leaves in KVFlow/Continuum order.
+
+        Eviction priority:
+          1. Unpinned unshared terminal `stop` / expired soft-TTL leaves (oldest LRU first).
+          2. Unpinned shared (`child_count > 1` or multi-session) terminal/expired leaves.
+          3. Unpinned active tool-call think-window leaves (`now < effective_think_deadline`),
+             ONLY when `allow_think_window_eviction=True` and `max_last_access is None` so
+             allocations never starve.
 
         When `max_last_access` is set, stops once the oldest evictable leaf is fresher than
-        `max_last_access` (leaving non-idle leaves and their ancestors untouched).
-
-        Returns `[(page_hash, phys_page, snapshot, boundary_tokens, parent_hash), ...]` so callers
-        can lazily mirror actually-evicted pages in topological ancestor-first order before
-        recycling their `phys_page` IDs into `_free_pages`.
+        `max_last_access` (leaving non-idle and think-window leaves untouched).
         """
         target = int(num_needed)
         if target <= 0:
             return []
 
         with self._lock:
+            now_cached: Optional[float] = None
+
+            def _get_now() -> float:
+                nonlocal now_cached
+                if now_cached is None:
+                    now_cached = float(self._clock())
+                return now_cached
+
             evicted: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
-            while len(evicted) < target and self._leaf_heap:
-                last_acc, seq, gen, h = heapq.heappop(self._leaf_heap)
-                if self._leaf_heap_gen.get(h) != gen:
-                    continue
-                if max_last_access is not None and last_acc > max_last_access:
-                    heapq.heappush(self._leaf_heap, (last_acc, seq, gen, h))
+            while len(evicted) < target:
+                if self._think_expiry_heap:
+                    self._promote_expired_think_leaves_locked(_get_now())
+
+                from_think = False
+                entry = self._pop_from_unprotected_heap_locked(self._leaf_heap, max_last_access)
+                if entry is None:
+                    entry = self._pop_from_unprotected_heap_locked(
+                        self._shared_leaf_heap, max_last_access
+                    )
+                if entry is None and max_last_access is None and allow_think_window_eviction:
+                    entry = self._pop_from_think_heap_locked()
+                    from_think = entry is not None
+                if entry is None:
                     break
-                self._leaf_heap_gen.pop(h, None)
 
-                entry = self._entries.get(h)
-                if entry is None or entry.refcount != 0 or entry.children:
-                    continue
-
+                h = entry.page_hash
                 snap = entry.snapshot
                 b_toks = int(getattr(snap, "boundary_tokens", 0) or 0) if snap is not None else 0
                 if entry.snapshot is not None:
@@ -661,16 +895,22 @@ class V3PagePrefixCache:
                 self._entries.pop(h, None)
                 self._phys_to_hash.pop(entry.phys_page, None)
                 self._entry_seq.pop(h, None)
+                self._think_leaf_hashes.discard(h)
 
                 if entry.parent_hash is not None:
                     parent = self._entries.get(entry.parent_hash)
                     if parent is not None:
                         parent.children.discard(h)
                         if parent.refcount == 0 and not parent.children:
-                            self._enqueue_evictable_leaf_locked(parent)
+                            p_now = _get_now() if parent.effective_think_deadline > 0.0 else None
+                            self._enqueue_evictable_leaf_locked(parent, now=p_now)
 
                 evicted.append((h, entry.phys_page, snap, b_toks, entry.parent_hash))
                 self._evictions += 1
+                if from_think:
+                    self._think_window_forced_evictions += 1
+                else:
+                    self._stop_or_expired_evictions += 1
             return evicted
 
     def evict_pages(self, num_needed: int) -> list[int]:
@@ -698,7 +938,11 @@ class V3PagePrefixCache:
             self._phys_to_hash.clear()
             self._entry_seq.clear()
             self._leaf_heap.clear()
+            self._shared_leaf_heap.clear()
+            self._think_expiry_heap.clear()
+            self._think_evict_heap.clear()
             self._leaf_heap_gen.clear()
+            self._think_leaf_hashes.clear()
             self._snapshot_lru.clear()
             self._snapshot_bytes = 0
             self._pinned_pages = 0
@@ -758,6 +1002,9 @@ class V3PagePrefixCache:
                 "pinned_pages": self._pinned_pages,
                 "evictable_pages": cached_pages - self._pinned_pages,
                 "evictions": self._evictions,
+                "stop_or_expired_evictions": self._stop_or_expired_evictions,
+                "think_window_forced_evictions": self._think_window_forced_evictions,
+                "think_window_protected_leaves": len(self._think_leaf_hashes),
                 "cached_snapshots": len(self._snapshot_lru),
                 "snapshot_bytes": self._snapshot_bytes,
                 "matched_tokens": self._matched_tokens_total,
