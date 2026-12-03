@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Compact snapshots for `BoundarySnapshot` and auto-pin detection.
 
 Two independent pieces live here:
@@ -52,12 +53,19 @@ from models.inkling2_small.serving.prefix_cache import (
     estimate_payload_nbytes,
 )
 
+DEFAULT_MAX_AUTOPIN_TOKENS: int = 16_384
+DEFAULT_MAX_TOTAL_PINNED_PAGES: int = 160
+DEFAULT_AUTOPIN_PAGE_SIZE: int = 1024
+
 __all__ = [
     "CompactBoundarySnapshotV3",
     "CompactDSparkStateV3",
     "CompactRingV3",
     "AutoPinCandidate",
     "AutoSystemPrefixDetectorV3",
+    "AutoSystemPinTracker",
+    "DEFAULT_MAX_AUTOPIN_TOKENS",
+    "DEFAULT_MAX_TOTAL_PINNED_PAGES",
     "compress_boundary_snapshot",
     "decompress_boundary_snapshot",
 ]
@@ -411,16 +419,47 @@ class AutoSystemPrefixDetectorV3:
         min_occurrences: int = 3,
         max_auto_pins: int = 8,
         max_tracked: int = 256,
+        max_pin_tokens: int = DEFAULT_MAX_AUTOPIN_TOKENS,
+        max_total_pinned_pages: int = DEFAULT_MAX_TOTAL_PINNED_PAGES,
+        page_size: int = DEFAULT_AUTOPIN_PAGE_SIZE,
     ) -> None:
+        if int(max_pin_tokens) <= 0:
+            raise ValueError(f"max_pin_tokens must be > 0, got {max_pin_tokens}")
+        if int(max_total_pinned_pages) < 0:
+            raise ValueError(f"max_total_pinned_pages must be >= 0, got {max_total_pinned_pages}")
+        if int(page_size) <= 0:
+            raise ValueError(f"page_size must be > 0, got {page_size}")
         self.tokenizer = tokenizer
         self.min_prefix_tokens = int(min_prefix_tokens)
         self.min_occurrences = int(min_occurrences)
         self.max_auto_pins = int(max_auto_pins)
         self.max_tracked = max(1, int(max_tracked))
+        self.max_pin_tokens = int(max_pin_tokens)
+        self.max_total_pinned_pages = int(max_total_pinned_pages)
+        self.page_size = int(page_size)
         self._counts: "OrderedDict[bytes, int]" = OrderedDict()
         self._prefix_info: "OrderedDict[bytes, tuple]" = OrderedDict()  # hash -> (token_ids, prefix_str)
         self._auto_pinned: set[bytes] = set()
+        self._pinned_pages_by_hash: dict[bytes, int] = {}
         self._lock = threading.Lock()
+
+    def _pages_for_tokens(self, token_len: int) -> int:
+        if token_len <= 0:
+            return 0
+        return (int(token_len) + self.page_size - 1) // self.page_size
+
+    def _total_pinned_pages_locked(self) -> int:
+        total = 0
+        for h in self._auto_pinned:
+            pages = self._pinned_pages_by_hash.get(h)
+            if pages is None:
+                info = self._prefix_info.get(h)
+                if info is not None and info[0]:
+                    pages = self._pages_for_tokens(len(info[0]))
+                else:
+                    pages = 1
+            total += pages
+        return total
 
     # -- prefix extraction ---------------------------------------------------
     def _prefix_token_ids(
@@ -436,10 +475,11 @@ class AutoSystemPrefixDetectorV3:
             if ids and isinstance(ids[0], list):
                 ids = ids[0]
             ids = tuple(int(t) for t in ids)
+            capped_ids = ids[: self.max_pin_tokens] if len(ids) > self.max_pin_tokens else ids
             if isinstance(prompt_tokens, (list, tuple)):
-                if tuple(int(t) for t in prompt_tokens[: len(ids)]) != ids:
+                if tuple(int(t) for t in prompt_tokens[: len(capped_ids)]) != capped_ids:
                     raise ValueError("prefix ids are not a prefix of prompt_tokens")
-            return ids
+            return capped_ids
         return None
 
     def _evict_tracked_locked(self) -> None:
@@ -480,6 +520,8 @@ class AutoSystemPrefixDetectorV3:
             cached_info = self._prefix_info.get(prefix_hash)
             if cached_info is not None:
                 cached_ids = cached_info[0]
+                if len(cached_ids) > self.max_pin_tokens:
+                    cached_ids = tuple(cached_ids[: self.max_pin_tokens])
                 effective_len = len(cached_ids)
                 if effective_len < self.min_prefix_tokens:
                     return None
@@ -493,7 +535,11 @@ class AutoSystemPrefixDetectorV3:
                     return None
                 if len(self._auto_pinned) >= self.max_auto_pins:
                     return None
+                cand_pages = self._pages_for_tokens(effective_len)
+                if self._total_pinned_pages_locked() + cand_pages > self.max_total_pinned_pages:
+                    return None
                 self._auto_pinned.add(prefix_hash)
+                self._pinned_pages_by_hash[prefix_hash] = cand_pages
                 return AutoPinCandidate(
                     prefix_hash=prefix_hash,
                     name=f"auto-system-{prefix_hash.hex()[:16]}",
@@ -506,11 +552,11 @@ class AutoSystemPrefixDetectorV3:
         if prefix_ids is not None:
             effective_len = len(prefix_ids)
         elif prefix_token_len is not None:
-            effective_len = int(prefix_token_len)
+            effective_len = min(int(prefix_token_len), self.max_pin_tokens)
             if isinstance(prompt_tokens, (list, tuple)):
                 prefix_ids = tuple(int(t) for t in prompt_tokens[:effective_len])
         elif isinstance(prompt_tokens, int):
-            effective_len = int(prompt_tokens)
+            effective_len = min(int(prompt_tokens), self.max_pin_tokens)
         else:
             # cannot determine token count without tokenizer or explicit length
             return None
@@ -518,7 +564,11 @@ class AutoSystemPrefixDetectorV3:
         if effective_len < self.min_prefix_tokens:
             return None
 
-        resolved_ids = prefix_ids if prefix_ids is not None else tuple(range(effective_len))
+        resolved_ids = (
+            prefix_ids[:effective_len]
+            if prefix_ids is not None
+            else tuple(range(effective_len))
+        )
 
         with self._lock:
             count = self._counts.get(prefix_hash, 0) + 1
@@ -534,8 +584,14 @@ class AutoSystemPrefixDetectorV3:
                 return None
             if len(self._auto_pinned) >= self.max_auto_pins:
                 return None
-            self._auto_pinned.add(prefix_hash)
             cached_ids = self._prefix_info[prefix_hash][0]
+            if len(cached_ids) > self.max_pin_tokens:
+                cached_ids = tuple(cached_ids[: self.max_pin_tokens])
+            cand_pages = self._pages_for_tokens(len(cached_ids))
+            if self._total_pinned_pages_locked() + cand_pages > self.max_total_pinned_pages:
+                return None
+            self._auto_pinned.add(prefix_hash)
+            self._pinned_pages_by_hash[prefix_hash] = cand_pages
             return AutoPinCandidate(
                 prefix_hash=prefix_hash,
                 name=f"auto-system-{prefix_hash.hex()[:16]}",
@@ -544,18 +600,28 @@ class AutoSystemPrefixDetectorV3:
             )
 
     # -- pin management ------------------------------------------------------
-    def mark_pinned(self, prefix_hash: bytes) -> None:
+    def mark_pinned(self, prefix_hash: bytes, *, num_pages: Optional[int] = None) -> None:
+        h = bytes(prefix_hash)
         with self._lock:
-            self._auto_pinned.add(bytes(prefix_hash))
+            self._auto_pinned.add(h)
+            if num_pages is not None and int(num_pages) >= 0:
+                self._pinned_pages_by_hash[h] = int(num_pages)
 
     def unmark_pinned(self, prefix_hash: bytes) -> None:
+        h = bytes(prefix_hash)
         with self._lock:
-            self._auto_pinned.discard(bytes(prefix_hash))
+            self._auto_pinned.discard(h)
+            self._pinned_pages_by_hash.pop(h, None)
 
     @property
     def pinned(self) -> frozenset:
         with self._lock:
             return frozenset(self._auto_pinned)
+
+    @property
+    def total_pinned_pages(self) -> int:
+        with self._lock:
+            return self._total_pinned_pages_locked()
 
     @property
     def occurrences(self) -> dict:
@@ -567,3 +633,7 @@ class AutoSystemPrefixDetectorV3:
             self._counts.clear()
             self._prefix_info.clear()
             self._auto_pinned.clear()
+            self._pinned_pages_by_hash.clear()
+
+
+AutoSystemPinTracker = AutoSystemPrefixDetectorV3
