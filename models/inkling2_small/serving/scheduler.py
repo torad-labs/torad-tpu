@@ -2981,6 +2981,7 @@ class AsyncLiveTPUv3Scheduler:
         detok_entries: list[PackedDetokEntry] = []
         passes_dispatched = 0
         prev_was_heavy = False
+        had_incomplete_slice = False
 
         while self._prefilling and spent < token_budget:
             # Drop any cancelled prefill jobs cleanly before selecting the next pass
@@ -3151,6 +3152,8 @@ class AsyncLiveTPUv3Scheduler:
                     if first_tok is not None:
                         self._prefilling.remove(j)
                         self._activate_after_prefill(j, int(first_tok), max_ctx, detok_entries)
+                    else:
+                        had_incomplete_slice = True
 
                 if not self._inbox.empty():
                     t_admit = time.perf_counter()
@@ -3249,6 +3252,7 @@ class AsyncLiveTPUv3Scheduler:
             if callable(ts_s):
                 ts_s("prefilling", progressed=True)
             if first_tok is None:
+                had_incomplete_slice = True
                 sess_after = getattr(self.engine, "sessions", {}).get(job.session_id)
                 cur_snap_page = int(getattr(sess_after, "last_snapshot_committed_page", 0) or 0)
                 snapper = getattr(self.engine, "_async_snapshotter", None)
@@ -3279,10 +3283,11 @@ class AsyncLiveTPUv3Scheduler:
 
         if detok_entries:
             self._detok_queue.put(PackedDetokBatch(entries=tuple(detok_entries)))
-        if self._active:
-            # Chunks that aren't a prompt's last return before the device has run them.
-            # Wait here so the storm guard is charged the device time of this slice
-            # instead of finding it in the next decode step (which credits prefill).
+        if (not self._supports_async_pipeline) and had_incomplete_slice and self._active:
+            # Non-pipelined synchronous engines (`decode_step_*` without `submit_*_step`) sync
+            # incomplete slices so slice device time is charged before the next sync decode;
+            # pipelined `LiveTPUv3Engine` and completed `first_tok` slices skip this barrier
+            # so host packing + async decode lookahead overlap without full-device stalls.
             wait = getattr(self.engine, "wait_until_idle", None)
             if callable(wait):
                 wait()

@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Production Real-Silicon BlockSpec Paged Attention Kernels for TPU v5p-8 (291K+).
 
 Measured directly on live 4-chip TPU v5p-8 (`libtpu 0.0.44.1`, `jax 0.11.0`):
@@ -65,6 +66,17 @@ def _is_tpu_interpret_active() -> bool:
     if state is not None:
         return getattr(state, "params", None) is not None
     return False
+
+
+def _has_abstract_tpu_mesh() -> bool:
+    try:
+        mesh = jax.sharding.get_abstract_mesh()
+        if mesh.abstract_device is None:
+            return False
+        kind = getattr(mesh.abstract_device, "device_kind", "")
+        return "TPU" in str(kind).upper()
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -2202,6 +2214,7 @@ def swa_ring_attention_v3(
     gate: jax.Array | None = None,
     n_valid_tokens: jax.Array | int | None = None,
     interpret: bool = False,
+    use_pallas: bool | None = None,
 ) -> jax.Array:
     """Exact O(1) SWA ring attention (`window=1024`) with deferred KV scale & Flash-Pallas fast paths."""
     if (k_new is None) != (v_new is None):
@@ -2212,17 +2225,16 @@ def swa_ring_attention_v3(
     g_ratio = h_q // h_kv
     q_grp = q_len * g_ratio
     scale = 1.0 / math.sqrt(head_dim)
-    nv_max = (
-        jnp.max(
-            jnp.clip(
-                jnp.broadcast_to(jnp.asarray(n_valid_tokens, dtype=jnp.int32).reshape(-1), (bsz,)),
-                0,
-                q_len,
-            )
+    nv_vec = (
+        jnp.clip(
+            jnp.broadcast_to(jnp.asarray(n_valid_tokens, dtype=jnp.int32).reshape(-1), (bsz,)),
+            0,
+            q_len,
         )
         if n_valid_tokens is not None
         else None
     )
+    nv_max = jnp.max(nv_vec) if nv_vec is not None else None
 
     def _apply_gate_if_needed(out_arr: jax.Array) -> jax.Array:
         if gate is None:
@@ -2232,8 +2244,13 @@ def swa_ring_attention_v3(
             bsz, q_len, h_q, head_dim
         )
 
+    is_interp = bool(interpret) or _is_tpu_interpret_active()
+    is_tpu_target = _is_tpu_backend() or _has_abstract_tpu_mesh()
+    eff_use_pallas = (is_tpu_target or is_interp) if use_pallas is None else bool(use_pallas)
+    eff_interp = is_interp or (eff_use_pallas and not is_tpu_target)
+
     flash_swa_ok = (
-        (_is_tpu_backend() or interpret)
+        eff_use_pallas
         and ring_is_modulo
         and k_new is not None
         and v_new is not None
@@ -2259,7 +2276,7 @@ def swa_ring_attention_v3(
             return prefill_flash_band_pallas_v3(
                 q, r, sinks, rel_bias_w, kb, vb, pb, q0_vec,
                 is_swa=True, sliding_window=sliding_window, gate=gate,
-                n_valid_tokens=n_valid_tokens, interpret=interpret,
+                n_valid_tokens=n_valid_tokens, interpret=eff_interp,
             )
 
         if nv_max is not None:
@@ -2271,18 +2288,40 @@ def swa_ring_attention_v3(
             )
         return _run_swa_flash(None)
 
-    if (
-        flash_swa_ok
-        and n_valid_tokens is None
-        and ((1 < q_len <= 8) or (q_len == 1 and (bsz >= 2 or interpret)))
-    ):
+    if flash_swa_ok and ((1 < q_len <= 8) or (q_len == 1 and (bsz >= 2 or eff_interp))):
         from models.inkling2_small.kernels.flash_swa_prefill import (
             swa_ring_verify_flash_pallas_v3,
         )
 
-        return swa_ring_verify_flash_pallas_v3(
-            q, r, sinks, rel_bias_w, k_ring, v_ring, k_ring_sc, v_ring_sc, ring_pos, q_positions,
-            k_new=k_new, v_new=v_new, sliding_window=sliding_window, gate=gate, interpret=interpret,
+        if nv_vec is None:
+            return swa_ring_verify_flash_pallas_v3(
+                q, r, sinks, rel_bias_w, k_ring, v_ring, k_ring_sc, v_ring_sc, ring_pos, q_positions,
+                k_new=k_new, v_new=v_new, sliding_window=sliding_window, gate=gate, interpret=eff_interp,
+            )
+
+        def _run_swa_verify_masked(_):
+            assert nv_vec is not None and k_new is not None and v_new is not None
+            q_valid_2d = jnp.arange(q_len, dtype=jnp.int32)[None, :] < nv_vec[:, None]
+            m4 = q_valid_2d[:, :, None, None]
+            m3 = q_valid_2d[:, :, None]
+            q_m = jnp.where(m4, q, jnp.bfloat16(0.0))
+            r_m = jnp.where(m4, r, jnp.bfloat16(0.0))
+            sk_m = jnp.where(m3, sinks, jnp.asarray(0, dtype=sinks.dtype))
+            kn_m = jnp.where(m4, k_new, jnp.bfloat16(0.0))
+            vn_m = jnp.where(m4, v_new, jnp.bfloat16(0.0))
+            gt_m = jnp.where(m3, gate, jnp.bfloat16(0.0)) if gate is not None else None
+            out_v = swa_ring_verify_flash_pallas_v3(
+                q_m, r_m, sk_m, rel_bias_w, k_ring, v_ring, k_ring_sc, v_ring_sc, ring_pos, q_positions,
+                k_new=kn_m, v_new=vn_m, sliding_window=sliding_window, gate=gt_m, interpret=eff_interp,
+            )
+            return jnp.where(m4, out_v, jnp.bfloat16(0.0))
+
+        assert nv_max is not None
+        return jax.lax.cond(
+            nv_max > 0,
+            _run_swa_verify_masked,
+            lambda _: jnp.zeros((bsz, q_len, h_q, head_dim), dtype=jnp.bfloat16),
+            None,
         )
 
     ks_ring_f32 = k_ring_sc.astype(jnp.float32) * scale  # (B, H_kv, W)
@@ -2482,7 +2521,8 @@ def swa_ring_attention_v3(
     # Direct fast path (`q_len <= 128`, e.g. Q=1 decode, Q=8 DSpark verify, small chunks)
     # Single-token B=1 Q=1 VMEM-fused Dual-TC Pallas fast path (0.38 ms / 40L vs 1.08 ms = 2.84x faster!)
     if (
-        _is_tpu_backend()
+        eff_use_pallas
+        and (is_tpu_target or is_interp)
         and bsz == 1
         and q_len == 1
         and k_new is not None

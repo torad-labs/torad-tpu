@@ -44,6 +44,8 @@ from models.inkling2_small.kernels.attention import (
     BLOCKSPEC_PAGE_SIZE,
     LOG2E,
     NEG_INF,
+    _has_abstract_tpu_mesh,
+    _is_tpu_interpret_active,
     chunked_prefill_attention_v3,
     global_paged_attention_v3,
     quantize_kv_tokens,
@@ -270,6 +272,8 @@ DSPARK_SWA_RING_SIZE = 1024
 DSPARK_SINK_LEN = 512
 LIVE_NAN_TOKEN_SENTINEL: int = -1
 MIRRORED_FREE_PAGE_CUSHION: int = 32
+BEGIN_PREFILL_ASYNC_WAIT_TIMEOUT_S: float = 0.015
+BEGIN_PREFILL_ASYNC_WAIT_BUDGET_S: float = 0.030
 _DSPARK_LOCAL_LAYERS: tuple[int, ...] = (0, 1, 3, 4)
 _DSPARK_LOCAL_IDX: dict[int, int] = {0: 0, 1: 1, 3: 2, 4: 3}
 _DSPARK_GLOBAL_LAYER: int = 2
@@ -863,6 +867,23 @@ def _target_forward_core(
         row0_mask_8_f32 = None
 
     n_swa_layers_init = int(swa_w.w_qkvgr_i8.shape[0])
+    is_tpu_exec = bool(
+        (jax.default_backend() == "tpu")
+        or _has_abstract_tpu_mesh()
+        or (_is_tpu_interpret_active() and jax.sharding.get_abstract_mesh().empty)
+    )
+    if (
+        swa_rev_t_all is None
+        and swa_w.rel_bias.ndim == 3
+        and tuple(swa_w.rel_bias.shape[1:]) == (SLIDING_WINDOW_SIZE, D_REL)
+    ):
+        swa_rev_t_all = jnp.swapaxes(swa_w.rel_bias.astype(jnp.bfloat16)[:, ::-1, :], 1, 2)
+    swa_kv_conv_ok = bool(
+        swa_w.k_conv.ndim == 3
+        and swa_w.v_conv.ndim == 3
+        and tuple(swa_w.k_conv.shape[1:]) in ((8, 256), (256, 4))
+        and tuple(swa_w.v_conv.shape[1:]) in ((8, 256), (256, 4))
+    )
     use_fused_swa_m1 = bool(
         pad_m1_to_8
         and (swa_w.w_qkvgr_i8.shape[-1] == SWA_QKVGRS_PADDED_COLS)
@@ -878,13 +899,12 @@ def _target_forward_core(
         and (not is_prefill)
         and (2 <= q_len <= 8)
         and save_conv_win
-        and (jax.default_backend() == "tpu")
+        and is_tpu_exec
         and (swa_w.w_qkvgr_i8.shape[-1] == SWA_QKVGRS_PADDED_COLS)
         and (swa_kr_ro.shape[-2] == SLIDING_WINDOW_SIZE)
         and (swa_w.rel_bias.shape[1] == SLIDING_WINDOW_SIZE)
         and (swa_rev_t_all is not None)
-        and (swa_w.k_conv.ndim == 3 and swa_w.k_conv.shape[-2] == 8 and swa_w.k_conv.shape[-1] == 256)
-        and (swa_w.v_conv.ndim == 3 and swa_w.v_conv.shape[-2] == 8 and swa_w.v_conv.shape[-1] == 256)
+        and swa_kv_conv_ok
     )
     if use_fused_swa_m1:
         ck_b_8: jax.Array | None = jnp.pad(ck_b[:, 0], ((0, 0), (0, 5), (0, 0)))
@@ -921,6 +941,19 @@ def _target_forward_core(
         swa_valid_8_bf16, swa_qp0_mod_w = build_swa_q8_ring_mask_v3(
             cur_ring_pos, q_positions, sliding_window=SLIDING_WINDOW_SIZE
         )
+        if q_len < 8:
+            q_row_valid = (jnp.arange(8, dtype=jnp.int32) < q_len)[None, :, None]
+            swa_valid_8_bf16 = jnp.where(
+                valid_batch[:, None, None] & q_row_valid,
+                swa_valid_8_bf16,
+                jnp.bfloat16(0.0),
+            )
+        else:
+            swa_valid_8_bf16 = jnp.where(
+                valid_batch[:, None, None],
+                swa_valid_8_bf16,
+                jnp.bfloat16(0.0),
+            )
     else:
         ck_b_8 = cv_b_8 = swa_q_clip_8 = swa_rel_clip_8 = swa_ks_slot_8 = swa_vs_slot_8 = None
         swa_valid_8_bf16 = swa_qp0_mod_w = None
@@ -940,20 +973,34 @@ def _target_forward_core(
         and (2 <= q_len <= 8)
         and save_conv_win
         and (not post_conv_is_sharded)
-        and (jax.default_backend() == "tpu")
-        and (swa_w.attn_post_conv.ndim == 3 and swa_w.attn_post_conv.shape[-2] == 8 and swa_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
-        and (swa_w.ffn_post_conv.ndim == 3 and swa_w.ffn_post_conv.shape[-2] == 8 and swa_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
-        and (glob_w.attn_post_conv.ndim == 3 and glob_w.attn_post_conv.shape[-2] == 8 and glob_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
-        and (glob_w.ffn_post_conv.ndim == 3 and glob_w.ffn_post_conv.shape[-2] == 8 and glob_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
+        and is_tpu_exec
+        and (swa_w.attn_post_conv.ndim == 3 and tuple(swa_w.attn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
+        and (swa_w.ffn_post_conv.ndim == 3 and tuple(swa_w.ffn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
+        and (glob_w.attn_post_conv.ndim == 3 and tuple(glob_w.attn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
+        and (glob_w.ffn_post_conv.ndim == 3 and tuple(glob_w.ffn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
     )
     if use_fused_post_conv_m1:
         cap_b_8: jax.Array | None = jnp.pad(cap_b[:, 0], ((0, 0), (0, 5), (0, 0)))
         cfp_b_8: jax.Array | None = jnp.pad(cfp_b[:, 0], ((0, 0), (0, 5), (0, 0)))
+        swa_ap_w8: jax.Array | None = swa_w.attn_post_conv
+        swa_fp_w8: jax.Array | None = swa_w.ffn_post_conv
+        glob_ap_w8: jax.Array | None = glob_w.attn_post_conv
+        glob_fp_w8: jax.Array | None = glob_w.ffn_post_conv
     elif use_fused_post_conv_q8:
         cap_b_8 = jnp.pad(cap_b, ((0, 0), (0, 0), (0, 5), (0, 0)))
         cfp_b_8 = jnp.pad(cfp_b, ((0, 0), (0, 0), (0, 5), (0, 0)))
+
+        def _norm_pconv_8d(w_pc: jax.Array) -> jax.Array:
+            if w_pc.shape[-2] == 8:
+                return w_pc
+            return jnp.pad(jnp.swapaxes(w_pc.astype(jnp.float32), 1, 2), ((0, 0), (0, 4), (0, 0)))
+
+        swa_ap_w8 = _norm_pconv_8d(swa_w.attn_post_conv)
+        swa_fp_w8 = _norm_pconv_8d(swa_w.ffn_post_conv)
+        glob_ap_w8 = _norm_pconv_8d(glob_w.attn_post_conv)
+        glob_fp_w8 = _norm_pconv_8d(glob_w.ffn_post_conv)
     else:
-        cap_b_8 = cfp_b_8 = None
+        cap_b_8 = cfp_b_8 = swa_ap_w8 = swa_fp_w8 = glob_ap_w8 = glob_fp_w8 = None
 
     def _conv_out(win):
         if save_conv_win:
@@ -1070,11 +1117,16 @@ def _target_forward_core(
             if moe_axis is None:
                 moe_raw = _psum_tp(moe_raw)
             moe_out = moe_raw.reshape(bsz, q_len, HIDDEN_SIZE).astype(jnp.bfloat16)
+            ffn_pconv_8 = (
+                ffn_pconv_stack
+                if ffn_pconv_stack.shape[-2] == 8
+                else jnp.pad(jnp.swapaxes(ffn_pconv_stack.astype(jnp.float32), 1, 2), ((0, 0), (0, 4), (0, 0)))
+            )
             cur_next = post_conv_res_q8_pallas_v3(
                 res_ffn,
                 moe_out,
                 cfp_b_8,
-                ffn_pconv_stack,
+                ffn_pconv_8,
                 layer_idx=jnp.int32(il),
                 w_idx=jnp.int32(router_l_idx),
                 add_residual=True,
@@ -1294,7 +1346,7 @@ def _target_forward_core(
             )
             ap_conv_delta = ap_win_8[0:3][None, :, :]
         elif use_fused_post_conv_q8:
-            assert cap_b_8 is not None
+            assert cap_b_8 is not None and swa_ap_w8 is not None
             o_sum = _psum_tp(o_loc).astype(jnp.bfloat16)
             ap_conv_delta = o_sum
             if is_static_sub:
@@ -1306,7 +1358,7 @@ def _target_forward_core(
                     res,
                     o_sum,
                     cap_b_8,
-                    swa_w.attn_post_conv,
+                    swa_ap_w8,
                     layer_idx=jnp.int32(il),
                     w_idx=swa_i_arr,
                     add_residual=(sub_idx != 0),
@@ -1321,7 +1373,7 @@ def _target_forward_core(
                     res,
                     o_sum,
                     cap_b_8,
-                    swa_w.attn_post_conv,
+                    swa_ap_w8,
                     layer_idx=jnp.int32(il),
                     w_idx=swa_i_arr,
                     add_residual=False,
@@ -1676,14 +1728,14 @@ def _target_forward_core(
             )
             g_ap_delta = ap_win_8[0:3][None, :, :]
         elif use_fused_post_conv_q8:
-            assert cap_b_8 is not None
+            assert cap_b_8 is not None and glob_ap_w8 is not None
             o_loc = w8a8_dense_pallas_v3(gated, glob_w.w_o_i8, glob_w.w_o_sc, layer_idx=blk_idx_arr)
             o_sum = _psum_tp(o_loc).astype(jnp.bfloat16)
             cur_after_attn = post_conv_res_q8_pallas_v3(
                 res,
                 o_sum,
                 cap_b_8,
-                glob_w.attn_post_conv,
+                glob_ap_w8,
                 layer_idx=jnp.int32(il),
                 w_idx=blk_idx_arr,
                 add_residual=True,
@@ -4092,12 +4144,15 @@ class LiveTPUv3Engine:
                     finally:
                         self._exec_lock_depth = depth
                     return
+                self._exec_lock_released_s = 0.0
                 t0 = time.perf_counter()
                 try:
                     yield
                 finally:
                     self._exec_lock_depth = 0
-                    held_ms = (time.perf_counter() - t0) * 1000.0
+                    released_s = float(getattr(self, "_exec_lock_released_s", 0.0) or 0.0)
+                    self._exec_lock_released_s = 0.0
+                    held_ms = max(0.0, (time.perf_counter() - t0 - released_s) * 1000.0)
                     if held_ms > getattr(self, "exec_lock_max_hold_ms", 0.0):
                         self.exec_lock_max_hold_ms = held_ms
                     if held_ms > 250.0:
@@ -4124,12 +4179,15 @@ class LiveTPUv3Engine:
         self._exec_lock_depth = 0
         for _ in range(depth):
             self._exec_lock.release()
+        t_rel = time.perf_counter()
         try:
             yield
         finally:
+            rel_dt = max(0.0, time.perf_counter() - t_rel)
             for _ in range(depth):
                 self._exec_lock.acquire()
             self._exec_lock_depth = depth
+            self._exec_lock_released_s = float(getattr(self, "_exec_lock_released_s", 0.0) or 0.0) + rel_dt
 
     def exec_lock_stats(self) -> dict[str, Any]:
         return {
@@ -4901,7 +4959,9 @@ class LiveTPUv3Engine:
             snap_used = int(p_stats.get("snapshot_bytes", 0) or 0) + int(
                 p_stats.get("parked_tail_bytes", 0) or 0
             )
-            snap_max = int(getattr(self.prefix_cache, "max_snapshot_bytes", 0) or 0)
+            snap_max = int(getattr(self.prefix_cache, "max_snapshot_bytes", 0) or 0) + int(
+                getattr(self.prefix_cache, "max_parked_tail_bytes", 0) or 0
+            )
         linux_mem = probe_linux_host_memory_and_vmas()
         return MemoryTelemetrySample(
             hbm_used_pages=hbm_used,
@@ -5035,6 +5095,7 @@ class LiveTPUv3Engine:
         prompt_tokens: list[int],
         *,
         precomputed_hashes: Sequence[bytes] | None = None,
+        allow_wait: bool = True,
     ) -> tuple[tuple[bytes, ...], int]:
         """Return `(cand_hashes[:best_tier2_idx+1], missing_in_hbm)` when Tier-2 holds restorable prefix pages."""
         if self.tiered_kv is None or self.prefix_cache is None:
@@ -5055,8 +5116,12 @@ class LiveTPUv3Engine:
             cand_hashes = self.prefix_cache.compute_page_hashes(
                 prompt_tokens[: max_pages * BLOCKSPEC_PAGE_SIZE]
             )
-        if wt_pending and wt is not None:
-            wt.wait_for_hashes(cand_hashes, timeout_s=0.050)
+        if allow_wait and wt_pending and wt is not None:
+            if int(getattr(self, "_exec_lock_depth", 0) or 0) > 0:
+                with self._exec_lock_released():
+                    wt.wait_for_hashes(cand_hashes, timeout_s=BEGIN_PREFILL_ASYNC_WAIT_TIMEOUT_S)
+            else:
+                wt.wait_for_hashes(cand_hashes, timeout_s=BEGIN_PREFILL_ASYNC_WAIT_TIMEOUT_S)
         pinned_tail_end_indices: set[int] = set()
         pinned_map = getattr(self.prefix_cache, "_pinned_prefixes", None)
         pin_match_fn = getattr(self.prefix_cache, "_pin_matches", None)
@@ -5355,14 +5420,15 @@ class LiveTPUv3Engine:
 
     def _capture_slot_boundary(self, slot_id: int, boundary_tokens: int) -> BoundarySnapshot:
         """Capture detached host-RAM snapshot via 1 fused JIT slice + async D2H + 1 `device_get`."""
+        snap_fn = getattr(self, "_snap_extract_fn", None) or self._fused_extract_boundary_fn
         snap = capture_slot_boundary_batched(
             self.slots,
             self.dkv,
             slot_id,
             boundary_tokens,
-            extract_fn=self._fused_extract_boundary_fn,
+            extract_fn=snap_fn,
         )
-        if self._extract_gkv_near_slot_fn is not None:
+        if len(snap.swa_state) == 5 and self._extract_gkv_near_slot_fn is not None:
             near_dev = self._extract_gkv_near_slot_fn(self.gkv, jnp.int32(slot_id))
             near_host = copy_payload_to_host(jax.device_get(near_dev))
             return BoundarySnapshot(
@@ -5831,7 +5897,11 @@ class LiveTPUv3Engine:
         if not is_probe:
             self._drain_async_reclaims()
             if not self._free_slots and self._async_turn_parker is not None and self._async_turn_parker.pending_count > 0:
-                self._async_turn_parker.flush()
+                if int(getattr(self, "_exec_lock_depth", 0) or 0) > 0:
+                    with self._exec_lock_released():
+                        self._async_turn_parker.flush(timeout=0.25)
+                else:
+                    self._async_turn_parker.flush(timeout=0.25)
                 self._drain_async_reclaims()
         if not self._free_slots:
             raise RuntimeError(f"All {self.max_slots} session slots are occupied")
@@ -5856,7 +5926,12 @@ class LiveTPUv3Engine:
         full_pages = total // BLOCKSPEC_PAGE_SIZE
         expected_pages = (total + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
 
-        host_b = copy_payload_to_host(jax.device_get(job.device_boundary_tuple))
+        if job.device_tail_tuple is not None:
+            raw_b, tail_host = jax.device_get((job.device_boundary_tuple, job.device_tail_tuple))
+        else:
+            raw_b = jax.device_get(job.device_boundary_tuple)
+            tail_host = None
+        host_b = copy_payload_to_host(raw_b)
         swa_tup, conv_tup, dkv_tup = host_b[0], host_b[1], (host_b[2] if len(host_b) > 2 else None)
         end_snap = BoundarySnapshot(
             swa_state=swa_tup,
@@ -5866,8 +5941,7 @@ class LiveTPUv3Engine:
         )
 
         tail_snap: SubPageTailSnapshot | None = None
-        if job.device_tail_tuple is not None:
-            tail_host = jax.device_get(job.device_tail_tuple)
+        if tail_host is not None:
             kp_d, vp_d, ks_d, vs_d = tail_host[:4]
             tail_len = total % BLOCKSPEC_PAGE_SIZE
             if len(tail_host) == 8:
@@ -6301,8 +6375,12 @@ class LiveTPUv3Engine:
             return
         try:
             hashes = self.prefix_cache.compute_page_hashes(sess.token_ids)
-            if self._async_snapshotter is not None:
-                self._async_snapshotter.wait_for_hashes(hashes, timeout_s=0.020)
+            if self._async_snapshotter is not None and self._async_snapshotter.pending_count > 0:
+                if int(getattr(self, "_exec_lock_depth", 0) or 0) > 0:
+                    with self._exec_lock_released():
+                        self._async_snapshotter.wait_for_hashes(hashes, timeout_s=0.015)
+                else:
+                    self._async_snapshotter.wait_for_hashes(hashes, timeout_s=0.015)
             allow_extract = self._close_mirror_batch_size() > 0
             for idx, h in enumerate(hashes):
                 ent = self.prefix_cache.get_entry(h)
@@ -6395,11 +6473,13 @@ class LiveTPUv3Engine:
                         self._extract_tier_page_dev(tail_phys)
                         if tail_phys is not None else None
                     )
-                    if getattr(self, "_write_through_worker", None) is not None and self._close_mirror_batch_size() == 0:
-                        self._enqueue_write_through_pages_locked(sess, hashes=turn_hashes)
-                        host_mirrors: tuple[tuple[int, Any], ...] = ()
-                    else:
-                        host_mirrors = self._capture_turn_mirrors(sess)
+                    use_async_wt = (
+                        getattr(self, "_write_through_worker", None) is not None
+                        and self._close_mirror_batch_size() == 0
+                    )
+                    host_mirrors: tuple[tuple[int, Any], ...] = (
+                        () if use_async_wt else self._capture_turn_mirrors(sess)
+                    )
                     park_job = PendingTurnParkJob(
                         session_id=session_id, slot_id=sess.slot_id,
                         token_ids=list(sess.token_ids), page_table=list(sess.page_table),
@@ -6415,12 +6495,14 @@ class LiveTPUv3Engine:
                             pending_meta.clear()
                         pending_meta[id(park_job)] = (eff_finish, think_deadline)
                     self._async_turn_parker.submit(park_job)
+                    if use_async_wt:
+                        self._enqueue_write_through_pages_locked(sess, hashes=turn_hashes)
                     handed_off = True
                     return
 
                 if self._async_snapshotter is not None:
                     with self._exec_lock_released():
-                        self._async_snapshotter.wait_for_hashes(sess.cached_page_hashes, timeout=0.25)
+                        self._async_snapshotter.wait_for_hashes(sess.cached_page_hashes, timeout=0.015)
                 end_snap = self._capture_slot_boundary(sess.slot_id, boundary_tokens=total)
                 tail_snap = (
                     self._capture_subpage_tail(sess.page_table[full_pages], sess.token_ids, end_snap)
@@ -7257,6 +7339,8 @@ class LiveTPUv3Engine:
         sess: LiveSession,
         prompt_tokens: list[int],
         cand_hashes: Sequence[bytes] | None,
+        *,
+        already_waited: bool = False,
     ) -> None:
         """Bind resident prefix cache pages, boundary snapshot, and initial suffix pages onto `sess`."""
         try:
@@ -7271,17 +7355,40 @@ class LiveTPUv3Engine:
                 sess.precomputed_page_hashes = tuple(plan.page_hashes)
 
                 if isinstance(self.prefix_cache, TurnAwarePrefixCacheV3):
-                    if self._async_turn_parker is not None and self._async_turn_parker.pending_count > 0:
-                        with self._exec_lock_released():
-                            try:
-                                matched_park = self._async_turn_parker.wait_if_matching(
-                                    prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE, timeout_s=0.25
-                                )
-                            except TypeError:
-                                matched_park = self._async_turn_parker.wait_if_matching(
-                                    prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE
-                                )
-                        if matched_park:
+                    if self._async_turn_parker is not None:
+                        if (not already_waited) and self._async_turn_parker.pending_count > 0:
+                            def _wait_park_bounded() -> bool:
+                                assert self._async_turn_parker is not None
+                                try:
+                                    return bool(
+                                        self._async_turn_parker.wait_if_matching(
+                                            prompt_tokens,
+                                            page_size=BLOCKSPEC_PAGE_SIZE,
+                                            timeout=BEGIN_PREFILL_ASYNC_WAIT_TIMEOUT_S,
+                                        )
+                                    )
+                                except TypeError:
+                                    try:
+                                        return bool(
+                                            self._async_turn_parker.wait_if_matching(
+                                                prompt_tokens,
+                                                page_size=BLOCKSPEC_PAGE_SIZE,
+                                                timeout_s=BEGIN_PREFILL_ASYNC_WAIT_TIMEOUT_S,
+                                            )
+                                        )
+                                    except TypeError:
+                                        return False
+                                except TimeoutError:
+                                    return False
+
+                            if int(getattr(self, "_exec_lock_depth", 0) or 0) > 0:
+                                with self._exec_lock_released():
+                                    matched_park = _wait_park_bounded()
+                            else:
+                                matched_park = _wait_park_bounded()
+                            if matched_park:
+                                self._drain_async_reclaims()
+                        else:
                             self._drain_async_reclaims()
                     pmatch = self.prefix_cache.match_prompt(
                         prompt_tokens, precomputed_hashes=plan.page_hashes
@@ -7311,11 +7418,27 @@ class LiveTPUv3Engine:
                             sess.prefill_tokens = list(prompt_tokens)
                             return
                 else:
-                    match = (
-                        self._async_snapshotter.match_prefix(prompt_tokens, timeout=0.020)
-                        if self._async_snapshotter is not None
-                        else self.prefix_cache.match_prefix(prompt_tokens)
-                    )
+                    if (
+                        (not already_waited)
+                        and self._async_snapshotter is not None
+                        and plan.page_hashes
+                        and self._async_snapshotter.pending_count > 0
+                    ):
+                        def _wait_snap_bounded() -> None:
+                            assert self._async_snapshotter is not None
+                            try:
+                                self._async_snapshotter.wait_for_hashes(
+                                    plan.page_hashes, timeout=BEGIN_PREFILL_ASYNC_WAIT_TIMEOUT_S
+                                )
+                            except TimeoutError:
+                                pass
+
+                        if int(getattr(self, "_exec_lock_depth", 0) or 0) > 0:
+                            with self._exec_lock_released():
+                                _wait_snap_bounded()
+                        else:
+                            _wait_snap_bounded()
+                    match = self.prefix_cache.match_prefix(prompt_tokens)
                     if match.matched_pages > 0 and match.snapshot is not None:
                         if not self._boundary_dspark_compatible(match.snapshot):
                             self.prefix_cache.release_pages(match.page_hashes)
@@ -7358,6 +7481,7 @@ class LiveTPUv3Engine:
             raise ValueError(f"Prompt length {len(prompt_tokens)} exceeds max_context={self.max_context}")
         cand_hashes: list[bytes] = []
         if self.prefix_cache is not None:
+            wait_deadline = time.monotonic() + BEGIN_PREFILL_ASYNC_WAIT_BUDGET_S
             num_full_p = len(prompt_tokens) // BLOCKSPEC_PAGE_SIZE
             if precomputed_hashes is not None and len(precomputed_hashes) >= num_full_p:
                 cand_hashes = list(precomputed_hashes[:num_full_p])
@@ -7368,20 +7492,52 @@ class LiveTPUv3Engine:
                 and cand_hashes
                 and self._async_snapshotter.pending_count > 0
             ):
-                self._async_snapshotter.wait_for_hashes(cand_hashes, timeout=0.25)
+                snap_rem = min(
+                    BEGIN_PREFILL_ASYNC_WAIT_TIMEOUT_S,
+                    max(0.0, wait_deadline - time.monotonic()),
+                )
+                try:
+                    self._async_snapshotter.wait_for_hashes(
+                        cand_hashes, timeout=snap_rem
+                    )
+                except TimeoutError:
+                    pass
             if (
                 isinstance(self.prefix_cache, TurnAwarePrefixCacheV3)
                 and self._async_turn_parker is not None
                 and self._async_turn_parker.pending_count > 0
             ):
+                park_rem = max(0.0, wait_deadline - time.monotonic())
                 try:
                     self._async_turn_parker.wait_if_matching(
-                        prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE, timeout_s=0.25
+                        prompt_tokens,
+                        page_size=BLOCKSPEC_PAGE_SIZE,
+                        timeout=park_rem,
                     )
                 except TypeError:
-                    self._async_turn_parker.wait_if_matching(
-                        prompt_tokens, page_size=BLOCKSPEC_PAGE_SIZE
-                    )
+                    try:
+                        self._async_turn_parker.wait_if_matching(
+                            prompt_tokens,
+                            page_size=BLOCKSPEC_PAGE_SIZE,
+                            timeout_s=park_rem,
+                        )
+                    except (TypeError, TimeoutError):
+                        pass
+                except TimeoutError:
+                    pass
+            wt_pre = getattr(self, "_write_through_worker", None)
+            if (
+                self.tiered_kv is not None
+                and wt_pre is not None
+                and cand_hashes
+                and wt_pre.pending_count > 0
+            ):
+                wt_rem = min(0.005, max(0.0, wait_deadline - time.monotonic()))
+                if wt_rem > 0.0:
+                    try:
+                        wt_pre.wait_for_hashes(cand_hashes, timeout_s=wt_rem)
+                    except TimeoutError:
+                        pass
         with self._hold_exec_lock("begin_prefill"):
             sess = self.open_session(session_id)
             eff_tenant = (tenant_id or "default").strip() or "default"
@@ -7403,7 +7559,7 @@ class LiveTPUv3Engine:
                 if self.prefix_cache is not None and self.tiered_kv is not None:
                     eff_hashes = cand_hashes or precomputed_hashes
                     t2_hashes, missing_t2 = self._find_deepest_tier2_restore_hashes(
-                        prompt_tokens, precomputed_hashes=eff_hashes
+                        prompt_tokens, precomputed_hashes=eff_hashes, allow_wait=False
                     )
                     if t2_hashes and missing_t2 > 0:
                         # Always pace large Tier-2 restores (`>16` pages) in 16-page slices across
@@ -7425,7 +7581,10 @@ class LiveTPUv3Engine:
                         else:
                             self._restore_host_pages_bounded(t2_hashes, max_restore_pages=None)
                 self._match_and_bind_prefix_cache(
-                    sess, prompt_tokens, (cand_hashes or precomputed_hashes)
+                    sess,
+                    prompt_tokens,
+                    (cand_hashes or precomputed_hashes),
+                    already_waited=True,
                 )
             except Exception:
                 self.close_session(session_id, commit_turn=False)
@@ -9149,6 +9308,10 @@ class LiveTPUv3Engine:
             results[orig_idx] = emitted
 
         self.commit_dspark_materialized(spec_sids, spec_ancs, emitted_tuples, b_pad=sig.b_pad)
+        if jax.default_backend() == "cpu":
+            jax.block_until_ready(
+                (self.gkv, self.slots, self.dkv) if self.dkv is not None else (self.gkv, self.slots)
+            )
         return results
 
 
