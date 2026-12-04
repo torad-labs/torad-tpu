@@ -294,9 +294,9 @@ def test_tiered_kv_bounds_snapshot_lru_and_evicts_host_bytes_on_pressure():
 
         # On-demand host RAM reclaim evicts snapshots + host pages immediately without waiting for TTL.
         reclaimed = tier.evict_host_bytes(target_bytes=tier.host_pool.bytes_per_page * 2 + 200)
-        assert reclaimed["bytes_freed"] >= tier.host_pool.bytes_per_page * 2 + 200
-        assert reclaimed["snapshots_evicted"] >= 2
-        assert reclaimed["pages_evicted"] >= 2
+        assert reclaimed["bytes_freed"] == tier.host_pool.bytes_per_page * 2
+        assert reclaimed["snapshot_bytes_unlinked"] == 200
+        assert reclaimed["snapshots_evicted"] == reclaimed["pages_evicted"] == 2
         assert tier.stats()["snapshot_count"] == 0
         assert tier.stats()["host_slots_used"] <= 2
     finally:
@@ -314,6 +314,34 @@ def test_tiered_kv_bounds_snapshot_lru_and_evicts_host_bytes_on_pressure():
     assert freed >= 200
     assert pc.stats()["snapshot_bytes"] <= 200
     assert pc.stats()["cached_snapshots"] == 2
+
+
+def test_shared_snapshot_cannot_satisfy_physical_ram_reclaim():
+    import numpy as np
+    from models.inkling2_small.serving.engine import LiveTPUv3Engine
+    from models.inkling2_small.serving.prefix_cache import BoundarySnapshot, V3PagePrefixCache
+    from models.inkling2_small.tests.test_tiered_kv_manager import make_manager, make_page
+
+    eng = object.__new__(LiveTPUv3Engine)
+    eng.prefix_cache = V3PagePrefixCache(page_size=16)
+    eng.memory_governor = UnifiedMemoryPressureGovernorV3(min_host_avail_gib=0)
+    h = b"shared-snapshot"
+    snap = BoundarySnapshot(swa_state=(np.zeros(512, np.uint8),), boundary_tokens=16)
+    eng.prefix_cache.insert_or_pin_page(None, h, 0, snapshot=snap)
+    with make_manager(use_pinned_host=False, clock=lambda: 100.0) as tier:
+        eng.tiered_kv = tier
+        tier.insert_page(h, make_page(7), snapshot=snap)
+        tier.demote_to_host(h)
+        eng._build_memory_telemetry_sample = lambda: replace(
+            IDLE, host_kv_used_bytes=tier.host_pool.bytes_used + snap.nbytes,
+            host_kv_max_bytes=tier.max_host_bytes, host_mem_available_bytes=100,
+            host_mem_total_bytes=1000,
+        )
+        # The 200-byte RAM deficit is smaller than the shared 512-byte snapshot.
+        directive = eng.evaluate_memory_pressure(now=100.0)
+        assert directive.proactive_host_demote_bytes == 200
+        assert eng.prefix_cache.get_entry(h).snapshot is snap
+        assert tier.host_pool.bytes_used == 0
 
 
 def test_engine_maybe_enforce_memory_pressure_reclaims_host_ram_on_critical():

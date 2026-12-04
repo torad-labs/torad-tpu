@@ -14,6 +14,8 @@ Covers:
 
 from __future__ import annotations
 
+import weakref
+
 import numpy as np
 import pytest
 
@@ -196,6 +198,59 @@ def test_async_mirror_demote_promote_bitexact():
         np.testing.assert_array_equal(got.v, np.asarray(p1.v))
         np.testing.assert_array_equal(np.asarray(got.k_scales), np.asarray(p1.k_scales))
         np.testing.assert_array_equal(np.asarray(got.v_scales), np.asarray(p1.v_scales))
+
+
+def test_pressure_only_credits_released_page_buffers_across_refills():
+    # The virtual HBM id has no independent device payload. Until demotion its
+    # host slot is the only restore source, even though the page is "mirrored".
+    with make_manager(max_hbm_pages=4, max_host_pages=4, use_pinned_host=False) as tier:
+        pinned, referenced, resident = b"pinned", b"referenced", b"resident"
+        for seed, h in enumerate((pinned, referenced, resident)):
+            tier.insert_page(h, make_page(seed))
+            tier.mirror_page_async(h)
+        tier.flush_d2h()
+        tier.demote_to_host(pinned)
+        tier.pin_page(pinned)
+        tier.demote_to_host(referenced)
+        tier.incref_page(referenced)
+        size = tier.host_pool.bytes_per_page
+
+        def backing_refs(h):
+            page = tier.get_page(h)
+            refs = []
+            for arr in (page.k, page.v, page.k_scales, page.v_scales):
+                while isinstance(arr.base, np.ndarray):
+                    arr = arr.base
+                assert arr.flags.owndata  # Track the NumPy allocation, not a temporary view.
+                refs.append(weakref.ref(arr))
+            return refs
+
+        for cycle in range(3):
+            cold = f"cold-{cycle}".encode()
+            tier.insert_page(cold, make_page(cycle + 3))
+            tier.demote_to_host(cold)
+            assert tier.host_pool.bytes_used == 4 * size
+            buffers = {h: backing_refs(h) for h in (pinned, referenced, resident, cold)}
+            result = tier.evict_host_bytes(4 * size)
+            released = {h for h, refs in buffers.items() if all(ref() is None for ref in refs)}
+            assert released == {cold}
+            assert result["bytes_freed"] == len(released) * size
+            assert tier.host_pool.bytes_used == 3 * size
+            assert not tier.has_page(cold) and tier.get_restore_page(cold) is None
+            for seed, h in enumerate((pinned, referenced, resident)):
+                assert tier.has_page(h)
+                page, _ = tier.get_restore_page(h)
+                expected = make_page(seed)
+                for name in ("k", "v", "k_scales", "v_scales"):
+                    np.testing.assert_array_equal(getattr(page, name), getattr(expected, name))
+                del page
+
+        # Once the resident page demotes, those exact same arrays are evictable.
+        tier.demote_to_host(resident)
+        assert tier.evict_host_bytes(4 * size)["bytes_freed"] == size
+        assert all(ref() is None for ref in buffers[resident])
+        assert tier.get_restore_page(resident) is None
+        assert tier.host_pool.bytes_used == 2 * size
 
 
 def test_int4_page_roundtrip_through_host_tier():

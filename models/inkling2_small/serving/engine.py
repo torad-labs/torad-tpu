@@ -5011,7 +5011,8 @@ class LiveTPUv3Engine:
                 self.tiered_kv.sweep_ttls(now)
                 evict_fn = getattr(self.tiered_kv, "evict_host_bytes", None)
                 if callable(evict_fn):
-                    evict_fn(int(directive.proactive_host_demote_bytes))
+                    evict_fn(directive.proactive_host_demote_bytes,
+                             min_page_bytes=directive.host_ram_reclaim_bytes)
             if (
                 directive.dominant_axis == "host_ram"
                 and directive.state in ("high", "critical")

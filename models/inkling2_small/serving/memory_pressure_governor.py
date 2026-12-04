@@ -115,6 +115,7 @@ class GovernorDirectiveV3:
     shed_background_tasks: bool
     trigger_live_preemption: bool
     vma_pressure_warning: bool
+    host_ram_reclaim_bytes: int = 0  # Portion of the host target that requires releasing KV buffers.
 
 
 def _known(value: int | None) -> bool:
@@ -256,7 +257,7 @@ class UnifiedMemoryPressureGovernorV3:
             self._peak_utilization = peak
             self._evaluations += 1
 
-        hbm_evict = host_demote = 0
+        hbm_evict = host_demote = ram_reclaim = 0
         if level >= 2:
             target = self._targets[level - 2]
             hbm_evict = _excess(sample.hbm_used_pages, sample.hbm_total_pages, target)
@@ -265,9 +266,10 @@ class UnifiedMemoryPressureGovernorV3:
                 free_target = self._target_available[level - 2]
                 if _known(total) and total > 0:
                     free_target = max(free_target, total - total * target.numerator // target.denominator)
-                # Only movable KV counts here; snapshots use the compaction directive.
-                host_demote = min(max(0, sample.host_kv_used_bytes) if _known(sample.host_kv_used_bytes) else 0,
-                                  max(host_demote, free_target - available))
+                # Unlinking a shared snapshot reduces a tier charge, not necessarily live RAM.
+                movable = max(0, sample.host_kv_used_bytes) if _known(sample.host_kv_used_bytes) else 0
+                ram_reclaim = min(movable, max(0, free_target - available))
+                host_demote = max(host_demote, ram_reclaim)
 
         directive = GovernorDirectiveV3(
             state=PRESSURE_STATES[level],
@@ -276,6 +278,7 @@ class UnifiedMemoryPressureGovernorV3:
             effective_max_batch_size=self._batch_limits[level],
             proactive_hbm_evict_pages=hbm_evict,
             proactive_host_demote_bytes=host_demote,
+            host_ram_reclaim_bytes=ram_reclaim,
             shorten_park_ttl_factor=_PARK_TTL_FACTORS[level],
             force_compact_snapshots=level >= 1,
             shed_background_tasks=level >= 2,

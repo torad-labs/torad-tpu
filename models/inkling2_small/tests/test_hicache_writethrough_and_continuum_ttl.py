@@ -856,6 +856,68 @@ def test_compact_snapshots_lossless_roundtrip_with_paged_dspark_and_tier2_restor
     assert len(ev_h1[2].dspark_state) == 4
 
 
+def test_snapshot_callback_shares_the_stored_payload_with_the_host_tier(tmp_path):
+    cache = TurnAwarePrefixCacheV3(page_size=16, compact_snapshots=True)
+    tokens = list(range(16))
+    h, = cache.compute_page_hashes(tokens)
+    raw = _make_large_boundary_snapshot(boundary_tokens=len(tokens))
+    cache.insert_or_pin_page(None, h, 7)
+    with make_manager(use_pinned_host=False, nvme_cache_dir=str(tmp_path)) as tier:
+        tier.insert_page(h, make_page(1))
+        cache.set_on_snapshot_attached(tier.attach_snapshot)
+        assert cache.set_snapshot(h, raw)
+        stored = cache.get_entry(h).snapshot
+        assert isinstance(stored, CompactBoundarySnapshotV3)
+        assert stored.nbytes < raw.nbytes
+        assert tier.get_entry_metadata(h)[2] is stored
+        assert tier.stats()["snapshot_bytes"] == stored.nbytes
+
+        tier.demote_to_host(h)
+        released = tier.evict_host_bytes(tier.host_pool.bytes_per_page, include_snapshots=False)
+        assert released["bytes_freed"] == tier.host_pool.bytes_per_page
+        assert released["snapshot_bytes_unlinked"] == stored.nbytes
+        assert not tier.has_page(h)
+        assert tier._nvme_tier.flush()
+        page, boundary = tier.get_restore_page(h)
+        np.testing.assert_array_equal(page.k, make_page(1).k)
+        np.testing.assert_array_equal(boundary.swa_state[0], raw.swa_state[0])
+
+
+@pytest.mark.parametrize("timing", ["already-resident", "from-prefix", "during-store"])
+def test_write_through_keeps_the_compact_snapshot_until_restore(timing):
+    cache = TurnAwarePrefixCacheV3(page_size=16, compact_snapshots=True)
+    h, = cache.compute_page_hashes(list(range(16)))
+    raw = _make_large_boundary_snapshot(boundary_tokens=16)
+    cache.insert_or_pin_page(None, h, 1)
+    with make_manager(use_pinned_host=False) as tier:
+        eng = _engine_for_close(engine_mod, tier)
+
+        def store(key, host_page, **metadata):
+            if timing == "during-store":
+                # Publish after the worker took its metadata, before the tier entry exists.
+                assert metadata["snapshot"] is None
+                assert cache.set_snapshot(key, raw)
+            eng._store_host_mirror(key, host_page, **metadata)
+
+        if timing != "during-store":
+            assert cache.set_snapshot(h, raw)
+        if timing == "already-resident":
+            tier.insert_page(h, make_page(1))
+            tier.demote_to_host(h)
+        with AsyncWriteThroughMirrorWorker(tier, prefix_cache=cache, store_host_mirror_fn=store) as wt:
+            cache.set_on_snapshot_attached(wt.attach_snapshot_if_inflight)
+            supplied = cache.get_entry(h).snapshot if timing == "already-resident" else None
+            assert wt.submit_page(h, _make_fake_dev_page(1, page_size=16),
+                                  snapshot=supplied, is_host_ready=True)
+            assert wt.flush()
+            stored = cache.get_entry(h).snapshot
+            assert isinstance(stored, CompactBoundarySnapshotV3)
+            assert tier.get_entry_metadata(h)[2] is stored
+            _, restored = eng._verified_tier_restore_page(h)
+            assert isinstance(restored, BoundarySnapshot)
+            np.testing.assert_array_equal(restored.swa_state[0], raw.swa_state[0])
+
+
 def test_radix_subpage_default_enabled_serves_midpage_sibling_forks(monkeypatch):
     """Default `TurnAwarePrefixCacheV3()` (no explicit flag) enables `radix_subpage` COW forks."""
     monkeypatch.delenv("TORAD_TPU_RADIX_SUBPAGE", raising=False)

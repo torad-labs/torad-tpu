@@ -365,19 +365,22 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
         *,
         overwrite: bool = False,
     ) -> bool:
-        stored = super().set_snapshot(page_hash, snapshot, overwrite=overwrite)
-        if stored:
-            cb = self._on_snapshot_attached
-            if cb is not None:
-                try:
-                    cb(page_hash, snapshot)
-                except Exception as exc:
-                    print(
-                        f"[prefix_cache] on_snapshot_attached callback failed: "
-                        f"{type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                    )
-        return stored
+        with self._lock:
+            if not super().set_snapshot(page_hash, snapshot, overwrite=overwrite):
+                return False
+            # Capture the admitted representation before a concurrent LRU eviction.
+            attached = self._entries[page_hash].snapshot
+        cb = self._on_snapshot_attached
+        if cb is not None:
+            try:
+                cb(page_hash, attached)
+            except Exception as exc:
+                print(
+                    f"[prefix_cache] on_snapshot_attached callback failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+        return True
 
     def _maybe_compact_boundary(
         self,
@@ -1770,14 +1773,9 @@ class AsyncWriteThroughMirrorWorker:
         # 2. Fast path: already backed up in tiered_kv -> O(1) refresh (+ optional demote), 0 D2H.
         refresh_fn = getattr(self._tiered_kv, "refresh_resident_page", None)
         if callable(refresh_fn):
-            snap_ref = (
-                decompress_boundary_snapshot(snapshot)
-                if (snapshot is not None and not isinstance(snapshot, BoundarySnapshot))
-                else snapshot
-            )
             if refresh_fn(
                 page_hash,
-                snapshot=snap_ref,
+                snapshot=snapshot,
                 boundary_tokens=int(boundary_tokens),
                 pinned=bool(pinned),
             ):
@@ -2018,8 +2016,6 @@ class AsyncWriteThroughMirrorWorker:
                     ent = self._prefix_cache.get_entry(job.page_hash)
                     if ent is not None and ent.snapshot is not None:
                         snap = ent.snapshot
-                if snap is not None and not isinstance(snap, BoundarySnapshot):
-                    snap = decompress_boundary_snapshot(snap)
                 if b_toks <= 0 and snap is not None:
                     b_toks = int(getattr(snap, "boundary_tokens", 0) or 0)
 
@@ -2048,8 +2044,6 @@ class AsyncWriteThroughMirrorWorker:
                             self._cond.notify_all()
                             break
                     if late_snap is not None:
-                        if not isinstance(late_snap, BoundarySnapshot):
-                            late_snap = decompress_boundary_snapshot(late_snap)
                         refresh_fn = getattr(self._tiered_kv, "refresh_resident_page", None)
                         if callable(refresh_fn):
                             refresh_fn(

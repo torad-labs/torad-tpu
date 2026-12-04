@@ -941,40 +941,30 @@ class TieredKVManagerV3:
                 pass
         return True
 
-    def _evict_host_locked(self, entry: _PageEntry) -> None:
-        if entry.host_slot is not None:
-            need_hbm_restore = entry.phys_page is not None and self._hbm.get(entry.phys_page) is None
-            host_page: KVPage | None = None
-            if self._nvme_tier is not None or need_hbm_restore:
-                try:
-                    host_page = self.host_pool.read_page(entry.host_slot)
-                except Exception:
-                    host_page = None
-            if need_hbm_restore and host_page is not None and entry.phys_page is not None:
-                # Pool release drops its references; the views keep this payload alive.
-                self._hbm[entry.phys_page] = host_page
-            if self._nvme_tier is not None and host_page is not None:
-                try:
-                    nvme_snap = entry.snapshot
-                    if nvme_snap is not None and not isinstance(nvme_snap, BoundarySnapshot):
-                        from models.inkling2_small.serving.compact_snapshot_and_autopin import (
-                            decompress_boundary_snapshot,
-                        )
-                        nvme_snap = decompress_boundary_snapshot(nvme_snap)
-                    self._nvme_tier.put_page_async(
-                        entry.page_hash,
-                        host_page,
-                        snapshot=nvme_snap,
-                        boundary_tokens=entry.boundary_tokens,
+    def _evict_host_only_locked(self, entry: _PageEntry) -> int:
+        """Evict a demoted page; return its unlinked snapshot charge."""
+        if self._nvme_tier is not None:
+            try:
+                host_page = self.host_pool.read_page(entry.host_slot)
+                nvme_snap = entry.snapshot
+                if nvme_snap is not None and not isinstance(nvme_snap, BoundarySnapshot):
+                    from models.inkling2_small.serving.compact_snapshot_and_autopin import (
+                        decompress_boundary_snapshot,
                     )
-                    self._nvme_spills += 1
-                except Exception:
-                    pass
-            self.host_pool.free_slot(entry.host_slot)
-            entry.host_slot = None
-        self._clear_entry_snapshot_locked(entry)
-        if entry.phys_page is None:
-            self._entries.pop(entry.page_hash, None)
+                    nvme_snap = decompress_boundary_snapshot(nvme_snap)
+                self._nvme_tier.put_page_async(
+                    entry.page_hash,
+                    host_page,
+                    snapshot=nvme_snap,
+                    boundary_tokens=entry.boundary_tokens,
+                )
+                self._nvme_spills += 1
+            except Exception:
+                pass
+        self.host_pool.free_slot(entry.host_slot)
+        entry.host_slot = None
+        del self._entries[entry.page_hash]
+        return self._clear_entry_snapshot_locked(entry)
 
     # --------------------------------------------------------------
     # page lifecycle
@@ -1348,9 +1338,8 @@ class TieredKVManagerV3:
                 if entry.phys_page is not None and age >= self.ttl_hot_s:
                     self._demote_locked(entry)
                     demoted += 1
-                age = now - entry.last_access
-                if entry.host_slot is not None and age >= self.ttl_warm_s:
-                    self._evict_host_locked(entry)
+                if entry.phys_page is None and entry.host_slot is not None and age >= self.ttl_warm_s:
+                    self._evict_host_only_locked(entry)
                     evicted += 1
         nvme_evicted = 0
         if self._nvme_tier is not None:
@@ -1365,47 +1354,39 @@ class TieredKVManagerV3:
         target_bytes: int,
         *,
         include_snapshots: bool = True,
+        min_page_bytes: int = 0,
     ) -> dict[str, int]:
-        """Reclaim up to `target_bytes` of host RAM immediately under OS memory pressure.
+        """Reduce tier charges by `target_bytes`; only page buffers count toward `min_page_bytes`.
 
-        Evicts oldest tracked snapshots first, then oldest unpinned `refcount == 0` host KV
-        slots (preferring host-only pages before mirrored HBM copies).
+        A virtual HBM page can depend on its host slot for restore. Keep it charged until
+        demotion. `bytes_freed` counts KV slots released by this tier, not process RSS;
+        snapshots can have independent prefix/parking owners, so report their charges separately.
         """
         goal = max(0, int(target_bytes))
-        if goal <= 0:
-            return {"bytes_freed": 0, "pages_evicted": 0, "snapshots_evicted": 0}
-        bytes_freed = 0
-        pages_evicted = 0
-        snapshots_evicted = 0
-        page_sz = max(1, int(self.host_pool.bytes_per_page))
+        page_floor = min(goal, max(0, int(min_page_bytes)))
+        page_bytes = snapshot_bytes = pages_evicted = snapshots_evicted = 0
         with self._lock:
-            if include_snapshots and self._snapshot_lru:
-                while self._snapshot_lru and bytes_freed < goal:
-                    victim_hash, victim_bytes = self._snapshot_lru.popitem(last=False)
-                    self._snapshot_bytes = max(0, self._snapshot_bytes - victim_bytes)
-                    victim_entry = self._entries.get(victim_hash)
-                    if victim_entry is not None:
-                        victim_entry.snapshot = None
-                    bytes_freed += max(0, int(victim_bytes))
-                    snapshots_evicted += 1
-            if bytes_freed < goal:
-                candidates = [
-                    e
-                    for e in self._entries.values()
-                    if e.host_slot is not None and e.refcount == 0 and not e.pinned
-                ]
-                candidates.sort(key=lambda e: (0 if e.phys_page is None else 1, e.last_access))
+            while include_snapshots and self._snapshot_lru and snapshot_bytes < goal:
+                victim_hash = next(iter(self._snapshot_lru))
+                snapshot_bytes += self._clear_entry_snapshot_locked(self._entries[victim_hash])
+                snapshots_evicted += 1
+            if page_floor or snapshot_bytes < goal:
+                candidates = sorted(
+                    (e for e in self._entries.values()
+                     if e.phys_page is None and e.host_slot is not None and not e.refcount and not e.pinned),
+                    key=lambda e: e.last_access,
+                )
                 for entry in candidates:
-                    if bytes_freed >= goal:
+                    if page_bytes >= page_floor and page_bytes + snapshot_bytes >= goal:
                         break
-                    snap_b = int(self._snapshot_lru.get(entry.page_hash, 0))
-                    self._evict_host_locked(entry)
-                    bytes_freed += page_sz + snap_b
+                    charge = self._evict_host_only_locked(entry)
+                    snapshot_bytes += charge
+                    snapshots_evicted += int(charge > 0)
                     pages_evicted += 1
-                    if snap_b > 0:
-                        snapshots_evicted += 1
+                    page_bytes += self.host_pool.bytes_per_page
         return {
-            "bytes_freed": bytes_freed,
+            "bytes_freed": page_bytes,
+            "snapshot_bytes_unlinked": snapshot_bytes,
             "pages_evicted": pages_evicted,
             "snapshots_evicted": snapshots_evicted,
         }
