@@ -1413,31 +1413,31 @@ def test_r3_3_compaction_binary_search_preserves_selected_plan_vision_spans_and_
         _thread=SimpleNamespace(is_alive=lambda: True),
         submit=_submit,
     )
-    # Set max_context=2000 -> compaction target_budget = min(max_ctx-4096, int(max_ctx*0.92)) = 1840 tokens.
-    # Build 3 removable user/assistant groups (~520 chars/tokens each) + surviving tail with an image + compaction prompt:
-    # - Full prompt (~2150 tokens) > 2000 -> triggers fit_compaction_messages_to_budget binary search over n_groups=3:
-    #   1st probe: mid = (1 + 3) // 2 = 2 (drops 2 groups -> ~1200 tokens <= 1840: ACCEPTED as best!)
-    #   2nd probe: hi = 1 -> mid = 1 (drops 1 group -> ~1920 tokens > 1840: REJECTED LAST!)
-    # Before R3-3 fix, `last_plan_box` held mid=1's rejected plan, discarding mid=2's `vision_spans` & `last_message_digest`!
+    # max_context=2000 -> output_reserve is capped to max_context // 4 = 500, so target_budget = 1500 tokens.
+    # The toy tokenizer is ~1 token per char. The screenshot sits in the OLDEST history, which stays
+    # byte-identical because compaction trims the newest groups right before the compaction prompt.
+    # Six ~350-token turns after it overflow the budget, so the binary search over the trailing
+    # groups accepts a deep probe first and its LAST probe is a rejected shallower one.
+    # Before R3-3 fix, `last_plan_box` held that rejected plan, discarding the accepted plan's
+    # `vision_spans` & `last_message_digest`!
     app = build_v3_app(scheduler, tok, model_id="Inkling-2-Small", max_context=2000, enable_preemption_watcher=False)
 
     g_chunk = "A" * 340
     messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Keep this screenshot:"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+            ],
+        },
+        {"role": "assistant", "content": "Noted screenshot."},
         {"role": "user", "content": f"Group1 user {g_chunk}"},
         {"role": "assistant", "content": f"Group1 asst {g_chunk}"},
         {"role": "user", "content": f"Group2 user {g_chunk}"},
         {"role": "assistant", "content": f"Group2 asst {g_chunk}"},
         {"role": "user", "content": f"Group3 user {g_chunk}"},
         {"role": "assistant", "content": f"Group3 asst {g_chunk}"},
-        # Surviving tail (last 4 messages) includes a real multimodal image!
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Keep this tail screenshot:"},
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
-            ],
-        },
-        {"role": "assistant", "content": "Noted screenshot."},
         {"role": "user", "content": "Final check before compact."},
         {"role": "assistant", "content": "Ready."},
         {
@@ -1451,13 +1451,157 @@ def test_r3_3_compaction_binary_search_preserves_selected_plan_vision_spans_and_
         assert resp.status_code == 200, resp.text
         assert len(captured) == 1
         sub_toks, sub_kw = captured[0]
-        assert len(sub_toks) <= 1840
+        assert len(sub_toks) <= 1500
         v_spans = sub_kw.get("vision_spans")
         assert v_spans is not None and len(v_spans) == 1, f"Lost vision_spans after compaction binary search: {v_spans}"
         s_i, e_i, emb_i = v_spans[0]
         assert e_i - s_i == 8
         assert all(t < 0 for t in sub_toks[s_i:e_i])
         assert emb_i.shape == (8, 4608)
+
+
+def _compaction_budget_app(captured: list, *, max_context: int = 2000, prefix_cache: Any = None):
+    tok = _SpecialToyTokenizer()
+
+    def _submit(prompt_tokens, **kwargs):
+        captured.append(list(prompt_tokens))
+        q = queue.Queue()
+        q.put({"reasoning": "", "content": "ok", "tool_calls": []})
+        q.put(
+            {
+                "done": True,
+                "finish_reason": "stop",
+                "prompt_tokens": len(prompt_tokens),
+                "cached_tokens": 0,
+                "completion_tokens": 1,
+                "generated_tokens_before_eos": [55],
+                "stopped_token_id": tok.end_sampling_id,
+            }
+        )
+        q.put(None)
+        return "req-budget", q
+
+    scheduler = SimpleNamespace(
+        engine=SimpleNamespace(num_chips=4, devices=[], vision_encoder=None, prefix_cache=prefix_cache),
+        use_dspark=False,
+        _active=[],
+        _prefilling=[],
+        _pending=[],
+        _thread=SimpleNamespace(is_alive=lambda: True),
+        submit=_submit,
+    )
+    # Default max_context=2000 -> compaction budget = 2000 - 500 reserve = 1500 tokens (~1 token per char).
+    return build_v3_app(
+        scheduler, tok, model_id="Inkling-2-Small", max_context=max_context, enable_preemption_watcher=False
+    )
+
+
+def test_compaction_that_cannot_fit_budget_is_a_400_on_every_prompt_route_and_never_submitted():
+    captured: list = []
+    app = _compaction_budget_app(captured)
+    prompt = "Your task is to create a detailed summary of the conversation so far. " + "z" * 1700
+    with TestClient(app) as client:
+        r_a = client.post("/v1/messages", json={"max_tokens": 64, "messages": [{"role": "user", "content": prompt}]})
+        r_c = client.post(
+            "/v1/chat/completions", json={"max_tokens": 64, "messages": [{"role": "user", "content": prompt}]}
+        )
+    assert r_a.status_code == 400, r_a.text
+    assert "compaction prompt is too long" in r_a.text
+    assert r_c.status_code == 400, r_c.text
+    err = r_c.json()["error"]
+    assert err["code"] == "context_length_exceeded"
+    assert err["n_ctx"] == 2000 and err["n_prompt_tokens"] > 1500
+    assert captured == []
+
+
+def test_ordinary_over_budget_request_is_never_trimmed_by_the_compaction_guard():
+    captured: list = []
+    app = _compaction_budget_app(captured)
+    ordinary = "Please review this log. " + "z" * 1700  # > 1500 budget, < 2000 context, no compaction marker
+    with TestClient(app) as client:
+        resp = client.post("/v1/messages", json={"max_tokens": 16, "messages": [{"role": "user", "content": ordinary}]})
+    assert resp.status_code == 200, resp.text
+    assert len(captured) == 1 and len(captured[0]) > 1500
+
+
+class _WarmKvFake:
+    """Read-only stand-in for the engine prefix cache: one parked session holding `warm` tokens."""
+
+    def __init__(self) -> None:
+        self.warm: list[int] = []
+
+    def estimate_parked_match_tokens(self, prompt_tokens, *, precomputed_hashes=None) -> int:
+        n = 0
+        for a, b in zip(self.warm, prompt_tokens):
+            if a != b:
+                break
+            n += 1
+        return n
+
+
+def _common_prefix(a, b) -> int:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def _checkpointed_conversation_app(captured: list, kv: _WarmKvFake):
+    app = _compaction_budget_app(captured, max_context=24_000, prefix_cache=kv)
+    coord = app.state.proactive_compactor
+    # Small-window knobs so a ~9K-char toy conversation is compressible.
+    coord.soft_watermark_ratio = 0.2
+    coord.min_compressible_groups = 2
+    coord.keep_recent_groups = 2
+    coord.min_tokens_to_save = 1
+    coord.prewarm_worker_active = True
+    turns = []
+    for i in range(10):
+        turns.append({"role": "user", "content": f"turn {i} user " + "u" * 400})
+        turns.append({"role": "assistant", "content": f"turn {i} asst " + "a" * 400})
+    return app, coord, turns
+
+
+def test_explicit_compaction_with_proactive_checkpoint_reuses_warm_kv_prefix_over_v1_messages():
+    captured: list = []
+    kv = _WarmKvFake()
+    app, coord, turns = _checkpointed_conversation_app(captured, kv)
+    ordinary = [*turns, {"role": "user", "content": "keep going"}]
+    compaction = [
+        *ordinary,
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Your task is to create a detailed summary of the conversation so far."},
+    ]
+    with TestClient(app) as client:
+        # 1. Ordinary turn: prefills the whole conversation (the engine parks it) and queues a prewarm.
+        r1 = client.post("/v1/messages", json={"max_tokens": 8, "messages": ordinary})
+        assert r1.status_code == 200, r1.text
+        warm_tokens = captured[-1]
+        job = coord.pop_next_prewarm_job()
+        assert job is not None
+        assert coord.complete_prewarm_job(job.digest, "technical summary " * 5, summary_tokens=20) is not None
+
+        # 2. The client now compacts. The engine holds the whole ordinary prompt warm.
+        kv.warm = list(warm_tokens)
+        r2 = client.post("/v1/messages", json={"max_tokens": 8, "messages": compaction})
+        assert r2.status_code == 200, r2.text
+        warm_submit = captured[-1]
+
+        # 3. Same request with a cold engine: the checkpoint rewrite is the cheaper prefill.
+        kv.warm = []
+        r3 = client.post("/v1/messages", json={"max_tokens": 8, "messages": compaction})
+        assert r3.status_code == 200, r3.text
+        cold_submit = captured[-1]
+
+    # Warm: the submitted prompt is the original conversation, so the whole cached prompt is reused.
+    assert _common_prefix(warm_submit, warm_tokens) == len(warm_tokens)
+    assert len(warm_submit) > len(warm_tokens)
+    assert coord.stats()["compactions_accelerated"] == 1  # only the cold request was rewritten
+    # Cold: rewritten to the checkpoint summary, far shorter than the original conversation.
+    assert len(cold_submit) < len(warm_submit) // 2
+    assert _common_prefix(cold_submit, warm_tokens) < 50
 
 
 def test_r3_4_typed_canonical_digests_never_alias_literal_text_or_differing_embeddings():

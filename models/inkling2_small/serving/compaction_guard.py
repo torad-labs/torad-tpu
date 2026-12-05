@@ -1,14 +1,17 @@
 """Self-healing context headroom and last-resort compaction overrun trimming.
 
 Prevents conversation compaction from failing with HTTP 400 or truncating mid-summary:
-  1. Separates `physical_max_context` (default `327,680` = `320 * 1024`, zero extra HBM
-     and zero extra compute below 294K) from `advertised_context` (`294,912` = `288 * 1024`
-     reported on `/v1/models`), giving every client a guaranteed 32K physical landing strip
-     for compaction prompts and 6K-10K summaries.
+  1. Reports an advertised window on `/v1/models` below the configured physical limit,
+     leaving room for the compaction prompt and its generated summary.
   2. If a genuine Claude Code compaction request *still* exceeds `max_context - output_reserve`
-     (e.g. a huge tool dump right at the context boundary), cleanly trims the oldest middle
-     turn groups (preserving system instructions, tool_call/tool_result pairing, recent turns,
-     and the compaction prompt) so the compaction succeeds instead of failing in a 400 loop.
+     (e.g. a huge tool dump right at the context boundary), trims the newest middle turn groups
+     (those right before the compaction prompt) so `[leading system, *surviving groups]` stays
+     byte- and token-identical to the history the session already has in its KV prefix cache.
+     Dropping the oldest groups instead would change the very first rendered message after the
+     system prompt and force a cold re-prefill of the whole conversation. Trimming keeps
+     tool_call/tool_result groups atomic, inserts a compact digest of the omitted messages
+     before the untouched compaction prompt, and returns a prompt that fits the budget. A compaction that cannot be
+     made to fit raises `CompactionBudgetExceeded` instead of being served truncated.
      Normal non-compaction turns are never modified silently.
 """
 
@@ -21,6 +24,7 @@ DEFAULT_PHYSICAL_MAX_CONTEXT: int = 442_368  # 432 * 1024 tokens (400K + 32K com
 DEFAULT_ADVERTISED_CONTEXT: int = 409_600  # 400 * 1024 tokens
 DEFAULT_COMPACTION_HEADROOM: int = 32_768  # 32 * 1024 tokens
 DEFAULT_COMPACTION_OUTPUT_RESERVE: int = 16_384  # 16K output tokens reserved for summary
+_OMISSION_ACK = "Understood."
 
 # Verbatim Claude Code compaction/summarization instructions (matched against system
 # prompts and the final message ONLY when its role is "user", never older messages).
@@ -42,6 +46,20 @@ class CompactionFitResult:
     trimmed_messages: int
     original_tokens: int
     is_compaction: bool
+
+
+class CompactionBudgetExceeded(ValueError):
+    """A compaction request cannot be trimmed to `max_context - output_reserve` tokens."""
+
+    def __init__(self, *, prompt_tokens: int, budget_tokens: int, max_context: int) -> None:
+        self.prompt_tokens = int(prompt_tokens)
+        self.budget_tokens = int(budget_tokens)
+        self.max_context = int(max_context)
+        super().__init__(
+            f"compaction prompt is too long: {self.prompt_tokens} tokens cannot be trimmed to the "
+            f"{self.budget_tokens}-token budget ({self.max_context} context minus "
+            f"{self.max_context - self.budget_tokens} reserved for the summary)"
+        )
 
 
 def resolve_advertised_context(
@@ -134,26 +152,6 @@ def _is_tool_result_message(msg: dict[str, Any]) -> bool:
     return False
 
 
-def _merge_note_into_user_message(note_text: str, msg: dict[str, Any]) -> dict[str, Any]:
-    """Prepend `note_text` into a shallow copy of a `user` message without creating consecutive users."""
-    content = msg.get("content")
-    if isinstance(content, str):
-        merged_content: Any = f"{note_text}\n\n{content}" if content else note_text
-    elif isinstance(content, list):
-        has_tool_result = any(
-            isinstance(item, dict) and item.get("type") == "tool_result" for item in content
-        )
-        note_block = {"type": "text", "text": note_text}
-        if has_tool_result:
-            # Keep Anthropic tool_result blocks at the start of the user message, followed by the note.
-            merged_content = [*content, note_block]
-        else:
-            merged_content = [note_block, *content]
-    else:
-        merged_content = note_text
-    return {**msg, "content": merged_content}
-
-
 def partition_compaction_messages(
     messages: Sequence[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]], list[dict[str, Any]]]:
@@ -198,6 +196,43 @@ def partition_compaction_messages(
     return leading, groups, tail
 
 
+def _summarize_omitted_tail_groups(
+    omitted_groups: Sequence[Sequence[dict[str, Any]]],
+    *,
+    max_chars: int = 1200,
+) -> str:
+    """Build a compact plain-text digest of omitted trailing groups for the compaction prompt."""
+    entries: list[str] = []
+    budget = max(160, int(max_chars))
+    used = 0
+    for grp in omitted_groups:
+        for msg in grp:
+            role = str(msg.get("role", "unknown"))
+            tool_names: list[str] = []
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and fn.get("name"):
+                            tool_names.append(str(fn["name"]))
+            content = msg.get("content")
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "tool_use" and item.get("name"):
+                        tool_names.append(str(item["name"]))
+            txt = " ".join(_extract_message_text(msg).split())
+            snippet = txt[:140] + ("..." if len(txt) > 140 else "")
+            label = f"{role}({','.join(tool_names)})" if tool_names else role
+            line = f"- {label}: {snippet}" if snippet else f"- {label}"
+            if used + len(line) + 1 > budget:
+                entries.append("- ... (additional omitted trailing messages)")
+                return "\n".join(entries)
+            entries.append(line)
+            used += len(line) + 1
+    return "\n".join(entries)
+
+
 def fit_compaction_messages_to_budget(
     messages: Sequence[dict[str, Any]],
     *,
@@ -205,10 +240,18 @@ def fit_compaction_messages_to_budget(
     max_context: int,
     output_reserve: int = DEFAULT_COMPACTION_OUTPUT_RESERVE,
 ) -> CompactionFitResult:
-    """Encode `messages`; if a compaction request exceeds budget, trim oldest middle turns.
+    """Encode `messages`; if a compaction request exceeds budget, trim trailing middle turns.
 
     Normal (non-compaction) requests and compactions that already fit within
     `max_context - output_reserve` are returned untouched with zero overhead.
+
+    An over-budget compaction drops the fewest atomic groups taken from the end of the middle
+    (immediately before the compaction prompt), so `[leading, *surviving groups]` is an exact
+    prefix of the original messages and therefore of the original rendered prompt and tokens.
+    A note with a digest of the omitted messages is inserted between the surviving history and
+    the compaction prompt as separate synthetic messages; neither side is modified, and roles
+    are chosen so user/assistant turns keep alternating. The returned prompt is always `<= max_context - output_reserve` tokens; when no
+    trim can achieve that, `CompactionBudgetExceeded` is raised and nothing is served.
     """
     orig_msgs = list(messages)
     orig_tokens = encode_fn(orig_msgs)
@@ -228,43 +271,50 @@ def fit_compaction_messages_to_budget(
             is_compaction=is_compact,
         )
 
+    def _too_long() -> CompactionBudgetExceeded:
+        return CompactionBudgetExceeded(
+            prompt_tokens=orig_n, budget_tokens=target_budget, max_context=max_ctx
+        )
+
     leading, groups, tail = partition_compaction_messages(orig_msgs)
     n_groups = len(groups)
     if n_groups == 0:
-        return CompactionFitResult(
-            messages=orig_msgs,
-            prompt_tokens=orig_tokens,
-            trimmed_messages=0,
-            original_tokens=orig_n,
-            is_compaction=True,
-        )
+        raise _too_long()
 
-    def _assemble(drop_k: int) -> tuple[list[dict[str, Any]], int]:
-        dropped_msgs = sum(len(g) for g in groups[:drop_k])
+    def _assemble(drop_k: int, *, include_digest: bool = True) -> tuple[list[dict[str, Any]], int]:
+        keep_n = max(0, n_groups - drop_k)
+        omitted = groups[keep_n:]
+        dropped_msgs = sum(len(g) for g in omitted)
+        # Surviving history is passed through untouched so its rendering and tokens stay identical.
         out: list[dict[str, Any]] = list(leading)
-        rest: list[dict[str, Any]] = []
-        for g in groups[drop_k:]:
-            rest.extend(g)
-        rest.extend(tail)
-        if dropped_msgs > 0:
-            note_text = (
-                f"[Note: {dropped_msgs} earliest conversation messages were trimmed "
-                f"to fit the {max_ctx}-token compaction window; summarize the remaining "
-                f"conversation below completely.]"
-            )
-            if rest and str(rest[0].get("role", "")) == "user":
-                # Merge the trim notice into the first surviving user message so we never
-                # produce consecutive `user` messages under Anthropic alternating-role rules.
-                out.append(_merge_note_into_user_message(note_text, rest[0]))
-                out.extend(rest[1:])
-            else:
-                out.append({"role": "user", "content": note_text})
-                out.extend(rest)
+        for g in groups[:keep_n]:
+            out.extend(g)
+        if dropped_msgs == 0:
+            out.extend(tail)
+            return out, 0
+        digest = _summarize_omitted_tail_groups(omitted) if include_digest else ""
+        digest_block = f"\n<omitted_tail_digest>\n{digest}\n</omitted_tail_digest>" if digest else ""
+        note_text = (
+            f"[Note: {dropped_msgs} conversation messages just before the summary request were "
+            f"omitted to fit the {max_ctx}-token context window; summarize the conversation "
+            f"completely.{digest_block}]"
+        )
+        # The surviving history and the tail are passed through untouched. The notice is its own
+        # synthetic message(s), with roles chosen so user/assistant turns still alternate on both
+        # sides of it (a plain `user` neighbour on either side needs an `assistant` between).
+        prev_is_user = bool(out) and str(out[-1].get("role", "")) == "user"
+        tail_is_user = bool(tail) and str(tail[0].get("role", "")) == "user"
+        ack = {"role": "assistant", "content": _OMISSION_ACK}
+        if tail_is_user:
+            out.extend([{"role": "assistant", "content": note_text}] if prev_is_user
+                       else [{"role": "user", "content": note_text}, ack])
         else:
-            out.extend(rest)
+            out.extend([ack, {"role": "user", "content": note_text}] if prev_is_user
+                       else [{"role": "user", "content": note_text}])
+        out.extend(tail)
         return out, dropped_msgs
 
-    # Binary search minimum `drop_k` in [1..n_groups] such that encoded tokens <= target_budget.
+    # Binary search the minimum `drop_k` in [1..n_groups] such that encoded tokens <= target_budget.
     lo = 1
     hi = n_groups
     best_msgs: Optional[list[dict[str, Any]]] = None
@@ -283,31 +333,19 @@ def fit_compaction_messages_to_budget(
         else:
             lo = mid + 1
 
-    if best_msgs is not None and best_toks is not None:
-        return CompactionFitResult(
-            messages=best_msgs,
-            prompt_tokens=best_toks,
-            trimmed_messages=best_dropped,
-            original_tokens=orig_n,
-            is_compaction=True,
-        )
+    if best_msgs is None or best_toks is None:
+        # Dropping every middle group with a digest still overflows; the digest itself may be what
+        # tips it over, so try the bare note once before giving up.
+        cand_msgs, dropped_cnt = _assemble(n_groups, include_digest=False)
+        cand_toks = encode_fn(cand_msgs)
+        if len(cand_toks) > target_budget:
+            raise _too_long()
+        best_msgs, best_toks, best_dropped = cand_msgs, cand_toks, dropped_cnt
 
-    # Even dropping all middle groups exceeded target_budget; return the shortest assembled
-    # prompt if it at least fits within hard `max_ctx - 1`, else return original for clean 400.
-    min_msgs, min_dropped = _assemble(n_groups)
-    min_toks = encode_fn(min_msgs)
-    if len(min_toks) < max_ctx:
-        return CompactionFitResult(
-            messages=min_msgs,
-            prompt_tokens=min_toks,
-            trimmed_messages=min_dropped,
-            original_tokens=orig_n,
-            is_compaction=True,
-        )
     return CompactionFitResult(
-        messages=orig_msgs,
-        prompt_tokens=orig_tokens,
-        trimmed_messages=0,
+        messages=best_msgs,
+        prompt_tokens=best_toks,
+        trimmed_messages=best_dropped,
         original_tokens=orig_n,
         is_compaction=True,
     )
@@ -315,6 +353,7 @@ def fit_compaction_messages_to_budget(
 
 __all__ = [
     "COMPACT_MARKERS",
+    "CompactionBudgetExceeded",
     "CompactionFitResult",
     "DEFAULT_ADVERTISED_CONTEXT",
     "DEFAULT_COMPACTION_OUTPUT_RESERVE",

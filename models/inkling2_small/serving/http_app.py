@@ -72,6 +72,7 @@ from models.inkling2_small.serving.chat_format import (
 )
 from models.inkling2_small.serving.compact_snapshot_and_autopin import AutoSystemPrefixDetectorV3
 from models.inkling2_small.serving.compaction_guard import (
+    CompactionBudgetExceeded,
     fit_compaction_messages_to_budget,
     is_compaction_request,
     resolve_advertised_context,
@@ -3110,6 +3111,14 @@ def build_v3_app(
     ) -> TurnEncodingPlan:
         return _render_and_encode_plan(messages, tools, reasoning_effort)
 
+    def _warm_prefix_tokens(tokens: Any) -> int:
+        """Tokens of `tokens` the engine already holds in a parked/pinned KV entry (read-only)."""
+        pc = getattr(getattr(scheduler, "engine", None), "prefix_cache", None)
+        estimate = getattr(pc, "estimate_parked_match_tokens", None)
+        if not callable(estimate):
+            return 0
+        return int(estimate(tokens))
+
     def _render_and_encode_guarded(
         messages: list[dict[str, Any]],
         tools: Any,
@@ -3123,6 +3132,7 @@ def build_v3_app(
                 accel = proactive_compactor.accelerate_compaction_request(
                     messages,
                     encode_fn=lambda ms: _render_and_encode(list(ms), tools, reasoning_effort),
+                    matched_tokens_fn=_warm_prefix_tokens,
                 )
                 if accel.accelerated:
                     eff_messages = accel.messages
@@ -3161,7 +3171,7 @@ def build_v3_app(
                 pass
             print(
                 f"[torad-tpu-serve] Self-healed compaction overflow: trimmed {fit.trimmed_messages} "
-                f"oldest messages ({fit.original_tokens:,} -> {len(plain_tokens):,} tokens, "
+                f"trailing messages, history prefix unchanged ({fit.original_tokens:,} -> {len(plain_tokens):,} tokens, "
                 f"max_context={max_context:,})",
                 file=sys.stderr,
                 flush=True,
@@ -4123,9 +4133,23 @@ def build_v3_app(
                 },
             )
 
-        messages, prompt_tokens, prompt_plan_c, page_hashes_c = await asyncio.to_thread(
-            _render_and_encode_guarded, messages, tools, reasoning_effort
-        )
+        try:
+            messages, prompt_tokens, prompt_plan_c, page_hashes_c = await asyncio.to_thread(
+                _render_and_encode_guarded, messages, tools, reasoning_effort
+            )
+        except CompactionBudgetExceeded as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "type": "exceed_context_size_error",
+                        "code": "context_length_exceeded",
+                        "n_prompt_tokens": exc.prompt_tokens,
+                        "n_ctx": max_context,
+                        "message": str(exc),
+                    }
+                },
+            )
         vision_spans_c = prompt_plan_c.vision_spans
         input_digest_c = prompt_plan_c.last_message_digest
         if not pre_est.is_compaction:
@@ -5563,9 +5587,12 @@ def build_v3_app(
                 anthropic=True,
             )
 
-        messages, prompt_tokens, prompt_plan_c, page_hashes_c = await asyncio.to_thread(
-            _render_and_encode_guarded, messages, tools, reasoning_effort
-        )
+        try:
+            messages, prompt_tokens, prompt_plan_c, page_hashes_c = await asyncio.to_thread(
+                _render_and_encode_guarded, messages, tools, reasoning_effort
+            )
+        except CompactionBudgetExceeded as exc:
+            return _invalid_request(str(exc), anthropic=True)
         vision_spans_c = prompt_plan_c.vision_spans
         input_digest_c = prompt_plan_c.last_message_digest
         if not pre_est_a.is_compaction:

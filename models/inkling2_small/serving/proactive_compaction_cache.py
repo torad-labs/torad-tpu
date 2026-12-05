@@ -282,8 +282,16 @@ class ProactiveCompactionCoordinatorV3:
         messages: Sequence[dict[str, Any]],
         *,
         encode_fn: Optional[Callable[[Sequence[dict[str, Any]]], Sequence[int]]] = None,
+        matched_tokens_fn: Optional[Callable[[Sequence[int]], int]] = None,
     ) -> CompactionAccelerationResult:
-        """Replace only a matching prefix of a real compaction request."""
+        """Replace only a matching prefix of a real compaction request.
+
+        A checkpoint rewrite swaps the history for a summary, so none of the history already
+        sitting in the engine's KV cache can be reused. With `encode_fn`, the rewrite is
+        applied only when it lowers the tokens that still have to be prefilled: prompt tokens
+        minus the leading tokens `matched_tokens_fn(tokens)` reports as already cached.
+        Without `matched_tokens_fn` nothing is assumed cached and shorter wins.
+        """
         original = messages if isinstance(messages, list) else list(messages)
         unchanged = CompactionAccelerationResult(
             original, False, None, len(original), len(original), 0,
@@ -314,6 +322,13 @@ class ProactiveCompactionCoordinatorV3:
                 candidates[digest] for count, digest, _ in _prefix_digests(middle, counts)
                 if digest in candidates and candidates[digest].covered_message_count == count
             ]
+            def prefill_cost(candidate: Sequence[dict[str, Any]]) -> int:
+                tokens = encode_fn(candidate)
+                cached = 0
+                if matched_tokens_fn is not None:
+                    cached = min(len(tokens), max(0, int(matched_tokens_fn(tokens))))
+                return len(tokens) - cached
+
             original_tokens = None
             for checkpoint in reversed(matches):
                 rewritten = [
@@ -332,8 +347,8 @@ class ProactiveCompactionCoordinatorV3:
                 saved = checkpoint.tokens_saved
                 if encode_fn is not None:
                     if original_tokens is None:
-                        original_tokens = len(encode_fn(original))
-                    saved = original_tokens - len(encode_fn(rewritten))
+                        original_tokens = prefill_cost(original)
+                    saved = original_tokens - prefill_cost(rewritten)
                 if saved <= 0 or saved < self.min_tokens_to_save:
                     continue
 

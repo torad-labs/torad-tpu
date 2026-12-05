@@ -175,19 +175,22 @@ def test_scheduler_does_not_admit_or_dequeue_background_work_under_load(load):
 
 
 def test_five_more_turns_compact_with_over_70_percent_fewer_prompt_tokens():
+    # Default coordinator: 409,600-token advertised window, so the 0.78 watermark is 319,488.
     coordinator = ProactiveCompactionCoordinatorV3()
-    prefix_turns = [_turn(n, 12_600 if n <= 17 else 8_600) for n in range(1, 21)]
-    growth = [message for n in range(21, 26) for message in _turn(n, 10_000)]
+    assert coordinator.advertised_context == 409_600
+    prefix_turns = [_turn(n, 17_600 if n <= 17 else 12_000) for n in range(1, 21)]
+    growth = [message for n in range(21, 26) for message in _turn(n, 14_000)]
     warm = [SYSTEM, DEVELOPER, *(message for turn in prefix_turns for message in turn), NEXT]
     warm_tokens = len(_word_encode(warm))
-    assert 240_000 <= warm_tokens < 241_000
+    assert 335_000 <= warm_tokens < 336_000
+    assert warm_tokens >= int(coordinator.advertised_context * coordinator.soft_watermark_ratio)
     digest, lead, covered, _ = coordinator.maybe_plan_prewarm(warm, prompt_tokens=warm_tokens)
     assert coordinator.pop_next_prewarm_job(active_decode_sessions=1) is not None
     coordinator.complete_prewarm_job(digest, "technical summary " * 500, summary_tokens=1000)
 
     request = warm[:-1] + growth + [COMPACT]
     original_tokens = len(_word_encode(request))
-    assert 290_000 <= original_tokens < 291_000
+    assert 405_000 <= original_tokens < 406_000
     result = coordinator.accelerate_compaction_request(request, encode_fn=_word_encode)
     assert result.accelerated and result.checkpoint_digest == digest
     assert result.messages[:lead] == [SYSTEM, DEVELOPER]
@@ -203,6 +206,71 @@ def test_five_more_turns_compact_with_over_70_percent_fewer_prompt_tokens():
     stats = coordinator.stats()
     assert stats["compactions_accelerated"] == 1
     assert stats["total_estimated_tokens_saved"] == result.estimated_tokens_saved
+
+
+def _ids(messages):
+    """Pretend tokens: one distinct id per word, so prefixes of the same text share ids."""
+    out = []
+    for message in messages:
+        out.append(hash(message["role"]) % 1000)
+        out.extend(hash(w) % 100_000 + 1000 for w in (message.get("content") or "").split())
+    return out
+
+
+def _cache_matching(cached_messages):
+    cached = _ids(cached_messages)
+
+    def matched(tokens):
+        n = 0
+        for a, b in zip(cached, tokens):
+            if a != b:
+                break
+            n += 1
+        return n
+
+    return matched
+
+
+def test_rewrite_is_skipped_when_the_engine_already_holds_the_original_history_warm():
+    coordinator = _coordinator()
+    history = _history(1, 2, 3, 4)
+    _warm(coordinator, history, "short summary", tokens=3)
+    request = history + [NEXT, COMPACT]
+    # Warm engine: it already prefilled everything but the last two messages.
+    warm = _cache_matching(history + [NEXT])
+    result = coordinator.accelerate_compaction_request(
+        request, encode_fn=_ids, matched_tokens_fn=warm,
+    )
+    assert not result.accelerated
+    assert result.messages is request or result.messages == request
+    assert coordinator.stats()["compactions_unmatched"] == 1
+    assert coordinator.stats()["compactions_accelerated"] == 0
+
+    # Cold engine (nothing cached beyond zero): the shorter rewritten prompt wins.
+    cold = coordinator.accelerate_compaction_request(
+        request, encode_fn=_ids, matched_tokens_fn=lambda _tokens: 0,
+    )
+    assert cold.accelerated
+    # And without any cache information the old shorter-wins behavior is unchanged.
+    plain = coordinator.accelerate_compaction_request(request, encode_fn=_ids)
+    assert plain.accelerated and plain.estimated_tokens_saved == cold.estimated_tokens_saved
+
+
+def test_saved_tokens_count_only_uncached_prefill_when_rewrite_still_wins():
+    coordinator = _coordinator()
+    history = _history(1, 2, 3, 4)
+    _warm(coordinator, history, "short summary", tokens=3)
+    request = history + [NEXT, COMPACT]
+    # Only the shared system/developer lead is cached, so the rewrite saves the covered history.
+    lead_only = _cache_matching([SYSTEM, DEVELOPER])
+    result = coordinator.accelerate_compaction_request(
+        request, encode_fn=_ids, matched_tokens_fn=lead_only,
+    )
+    assert result.accelerated
+    full = len(_ids(request))
+    rewritten = len(_ids(result.messages))
+    lead = len(_ids([SYSTEM, DEVELOPER]))
+    assert result.estimated_tokens_saved == (full - lead) - (rewritten - lead)
 
 
 def test_longest_exact_checkpoint_wins():
