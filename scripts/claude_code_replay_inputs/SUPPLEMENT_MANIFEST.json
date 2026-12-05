@@ -1,0 +1,1045 @@
+{
+ "purpose": "supplement to the reserved 36 pairs; lane numbers continue the reserved ones, nothing is renamed",
+ "limits": {
+  "max_context": 442368,
+  "advertised_context": 409600
+ },
+ "reserved_set": {
+  "manifest_sha256": "bee9c54873464f7f16bdf78b5570a1cc3692142d51f9da53e3367d1b7bed9565",
+  "pairs": 36,
+  "relabelled_with_these_limits": {
+   "pairs/t200000-lane00.json": {
+    "followup_tokens": 206155,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane01.json": {
+    "followup_tokens": 200878,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane02.json": {
+    "followup_tokens": 201134,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane03.json": {
+    "followup_tokens": 200473,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane04.json": {
+    "followup_tokens": 200273,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane05.json": {
+    "followup_tokens": 206064,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane06.json": {
+    "followup_tokens": 204132,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane07.json": {
+    "followup_tokens": 202298,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane08.json": {
+    "followup_tokens": 200517,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane09.json": {
+    "followup_tokens": 204709,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane10.json": {
+    "followup_tokens": 200933,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane11.json": {
+    "followup_tokens": 200850,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane12.json": {
+    "followup_tokens": 202003,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane13.json": {
+    "followup_tokens": 204270,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane14.json": {
+    "followup_tokens": 201315,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane15.json": {
+    "followup_tokens": 205538,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane16.json": {
+    "followup_tokens": 202779,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane17.json": {
+    "followup_tokens": 202058,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane18.json": {
+    "followup_tokens": 200847,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane19.json": {
+    "followup_tokens": 200638,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane20.json": {
+    "followup_tokens": 201351,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane21.json": {
+    "followup_tokens": 201896,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t200000-lane22.json": {
+    "followup_tokens": 201479,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane00.json": {
+    "followup_tokens": 280498,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane01.json": {
+    "followup_tokens": 281227,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane02.json": {
+    "followup_tokens": 280065,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane03.json": {
+    "followup_tokens": 280312,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane04.json": {
+    "followup_tokens": 283233,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane05.json": {
+    "followup_tokens": 283731,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane06.json": {
+    "followup_tokens": 281335,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane07.json": {
+    "followup_tokens": 281101,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane08.json": {
+    "followup_tokens": 281069,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane09.json": {
+    "followup_tokens": 281160,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t280000-lane10.json": {
+    "followup_tokens": 280671,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t380000-lane00.json": {
+    "followup_tokens": 391308,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   },
+   "pairs/t380000-lane01.json": {
+    "followup_tokens": 380230,
+    "exceeds_advertised": false,
+    "exceeds_max": false
+   }
+  }
+ },
+ "generated_with": {
+  "script": "scripts/prepare_claude_code_replay_supplement.py",
+  "script_sha256": "7d10d10d9259d4b05089819361760854fe1586d342af07ee31de6fe611f647be",
+  "preparer_sha256": "5eb5b17a532d6f9e11c4a4abd8f991fcaa1e7020e10f5851223eab56fdeaa24c",
+  "window": 0.04,
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+  "token_count": "same as the reserved run (serve.py count_tokens)"
+ },
+ "sources": {
+  "nvidia": {
+   "repo": "nvidia/Open-SWE-Traces",
+   "revision": "4fa4c2ae9afc6b397bc50391d43450c79993c138",
+   "license": "CC-BY-4.0",
+   "citation": "Ahmad, Ludwig, Majumdar, Ginsburg, OPEN-SWE-TRACES (Findings of EMNLP 2026); nvidia/Open-SWE-Traces"
+  }
+ },
+ "extract_log": [
+  {
+   "path": "data/claudecode/qwen38_27b/swe-rebench-v2/train-00007-of-00008.parquet",
+   "rows": 1430,
+   "rows_kept": 196,
+   "min_messages": 200,
+   "bytes_transferred": 89210904,
+   "file": "nvidia__qwen38_27b__swe-rebench-v2__train-00007-of-00008.parquet",
+   "kept_file_bytes": 15607282,
+   "kept_file_sha256": "ec9ff102858c9a861624ae9af41eb4bf03943b452bcf3222b38176e55120ed52"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/scale-swe/train-00002-of-00007.parquet",
+   "rows": 2500,
+   "rows_kept": 147,
+   "min_messages": 200,
+   "bytes_transferred": 128890984,
+   "file": "nvidia__qwen38_27b__scale-swe__train-00002-of-00007.parquet",
+   "kept_file_bytes": 13491443,
+   "kept_file_sha256": "4128ca86e75718cb049687fe04db486186be9c2e1ac23fb0483a475bddc49f29"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/swe-rebench-v2/train-00004-of-00008.parquet",
+   "rows": 2500,
+   "rows_kept": 335,
+   "min_messages": 200,
+   "bytes_transferred": 153048752,
+   "file": "nvidia__qwen38_27b__swe-rebench-v2__train-00004-of-00008.parquet",
+   "kept_file_bytes": 26545251,
+   "kept_file_sha256": "745b3f6528f15e6261e2f160bdbd963b710cd27b7a5580609036808dcf172230"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/scale-swe/train-00003-of-00007.parquet",
+   "rows": 2500,
+   "rows_kept": 139,
+   "min_messages": 200,
+   "bytes_transferred": 129610162,
+   "file": "nvidia__qwen38_27b__scale-swe__train-00003-of-00007.parquet",
+   "kept_file_bytes": 11710377,
+   "kept_file_sha256": "12dfeca58cea0306d327fe39909ca5fc2eaeaf8a4397622c2f1cc8e537bcfdbe"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/scale-swe/train-00001-of-00007.parquet",
+   "rows": 2500,
+   "rows_kept": 173,
+   "min_messages": 200,
+   "bytes_transferred": 128929865,
+   "file": "nvidia__qwen38_27b__scale-swe__train-00001-of-00007.parquet",
+   "kept_file_bytes": 15024068,
+   "kept_file_sha256": "6beb640aa76f23f6ab24de39d279a0052f38a2bcf85b000600603d9b757f9136"
+  },
+  {
+   "path": "data/claudecode/qwen38_flash_next/scale-swe/train-00003-of-00007.parquet",
+   "rows": 2500,
+   "rows_kept": 211,
+   "min_messages": 200,
+   "bytes_transferred": 136146315,
+   "file": "nvidia__qwen38_flash_next__scale-swe__train-00003-of-00007.parquet",
+   "kept_file_bytes": 17392978,
+   "kept_file_sha256": "b3c253505414bf6ab32d042196b547415b8c1545f5bbb7dd90b0368bea1088d3"
+  },
+  {
+   "path": "data/claudecode/qwen38_flash_next/scale-swe/train-00004-of-00007.parquet",
+   "rows": 2500,
+   "rows_kept": 187,
+   "min_messages": 200,
+   "bytes_transferred": 130776522,
+   "file": "nvidia__qwen38_flash_next__scale-swe__train-00004-of-00007.parquet",
+   "kept_file_bytes": 15045262,
+   "kept_file_sha256": "1fdf122355a789ec081e7820a0365d98e1856fc5b47a13baf2786e5b8cea846e"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/swe-rebench-v2/train-00001-of-00008.parquet",
+   "rows": 2500,
+   "rows_kept": 284,
+   "min_messages": 200,
+   "bytes_transferred": 150317382,
+   "file": "nvidia__qwen38_27b__swe-rebench-v2__train-00001-of-00008.parquet",
+   "kept_file_bytes": 21412827,
+   "kept_file_sha256": "21d7c300f8f247adf76464759e9ea687f230ec0257fd6f237f94d3a8b10a32bc"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/swe-rebench-v2/train-00002-of-00008.parquet",
+   "rows": 2500,
+   "rows_kept": 330,
+   "min_messages": 200,
+   "bytes_transferred": 153314991,
+   "file": "nvidia__qwen38_27b__swe-rebench-v2__train-00002-of-00008.parquet",
+   "kept_file_bytes": 25904694,
+   "kept_file_sha256": "eb0cfe7978ad6a216e3de703c50a4bc9b46280f7a3109cc05908832fdb795758"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/scale-swe/train-00000-of-00007.parquet",
+   "rows": 2500,
+   "rows_kept": 133,
+   "min_messages": 200,
+   "bytes_transferred": 129422052,
+   "file": "nvidia__qwen38_27b__scale-swe__train-00000-of-00007.parquet",
+   "kept_file_bytes": 11692876,
+   "kept_file_sha256": "1d1a020f3067b0b1adccb5719a9dd0a5bba8c1c69bb94616b0747d528d648bbd"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/swe-rebench-v2/train-00005-of-00008.parquet",
+   "rows": 2500,
+   "rows_kept": 322,
+   "min_messages": 200,
+   "bytes_transferred": 154122779,
+   "file": "nvidia__qwen38_27b__swe-rebench-v2__train-00005-of-00008.parquet",
+   "kept_file_bytes": 25186286,
+   "kept_file_sha256": "228ef7b824c85f66138d7d5ac8546d893ca7bfa5049d429a89e313c2c1184819"
+  },
+  {
+   "path": "data/claudecode/qwen38_flash_next/swe-rebench-v2/thinking-medium/train-00005-of-00007.parquet",
+   "rows": 2500,
+   "rows_kept": 79,
+   "min_messages": 200,
+   "bytes_transferred": 74770217,
+   "file": "nvidia__qwen38_flash_next__swe-rebench-v2__thinking-medium__train-00005-of-00007.parquet",
+   "kept_file_bytes": 5041675,
+   "kept_file_sha256": "82dd776c1ef5ba48e76f5bb7dd8ede7488b5d33b9bb3128be79923d347e78255"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/scale-swe/train-00005-of-00007.parquet",
+   "rows": 2500,
+   "rows_kept": 176,
+   "min_messages": 200,
+   "bytes_transferred": 130698738,
+   "file": "nvidia__qwen38_27b__scale-swe__train-00005-of-00007.parquet",
+   "kept_file_bytes": 14611274,
+   "kept_file_sha256": "9b23fdf957b3eb5ea5278e964ee65d0a94f5f574a96c86d684db92564f9d1331"
+  },
+  {
+   "path": "data/claudecode/qwen38_27b/swe-rebench-v2/train-00006-of-00008.parquet",
+   "rows": 2500,
+   "rows_kept": 294,
+   "min_messages": 200,
+   "bytes_transferred": 148872446,
+   "file": "nvidia__qwen38_27b__swe-rebench-v2__train-00006-of-00008.parquet",
+   "kept_file_bytes": 23138586,
+   "kept_file_sha256": "ebcdea4d4fcac7db6faf521fe51f16b6efd1468ac9be7c9623a5e69785f0c4ff"
+  }
+ ],
+ "attained": {
+  "280000": {
+   "reserved_lanes": 11,
+   "supplement_lanes": 12,
+   "lanes_after_merge": 23,
+   "target_lanes": 23,
+   "gap_after_merge": 0,
+   "lanes_needed_for_8_way": 0,
+   "cold_tokens_min": 280019,
+   "cold_tokens_max": 285194
+  },
+  "380000": {
+   "reserved_lanes": 2,
+   "supplement_lanes": 8,
+   "lanes_after_merge": 10,
+   "target_lanes": 23,
+   "gap_after_merge": 13,
+   "lanes_needed_for_8_way": 0,
+   "cold_tokens_min": 380136,
+   "cold_tokens_max": 381748
+  }
+ },
+ "merged_set": {
+  "pairs": 56,
+  "distinct_tasks": 56,
+  "distinct_repos": 44,
+  "most_pairs_from_one_repo": 8
+ },
+ "scan": {
+  "rows_prescreened_in": 48,
+  "rejected": {
+   "too_short": 24,
+   "overshoot_window:280000": 1,
+   "credential_shaped_text:280000": 1
+  },
+  "eligible_rows_reaching_floor": {
+   "280000": 24,
+   "380000": 9
+  },
+  "candidate_tasks_after_excluding_reserved": {
+   "280000": 22,
+   "380000": 9
+  }
+ },
+ "fidelity": [
+  "Replay, not the exact original wire: each cold body is a real prefix of one real trajectory, converted to the Anthropic Messages shape, and re-rendered with this repo's Inkling renderer/tokenizer (not the source model's).",
+  "Filtering/truncation: a history is cut at a real tool-result turn (the earliest one reaching the tier floor); everything after it is dropped. The followup is that history plus the trajectory's own next assistant turn and its tool results. Nothing is padded, duplicated, invented or concatenated.",
+  "Dropped from the source: reasoning/thinking text, patches, evaluation metadata, non-message events. Parallel tool results are merged into one user turn (Messages shape); Open-SWE tool results are matched to calls by position because the source has no tool_call_id on tool messages.",
+  "Open-SWE-Traces (nvidia) bodies carry the source's real system text and tool declarations, which are the Claude Agent SDK harness's small set (Bash/Edit/Read), not the full hidden production Claude Code prompt/tool set.",
+  "nebius bodies carry no tool declarations (the corpus has none) and a system prompt only where the source records one (swelike: exact rendered; claude-code: only the appended CLI text). Tool results over 64 KB were already head/tail-truncated by the source. Failed tool calls use the source's normalized error text.",
+  "Models that produced the source trajectories are not Claude; assistant text/tool choices are theirs."
+ ],
+ "pairs": [
+  {
+   "file": "pairs/t380000-lane02.json",
+   "tier_floor": 380000,
+   "lane": 2,
+   "bytes": 2410201,
+   "sha256": "b970b9d62471c8a9ab69e6d14b8ac70771905e892673d4ab67197842c0c4938b",
+   "cold_tokens": 380228,
+   "followup_tokens": 380493,
+   "cold_messages": 721,
+   "followup_messages": 723,
+   "cut_message_index": 720,
+   "trajectory_messages_total": 726,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00002-of-00007.parquet",
+   "row": 82,
+   "trajectory_id": "546d9c3b-27a1-4104-9cee-074a3824cce2",
+   "instance_id": "fonttools_fonttools_pr2432",
+   "repo": "fonttools/fonttools",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t380000-lane03.json",
+   "tier_floor": 380000,
+   "lane": 3,
+   "bytes": 2475135,
+   "sha256": "0d346728fba963350074dde4438c614e928f55ded005fb827522b68feea3c1e5",
+   "cold_tokens": 380387,
+   "followup_tokens": 381429,
+   "cold_messages": 483,
+   "followup_messages": 485,
+   "cut_message_index": 482,
+   "trajectory_messages_total": 618,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00001-of-00007.parquet",
+   "row": 116,
+   "trajectory_id": "c6da6308-e3ef-4f7f-a6c5-302511734e25",
+   "instance_id": "pallets_click_pr1856",
+   "repo": "pallets/click",
+   "language": "python",
+   "repo_license": "BSD-3-Clause",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t380000-lane04.json",
+   "tier_floor": 380000,
+   "lane": 4,
+   "bytes": 2359114,
+   "sha256": "adb72ea10d8c5da331ceb0cae6aaf1619d275a6ee7c5a010a1d709ae7508e9e1",
+   "cold_tokens": 381497,
+   "followup_tokens": 381685,
+   "cold_messages": 647,
+   "followup_messages": 649,
+   "cut_message_index": 646,
+   "trajectory_messages_total": 676,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00003-of-00007.parquet",
+   "row": 116,
+   "trajectory_id": "b167e5a6-b334-4167-bb23-1c18a55be5cf",
+   "instance_id": "eerimoq_asn1tools_pr77",
+   "repo": "eerimoq/asn1tools",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t380000-lane05.json",
+   "tier_floor": 380000,
+   "lane": 5,
+   "bytes": 2461718,
+   "sha256": "caab2ec7600da86f38c7addf5b6f7f1e0e255bd2c334dacfb46fa459691fe22d",
+   "cold_tokens": 381466,
+   "followup_tokens": 382910,
+   "cold_messages": 665,
+   "followup_messages": 667,
+   "cut_message_index": 664,
+   "trajectory_messages_total": 1134,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_flash_next__scale-swe__train-00004-of-00007.parquet",
+   "row": 115,
+   "trajectory_id": "c3100587-4c6f-434f-9536-720062231f6b",
+   "instance_id": "pallets_werkzeug_pr1995",
+   "repo": "pallets/werkzeug",
+   "language": "python",
+   "repo_license": "BSD-3-Clause",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-flash-next",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t380000-lane06.json",
+   "tier_floor": 380000,
+   "lane": 6,
+   "bytes": 2399205,
+   "sha256": "aa6d9ecebc9ab89fa1ac4ac3e24d97694b697243449d13e9a179ec48dadf7f0f",
+   "cold_tokens": 380952,
+   "followup_tokens": 382401,
+   "cold_messages": 501,
+   "followup_messages": 503,
+   "cut_message_index": 500,
+   "trajectory_messages_total": 534,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_flash_next__scale-swe__train-00003-of-00007.parquet",
+   "row": 11,
+   "trajectory_id": "8862dabd-4599-42c5-adb9-e9b4e775a185",
+   "instance_id": "jackdewinter_pymarkdown_pr575",
+   "repo": "jackdewinter/pymarkdown",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-flash-next",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t380000-lane07.json",
+   "tier_floor": 380000,
+   "lane": 7,
+   "bytes": 2407591,
+   "sha256": "046b47fc302af963a4ce4e9f311eda622305a02adc89ffc62f49b353c1d9bcb9",
+   "cold_tokens": 380500,
+   "followup_tokens": 380813,
+   "cold_messages": 575,
+   "followup_messages": 577,
+   "cut_message_index": 574,
+   "trajectory_messages_total": 708,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00002-of-00007.parquet",
+   "row": 66,
+   "trajectory_id": "ac5ef372-5bcc-495f-a644-4c20a3bdd265",
+   "instance_id": "mercedes-benz_odxtools_pr117",
+   "repo": "mercedes-benz/odxtools",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane11.json",
+   "tier_floor": 280000,
+   "lane": 11,
+   "bytes": 1715200,
+   "sha256": "6831b3cf6ac1bd8a587c2436a08eb0a4c9cacfd1fdce310b1fa3f2def01e08b4",
+   "cold_tokens": 280254,
+   "followup_tokens": 281713,
+   "cold_messages": 259,
+   "followup_messages": 261,
+   "cut_message_index": 258,
+   "trajectory_messages_total": 372,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_flash_next__scale-swe__train-00003-of-00007.parquet",
+   "row": 142,
+   "trajectory_id": "8abfedd8-5eae-4ff2-b4e8-2abac09a72ba",
+   "instance_id": "materialsproject_custodian_pr329",
+   "repo": "materialsproject/custodian",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-flash-next",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane12.json",
+   "tier_floor": 280000,
+   "lane": 12,
+   "bytes": 1672279,
+   "sha256": "a9045a216a4f0a75ae0a94e59e892a43260a867a2e0c65b649bb7a39f29f547d",
+   "cold_tokens": 280158,
+   "followup_tokens": 281064,
+   "cold_messages": 285,
+   "followup_messages": 287,
+   "cut_message_index": 284,
+   "trajectory_messages_total": 316,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00002-of-00007.parquet",
+   "row": 107,
+   "trajectory_id": "b4e11205-092d-4ae0-be70-d86168dc45d6",
+   "instance_id": "lasp_cdflib_pr187",
+   "repo": "lasp/cdflib",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane13.json",
+   "tier_floor": 280000,
+   "lane": 13,
+   "bytes": 1756234,
+   "sha256": "21e19b52daba7df3d834e2bd2fac8938ccb7254da9acc9f31fe72008885595f2",
+   "cold_tokens": 280392,
+   "followup_tokens": 280646,
+   "cold_messages": 327,
+   "followup_messages": 329,
+   "cut_message_index": 326,
+   "trajectory_messages_total": 332,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__swe-rebench-v2__train-00002-of-00008.parquet",
+   "row": 83,
+   "trajectory_id": "72087230-ecd8-4c68-bd8f-bb72ced76450",
+   "instance_id": "gakonst__ethers-rs-1317",
+   "repo": "gakonst/ethers-rs",
+   "language": "rust",
+   "repo_license": "Apache-2.0",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane14.json",
+   "tier_floor": 280000,
+   "lane": 14,
+   "bytes": 1636196,
+   "sha256": "1d62dc6883b4c2815ba4f65128bfdb9beed4ccd75e580f88f00be161ee88ac4b",
+   "cold_tokens": 280242,
+   "followup_tokens": 283764,
+   "cold_messages": 597,
+   "followup_messages": 599,
+   "cut_message_index": 596,
+   "trajectory_messages_total": 622,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00001-of-00007.parquet",
+   "row": 43,
+   "trajectory_id": "93c18260-d603-4d71-be5c-1d0a88520964",
+   "instance_id": "k2-fsa_sherpa-onnx_pr951",
+   "repo": "k2-fsa/sherpa-onnx",
+   "language": "python",
+   "repo_license": "Apache-2.0",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane15.json",
+   "tier_floor": 280000,
+   "lane": 15,
+   "bytes": 1722904,
+   "sha256": "58b54a720cb9308b033356ada5cc4fb3f70a9e96c32d61ca8c939a4edaa02076",
+   "cold_tokens": 281276,
+   "followup_tokens": 281611,
+   "cold_messages": 339,
+   "followup_messages": 341,
+   "cut_message_index": 338,
+   "trajectory_messages_total": 406,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00003-of-00007.parquet",
+   "row": 23,
+   "trajectory_id": "b3f40c23-0636-4585-83d8-f43a5ff57e4f",
+   "instance_id": "google_flatbuffers_pr6387",
+   "repo": "google/flatbuffers",
+   "language": "python",
+   "repo_license": "Apache-2.0",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane16.json",
+   "tier_floor": 280000,
+   "lane": 16,
+   "bytes": 1710670,
+   "sha256": "e06ed81504907c7b0cea0f7124e127e887bee568e6b56a1080a18e635ecb8f71",
+   "cold_tokens": 281204,
+   "followup_tokens": 282212,
+   "cold_messages": 459,
+   "followup_messages": 461,
+   "cut_message_index": 458,
+   "trajectory_messages_total": 526,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__swe-rebench-v2__train-00005-of-00008.parquet",
+   "row": 11,
+   "trajectory_id": "80801ca8-bfa0-4085-b226-48fcbe8e982a",
+   "instance_id": "swc-project__swc-6362",
+   "repo": "swc-project/swc",
+   "language": "rust",
+   "repo_license": "Apache-2.0",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane17.json",
+   "tier_floor": 280000,
+   "lane": 17,
+   "bytes": 1776498,
+   "sha256": "24e6ce604733564a05a826a447b43c7861e9aee9487fafb726f9db8c672b7d18",
+   "cold_tokens": 281259,
+   "followup_tokens": 282304,
+   "cold_messages": 549,
+   "followup_messages": 551,
+   "cut_message_index": 548,
+   "trajectory_messages_total": 976,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__swe-rebench-v2__train-00004-of-00008.parquet",
+   "row": 254,
+   "trajectory_id": "10d645f6-83b2-4412-b64e-a46ab55a6659",
+   "instance_id": "pybamm-team__pybamm-842",
+   "repo": "pybamm-team/PyBaMM",
+   "language": "python",
+   "repo_license": "BSD-3-Clause",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane18.json",
+   "tier_floor": 280000,
+   "lane": 18,
+   "bytes": 1768879,
+   "sha256": "5daf408aadcf9edb6b005071303bef68781ae1c2218c5a53a5fde7d95c245dc0",
+   "cold_tokens": 280408,
+   "followup_tokens": 284190,
+   "cold_messages": 375,
+   "followup_messages": 377,
+   "cut_message_index": 374,
+   "trajectory_messages_total": 444,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00001-of-00007.parquet",
+   "row": 145,
+   "trajectory_id": "11bcca36-8b93-47ff-a12a-609c533ca755",
+   "instance_id": "mercedes-benz_odxtools_pr171",
+   "repo": "mercedes-benz/odxtools",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane19.json",
+   "tier_floor": 280000,
+   "lane": 19,
+   "bytes": 1582377,
+   "sha256": "75b926e448be08e4eefbf0851a16f9af3f42dcadbde5c278d94e0ae53799db76",
+   "cold_tokens": 280083,
+   "followup_tokens": 280778,
+   "cold_messages": 529,
+   "followup_messages": 531,
+   "cut_message_index": 528,
+   "trajectory_messages_total": 546,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_flash_next__scale-swe__train-00004-of-00007.parquet",
+   "row": 95,
+   "trajectory_id": "26f1ba61-8086-4ef4-b248-0ad8ae1996cf",
+   "instance_id": "jackdewinter_pymarkdown_pr274",
+   "repo": "jackdewinter/pymarkdown",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-flash-next",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane20.json",
+   "tier_floor": 280000,
+   "lane": 20,
+   "bytes": 1733659,
+   "sha256": "d395404c2e681e216b35ebe197b786c19b37be95bbd180cbcd8bff0476f32f56",
+   "cold_tokens": 280788,
+   "followup_tokens": 283094,
+   "cold_messages": 517,
+   "followup_messages": 519,
+   "cut_message_index": 516,
+   "trajectory_messages_total": 586,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_flash_next__scale-swe__train-00004-of-00007.parquet",
+   "row": 70,
+   "trajectory_id": "e27fa527-36e4-4509-b22f-03464815cabf",
+   "instance_id": "jackdewinter_pymarkdown_pr1483",
+   "repo": "jackdewinter/pymarkdown",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-flash-next",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane21.json",
+   "tier_floor": 280000,
+   "lane": 21,
+   "bytes": 1665153,
+   "sha256": "8d49bf9f8fa2eac56f57024fb2c49bb12faa50a177d1a18b2541291cd2dc5f23",
+   "cold_tokens": 285194,
+   "followup_tokens": 285922,
+   "cold_messages": 493,
+   "followup_messages": 495,
+   "cut_message_index": 492,
+   "trajectory_messages_total": 524,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00003-of-00007.parquet",
+   "row": 19,
+   "trajectory_id": "d9b58d97-42d7-43a9-b316-eda5eb142364",
+   "instance_id": "jackdewinter_pymarkdown_pr624",
+   "repo": "jackdewinter/pymarkdown",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t280000-lane22.json",
+   "tier_floor": 280000,
+   "lane": 22,
+   "bytes": 1789002,
+   "sha256": "204e17f634f3a5ee58f42ac7e6df947416cf1c50bd6b2a918b50390426633a78",
+   "cold_tokens": 280019,
+   "followup_tokens": 280552,
+   "cold_messages": 315,
+   "followup_messages": 317,
+   "cut_message_index": 314,
+   "trajectory_messages_total": 434,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00005-of-00007.parquet",
+   "row": 103,
+   "trajectory_id": "ae4645a5-307e-4204-bed7-d90f81e95c1a",
+   "instance_id": "jackdewinter_pymarkdown_pr1365",
+   "repo": "jackdewinter/pymarkdown",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t380000-lane08.json",
+   "tier_floor": 380000,
+   "lane": 8,
+   "bytes": 2296758,
+   "sha256": "870f90472537a9b0358fa3b5ab6b2ee6d5dbc828c7fedf3291c2dbcae9ccc582",
+   "cold_tokens": 381748,
+   "followup_tokens": 384331,
+   "cold_messages": 747,
+   "followup_messages": 749,
+   "cut_message_index": 746,
+   "trajectory_messages_total": 762,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00005-of-00007.parquet",
+   "row": 28,
+   "trajectory_id": "b9f3b532-69c0-4e53-9941-a6b174cab840",
+   "instance_id": "jackdewinter_pymarkdown_pr1136",
+   "repo": "jackdewinter/pymarkdown",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  },
+  {
+   "file": "pairs/t380000-lane09.json",
+   "tier_floor": 380000,
+   "lane": 9,
+   "bytes": 2277490,
+   "sha256": "241ee89e66ed9cca5f2fb68bdf73e69d864cb0bcbf562e48789295a9b38f7e5a",
+   "cold_tokens": 380136,
+   "followup_tokens": 380857,
+   "cold_messages": 703,
+   "followup_messages": 705,
+   "cut_message_index": 702,
+   "trajectory_messages_total": 940,
+   "source": "nvidia",
+   "shard": "nvidia__qwen38_27b__scale-swe__train-00002-of-00007.parquet",
+   "row": 123,
+   "trajectory_id": "fc8a7c5a-30af-4c9a-a58d-b5438e8a99d9",
+   "instance_id": "jackdewinter_pymarkdown_pr528",
+   "repo": "jackdewinter/pymarkdown",
+   "language": "python",
+   "repo_license": "MIT",
+   "scaffold": "open-swe-claudecode",
+   "model": "qwen38-27b",
+   "has_tool_declarations": true,
+   "has_system": true,
+   "tool_names": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "followup_exceeds_advertised_context": false,
+   "followup_exceeds_max_context": false
+  }
+ ]
+}
