@@ -225,6 +225,9 @@ def _http_fetch_range(
         try:
             conn.request("GET", path, headers=headers)
             resp = conn.getresponse()
+            if resp.status == 200 and start:
+                conn.close()
+                raise ValueError(f"HTTP 200 ignored non-zero range {start}-{end_inclusive}")
             if resp.status not in (200, 206):
                 status = resp.status
                 resp.read()
@@ -238,7 +241,9 @@ def _http_fetch_range(
                         norm_url, headers={"User-Agent": DEFAULT_USER_AGENT, "Range": f"bytes={start}-{end_inclusive}"}
                     )
                     with urllib.request.urlopen(req, timeout=20) as ur:
-                        data = ur.read()
+                        if ur.status == 200 and start:
+                            raise ValueError(f"HTTP 200 ignored non-zero range {start}-{end_inclusive}")
+                        data = ur.read(expected + 1)
                     if len(data) == expected:
                         return data
                     raise IOError(f"Short redirect range read: {len(data)} != {expected}")
@@ -262,6 +267,8 @@ def _http_fetch_range(
             if got == expected:
                 return bytes(buf)
             raise IOError(f"Short HTTP range read: got {got} B, expected {expected} B")
+        except ValueError:
+            raise
         except Exception as exc:
             last_err = exc
             force_new = True

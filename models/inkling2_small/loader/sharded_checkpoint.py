@@ -334,9 +334,26 @@ def _read_object_bytes(
     rel_path: str,
     nbytes: int,
     *,
-    max_workers: int = 8,
+    max_workers: int = 1,
 ) -> bytearray:
     src = _join_prefix(prefix, rel_path)
+    if _is_http_uri(src) and max_workers == 1:
+        # These are whole, independently named shards. A plain HTTP origin need not serve byte ranges.
+        req = urllib.request.Request(src, headers={"User-Agent": DEFAULT_USER_AGENT})
+        for name, value in _extra_auth_headers(urlparse(src).hostname or "").items():
+            req.add_unredirected_header(name, value)
+        raw = bytearray(nbytes)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            with memoryview(raw) as buf:
+                pos = 0
+                while pos < nbytes:
+                    n = resp.readinto(buf[pos:])
+                    if not n:
+                        break
+                    pos += n
+                if pos != nbytes or resp.read(1):
+                    raise IOError(f"Checkpoint object size differs from manifest for {rel_path} (expected {nbytes})")
+        return raw
     if not _is_remote_prefix(src):
         with open(src, "rb") as f:
             raw = bytearray(f.read())
@@ -1183,7 +1200,7 @@ def get_conn(scheme, host, port, force_new=False):
         conns[key] = c
     return c
 
-def fetch_range_into(scheme, host, port, path, start, end_incl, dst_mv, is_gcs, release_mv=False):
+def fetch_range_into(scheme, host, port, path, start, end_incl, dst_mv, is_gcs, release_mv=False, whole=False):
     need = end_incl - start + 1
     force_new = False
     force_tok = False
@@ -1195,9 +1212,10 @@ def fetch_range_into(scheme, host, port, path, start, end_incl, dst_mv, is_gcs, 
             headers = {
                 "Host": host,
                 "User-Agent": "curl/8.5.0",
-                "Range": f"bytes={start}-{end_incl}",
                 "Connection": "keep-alive",
             }
+            if not whole:
+                headers["Range"] = f"bytes={start}-{end_incl}"
             if is_gcs:
                 tok = get_gcs_token(force=force_tok)
                 force_tok = False
@@ -1228,6 +1246,9 @@ def fetch_range_into(scheme, host, port, path, start, end_incl, dst_mv, is_gcs, 
                     if not n:
                         break
                     got += n
+                if whole and got == need and (r.status != 200 or r.read(1)):
+                    c.close()
+                    raise ValueError(f"Checkpoint object size differs from manifest (expected {need})")
                 if got == need:
                     return need
                 raise IOError(f"Short read {got} != {need}")
@@ -1275,8 +1296,10 @@ try:
             except Exception:
                 pass
             mv = shm.buf[:nbytes]
-            if nbytes > 0:
-                if nbytes <= chunk_b or rw == 1:
+            if rw == 1:
+                fetch_range_into(scheme, host, port, path, 0, nbytes - 1, mv, is_gcs, whole=True)
+            elif nbytes > 0:
+                if nbytes <= chunk_b:
                     fetch_range_into(scheme, host, port, path, 0, nbytes - 1, mv, is_gcs)
                 else:
                     futs = []
@@ -1619,7 +1642,7 @@ def load_sharded_checkpoint(
     load_dspark: bool = True,
     tokenizer_dst: Path | None = None,
     max_chunk_workers: int = 24,
-    range_workers_per_chunk: int = 8,
+    range_workers_per_chunk: int | None = None,
     max_prefetch_chunks: int = 24,
     verify_sha256: bool = False,
     use_multiproc_shm: bool = True,
@@ -1634,8 +1657,11 @@ def load_sharded_checkpoint(
 
     For large remote checkpoints, bounded POSIX SharedMemory slots hold the
     in-flight shards. If requested, cache restore runs alongside weight reads
-    and is joined before the loader returns.
+    and is joined before the loader returns. For HTTP checkpoints the parallel unit
+    is a whole shard unless a caller explicitly opts into a range-capable origin.
     """
+    if range_workers_per_chunk is None:
+        range_workers_per_chunk = 1 if _is_http_uri(prefix) else 8
     with ThreadPoolExecutor(max_workers=1) as cache_pool:
         if compile_cache_dir is not None:
             cache_pool.submit(
@@ -2494,7 +2520,8 @@ def _restore_per_entry_compile_cache(
         exp_nbytes = int(spec.get("nbytes", -1))
         exp_sha = str(spec.get("sha256") or "")
         if _is_remote_prefix(prefix) and exp_nbytes > 16 * 1024 * 1024:
-            raw: bytes | bytearray = _read_object_bytes(prefix, obj_path, exp_nbytes, max_workers=4)
+            workers = 1 if _is_http_uri(prefix) else 4
+            raw: bytes | bytearray = _read_object_bytes(prefix, obj_path, exp_nbytes, max_workers=workers)
         else:
             raw = _read_small_object(prefix, obj_path, timeout_s=30.0)
         if exp_nbytes >= 0 and len(raw) != exp_nbytes:

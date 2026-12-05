@@ -540,6 +540,42 @@ def test_remote_weight_reads_overlap_cache_restore_and_isolate_tensors(
         srv.server_close()
 
 
+def test_http_checkpoint_reads_a_whole_shard_from_an_origin_that_ignores_ranges(tmp_path: Path):
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from models.inkling2_small.loader.sharded_checkpoint import _ShmParallelFetcher, _read_object_bytes
+
+    # Cross the threaded reader's range boundary; repeating the first bytes would silently corrupt the tail.
+    data = bytes(16 * 1024 * 1024) + b"unique tail"
+    (tmp_path / "weights.bin").write_bytes(data)
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=tmp_path)) as srv:
+        th = Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            prefix = f"http://127.0.0.1:{srv.server_port}"
+            got = _read_object_bytes(prefix, "weights.bin", len(data))
+            assert got[-11:] == b"unique tail"
+            assert got == data
+            # Whole-object placement must not accept a prefix if the manifest understates the size.
+            url = prefix + "/weights.bin"
+            with pytest.raises(IOError, match="size differs"):
+                _read_object_bytes(prefix, "weights.bin", len(data) - 1)
+            with _ShmParallelFetcher(1, len(data), range_workers=1) as reader:
+                placed = []
+                reader.stream_objects([(0, url, len(data), "")], lambda _, buf, n: placed.append(bytes(buf)))
+                assert placed == [data]
+                with pytest.raises(IOError, match="size differs"):
+                    reader.stream_objects([(0, url, len(data) - 1, "")], lambda *_: None)
+            # A caller explicitly asking for parallel ranges must fail rather than splice the wrong bytes.
+            with pytest.raises(ValueError, match="ignored non-zero range"):
+                _read_object_bytes(f"http://127.0.0.1:{srv.server_port}", "weights.bin", len(data), max_workers=2)
+        finally:
+            srv.shutdown()
+            th.join()
+
+
 def test_subchunk_plan_and_bit_exact_subchunked_int4_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Sub-chunking caps HBM scratch on 972 MiB MoE chunks and preserves bit-exact parity."""
     from models.inkling2_small.loader import sharded_checkpoint as checkpoint
