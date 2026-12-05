@@ -1,0 +1,652 @@
+{
+  "backend": "tpu",
+  "device": "TPU_0(process=0,(0,0,0,0))",
+  "jax": "0.12.1",
+  "dims": {
+    "n_experts": 384,
+    "k_dim": 4608,
+    "i_loc": 576,
+    "d_dim": 4608,
+    "n_layers": 2
+  },
+  "smoke": false,
+  "rtol": 0.01,
+  "atol": 0.01,
+  "quantizer_parity": {
+    "ok": true,
+    "cases": [
+      {
+        "g_blk": 64,
+        "code_mismatch": 0,
+        "scale_mismatch": 0,
+        "pad_lanes_zero": true
+      },
+      {
+        "g_blk": 96,
+        "code_mismatch": 0,
+        "scale_mismatch": 0,
+        "pad_lanes_zero": true
+      },
+      {
+        "g_blk": 128,
+        "code_mismatch": 0,
+        "scale_mismatch": 0,
+        "pad_lanes_zero": true
+      }
+    ]
+  },
+  "cases": [
+    {
+      "n_tok": 64,
+      "routing": "zipf",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 37.0,
+        "n_diff_elements": 0,
+        "n_elements": 294912
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.6284979999691132,
+            "min_ms": 0.616530999650422,
+            "p90_ms": 0.6367434002186201
+          },
+          "new": {
+            "median_ms": 0.6220699999630597,
+            "min_ms": 0.6095459998505248,
+            "p90_ms": 0.632225599792946
+          },
+          "median_speedup": 1.0103332422499642
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.45433820000653213,
+            "min_ms": 0.45399109999380016,
+            "p90_ms": 0.45474358499404843
+          },
+          "new": {
+            "median_ms": 0.4500737499938623,
+            "min_ms": 0.44960549998904753,
+            "p90_ms": 0.450425279996125
+          },
+          "median_speedup": 1.0094750027361694
+        }
+      }
+    },
+    {
+      "n_tok": 64,
+      "routing": "masked_tail",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 48.0,
+        "n_diff_elements": 0,
+        "n_elements": 294912
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.6198895000579796,
+            "min_ms": 0.6078480000724085,
+            "p90_ms": 0.6292832999861275
+          },
+          "new": {
+            "median_ms": 0.6165495001368981,
+            "min_ms": 0.6032199999026489,
+            "p90_ms": 0.6254583001464198
+          },
+          "median_speedup": 1.0054172453636567
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.4449524250048853,
+            "min_ms": 0.4443251500106271,
+            "p90_ms": 0.44557241499433076
+          },
+          "new": {
+            "median_ms": 0.44120937500338187,
+            "min_ms": 0.44064485000490095,
+            "p90_ms": 0.44154534501103626
+          },
+          "median_speedup": 1.0084836139338036
+        }
+      }
+    },
+    {
+      "n_tok": 64,
+      "routing": "masked_blocks",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 44.25,
+        "n_diff_elements": 0,
+        "n_elements": 294912
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.5687789998773951,
+            "min_ms": 0.5460669999592938,
+            "p90_ms": 0.5786809000710491
+          },
+          "new": {
+            "median_ms": 0.5642465002893005,
+            "min_ms": 0.5563560002883605,
+            "p90_ms": 0.5698293000023114
+          },
+          "median_speedup": 1.0080328359781952
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.3950203000044894,
+            "min_ms": 0.3946436999967773,
+            "p90_ms": 0.3953556800001934
+          },
+          "new": {
+            "median_ms": 0.39070175000688323,
+            "min_ms": 0.3900461500052188,
+            "p90_ms": 0.3909965700177054
+          },
+          "median_speedup": 1.0110533162381026
+        }
+      }
+    },
+    {
+      "n_tok": 64,
+      "routing": "all_masked",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 1.0,
+        "n_diff_elements": 0,
+        "n_elements": 294912
+      },
+      "ok": true
+    },
+    {
+      "n_tok": 96,
+      "routing": "zipf",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 43.5,
+        "n_diff_elements": 0,
+        "n_elements": 442368
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.7222260001071845,
+            "min_ms": 0.7134190000215312,
+            "p90_ms": 0.7314383000448288
+          },
+          "new": {
+            "median_ms": 0.7124225003281026,
+            "min_ms": 0.7027950000519922,
+            "p90_ms": 0.7225203001326008
+          },
+          "median_speedup": 1.013760794717414
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.5435560749901924,
+            "min_ms": 0.543048650001765,
+            "p90_ms": 0.543916389988226
+          },
+          "new": {
+            "median_ms": 0.5361637999953928,
+            "min_ms": 0.5356787999971857,
+            "p90_ms": 0.5364999899870782
+          },
+          "median_speedup": 1.0137873444549281
+        }
+      }
+    },
+    {
+      "n_tok": 96,
+      "routing": "masked_tail",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 42.5,
+        "n_diff_elements": 0,
+        "n_elements": 442368
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.7255524999436602,
+            "min_ms": 0.7166929999584681,
+            "p90_ms": 0.7339400001001195
+          },
+          "new": {
+            "median_ms": 0.7178504997682467,
+            "min_ms": 0.7087740000315534,
+            "p90_ms": 0.7256919997871591
+          },
+          "median_speedup": 1.0107292537623085
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.5465790250127611,
+            "min_ms": 0.545868649987824,
+            "p90_ms": 0.5469623450153449
+          },
+          "new": {
+            "median_ms": 0.5399648249976963,
+            "min_ms": 0.5393778000097882,
+            "p90_ms": 0.5402565949975724
+          },
+          "median_speedup": 1.0122493164533322
+        }
+      }
+    },
+    {
+      "n_tok": 96,
+      "routing": "masked_blocks",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 40.75,
+        "n_diff_elements": 0,
+        "n_elements": 442368
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.6735045001278195,
+            "min_ms": 0.6637169999521575,
+            "p90_ms": 0.6850216003385867
+          },
+          "new": {
+            "median_ms": 0.6680004998997902,
+            "min_ms": 0.6552899999405781,
+            "p90_ms": 0.674982099690169
+          },
+          "median_speedup": 1.0082395151333794
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.4960635750080655,
+            "min_ms": 0.49559055000827357,
+            "p90_ms": 0.4962988100055554
+          },
+          "new": {
+            "median_ms": 0.48995014999491104,
+            "min_ms": 0.4891760499958764,
+            "p90_ms": 0.49028259000579055
+          },
+          "median_speedup": 1.0124776469875925
+        }
+      }
+    },
+    {
+      "n_tok": 96,
+      "routing": "all_masked",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 1.0,
+        "n_diff_elements": 0,
+        "n_elements": 442368
+      },
+      "ok": true
+    },
+    {
+      "n_tok": 128,
+      "routing": "zipf",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 41.75,
+        "n_diff_elements": 0,
+        "n_elements": 589824
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.78873149982428,
+            "min_ms": 0.7671990001654194,
+            "p90_ms": 0.797170599889796
+          },
+          "new": {
+            "median_ms": 0.7703394999225566,
+            "min_ms": 0.7611359997099498,
+            "p90_ms": 0.7787328002905269
+          },
+          "median_speedup": 1.0238751873733236
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.6112475250006355,
+            "min_ms": 0.6106998499944893,
+            "p90_ms": 0.6115908599895192
+          },
+          "new": {
+            "median_ms": 0.5966832499893826,
+            "min_ms": 0.5963080999890735,
+            "p90_ms": 0.5971327849988484
+          },
+          "median_speedup": 1.0244087210618231
+        }
+      }
+    },
+    {
+      "n_tok": 128,
+      "routing": "masked_tail",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 41.0,
+        "n_diff_elements": 0,
+        "n_elements": 589824
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.7675245001337316,
+            "min_ms": 0.7519649998357636,
+            "p90_ms": 0.7717357997080398
+          },
+          "new": {
+            "median_ms": 0.7575210001959931,
+            "min_ms": 0.7486959998459497,
+            "p90_ms": 0.7629221002389386
+          },
+          "median_speedup": 1.013205574413317
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.5920465750023141,
+            "min_ms": 0.5914640500122914,
+            "p90_ms": 0.5924445300138359
+          },
+          "new": {
+            "median_ms": 0.5810886999938703,
+            "min_ms": 0.5803378499876999,
+            "p90_ms": 0.5814259199905791
+          },
+          "median_speedup": 1.0188574911344161
+        }
+      }
+    },
+    {
+      "n_tok": 128,
+      "routing": "masked_blocks",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 43.75,
+        "n_diff_elements": 0,
+        "n_elements": 589824
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.7548319999841624,
+            "min_ms": 0.7410680000248249,
+            "p90_ms": 0.7619078000516311
+          },
+          "new": {
+            "median_ms": 0.7431269998505741,
+            "min_ms": 0.7319070000448846,
+            "p90_ms": 0.7529362998866418
+          },
+          "median_speedup": 1.0157510090952717
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.5794957249918298,
+            "min_ms": 0.5789938499901837,
+            "p90_ms": 0.579916915000922
+          },
+          "new": {
+            "median_ms": 0.5692925000062132,
+            "min_ms": 0.5688635500064265,
+            "p90_ms": 0.5695672249953532
+          },
+          "median_speedup": 1.0179226407962605
+        }
+      }
+    },
+    {
+      "n_tok": 128,
+      "routing": "all_masked",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": true,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 1.0,
+        "n_diff_elements": 0,
+        "n_elements": 589824
+      },
+      "ok": true
+    },
+    {
+      "n_tok": 129,
+      "routing": "zipf",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": false,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 42.75,
+        "n_diff_elements": 0,
+        "n_elements": 594432
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.7893720000993198,
+            "min_ms": 0.7695429999330372,
+            "p90_ms": 0.7990602000063518
+          },
+          "new": {
+            "median_ms": 0.7899749998614425,
+            "min_ms": 0.778745999923558,
+            "p90_ms": 0.7957137001540104
+          },
+          "median_speedup": 0.9992366850061984
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.6107603250143256,
+            "min_ms": 0.6102054500161103,
+            "p90_ms": 0.6113981249859535
+          },
+          "new": {
+            "median_ms": 0.6108369249886891,
+            "min_ms": 0.6103583499907472,
+            "p90_ms": 0.611249214991858
+          },
+          "median_speedup": 0.9998745983236608
+        }
+      }
+    },
+    {
+      "n_tok": 129,
+      "routing": "masked_tail",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": false,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 44.25,
+        "n_diff_elements": 0,
+        "n_elements": 594432
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.7944720000523375,
+            "min_ms": 0.7708590001129778,
+            "p90_ms": 0.8009759000287886
+          },
+          "new": {
+            "median_ms": 0.7950694998726249,
+            "min_ms": 0.7866579999245005,
+            "p90_ms": 0.8006256000498979
+          },
+          "median_speedup": 0.9992484935966188
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.6164655500015215,
+            "min_ms": 0.615878700000394,
+            "p90_ms": 0.616904034993695
+          },
+          "new": {
+            "median_ms": 0.6165621749914862,
+            "min_ms": 0.6160129999898345,
+            "p90_ms": 0.6168686100158993
+          },
+          "median_speedup": 0.9998432842722372
+        }
+      }
+    },
+    {
+      "n_tok": 129,
+      "routing": "masked_blocks",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": false,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 42.25,
+        "n_diff_elements": 0,
+        "n_elements": 594432
+      },
+      "ok": true,
+      "timing": {
+        "per_call_synced": {
+          "old": {
+            "median_ms": 0.76281150018076,
+            "min_ms": 0.7419040002787369,
+            "p90_ms": 0.7667188999676
+          },
+          "new": {
+            "median_ms": 0.7616235000114102,
+            "min_ms": 0.7515420002164319,
+            "p90_ms": 0.7685064998895541
+          },
+          "median_speedup": 1.0015598260417806
+        },
+        "batched": {
+          "old": {
+            "median_ms": 0.5823887000019567,
+            "min_ms": 0.5816983499926209,
+            "p90_ms": 0.5829597499996453
+          },
+          "new": {
+            "median_ms": 0.5824440999958824,
+            "min_ms": 0.5816641499905018,
+            "p90_ms": 0.5827953600032743
+          },
+          "median_speedup": 0.9999048835863801
+        }
+      }
+    },
+    {
+      "n_tok": 129,
+      "routing": "all_masked",
+      "candidate_reached_by_default": false,
+      "candidate_reached_by_opt_in": false,
+      "dispatch_ok": true,
+      "parity": {
+        "ok": true,
+        "problems": [],
+        "max_abs_diff": 0.0,
+        "mean_abs_diff": 0.0,
+        "max_abs_old": 1.0,
+        "n_diff_elements": 0,
+        "n_elements": 594432
+      },
+      "ok": true
+    }
+  ],
+  "ok": true,
+  "candidate_archive_sha256": "f44f88f541679b2c08753e323c5ac6a9378bdfb0396f92de150b78e4a6bfce17",
+  "runner_sha256": "0352516800512e8c3a96b8266ef4e2445cf9c8036e8df78c428dd4c07d2e8f50",
+  "tuning_run": "run_d5023984"
+}

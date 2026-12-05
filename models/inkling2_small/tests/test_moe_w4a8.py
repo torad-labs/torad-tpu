@@ -11,8 +11,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from harness.local_check import check_aot, check_interpret
+from models.inkling2_small.kernels import moe_w4a8 as moe_mod
 from models.inkling2_small.kernels.moe_w4a8 import (
     W4A8_DEFAULT_GROUP_SIZE,
     W4A8_G128,
@@ -34,6 +36,7 @@ from models.inkling2_small.kernels.moe_w4a8 import (
     w4a8_moe_down_rw_ref,
     w4a8_moe_gate_up_situ_pallas,
     w4a8_moe_gate_up_situ_ref,
+    w4a8_moe_tp4_dedup_in_vmem_pallas,
     w4a8_padded_num_groups,
 )
 
@@ -739,3 +742,357 @@ def test_w8a8_dense_pallas_v3_small_n_dual_tc_and_parity(n_dim: int):
         atol=1e-2,
         rtol=1e-2,
     )
+
+
+def _run_dedup_interpret(
+    x, topk_ids, topk_w, weights, *, layer_idx=None, group_size=W4A8_DEFAULT_GROUP_SIZE, prologue_quant=False
+):
+    # Jitted like production: XLA folds `/ 127.0` in the public quantizer into a reciprocal multiply,
+    # which eager op-by-op execution does not, so only the jitted program is the one to compare against.
+    params = pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")
+    try:
+        with pltpu.force_tpu_interpret_mode(params):
+            fn = jax.jit(
+                lambda xi, ii, ri, wi, li: w4a8_moe_tp4_dedup_in_vmem_pallas(
+                    xi, ii, ri, wi, layer_idx=li, group_size=group_size, prologue_quant=prologue_quant
+                )
+            )
+            return np.asarray(fn(x, topk_ids, topk_w, weights, layer_idx), dtype=np.float32)
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()
+
+
+def _dedup_case(case: str):
+    """Routing/shape cases that stress the prologue-quantized kernel's packing, tail and masking."""
+    rng = np.random.default_rng(9100 + sum(ord(c) for c in case))
+    dims = dict(n_experts=24, k_dim=384, i_loc=192, d_dim=256)
+    n_tok, k_top, num_layers, layer_idx = 24, 8, None, None
+    if case == "t64_masked_tail_4d":
+        n_tok, num_layers, layer_idx = 64, 2, 0
+    elif case == "t96_4d_layer1":
+        n_tok, num_layers, layer_idx = 96, 2, 1
+    elif case == "t128_unpacked_cnt":  # 1024 routes: `cnt` no longer fits the 10-bit field
+        n_tok = 128
+    elif case == "all_to_one_expert":
+        n_tok = 48
+    elif case in ("masked_blocks_zero_rows", "masked_blocks_live_x", "all_masked"):
+        n_tok = 40
+    elif case == "real_gu_split_and_packed_tail":  # I_loc = 576 -> two_i = 1152 -> (640, 512) chunks, tail 64
+        n_tok = 40
+        dims = dict(n_experts=12, k_dim=768, i_loc=576, d_dim=1536)
+    weights = _make_tp4_weights(rng, num_layers=num_layers, **dims)
+    x = jnp.asarray(rng.normal(0.0, 0.4, (n_tok, dims["k_dim"])), dtype=jnp.bfloat16)
+    ids = rng.integers(-1, dims["n_experts"], (n_tok, k_top)).astype(np.int32)
+    rw = rng.uniform(0.05, 1.0, (n_tok, k_top)).astype(np.float32)
+    if case == "all_to_one_expert":
+        ids[:] = -1
+        rw[:] = 0.0
+        ids[:, 0], rw[:, 0] = 13, rng.uniform(0.1, 0.9, n_tok)
+        ids[:12, 3], rw[:12, 3] = 13, rng.uniform(0.1, 0.5, 12)
+    if case == "t64_masked_tail_4d":
+        ids[-2:], rw[-2:] = -1, 0.0
+    if case in ("masked_blocks_zero_rows", "masked_blocks_live_x"):
+        # Whole `b_t = 8` output blocks 1 and 2 (tokens 8..23) and token 33 carry no valid route.
+        for rows in (slice(8, 24), slice(33, 34)):
+            ids[rows], rw[rows] = -1, 0.0
+        if case == "masked_blocks_zero_rows":  # padded verify slots: all-zero activations
+            x = x.at[8:24].set(0.0).at[33].set(0.0)
+    if case == "all_masked":
+        ids[:], rw[:] = -1, 0.0
+    return weights, x, jnp.asarray(ids), jnp.asarray(rw), layer_idx
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "t64_masked_tail_4d",
+        "t96_4d_layer1",
+        "t128_unpacked_cnt",
+        "all_to_one_expert",
+        "real_gu_split_and_packed_tail",
+        "masked_blocks_zero_rows",
+        "masked_blocks_live_x",
+        "all_masked",
+    ],
+)
+def test_tp4_dedup_prologue_quant_matches_xla_quant_kernel_and_ref(case: str):
+    """The opt-in prologue-quantized kernel must agree with the default XLA-quantized kernel and the reference.
+
+    Inputs are unmodified random bf16 (exact INT8 rounding ties occur naturally), so any difference in
+    quantization arithmetic between the two kernels would show up here.
+    """
+    weights, x, ids, rw, layer_idx = _dedup_case(case)
+    ref = np.asarray(
+        moe_tp4_w4a8_ref(x, ids, rw, weights, layer_idx=layer_idx, axis_name=None, w4a16=False),
+        dtype=np.float32,
+    )
+
+    got = _run_dedup_interpret(x, ids, rw, weights, layer_idx=layer_idx, prologue_quant=True)
+    np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-2, err_msg=f"{case}: vs reference")
+
+    legacy = _run_dedup_interpret(x, ids, rw, weights, layer_idx=layer_idx)
+    np.testing.assert_allclose(got, legacy, rtol=1e-2, atol=1e-3, err_msg=f"{case}: vs XLA-quantized kernel")
+
+    ids_np = np.asarray(ids)
+    n_exp = weights.w_gu_i4.shape[1 if weights.w_gu_i4.ndim == 4 else 0]
+    dead_rows = ~np.any((ids_np >= 0) & (ids_np < n_exp) & (np.asarray(rw) > 0.0), axis=1)
+    if dead_rows.any():
+        np.testing.assert_array_equal(got[dead_rows], 0.0)
+
+
+def test_tp4_dedup_prologue_quant_group_size_128_matches_ref():
+    """`G=128` takes the `lcm(G, 128)` slice fallback and single-group chunks."""
+    rng = np.random.default_rng(9300)
+    n_tok = 24
+    weights = _make_tp4_weights(rng, n_experts=16, k_dim=512, i_loc=256, d_dim=256, group_size=W4A8_G128)
+    x = jnp.asarray(rng.normal(0.0, 0.4, (n_tok, 512)), dtype=jnp.bfloat16)
+    ids = jnp.asarray(rng.integers(-1, 16, (n_tok, 8)), dtype=jnp.int32)
+    rw = jnp.asarray(rng.uniform(0.05, 1.0, (n_tok, 8)), dtype=jnp.float32)
+    ref = np.asarray(
+        moe_tp4_w4a8_ref(x, ids, rw, weights, group_size=W4A8_G128, axis_name=None, w4a16=False),
+        dtype=np.float32,
+    )
+    got = _run_dedup_interpret(x, ids, rw, weights, group_size=W4A8_G128, prologue_quant=True)
+    np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("n_tok", "n_experts", "k_top", "opt_in", "expect_prologue"),
+    [
+        (9, 24, 8, True, True),
+        (64, 24, 8, True, True),
+        (128, 24, 8, True, True),
+        (64, 24, 8, False, False),  # the kernel-level default never reaches the opt-in variant
+        (128, 24, 8, False, False),
+        (129, 24, 8, True, False),  # `bm = 16` regime was not measured: keeps the XLA-quantized kernel
+        (256, 24, 8, True, False),
+        (64, 1100, 8, True, False),  # expert id does not fit the 10-bit field
+        (128, 24, 32, True, False),  # 4096 routes: route position does not fit the 12-bit field
+    ],
+)
+def test_tp4_dedup_prologue_quant_dispatch_boundaries(monkeypatch, n_tok, n_experts, k_top, opt_in, expect_prologue):
+    calls: list[int] = []
+    real = moe_mod._w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas
+
+    def _spy(x, *a, **kw):
+        calls.append(int(x.shape[0]))
+        return real(x, *a, **kw)
+
+    monkeypatch.setattr(moe_mod, "_w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas", _spy)
+    k_dim, i_loc, d_dim = 384, 192, 256
+    w = W4A8TP4ExpertWeights(
+        jax.ShapeDtypeStruct((n_experts, k_dim, 2 * i_loc), jnp.int4),
+        jax.ShapeDtypeStruct((n_experts, 8, 2 * i_loc), jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_experts, i_loc, d_dim), jnp.int4),
+        jax.ShapeDtypeStruct((n_experts, 8, d_dim), jnp.bfloat16),
+    )
+    out = jax.eval_shape(
+        lambda xi, ii, ri, wi: w4a8_moe_tp4_dedup_in_vmem_pallas(xi, ii, ri, wi, prologue_quant=opt_in),
+        jax.ShapeDtypeStruct((n_tok, k_dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_tok, k_top), jnp.int32),
+        jax.ShapeDtypeStruct((n_tok, k_top), jnp.float32),
+        w,
+    )
+    assert out.shape == (n_tok, d_dim)
+    assert calls == ([n_tok] if expect_prologue else [])
+
+
+def _tp4_weight_specs(*, n_layers, n_experts, k_dim, i_loc, d_dim, group_size=W4A8_DEFAULT_GROUP_SIZE):
+    lead = () if n_layers is None else (n_layers,)
+    gu_rows = -(-(k_dim // group_size) // 8) * 8
+    dn_rows = -(-(i_loc // group_size) // 8) * 8
+    return W4A8TP4ExpertWeights(
+        jax.ShapeDtypeStruct(lead + (n_experts, k_dim, 2 * i_loc), jnp.int4),
+        jax.ShapeDtypeStruct(lead + (n_experts, gu_rows, 2 * i_loc), jnp.bfloat16),
+        jax.ShapeDtypeStruct(lead + (n_experts, i_loc, d_dim), jnp.int4),
+        jax.ShapeDtypeStruct(lead + (n_experts, dn_rows, d_dim), jnp.bfloat16),
+    )
+
+
+_PRODUCTION_TP4 = dict(n_layers=2, n_experts=384, k_dim=4608, i_loc=576, d_dim=4608)
+
+
+def _forward_reaches_prologue_candidate(monkeypatch, n_tok, *, k_top=8, group_size=W4A8_DEFAULT_GROUP_SIZE, **dims):
+    """Trace the serving dispatch `moe_tp4_w4a8_forward` and report whether the candidate kernel was traced."""
+    calls: list[int] = []
+    real = moe_mod._w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas
+
+    def _spy(x, *a, **kw):
+        calls.append(int(x.shape[0]))
+        return real(x, *a, **kw)
+
+    monkeypatch.setattr(moe_mod, "_w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas", _spy)
+    dims = {**_PRODUCTION_TP4, **dims}
+    n_layers = dims["n_layers"]
+    out = jax.eval_shape(
+        lambda xi, ii, ri, li, wi: moe_mod.moe_tp4_w4a8_forward(
+            xi, ii, ri, wi, layer_idx=li, group_size=group_size, axis_name=None, use_pallas=True
+        ),
+        jax.ShapeDtypeStruct((n_tok, dims["k_dim"]), jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_tok, k_top), jnp.int32),
+        jax.ShapeDtypeStruct((n_tok, k_top), jnp.float32),
+        None if n_layers is None else jax.ShapeDtypeStruct((), jnp.int32),
+        _tp4_weight_specs(group_size=group_size, **dims),
+    )
+    assert out.shape == (n_tok, dims["d_dim"])
+    return calls == [n_tok]
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+@pytest.mark.parametrize(
+    ("n_tok", "overrides", "tested"),
+    [
+        (64, {}, True),
+        (96, {}, True),
+        (128, {}, True),
+        (129, {}, False),  # `bm = 16` regime: the T=129 control stays on the XLA-quantized kernel
+        (72, {}, False),  # inside the kernel's range but never measured
+        (64, dict(n_experts=24), False),
+        (64, dict(i_loc=384), False),  # the engine-test / draft-sized layout
+        (64, dict(n_layers=None), False),  # 3D weights
+        (64, dict(k_top=4), False),
+    ],
+)
+def test_serving_dispatch_reaches_prologue_candidate_only_when_opted_in_on_tested_shapes(
+    monkeypatch, n_tok, overrides, tested, opt_in
+):
+    monkeypatch.setattr(moe_mod, "_PROLOGUE_QUANT_OPT_IN", opt_in, raising=False)
+    reached = _forward_reaches_prologue_candidate(monkeypatch, n_tok, **overrides)
+    assert reached == (opt_in and tested)
+
+
+def test_serving_dispatch_with_flag_lowers_a_different_single_mosaic_program(monkeypatch):
+    def _hlo(opt_in: bool) -> str:
+        monkeypatch.setattr(moe_mod, "_PROLOGUE_QUANT_OPT_IN", opt_in, raising=False)
+        return (
+            jax.jit(lambda xi, ii, ri, li, wi: moe_mod.moe_tp4_w4a8_forward(
+                xi, ii, ri, wi, layer_idx=li, axis_name=None, use_pallas=True
+            ))
+            .trace(
+                jax.ShapeDtypeStruct((64, 4608), jnp.bfloat16),
+                jax.ShapeDtypeStruct((64, 8), jnp.int32),
+                jax.ShapeDtypeStruct((64, 8), jnp.float32),
+                jax.ShapeDtypeStruct((), jnp.int32),
+                _tp4_weight_specs(**_PRODUCTION_TP4),
+            )
+            .lower(lowering_platforms=("tpu",))
+            .as_text("hlo")
+        )
+
+    off, on = _hlo(False), _hlo(True)
+    assert off.count('custom_call_target="tpu_custom_call"') == 1
+    assert on.count('custom_call_target="tpu_custom_call"') == 1
+    assert on != off
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, False), ("", False), ("0", False), ("false", False), ("1", True), (" 1 ", True), ("yes", False)],
+)
+def test_prologue_quant_opt_in_is_read_from_the_environment_once(value, expected):
+    env = {} if value is None else {moe_mod._PROLOGUE_QUANT_ENV: value}
+    assert moe_mod._prologue_quant_opt_in_from_env(env) is expected
+
+
+@pytest.mark.parametrize("prologue_quant", [False, True])
+@pytest.mark.parametrize("n_tok", [64, 96, 128, 144])
+def test_tp4_dedup_in_vmem_real_inkling2_shapes_lower_to_mosaic(n_tok: int, prologue_quant: bool):
+    """Real `K=4608, I_loc=576, D=4608, E=384` 4D shapes trace and lower to a single Mosaic custom call."""
+    w4d_real = W4A8TP4ExpertWeights(
+        jax.ShapeDtypeStruct((2, 384, 4608, 1152), jnp.int4),
+        jax.ShapeDtypeStruct((2, 384, 48, 1152), jnp.bfloat16),
+        jax.ShapeDtypeStruct((2, 384, 576, 4608), jnp.int4),
+        jax.ShapeDtypeStruct((2, 384, 8, 4608), jnp.bfloat16),
+    )
+    hlo = (
+        jax.jit(lambda xi, ii, ri, li, wi: w4a8_moe_tp4_dedup_in_vmem_pallas(
+            xi, ii, ri, wi, layer_idx=li, prologue_quant=prologue_quant
+        ))
+        .trace(
+            jax.ShapeDtypeStruct((n_tok, 4608), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n_tok, 8), jnp.int32),
+            jax.ShapeDtypeStruct((n_tok, 8), jnp.float32),
+            jax.ShapeDtypeStruct((), jnp.int32),
+            w4d_real,
+        )
+        .lower(lowering_platforms=("tpu",))
+        .as_text("hlo")
+    )
+    assert hlo.count('custom_call_target="tpu_custom_call"') == 1
+
+
+@pytest.mark.parametrize(("g_blk", "k_dim", "q_bn"), [(64, 768, 768), (96, 768, 384), (128, 384, 128)])
+def test_tp4_prologue_quantization_matches_dynamic_quantize_activations_i8(g_blk: int, k_dim: int, q_bn: int):
+    """In-kernel prologue quantization is code-for-code equal to `dynamic_quantize_activations_i8`.
+
+    The data is tie-rich on purpose: many elements are exactly `absmax / 2` (and `absmax / 4`, ...), where
+    `|x| * 127 / absmax = k + 0.5` and a one-ulp scale difference flips the INT8 code.
+    """
+    from jax.experimental import pallas as pl
+
+    rng = np.random.default_rng(9200 + g_blk + q_bn)
+    n_valid = g_blk - 5
+    x_np = rng.normal(0.0, 0.4, (g_blk, k_dim)).astype(np.float32)
+    x_np[3] = 0.0  # all-zero row: scale 0, codes 0
+    x_np[n_valid:] = 0.0  # padded tail rows
+    x_np[7, 11] *= 40.0  # one dominant element
+    for r in range(g_blk):  # plant exact ties relative to each row's bf16 absmax
+        if r == 3 or r >= n_valid:
+            continue
+        am = float(jnp.asarray(np.abs(x_np[r]).max(), dtype=jnp.bfloat16))
+        for j, frac in enumerate((0.5, 0.25, 0.75, 0.125)):
+            x_np[r, (13 * j + r) % k_dim] = am * frac * (1 if (r + j) % 2 == 0 else -1)
+    x = jnp.asarray(x_np, dtype=jnp.bfloat16)
+    want_i8, want_sc = (np.asarray(a) for a in jax.jit(dynamic_quantize_activations_i8)(x))
+
+    def _kernel(xr, oi8, osc):
+        moe_mod._tp4_quantize_prologue_vmem(xr, oi8, osc, bm=8, g_blk=g_blk, q_bn=q_bn, n_q_chunks=k_dim // q_bn)
+
+    try:
+        with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=False)):
+            got_i8, got_sc = pl.pallas_call(
+                _kernel,
+                out_shape=[
+                    jax.ShapeDtypeStruct((g_blk, k_dim), jnp.int8),
+                    jax.ShapeDtypeStruct((8, 128), jnp.float32),
+                ],
+            )(x)
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()
+    got_i8, got_sc = np.asarray(got_i8), np.asarray(got_sc)
+
+    # Scales: every one of the 8 rows holds the per-token scale in lane order; lanes past `g_blk` are 0.
+    assert np.all(got_sc[:, g_blk:] == 0.0)
+    for r in range(8):
+        np.testing.assert_array_equal(got_sc[r, :g_blk], want_sc.astype(np.float32))
+    assert got_sc[0, 3] == 0.0 and np.all(got_i8[3] == 0) and np.all(got_i8[n_valid:] == 0)
+    np.testing.assert_array_equal(got_i8, want_i8)
+
+
+def test_moe_dedup_bench_runner_rejects_mismatched_outputs():
+    """The on-device runner's parity gate must reject wrong values, bad masked rows and non-finite output."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[3] / "scripts" / "bench_moe_dedup_prologue_quant.py"
+    spec = importlib.util.spec_from_file_location("bench_moe_dedup_prologue_quant", path)
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+
+    rng = np.random.default_rng(1)
+    old = rng.normal(0.0, 0.1, (16, 32)).astype(np.float32)
+    old[4] = 0.0
+    assert bench.check_parity(old, old.copy(), [4], 1e-2, 1e-2)["ok"]
+
+    wrong = old.copy()
+    wrong[2, 3] += 0.5
+    assert not bench.check_parity(old, wrong, [4], 1e-2, 1e-2)["ok"]
+
+    leaked = old.copy()
+    leaked[4, 0] = 1e-6  # tiny, within tolerance, but a masked row must be exactly zero
+    assert not bench.check_parity(old, leaked, [4], 1e-2, 1e-2)["ok"]
+
+    nan = old.copy()
+    nan[0, 0] = np.nan
+    assert not bench.check_parity(old, nan, [4], 1e-2, 1e-2)["ok"]
+    assert not bench.check_parity(old, old[:8], [], 1e-2, 1e-2)["ok"]

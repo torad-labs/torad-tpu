@@ -32,7 +32,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import math
-from typing import Any, NamedTuple
+import os
+from typing import Any, Mapping, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -2671,6 +2672,112 @@ def _tp4_accum_gu_w4a8_streamed(
     return acc_gu
 
 
+def _tp4_accum_gu_w4a8_colsplit_streamed(
+    sub_x_i8_vmem: Any,
+    w_gu_ref: Any,
+    w_gus_ref: Any,
+    *,
+    bm: int,
+    k_dim: int,
+    group_size: int,
+    x_gu_slice: int,
+    gu_col_chunks: tuple[tuple[int, int], ...],
+) -> jax.Array:
+    """Column-split variant of `_tp4_accum_gu_w4a8_streamed` returning the `(bm, two_i)` FP32 accumulator.
+
+    Each `int4 -> int8` weight tile is at most `gu_col_chunks` wide (`640` lanes at the measured
+    `bm = 8` winner) instead of the full `two_i`, which keeps the tile inside the 64 physical VREGs.
+    Per output column the dot order, scale multiply and accumulation order are identical to the
+    full-width variant, so the result is bitwise equal and only the register pressure changes.
+    """
+    acc_cols: list[jax.Array] = [
+        jnp.zeros((bm, gcw), dtype=jnp.float32) for _, gcw in gu_col_chunks
+    ]
+    n_slices = k_dim // x_gu_slice
+    groups_per_slice = x_gu_slice // group_size
+    min_chunk_g = math.lcm(group_size, 64) // group_size
+    chunk_g = min_chunk_g if (groups_per_slice % min_chunk_g == 0) else 1
+    chunk_rows = chunk_g * group_size
+    chunks_per_slice = groups_per_slice // chunk_g
+
+    for s in range(n_slices):
+        col_off = s * x_gu_slice
+        x_slice = sub_x_i8_vmem[:, pl.ds(col_off, x_gu_slice)]
+        for c in range(chunks_per_slice):
+            r0 = col_off + c * chunk_rows
+            for idx, (gc0, gcw) in enumerate(gu_col_chunks):
+                w_blk = w_gu_ref[pl.ds(r0, chunk_rows), pl.ds(gc0, gcw)].astype(jnp.int8)
+                acc_part = acc_cols[idx]
+                for h in range(chunk_g):
+                    g_local = c * chunk_g + h
+                    g_global = s * groups_per_slice + g_local
+                    d_gu = jax.lax.dot(
+                        x_slice[:, g_local * group_size : (g_local + 1) * group_size],
+                        w_blk[h * group_size : (h + 1) * group_size, :],
+                        preferred_element_type=jnp.int32,
+                    ).astype(jnp.float32)
+                    ws = w_gus_ref[g_global : g_global + 1, pl.ds(gc0, gcw)].astype(jnp.float32)
+                    acc_part = acc_part + d_gu * ws
+                acc_cols[idx] = acc_part
+    return acc_cols[0] if len(acc_cols) == 1 else jnp.concatenate(acc_cols, axis=1)
+
+
+def _tp4_quantize_prologue_vmem(
+    xr_bf16: Any,        # (g_blk, k_dim) bfloat16, VMEM
+    xr_i8_vmem: Any,     # (g_blk, k_dim) int8, VMEM
+    x_sc_row_vmem: Any,  # (bm, 128) float32, VMEM: row r holds the scale of token `lane` in every row
+    *,
+    bm: int,
+    g_blk: int,
+    q_bn: int,
+    n_q_chunks: int,
+) -> None:
+    """Quantize `xr_bf16` per row to INT8 in `32`-row strips, entirely in VMEM.
+
+    Same arithmetic as `dynamic_quantize_activations_i8` (absmax / 127, reciprocal multiply, rint,
+    clip to +-127; zero rows get scale 0), but run inside the kernel so it overlaps the first weight
+    DMAs instead of costing a separate XLA launch. The per-token scales are transposed through the
+    XLU into lane order so the gather can pick a token's scale with a lane mask.
+    """
+    sc_strips: list[jax.Array] = []
+    for s_idx in range(g_blk // 32):
+        r0 = s_idx * 32
+        blk0_f32 = xr_bf16[pl.ds(r0, 32), pl.ds(0, q_bn)].astype(jnp.float32)
+        amax_s = jnp.max(jnp.abs(blk0_f32), axis=-1, keepdims=True)
+        for qc in range(1, n_q_chunks):
+            blk_f32 = xr_bf16[pl.ds(r0, 32), pl.ds(qc * q_bn, q_bn)].astype(jnp.float32)
+            amax_s = jnp.maximum(amax_s, jnp.max(jnp.abs(blk_f32), axis=-1, keepdims=True))
+
+        # `dynamic_quantize_activations_i8` writes `amax / 127.0`; XLA folds that into a multiply by the
+        # f32 reciprocal, so the scale is written that way here to land on the same f32 value.
+        sc_s = jnp.where(
+            amax_s > jnp.float32(0.0),
+            amax_s * jnp.float32(1.0 / 127.0),
+            jnp.float32(0.0),
+        )
+        inv_s = jnp.where(
+            sc_s > jnp.float32(0.0),
+            jnp.float32(1.0) / jnp.maximum(sc_s, jnp.float32(1e-12)),
+            jnp.float32(0.0),
+        )
+
+        for qc in range(n_q_chunks):
+            c0 = qc * q_bn
+            blk_f32 = xr_bf16[pl.ds(r0, 32), pl.ds(c0, q_bn)].astype(jnp.float32)
+            xr_i8_vmem[pl.ds(r0, 32), pl.ds(c0, q_bn)] = jnp.clip(
+                jnp.rint(blk_f32 * inv_s),
+                jnp.float32(-127.0),
+                jnp.float32(127.0),
+            ).astype(jnp.int8)
+
+        sc_strips.append(jnp.broadcast_to(sc_s, (32, 128)))
+
+    if g_blk < 128:
+        sc_strips.append(jnp.zeros((128 - g_blk, 128), dtype=jnp.float32))
+    sc_col_128 = sc_strips[0] if len(sc_strips) == 1 else jnp.concatenate(sc_strips, axis=0)
+    x_sc_row_vmem[...] = jnp.transpose(sc_col_128, (1, 0))[:bm, :]
+
+
 def _tp4_accum_dn_w4a8_chunk(
     h_i8: jax.Array,
     w_dn_ref: Any,
@@ -3593,6 +3700,578 @@ def w4a8_moe_tp4_in_vmem_pallas(
     return y_out[:n_tok] if t_pad > n_tok else y_out
 
 
+# Largest token count the prologue-quantized kernel accepts: the `bm = 8` regime.
+# On a v5p chip (`reports/moe-prologue-v5p-20261204.json`, `scripts/bench_moe_dedup_prologue_quant.py`) it
+# matched the XLA-quantized kernel exactly (`max_abs_diff = 0`, quantizer codes and scales identical) at the
+# production TP=4 shape for `T = 64, 96, 128`, and ran `1.008x - 1.024x` faster batched; `T = 129`, which
+# keeps the XLA-quantized kernel, was unchanged. End-to-end serving evidence is still pending, so the
+# public kernel's `prologue_quant` defaults to `False` and serving enables it only through
+# `TORAD_TPU_MOE_PROLOGUE_QUANT` (below).
+_DEDUP_PROLOGUE_QUANT_MAX_TOKENS = 128
+
+# Serving opt-in for the prologue-quantized kernel. `moe_tp4_w4a8_forward` runs inside jit, so this is read
+# once when the module is imported (before warmup traces any program) and is a constant while tracing:
+# nothing reads the environment per step or per token. Changing it needs a process restart, so every shape
+# warmup compiles is the shape serving dispatches. Unset or anything but `1` keeps the default kernel.
+_PROLOGUE_QUANT_ENV = "TORAD_TPU_MOE_PROLOGUE_QUANT"
+
+
+def _prologue_quant_opt_in_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    environ = os.environ if environ is None else environ
+    return environ.get(_PROLOGUE_QUANT_ENV, "").strip() == "1"
+
+
+_PROLOGUE_QUANT_OPT_IN: bool = _prologue_quant_opt_in_from_env()
+
+# The only shape the chip run covered: 4D weights, 384 experts, `K = D = 4608`, `I_loc = 576`, group 96,
+# top-8, `T` in `(64, 96, 128)`. Serving does not extend the opt-in to any other shape.
+_PROLOGUE_QUANT_TESTED_TOKENS = (64, 96, 128)
+
+
+def _prologue_quant_on_tested_shape(
+    n_tok: int, k_top: int, group_size: int, weights: W4A8TP4ExpertWeights
+) -> bool:
+    w_gu_i4, _, w_dn_i4, _ = weights
+    return (
+        n_tok in _PROLOGUE_QUANT_TESTED_TOKENS
+        and k_top == 8
+        and group_size == 96
+        and w_gu_i4.ndim == 4
+        and w_gu_i4.shape[1] == 384
+        and w_gu_i4.shape[-2] == 4608
+        and w_gu_i4.shape[-1] == 2 * 576
+        and w_dn_i4.shape[-2] == 576
+        and w_dn_i4.shape[-1] == 4608
+    )
+
+
+def _w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas(
+    x_bf16: jax.Array,          # (n_tok, K) bf16, 1 <= n_tok <= 128
+    topk_ids: jax.Array,        # (n_tok, K_top) i32
+    topk_weights: jax.Array,    # (n_tok, K_top) f32
+    weights: W4A8TP4ExpertWeights,
+    *,
+    layer_idx: jax.Array | int | None,
+    group_size: int,
+    situ_beta: float,
+    situ_linear_beta: float,
+) -> jax.Array:
+    """Autotuned `bm = 8` dual-TC TP=4 W4A8 MoE (MaxKernel `run_d5023984` winner).
+
+    Measured on a v5p chip against the XLA-quantized kernel at the production shape: identical outputs and
+    `1.008x - 1.024x` batched (`reports/moe-prologue-v5p-20261204.json`); the `1.379x` autotuner figure
+    did not carry over to the real call, which also pays for the surrounding XLA work.
+
+    Caller (`w4a8_moe_tp4_dedup_in_vmem_pallas`) has already checked `pallas_ok`, `n_routes > 0`,
+    `n_tok <= 128`, `n_experts <= 1024` and `n_routes < 4096` (the `(eid, start, cnt)` bit packing).
+    Differences from the XLA-quantized kernel, all of which the measured run exercised:
+      1. Activation INT8 quantization runs in the kernel prologue (`32`-row strips, `q_bn = 768`)
+         under the first weight DMAs; the CSR is one XLA scatter packed into `int_meta` (`2` scalar
+         prefetch operands instead of `7`).
+      2. Gate+Up weight tiles are column-split at `gu_col_w = 640` and streamed in `x_gu_slice = 768`
+         activation slices; Down uses `dn_sub = 768`; gather uses `x_bn = 1536`.
+      3. Three weight slots (`st + 3` prefetch) instead of two.
+      4. Down output is staged as `[y_hi; y_lo]` and scattered with one `(b_t, 2 * bm)` dot straight
+         into `orf` (`b_t = 8`), so there is no `acc_out_vmem` scratch and no flush pass.
+    """
+    is_4d = weights.w_gu_i4.ndim == 4
+    w_gu_i4, w_gu_sc, w_dn_i4, w_dn_sc = weights
+    n_experts = int(w_gu_i4.shape[1] if is_4d else w_gu_i4.shape[0])
+    k_dim = int(w_gu_i4.shape[-2])
+    two_i = int(w_gu_i4.shape[-1])
+    i_loc = int(w_dn_i4.shape[-2])
+    d_dim = int(w_dn_i4.shape[-1])
+    gu_sc_rows = int(w_gu_sc.shape[-2])
+    dn_sc_rows = int(w_dn_sc.shape[-2])
+    n_groups_i = i_loc // group_size
+    main_cols = (i_loc // 128) * 128
+    tail_cols = i_loc - main_cols
+
+    n_tok = int(x_bf16.shape[0])
+    k_top = int(topk_ids.shape[1])
+    m_routes = n_tok * k_top
+    k_is_pow2 = (k_top & (k_top - 1)) == 0
+    k_shift = k_top.bit_length() - 1
+
+    bm = 8
+    bm_shift = 3
+    b_t = 8
+    bt_shift = 3
+    t_pad = ((n_tok + 7) // 8) * 8
+    n_t_blks = t_pad // 8  # <= 16, so `1 << tb` fits in bits 0..15 of int32
+    g_pad = max(64, ((n_tok + 31) // 32) * 32)  # `g_pad == n_tok` at T = 64, 96, 128 (no pad copy)
+
+    # Seal `x_bf16` at true bfloat16 precision (M3/C4 seam fix); the kernel quantizes it.
+    x_bf16 = jax.lax.optimization_barrier(x_bf16.astype(jnp.bfloat16))
+    x_bf16_pad = jnp.pad(x_bf16, ((0, g_pad - n_tok), (0, 0))) if g_pad > n_tok else x_bf16
+
+    # Single-key XLA sort (`sort_key = (flat_eid << 16) | route_idx`), identical to the XLA-quantized kernel.
+    raw_ids_flat = topk_ids.astype(jnp.int32).reshape(-1)
+    raw_rw_flat = topk_weights.astype(jnp.float32).reshape(-1)
+    valid_r = (
+        (raw_ids_flat >= jnp.int32(0))
+        & (raw_ids_flat < jnp.int32(n_experts))
+        & (raw_rw_flat > jnp.float32(0.0))
+    )
+    flat_eid = jnp.where(valid_r, raw_ids_flat, jnp.int32(n_experts))
+    flat_rw = jnp.where(valid_r, raw_rw_flat, jnp.float32(0.0))
+    route_idx = jnp.arange(m_routes, dtype=jnp.int32)
+    sort_key = (flat_eid << jnp.int32(16)) | route_idx
+
+    sorted_key, sorted_rw = jax.lax.sort(
+        [sort_key, flat_rw], dimension=0, is_stable=False, num_keys=1
+    )
+    sorted_eid = sorted_key >> jnp.int32(16)
+    sorted_ridx = sorted_key & jnp.int32(0xFFFF)
+    sorted_tok_raw = (
+        (sorted_ridx >> jnp.int32(k_shift))
+        if k_is_pow2
+        else jax.lax.div(sorted_ridx, jnp.int32(k_top))
+    )
+    is_valid_s = sorted_eid < jnp.int32(n_experts)
+    sorted_tok = jnp.where(is_valid_s, sorted_tok_raw, jnp.int32(-1))
+
+    # Single-scatter CSR: `pair_buf[u] = (start << 10) | eid` with trash slot `max_uniq + 1`, so
+    # `pair_buf[n_uniq] >> 10 == total_valid` stays exact even when `n_uniq == max_uniq` or `0`.
+    # `cnt` rides in bits 22..31 of the same word while it fits 10 bits (`m_routes < 1024`); at
+    # `m_routes >= 1024` (T = 128, K_top = 8) it gets its own `max_uniq` ints of SMEM instead.
+    max_uniq = max(2, ((min(m_routes, n_experts) + 1) // 2) * 2)
+    total_valid = jnp.sum(is_valid_s.astype(jnp.int32))
+    is_new = is_valid_s & jnp.concatenate(
+        [jnp.ones((1,), dtype=jnp.bool_), sorted_eid[1:] != sorted_eid[:-1]],
+        axis=0,
+    )
+    u_pos = jnp.cumsum(is_new.astype(jnp.int32)) - jnp.int32(1)
+    n_uniq = jnp.sum(is_new.astype(jnp.int32))
+
+    pair_init = jnp.broadcast_to(total_valid << jnp.int32(10), (max_uniq + 2,))
+    pair_buf = pair_init.at[
+        jnp.where(is_new, u_pos, jnp.int32(max_uniq + 1))
+    ].set(
+        (route_idx << jnp.int32(10)) | jnp.where(is_new, sorted_eid, jnp.int32(0))
+    )
+    u_cnt = (pair_buf[1 : max_uniq + 1] >> jnp.int32(10)) - (
+        pair_buf[:max_uniq] >> jnp.int32(10)
+    )
+    eff_l = (
+        jnp.int32(0)
+        if layer_idx is None
+        else jnp.asarray(layer_idx, dtype=jnp.int32).reshape(())
+    )
+    u_start_eid = jnp.where(u_cnt > jnp.int32(0), pair_buf[:max_uniq], jnp.int32(0))
+    pack_cnt_in_u = m_routes < 1024
+    if pack_cnt_in_u:
+        int_meta = jnp.concatenate(
+            [
+                (u_cnt << jnp.int32(22)) | u_start_eid,
+                jnp.stack([eff_l, n_uniq], axis=0),
+                sorted_tok,
+            ],
+            axis=0,
+        )
+        meta_off = max_uniq
+    else:
+        int_meta = jnp.concatenate(
+            [u_start_eid, u_cnt, jnp.stack([eff_l, n_uniq], axis=0), sorted_tok], axis=0
+        )
+        meta_off = 2 * max_uniq
+    tok_base_off = meta_off + 2
+
+    # Autotuned tile widths and weight-ring depth (`DEDUP_*` winner of `run_d5023984`); each falls
+    # back through smaller 128-aligned divisors on shapes that do not divide the measured widths.
+    n_w_slots = 3
+
+    q_bn = k_dim
+    for cand in (768, 512, 384, 256, 128):
+        if k_dim % cand == 0:
+            q_bn = cand
+            break
+    n_q_chunks = k_dim // q_bn
+
+    x_bn = k_dim
+    for cand in (1536, 1152, 768, 512, 384, 256, 128):
+        if k_dim % cand == 0:
+            x_bn = cand
+            break
+    n_x_chunks = k_dim // x_bn
+
+    gu_col_w = 640
+    gu_col_chunks = tuple((c0, min(gu_col_w, two_i - c0)) for c0 in range(0, two_i, gu_col_w))
+
+    lcm_gu = math.lcm(group_size, 128)
+    if k_dim % (2 * lcm_gu) == 0:
+        x_gu_slice = 2 * lcm_gu
+    elif k_dim % lcm_gu == 0:
+        x_gu_slice = lcm_gu
+    else:
+        x_gu_slice = k_dim
+
+    dn_sub = d_dim
+    for cand in (768, 512, 384, 256, 128):
+        if d_dim % cand == 0:
+            dn_sub = cand
+            break
+    n_dn_sub = d_dim // dn_sub
+
+    est_uniq = max(
+        1,
+        min(
+            n_experts,
+            m_routes,
+            int(round(n_experts * (1.0 - ((n_experts - 1.0) / n_experts) ** m_routes))),
+        ),
+    )
+    est_subtiles = max(est_uniq, (m_routes + bm - 1) // bm)
+    est_rows = est_subtiles * bm
+    expert_bytes = (
+        (k_dim * two_i // 2)
+        + (gu_sc_rows * two_i * 2)
+        + (i_loc * d_dim // 2)
+        + (dn_sc_rows * d_dim * 2)
+    )
+    cost_est = pl.CostEstimate(
+        flops=int(
+            6 * g_pad * k_dim
+            + 2 * est_rows * (g_pad * k_dim + k_dim * two_i + i_loc * d_dim + 2 * b_t * d_dim)
+        ),
+        transcendentals=int(3 * est_rows * i_loc),
+        bytes_accessed=int(est_uniq * expert_bytes + (g_pad * k_dim * 2) + (2 * t_pad * d_dim * 4)),
+    )
+
+    is_interp = _is_tpu_interpret_mode(False)
+
+    def _kfn_dedup_in_vmem(
+        int_meta_s,
+        sorted_rw_s,
+        xr_bf16,
+        w_gu_hbm,
+        w_gus_hbm,
+        w_dn_hbm,
+        w_dns_hbm,
+        orf,
+        gu_w_vmem,
+        gu_s_vmem,
+        dn_w_vmem,
+        dn_s_vmem,
+        xr_i8_vmem,
+        x_sc_row_vmem,
+        sub_x_i8_vmem,
+        y_hilo_vmem,
+        act_tb_s,
+        sem_gu_w,
+        sem_gu_s,
+        sem_dn_w,
+        sem_dn_s,
+    ):
+        tc = pl.program_id(0)
+        l_idx = int_meta_s[meta_off]
+        n_uniq_v = int_meta_s[meta_off + 1]
+        my_steps = (n_uniq_v + jnp.int32(1) - tc) >> jnp.int32(1)
+
+        def _eid_at_step(step_i):
+            safe_u = jnp.minimum(step_i * jnp.int32(2) + tc, jnp.int32(max_uniq - 1))
+            return int_meta_s[safe_u] & jnp.int32(0x3FF)
+
+        def _gu_src(eid):
+            if is_4d:
+                return w_gu_hbm.at[l_idx, eid], w_gus_hbm.at[l_idx, eid]
+            return w_gu_hbm.at[eid], w_gus_hbm.at[eid]
+
+        def _dn_src(eid):
+            if is_4d:
+                return w_dn_hbm.at[l_idx, eid], w_dns_hbm.at[l_idx, eid]
+            return w_dn_hbm.at[eid], w_dns_hbm.at[eid]
+
+        def _start_gu(slot, eid):
+            ws, ss = _gu_src(eid)
+            pltpu.make_async_copy(ws, gu_w_vmem.at[slot], sem_gu_w.at[slot]).start()
+            pltpu.make_async_copy(ss, gu_s_vmem.at[slot], sem_gu_s.at[slot]).start()
+
+        def _wait_gu(slot, eid):
+            ws, ss = _gu_src(eid)
+            pltpu.make_async_copy(ws, gu_w_vmem.at[slot], sem_gu_w.at[slot]).wait()
+            pltpu.make_async_copy(ss, gu_s_vmem.at[slot], sem_gu_s.at[slot]).wait()
+
+        def _start_dn(slot, eid):
+            ws, ss = _dn_src(eid)
+            pltpu.make_async_copy(ws, dn_w_vmem.at[slot], sem_dn_w.at[slot]).start()
+            pltpu.make_async_copy(ss, dn_s_vmem.at[slot], sem_dn_s.at[slot]).start()
+
+        def _wait_dn(slot, eid):
+            ws, ss = _dn_src(eid)
+            pltpu.make_async_copy(ws, dn_w_vmem.at[slot], sem_dn_w.at[slot]).wait()
+            pltpu.make_async_copy(ss, dn_s_vmem.at[slot], sem_dn_s.at[slot]).wait()
+
+        @pl.when(my_steps > jnp.int32(0))
+        def _run_active():
+            # Queue the first three experts' weights (slots 0..2) before the prologue quantization
+            # so the VPU work hides under the HBM stream.
+            eid0 = _eid_at_step(jnp.int32(0))
+            _start_gu(0, eid0)
+            _start_dn(0, eid0)
+
+            @pl.when(my_steps > jnp.int32(1))
+            def _pref_step1():
+                eid1 = _eid_at_step(jnp.int32(1))
+                _start_gu(1, eid1)
+                _start_dn(1, eid1)
+
+            @pl.when(my_steps > jnp.int32(2))
+            def _pref_step2():
+                eid2 = _eid_at_step(jnp.int32(2))
+                _start_gu(2, eid2)
+                _start_dn(2, eid2)
+
+            _tp4_quantize_prologue_vmem(
+                xr_bf16,
+                xr_i8_vmem,
+                x_sc_row_vmem,
+                bm=bm,
+                g_blk=g_pad,
+                q_bn=q_bn,
+                n_q_chunks=n_q_chunks,
+            )
+
+            def _zero_tb(tb, _):
+                z_blk = jnp.zeros((b_t, dn_sub), dtype=jnp.float32)
+                for sub in range(n_dn_sub):
+                    orf[0, tb, :, pl.ds(sub * dn_sub, dn_sub)] = z_blk
+                return None
+
+            jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_t_blks), _zero_tb, None)
+
+            def _step_body(st, sl):
+                u_idx = st * jnp.int32(2) + tc
+                packed = int_meta_s[u_idx]
+                eid = packed & jnp.int32(0x3FF)
+                e_start = (packed >> jnp.int32(10)) & jnp.int32(0xFFF)
+                if pack_cnt_in_u:
+                    e_cnt = (packed >> jnp.int32(22)) & jnp.int32(0x3FF)
+                else:
+                    e_cnt = int_meta_s[jnp.int32(max_uniq) + u_idx]
+                n_subtiles = jnp.maximum(
+                    (e_cnt + jnp.int32(bm - 1)) >> jnp.int32(bm_shift),
+                    jnp.int32(1),
+                )
+
+                def _subtile_body(sub_idx, _):
+                    row_off = sub_idx << jnp.int32(bm_shift)
+                    base = e_start + row_off
+                    rem_cnt = e_cnt - row_off
+
+                    # Unrolled SREG metadata load + branchless active output-block deduplication:
+                    # Duplicate or out-of-range block writes land harmlessly in trash slot `act_tb_s[bm]`.
+                    tok_list = []
+                    rw_list = []
+                    blk_mask = jnp.int32(0)
+                    n_act_tb = jnp.int32(0)
+                    for r in range(bm):
+                        in_c = jnp.int32(r) < rem_cnt
+                        safe_r_idx = jnp.where(in_c, base + jnp.int32(r), jnp.int32(0))
+                        tok_raw = int_meta_s[jnp.int32(tok_base_off) + safe_r_idx]
+                        tok_valid = in_c & (tok_raw >= jnp.int32(0))
+                        tok_r = jnp.where(tok_valid, tok_raw, jnp.int32(-1))
+                        tok_safe = jnp.where(tok_valid, tok_raw, jnp.int32(0))
+                        rw_r = jnp.where(tok_valid, sorted_rw_s[safe_r_idx], jnp.float32(0.0))
+
+                        tb_r = tok_safe >> jnp.int32(bt_shift)
+                        bit = jnp.where(tok_valid, jnp.int32(1) << tb_r, jnp.int32(0))
+                        is_new_tb = tok_valid & ((blk_mask & bit) == jnp.int32(0))
+                        dst_tb = jnp.where(is_new_tb, n_act_tb, jnp.int32(bm))
+                        act_tb_s[dst_tb] = tb_r
+                        n_act_tb = n_act_tb + jnp.where(is_new_tb, jnp.int32(1), jnp.int32(0))
+                        blk_mask = blk_mask | bit
+
+                        tok_list.append(tok_r)
+                        rw_list.append(rw_r)
+
+                    tok_vec_1d = jnp.stack(tok_list, axis=0)
+                    tok_col_2d = tok_vec_1d[:, None]
+
+                    # Per-row activation scale: exact (one non-zero lane per row; invalid rows get 0).
+                    lane_mask = tok_col_2d == jax.lax.broadcasted_iota(jnp.int32, (bm, 128), 1)
+                    row_xsc = jnp.sum(
+                        jnp.where(lane_mask, x_sc_row_vmem[...], jnp.float32(0.0)),
+                        axis=1,
+                        keepdims=True,
+                    )
+
+                    # Gather `(bm, k_dim)` INT8 rows from `xr_i8_vmem` via INT8 MXU one-hot matmul
+                    if g_pad == 128:
+                        g_blk_0 = jnp.where(lane_mask, jnp.int32(1), jnp.int32(0)).astype(jnp.int8)
+                    else:
+                        g_blk_0 = jnp.where(
+                            tok_col_2d == jax.lax.broadcasted_iota(jnp.int32, (bm, g_pad), 1),
+                            jnp.int32(1),
+                            jnp.int32(0),
+                        ).astype(jnp.int8)
+                    for xc in range(n_x_chunks):
+                        xc0 = xc * x_bn
+                        acc_x = jax.lax.dot(
+                            g_blk_0,
+                            xr_i8_vmem[:, pl.ds(xc0, x_bn)],
+                            preferred_element_type=jnp.int32,
+                        )
+                        sub_x_i8_vmem[:, pl.ds(xc0, x_bn)] = acc_x.astype(jnp.int8)
+
+                    # Gate+Up weights of this expert are first needed here; wait once per expert.
+                    @pl.when(sub_idx == jnp.int32(0))
+                    def _wait_gu_once():
+                        _wait_gu(sl, eid)
+
+                    acc_gu = _tp4_accum_gu_w4a8_colsplit_streamed(
+                        sub_x_i8_vmem,
+                        gu_w_vmem.at[sl],
+                        gu_s_vmem.at[sl],
+                        bm=bm,
+                        k_dim=k_dim,
+                        group_size=group_size,
+                        x_gu_slice=x_gu_slice,
+                        gu_col_chunks=gu_col_chunks,
+                    )
+
+                    # Same packed-tail SiTU (tail lanes 64..127 zeroed) as the XLA-quantized kernel.
+                    hf = _tp4_situ_from_packed_gu(
+                        acc_gu * row_xsc,
+                        bm=bm,
+                        main_cols=main_cols,
+                        tail_cols=tail_cols,
+                        situ_beta=situ_beta,
+                        situ_linear_beta=situ_linear_beta,
+                    )
+                    hi8, hsc = _tp4_quantize_vmem_i8(hf)
+                    row_rw = jnp.stack(rw_list, axis=0)[:, None]
+                    srw = hsc * row_rw
+
+                    @pl.when(sub_idx == jnp.int32(0))
+                    def _wait_dn_once():
+                        _wait_dn(sl, eid)
+
+                    # W4A8 Down projection; `[y_hi; y_lo]` bf16 split staged in one scratch tile.
+                    for sub in range(n_dn_sub):
+                        c0 = sub * dn_sub
+                        y_sub = (
+                            _tp4_accum_dn_w4a8_chunk(
+                                hi8,
+                                dn_w_vmem.at[sl],
+                                dn_s_vmem.at[sl],
+                                bm=bm,
+                                col_start=c0,
+                                col_width=dn_sub,
+                                n_groups_i=n_groups_i,
+                                group_size=group_size,
+                            )
+                            * srw
+                        )
+                        y_hi = y_sub.astype(jnp.bfloat16)
+                        y_lo = (y_sub - y_hi.astype(jnp.float32)).astype(jnp.bfloat16)
+                        y_hilo_vmem[:, pl.ds(c0, dn_sub)] = jnp.concatenate([y_hi, y_lo], axis=0)
+
+                    tok_vec_2x = jnp.stack(tok_list + tok_list, axis=0)
+                    tok_row_2x = jnp.broadcast_to(tok_vec_2x[None, :], (b_t, 2 * bm))
+
+                    # One dot per column chunk: `S @ y_hi + S @ y_lo` accumulated in the MXU's FP32.
+                    def _scatter_active_tb(act_i, _):
+                        tb = act_tb_s[act_i]
+                        t0 = tb << jnp.int32(bt_shift)
+                        s_bf16_2x = jnp.where(
+                            (t0 + jax.lax.broadcasted_iota(jnp.int32, (b_t, 2 * bm), 0)) == tok_row_2x,
+                            jnp.bfloat16(1.0),
+                            jnp.bfloat16(0.0),
+                        )
+                        for sub in range(n_dn_sub):
+                            c0 = sub * dn_sub
+                            delta = jax.lax.dot(
+                                s_bf16_2x,
+                                y_hilo_vmem[:, pl.ds(c0, dn_sub)],
+                                preferred_element_type=jnp.float32,
+                            )
+                            orf[0, tb, :, pl.ds(c0, dn_sub)] = orf[0, tb, :, pl.ds(c0, dn_sub)] + delta
+                        return None
+
+                    jax.lax.fori_loop(jnp.int32(0), n_act_tb, _scatter_active_tb, None)
+                    return None
+
+                jax.lax.fori_loop(jnp.int32(0), n_subtiles, _subtile_body, None)
+
+                # Slot `sl` is fully consumed: refill it with the expert three steps ahead.
+                @pl.when((st + jnp.int32(n_w_slots)) < my_steps)
+                def _pref_next_slot():
+                    eid_nxt = _eid_at_step(st + jnp.int32(n_w_slots))
+                    _start_gu(sl, eid_nxt)
+                    _start_dn(sl, eid_nxt)
+
+                return jnp.where(
+                    sl == jnp.int32(n_w_slots - 1), jnp.int32(0), sl + jnp.int32(1)
+                )
+
+            jax.lax.fori_loop(jnp.int32(0), my_steps, _step_body, jnp.int32(0))
+
+        @pl.when(my_steps == jnp.int32(0))
+        def _run_empty():
+            def _empty_tb(tb, _):
+                z_out = jnp.zeros((b_t, dn_sub), dtype=jnp.float32)
+                for sub in range(n_dn_sub):
+                    orf[0, tb, :, pl.ds(sub * dn_sub, dn_sub)] = z_out
+                return None
+
+            jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_t_blks), _empty_tb, None)
+
+    cparams_kw: dict[str, Any] = {
+        "dimension_semantics": ("parallel",),
+        "disable_bounds_checks": (not is_interp),
+    }
+    if not is_interp:
+        cparams_kw["vmem_limit_bytes"] = 48 * 1024 * 1024
+
+    with _fused_interpret_mesh_ctx():
+        y2_4d = pl.pallas_call(
+            _kfn_dedup_in_vmem,
+            out_shape=jax.ShapeDtypeStruct((2, n_t_blks, b_t, d_dim), jnp.float32),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                grid=(2,),
+                in_specs=[
+                    pl.BlockSpec((g_pad, k_dim), lambda tc, *_: (0, 0)),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                ],
+                out_specs=pl.BlockSpec((1, n_t_blks, b_t, d_dim), lambda tc, *_: (tc, 0, 0, 0)),
+                scratch_shapes=[
+                    pltpu.VMEM((n_w_slots, k_dim, two_i), jnp.int4),
+                    pltpu.VMEM((n_w_slots, gu_sc_rows, two_i), w_gu_sc.dtype),
+                    pltpu.VMEM((n_w_slots, i_loc, d_dim), jnp.int4),
+                    pltpu.VMEM((n_w_slots, dn_sc_rows, d_dim), w_dn_sc.dtype),
+                    pltpu.VMEM((g_pad, k_dim), jnp.int8),
+                    pltpu.VMEM((bm, 128), jnp.float32),
+                    pltpu.VMEM((bm, k_dim), jnp.int8),
+                    pltpu.VMEM((2 * bm, d_dim), jnp.bfloat16),
+                    pltpu.SMEM((bm + 1,), jnp.int32),
+                    pltpu.SemaphoreType.DMA((n_w_slots,)),
+                    pltpu.SemaphoreType.DMA((n_w_slots,)),
+                    pltpu.SemaphoreType.DMA((n_w_slots,)),
+                    pltpu.SemaphoreType.DMA((n_w_slots,)),
+                ],
+            ),
+            compiler_params=pltpu.CompilerParams(**cparams_kw),
+            cost_estimate=cost_est,
+        )(
+            int_meta,
+            sorted_rw,
+            x_bf16_pad,
+            w_gu_i4,
+            w_gu_sc,
+            w_dn_i4,
+            w_dn_sc,
+        )
+
+    y2 = y2_4d.reshape(2, t_pad, d_dim)
+    y_out = (y2[0] + y2[1]).astype(jnp.bfloat16)
+    return y_out[:n_tok] if t_pad > n_tok else y_out
+
+
 def w4a8_moe_tp4_dedup_in_vmem_pallas(
     x_bf16: jax.Array,          # (n_tok, K) bf16, 1 <= n_tok <= 256
     topk_ids: jax.Array,        # (n_tok, K_top) i32
@@ -3603,8 +4282,15 @@ def w4a8_moe_tp4_dedup_in_vmem_pallas(
     group_size: int = W4A8_DEFAULT_GROUP_SIZE,
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
+    prologue_quant: bool = False,
 ) -> jax.Array:
     """Optimized Dual-TC 4-deep async DMA + vectorized XLA CSR TP=4 W4A8 MoE (`0.678 -> 0.498 ms/layer` on v5p).
+
+    `prologue_quant=True` opts into `_w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas` (on a v5p chip:
+    exact match with this kernel and `1.008x - 1.024x` batched at the production shape, see
+    `reports/moe-prologue-v5p-20261204.json`) when `n_tok <= 128` and the expert id / route position fit
+    its bit packing. The default, and every other shape, runs the body below unchanged. Serving reaches
+    the opt-in only through `moe_tp4_w4a8_forward` (`TORAD_TPU_MOE_PROLOGUE_QUANT=1`, tested shapes only).
 
     Hardware-verified on TPU v5p (`1.36x-1.42x` speedup across `B=8..12` verify-8, ~83.5-87% HBM3 peak):
       1. Zero-Loop Pallas Prologue via Single-Key Vectorized XLA CSR Construction:
@@ -3668,6 +4354,25 @@ def w4a8_moe_tp4_dedup_in_vmem_pallas(
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             w4a16=False,
+        )
+
+    # The candidate covers the measured `bm = 8` regime; its `(eid, start, cnt)` packing needs 10-bit
+    # expert ids and 12-bit route positions. Anything else keeps the XLA-quantized kernel below.
+    if (
+        prologue_quant
+        and n_tok <= _DEDUP_PROLOGUE_QUANT_MAX_TOKENS
+        and n_experts <= 1024
+        and n_routes < 4096
+    ):
+        return _w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas(
+            x_bf16,
+            topk_ids,
+            topk_weights,
+            weights,
+            layer_idx=layer_idx,
+            group_size=group_size,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
         )
 
     m_routes = max(1, n_routes)
@@ -4331,6 +5036,8 @@ def moe_tp4_w4a8_forward(
       - `n_tok == 1`: `w4a16_moe_tp4_m1_pallas` (5-stage async DMA fused-W4A8, zero sort/scatter).
       - `2 <= n_tok <= 8`: `w4a16_moe_tp4_small_dedup_pallas` (5-stage unique-expert sharing, zero scatter).
       - `8 < n_tok <= 256`: `w4a8_moe_tp4_dedup_in_vmem_pallas` (vectorized XLA CSR + 4-deep async DMA + `bm=8` streaming + active-block scatter).
+        With `TORAD_TPU_MOE_PROLOGUE_QUANT=1` at process start, the tested production shape (4D weights, 384 experts,
+        `K = D = 4608`, `I_loc = 576`, group 96, top-8, `T = 64 / 96 / 128`) runs its `prologue_quant=True` variant.
       - `n_tok > 256`: `w4a8_moe_tp4_batched_pallas` (spill-free tiled prefill + SparseCore gather-reduce).
     """
     is_4d = weights.w_gu_i4.ndim == 4
@@ -4394,6 +5101,12 @@ def moe_tp4_w4a8_forward(
         return local_bf16
 
     if n_tok <= 256 and (k_dim % 128 == 0) and (tile_rows is None or int(tile_rows) in (8, 16)):
+        # The default call is unchanged; the opt-in kwarg is only passed on the measured production shape.
+        opt_in_kw = (
+            {"prologue_quant": True}
+            if _PROLOGUE_QUANT_OPT_IN and _prologue_quant_on_tested_shape(n_tok, k_top, group_size, weights)
+            else {}
+        )
         local_bf16 = w4a8_moe_tp4_dedup_in_vmem_pallas(
             x,
             topk_ids,
@@ -4403,6 +5116,7 @@ def moe_tp4_w4a8_forward(
             group_size=group_size,
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
+            **opt_in_kw,
         )
         if axis_name is not None:
             return jax.lax.psum(local_bf16, axis_name=axis_name)
