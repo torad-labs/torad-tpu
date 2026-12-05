@@ -6,6 +6,7 @@ from threading import Event
 import pytest
 
 from models.inkling2_small.serving import memory_pressure_governor as pressure
+from models.inkling2_small.serving.compact_snapshot_and_autopin import CompactBoundarySnapshotV3
 from models.inkling2_small.serving import radix_subpage_cache as radix
 from models.inkling2_small.serving import request_admission_token_estimator as admission
 from models.inkling2_small.serving.compile_cache_manifest import (
@@ -15,6 +16,7 @@ from models.inkling2_small.serving.multi_replica_kv_directory import ReplicaKVDi
 from models.inkling2_small.serving.prometheus_fleet_exporter import merge_prometheus_text_blocks
 from models.inkling2_small.serving.slo_telemetry import RollingSLORecorderV3
 from models.inkling2_small.serving.warmup_planner import build_tiered_warmup_plan
+from models.inkling2_small.tests.test_compact_snapshot_and_autopin import arrays_equal, make_boundary_snapshot
 from models.inkling2_small.tests.test_radix_subpage_cache import _boundary_snapshot, _tail_snapshot
 
 
@@ -113,8 +115,15 @@ def test_separate_tail_boundary_counts_towards_budget():
 
 
 def test_snapshot_lookup_does_not_hold_tree_lock_during_inflate(monkeypatch):
+    # The tree stores a snapshot compactly only when that is strictly smaller. `_boundary_snapshot`
+    # is fully occupied 2x2 data, which cannot shrink and is kept as is, so there is nothing to inflate.
+    # This one holds a single occupied slot per ring, so the tree really keeps the compact form.
+    # D=16 keeps head_dim distinct from every ring width, which the fixture needs to zero the right axis.
+    original = make_boundary_snapshot(boundary=1, size={"D": 16})
     tree = radix.RadixSubPagePrefixTreeV3(page_size=1, compact_min_bytes=0)
-    tree.insert_branch_point([1], boundary_snapshot=_boundary_snapshot(1))
+    node = tree.insert_branch_point([1], boundary_snapshot=original)
+    assert isinstance(node.boundary_snapshot, CompactBoundarySnapshotV3)
+    assert node.boundary_snapshot.nbytes < original.nbytes
     entered, resume = Event(), Event()
     decompress = radix.decompress_boundary_snapshot
     def paused(blob):
@@ -129,7 +138,11 @@ def test_snapshot_lookup_does_not_hold_tree_lock_during_inflate(monkeypatch):
             assert workers.submit(tree.stats).result(timeout=1)["hits"] == 1
         finally:
             resume.set()
-        assert pending.result().boundary_snapshot.boundary_tokens == 1
+        restored = pending.result().boundary_snapshot
+    assert restored.boundary_tokens == 1
+    assert all(arrays_equal(a, b) for a, b in zip(original.swa_state, restored.swa_state))
+    assert all(arrays_equal(a, b) for a, b in zip(original.conv_state, restored.conv_state))
+    assert all(arrays_equal(a, b) for a, b in zip(original.dspark_state, restored.dspark_state))
 
 
 def test_tool_argument_whitespace_cannot_weaken_future_admission():

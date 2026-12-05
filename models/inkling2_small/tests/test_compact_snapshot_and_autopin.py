@@ -291,24 +291,48 @@ REALISTIC = {"C": 4, "L": 40, "L_NEAR": 8, "H": 2, "D": 128, "SWA": 1024, "NEAR"
              "SWA_CTX": 1024, "GLOB": 4096, "DL": 5, "CONV_DIM": 64}
 
 
-def test_compression_ratio_512_and_1536():
-    snap_512 = make_boundary_snapshot(boundary=512, hybrid=True, size=REALISTIC)
-    compact_512 = compress_boundary_snapshot(snap_512)
-    ratio_512 = snap_512.nbytes / max(compact_512.nbytes, 1)
-    assert ratio_512 >= 3.5
+def lossless_compact_nbytes(snap):
+    """Bytes a lossless occupied-slot compaction must hold, counted from the snapshot itself.
 
-    snap_1536 = make_boundary_snapshot(boundary=1536, hybrid=True, size=REALISTIC)
-    compact_1536 = compress_boundary_snapshot(snap_1536)
-    ratio_1536 = snap_1536.nbytes / max(compact_1536.nbytes, 1)
-    assert ratio_1536 >= 1.55
+    Every ring / dspark ctx slot with any `pos >= 0` is kept verbatim (plus a 2-byte `occ_idx`
+    entry); everything else is dropped; conv state and `last_f_rnn` are kept whole. Nothing is
+    requantized, so occupancy is the only source of savings.
+    """
+    def occupied(pos):
+        pos = np.asarray(pos)
+        return int((pos >= 0).any(axis=tuple(range(pos.ndim - 1))).sum()), pos.shape[-1]
+
+    total = sum(np.asarray(x).nbytes for x in snap.conv_state)
+    swa = snap.swa_state
+    for g in range(0, len(swa), 5):
+        group = swa[g:g + 5]
+        occ, width = occupied(group[4])
+        total += sum(np.asarray(x).nbytes for x in group) * occ // width + 2 * occ
+    k_swa, v_swa, pos_swa, k_glob, v_glob, pos_glob, rnn = snap.dspark_state
+    for arrays, pos in (((k_swa, v_swa, pos_swa), pos_swa), ((k_glob, v_glob, pos_glob), pos_glob)):
+        occ, width = occupied(pos)
+        # k/v carry the ctx axis at ndim-2 and pos at -1, so bytes scale by occ / width.
+        total += sum(np.asarray(x).nbytes for x in arrays) * occ // width + 2 * occ
+    return total + np.asarray(rnn).nbytes
 
 
-def test_compression_ratio_full_4096():
-    snap = make_boundary_snapshot(boundary=4096, hybrid=True, size=REALISTIC)
-    raw = snap.nbytes
+# `compress_boundary_snapshot` is lossless (see test_bit_exact_*; dspark KV is no longer
+# requantized to int8), so the ratio is set by ring occupancy alone: boundary 512 fills 1/2 of
+# the SWA ring, 1/4 of the near ring, 1/2 of the dspark SWA ctx and 1/8 of the dspark global ctx.
+# At 4096 every slot is occupied: nothing can be dropped and only the occ_idx table is added.
+@pytest.mark.parametrize("boundary, min_ratio", [(512, 3.10), (1536, 1.37), (4096, 0.9999)])
+def test_compression_ratio_follows_lossless_occupancy(boundary, min_ratio):
+    snap = make_boundary_snapshot(boundary=boundary, hybrid=True, size=REALISTIC)
     compact = compress_boundary_snapshot(snap)
-    ratio = raw / max(compact.nbytes, 1)
-    assert ratio >= 1.25
+    assert compact.nbytes == lossless_compact_nbytes(snap)
+    assert snap.nbytes / compact.nbytes >= min_ratio
+
+
+def test_full_occupancy_overhead_is_only_the_occ_idx_table():
+    snap = make_boundary_snapshot(boundary=4096, hybrid=True, size=REALISTIC)
+    compact = compress_boundary_snapshot(snap)
+    slots = 1024 + 2048 + 1024 + 4096  # swa ring, near ring, dspark swa ctx, dspark global ctx
+    assert compact.nbytes - snap.nbytes == 2 * slots
 
 
 def test_bit_exact_swa_and_conv_after_roundtrip():
