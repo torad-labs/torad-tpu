@@ -1,0 +1,34 @@
+{
+  "baseline_commit": "3300688646b56881838f821ea5bab54ffc33381b",
+  "max_context": 442368,
+  "input_budget": 425984,
+  "page_tokens": 1024,
+  "rows": [
+    {
+      "source_pair": "pairs/t380000-lane00.json",
+      "source_row": 227,
+      "skipped": "trajectory never crossed the reserve"
+    },
+    {
+      "source_pair": "pairs/t380000-lane01.json",
+      "source_row": 2438,
+      "cut_message_index": 828,
+      "prior_input_tokens": 427707,
+      "original_compaction_tokens": 427722,
+      "baseline": {
+        "trimmed_messages": 9,
+        "fitted_tokens": 423603,
+        "common_tokens": 1221,
+        "reusable_full_page_tokens_if_parked": 1024,
+        "remaining_tokens_if_parked": 422579
+      },
+      "candidate": {
+        "trimmed_messages": 4,
+        "fitted_tokens": 425520,
+        "common_tokens": 425277,
+        "reusable_full_page_tokens_if_parked": 424960,
+        "remaining_tokens_if_parked": 560
+      }
+    }
+  ]
+}

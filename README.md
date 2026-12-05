@@ -4,7 +4,7 @@ High-throughput Pallas TPU `v5p` inference engine, Tuned 5L DSpark speculative d
 
 ## Verified Real-Silicon Performance (`T=1.0, top_p=1.0`, NO Greedy)
 
-Measured on 4-chip Cloud TPU `v5p-8` (`jax 0.12.1`, `libtpu 0.0.53.2`) running directly from the compiled source-free `.so` binary with all optimizations ON by default (see [BENCHMARK_FINDINGS.md](BENCHMARK_FINDINGS.md)):
+Measured on 4-chip Cloud TPU `v5p-8` (`jax 0.12.1`, `libtpu 0.0.53.2`) running the compiled source-free `.so` build described in [BENCHMARK_FINDINGS.md](BENCHMARK_FINDINGS.md). These are kernel and decode results, not timings for completed concurrent coding turns:
 
 | Workload (`T=1.0, top_p=1.0`) | Measured Throughput | Step Latency |
 |---|---|---|
@@ -13,6 +13,11 @@ Measured on 4-chip Cloud TPU `v5p-8` (`jax 0.12.1`, `libtpu 0.0.53.2`) running d
 | **`B=1` Tuned DSpark (`depth=7`, `T=1.0`)** | **`385.5 tok/s`** @ E[k]=5 \| **`462.6 tok/s`** @ E[k]=6 | `12.97 ms/step` |
 | **`B=24` Tuned DSpark (`depth=7`, `T=1.0`)** | **`73.6 tok/s/user`** \| **`1,767.3 tok/s` agg** @ E[k]=5 | `67.90 ms/step` |
 | **`Q=2048` Chunked Prefill (`ctx=0`)** | **`8,497.6 tok/s`** | `241.01 ms` |
+
+The newer MoE prologue quantizer is **off by default**. `TORAD_TPU_MOE_PROLOGUE_QUANT=1` at process start
+opts in for the measured 4D TP4 shapes (64, 96 or 128 tokens); other shapes use the existing kernel.
+See the [silicon comparison](reports/moe-prologue-v5p-20261204.json) and the separate
+[long coding-turn results](reports/coding-turns-v5p-20261204/README.md).
 
 ## Repository Structure
 
@@ -70,28 +75,23 @@ Environment: Python 3.12, `jax==0.12.1`, `libtpu==0.0.53.2`, `fastapi`, `uvicorn
 # 1. Run test suite (CPU/interpret unit tests)
 JAX_PLATFORMS=cpu pytest -q models/inkling2_small/tests/ --ignore=models/inkling2_small/tests/test_real_silicon_stack.py
 
-# 2. Run live server on 4-chip TPU v5p-8 (fast boot from pre-quantized GCS checkpoint)
+# 2. Run the public pre-quantized checkpoint (it includes DSpark and the tokenizer).
+export CHECKPOINT=https://models.torad.ai/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8
 python -u scripts/serve.py \
-  --host 127.0.0.1 --port 8090 \
-  --checkpoint-url gs://torad-rig-weights-us-central1/inkling2-small-v5p-w4a8 \
-  --default-temperature 1.0 --default-top-p 1.0 \
-  --draft-depth 7 --no-bench
+  --host 127.0.0.1 --port 8090 --checkpoint-url "$CHECKPOINT" \
+  --max-context 442368 --max-batch-size 32 --host-kv-gb 224 --kv-dtype int8 \
+  --default-temperature 1.0 --default-top-p 1.0 --draft-depth 7 --no-bench
 
 # 3. Build 100% source-free Linux x86_64 binary bundle (0 .py / .c / .pyc files)
 JAX_PLATFORMS=cpu python scripts/build_binary.py --out-dir dist --r2-bucket rig-packs --jobs 16
 
-# 4. Run the released binary directly from Cloudflare R2 (packs.torad.ai)
-curl -fsSLO https://packs.torad.ai/releases/torad-tpu-serve/torad-tpu-serve-linux-x86_64.tar.gz
-tar -xzf torad-tpu-serve-linux-x86_64.tar.gz && cd torad-tpu-serve
+# 4. Alternatively, run the bundle built above. A published bundle can predate the HTTP loader fix.
 # Use the same Python library and standard library as the TPU environment. In uv-managed
 # CPython, modules such as math are built into that library, not provided as separate .so files.
 export VIRTUAL_ENV=~/tpu_venv
 export TORAD_TPU_PYTHON_HOME="$("$VIRTUAL_ENV/bin/python" -I -c 'import sys; print(sys.base_prefix)')"
-LD_LIBRARY_PATH="$TORAD_TPU_PYTHON_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./torad-tpu-serve \
-  --host 127.0.0.1 --port 8090 \
-  --model https://packs.torad.ai/packs/afb72c67dad0c1c34424de631a9290595b6d1db55e346c001fc38db3efc59e2d.gguf \
-  --dspark https://packs.torad.ai/packs/6b33335f190d39ffb57ce04a13ffeb11c6b162dfb55f0bfec037aab1ff27e7fa.gguf \
-  --kv-mode int8 --max-context 294912 --max-batch-size 32 --draft-depth 7
+LD_LIBRARY_PATH="$TORAD_TPU_PYTHON_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" dist/torad-tpu-serve/torad-tpu-serve \
+  --host 127.0.0.1 --port 8090 --model "$CHECKPOINT" --host-kv-gb 224
 
 # 5. Smoke-test streaming with generated standard-library source (not a real coding replay)
 python scripts/serve.py --bench-matrix --bench-out /tmp/live_matrix.json
