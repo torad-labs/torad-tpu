@@ -83,12 +83,27 @@ JAX_PLATFORMS=cpu python scripts/build_binary.py --out-dir dist --r2-bucket rig-
 # 4. Run the released binary directly from Cloudflare R2 (packs.torad.ai)
 curl -fsSLO https://packs.torad.ai/releases/torad-tpu-serve/torad-tpu-serve-linux-x86_64.tar.gz
 tar -xzf torad-tpu-serve-linux-x86_64.tar.gz && cd torad-tpu-serve
-VIRTUAL_ENV=~/tpu_venv ./torad-tpu-serve \
+# Use the same Python library and standard library as the TPU environment. In uv-managed
+# CPython, modules such as math are built into that library, not provided as separate .so files.
+export VIRTUAL_ENV=~/tpu_venv
+export TORAD_TPU_PYTHON_HOME="$("$VIRTUAL_ENV/bin/python" -I -c 'import sys; print(sys.base_prefix)')"
+LD_LIBRARY_PATH="$TORAD_TPU_PYTHON_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./torad-tpu-serve \
   --host 127.0.0.1 --port 8090 \
   --model https://packs.torad.ai/packs/afb72c67dad0c1c34424de631a9290595b6d1db55e346c001fc38db3efc59e2d.gguf \
   --dspark https://packs.torad.ai/packs/6b33335f190d39ffb57ce04a13ffeb11c6b162dfb55f0bfec037aab1ff27e7fa.gguf \
   --kv-mode int8 --max-context 294912 --max-batch-size 32 --draft-depth 7
 
-# 5. Measure concurrent 250K–291K Claude Code serving on real 4-chip TPU v5p-8
+# 5. Smoke-test streaming with generated standard-library source (not a real coding replay)
 python scripts/serve.py --bench-matrix --bench-out /tmp/live_matrix.json
+```
+
+For real multi-turn coding replays, use [the pinned public inputs](scripts/claude_code_replay_inputs/README.md).
+Each client needs a distinct cold history and its actual next turn. The matrix measures queued clients as
+well as resident ones, records the peak resident count, and skips a tier it cannot fill. It never pads prompts.
+
+```bash
+python scripts/serve.py --bench-matrix --bench-modes dspark --max-context 442368 --host-kv-gb 224 \
+  --max-batch-size 32 --draft-depth 7 --kv-dtype int8 --bench-output-tokens 256 \
+  --checkpoint-url "$CHECKPOINT" --bench-lengths 200000 280000 380000 --bench-batches 8 23 \
+  --bench-traces "$PAIRS"/pairs/*.json "$SUPPLEMENT"/pairs/*.json --bench-out /tmp/coding-matrix.json
 ```

@@ -1,6 +1,8 @@
 """Local Anthropic Messages request pairs: public source reads or operator-supplied captures."""
 from __future__ import annotations
 
+from bisect import bisect_right
+import hashlib
 import json
 from pathlib import Path
 import sysconfig
@@ -28,6 +30,29 @@ def load_pair(path):
     if not isinstance(prev, list) or not prev or not isinstance(nxt, list) or len(nxt) <= len(prev) or nxt[:len(prev)] != prev:
         raise ValueError("followup must extend the cold request's message history")
     return a, b
+
+
+def captured_workloads(paths, token_floors, count_tokens):
+    """Assign each unpadded cold request to its highest reached floor; never fill missing lanes."""
+    floors = sorted(set(token_floors or [0]))
+    groups = {n: [] for n in floors}
+    seen = set()
+    for path in paths:
+        cold, _ = load_pair(path)
+        index = bisect_right(floors, count_tokens(cold)) - 1 if floors != [0] else 0
+        if index < 0:
+            continue
+        # Request IDs, output budgets, or copies of the same file do not make independent histories.
+        history = [cold.get("system"), cold.get("tools"), cold["messages"]]
+        digest = hashlib.sha256(json.dumps(history, sort_keys=True, ensure_ascii=False,
+                                           separators=(",", ":")).encode()).digest()
+        if digest in seen:
+            raise ValueError("duplicate cold history in capture matrix")
+        seen.add(digest)
+        groups[floors[index]].append(path)
+    return [(f"captured-code-{n}" if n else "local-captures",
+             lambda lane, files=files: load_pair(files[lane]), len(files))
+            for n, files in groups.items()]
 
 
 def _read_turn(i, chunk):

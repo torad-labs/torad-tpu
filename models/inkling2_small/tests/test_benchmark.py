@@ -25,6 +25,27 @@ class ServingBenchmarkTests(unittest.TestCase):
         self.assertNotEqual(cold["system"], source_pair(8000, 1, chunks, count)[0]["system"])
         self.assertIn("input_schema", cold["tools"][0])
 
+    def test_captures_are_grouped_by_real_cold_length_without_padding_or_reuse(self):
+        from scripts.claude_code_workload import captured_workloads
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for n in (199999, 200000, 280003, 280004, 380001):
+                path = Path(d) / f"{n}.json"
+                messages = [{"role": "user", "content": str(n)}]
+                body = {"messages": messages}
+                path.write_text(json.dumps({"cold": body, "followup": {"messages": messages + [
+                    {"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}
+                ]}}))
+                paths.append(path)
+            def count(body):
+                return int(body["messages"][0]["content"])
+            loads = captured_workloads(paths, [200000, 280000, 380000], count)
+            self.assertEqual([available for _, _, available in loads], [1, 2, 1])
+            self.assertEqual([[count(get(i)[0]) for i in range(n)] for _, get, n in loads],
+                             [[200000], [280003, 280004], [380001]])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                captured_workloads([paths[1], paths[1]], [200000], count)
+
     def test_capture_rejects_unrelated_turns(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "pair.json"
@@ -46,7 +67,9 @@ class ServingBenchmarkTests(unittest.TestCase):
                 # Deliberately split frames between ASGI messages.
                 for part in (data[:7], data[7:]):
                     await send({"type":"http.response.body","body":part,"more_body":True})
-            await event("message_start", message={"usage":{"input_tokens":250000}})
+            # Anthropic reports disjoint uncached, newly cached, and cache-read inputs.
+            await event("message_start", message={"usage":{"input_tokens":80,
+                        "cache_creation_input_tokens":1024, "cache_read_input_tokens":248896}})
             now[0] += 4
             meter.observe("/jax/core/compile/backend_compile_duration", 1.)
             await event("content_block_delta", delta={"type":"thinking_delta","thinking":"working"})
@@ -57,6 +80,10 @@ class ServingBenchmarkTests(unittest.TestCase):
             await event("message_stop")
         result = asyncio.run(measure_wave(app, [{"messages":[]}], 256, meter, lambda: matched[0],
                                           clock=lambda: now[0]))
+        req = result["requests"][0]
+        self.assertEqual(req["input_tokens"], 80)
+        self.assertEqual(req["rendered_input_tokens"], 250000)
+        self.assertEqual(req["cache_read_input_tokens"], 248896)
         self.assertEqual(result["ttft_p95_ms"], 4000)
         self.assertEqual(result["stream_gap_p95_ms"], 500)
         self.assertEqual(result["output_tokens"], 7)
@@ -64,6 +91,32 @@ class ServingBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["matched_prefix_tokens"], 248832)
         self.assertEqual(result["compile_or_load_s"], 1)
         self.assertIsNone(result["steady_output_tok_s"])
+
+    def test_production_only_matrix_never_runs_plain_decode(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from scripts.benchmark import run_serving_matrix
+
+        async def app(scope, receive, send):
+            await receive()
+            await send({"type": "http.response.start", "status": 200})
+            for event in ({"type": "message_start", "message": {"usage": {"input_tokens": 20}}},
+                          {"type": "message_delta", "usage": {"output_tokens": 2}, "delta": {"stop_reason": "end_turn"}},
+                          {"type": "message_stop"}):
+                await send({"type": "http.response.body", "body":
+                            ("data: " + json.dumps(event) + "\n\n").encode()})
+
+        def open_app(mode):
+            self.assertEqual(mode, "dspark")
+            return nullcontext(app)
+
+        engine = SimpleNamespace(global_kv_pages=10, max_slots=2, max_context=1024, dspark_weights=object(),
+                                 clear_idle_prefix_cache=lambda: None, prefix_cache_stats=dict)
+        report = asyncio.run(run_serving_matrix(engine, open_app, [("capture", lambda _: ({}, {}), 2)],
+                                                lambda _: 20, [2], 4, CompileMeter(), 64, modes=["dspark"]))
+        self.assertEqual([(r["phase"], r["output_tokens"]) for r in report["cases"]],
+                         [("cold", 4), ("followup", 4)])
+        self.assertFalse(report["failures"])
 
     def test_returned_speculative_tokens_are_not_counted_as_evenly_spaced(self):
         from scripts.benchmark import TokenDelivery

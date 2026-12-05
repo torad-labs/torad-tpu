@@ -53,6 +53,7 @@ async def _request(app, payload, start, clock):
              "client":("benchmark", 0), "root_path":""}
     sent = stopped = failed = False
     status = input_n = output_n = first = last = stop_reason = None
+    cache_read = cache_created = 0
     buf = b""
     gaps = []
 
@@ -64,7 +65,7 @@ async def _request(app, payload, start, clock):
         await asyncio.Future()  # connected until StreamingResponse ends
 
     async def send(msg):
-        nonlocal buf, status, stopped, failed, input_n, output_n, first, last, stop_reason
+        nonlocal buf, status, stopped, failed, input_n, output_n, first, last, stop_reason, cache_read, cache_created
         if msg["type"] == "http.response.start":
             status = msg["status"]
             return
@@ -79,7 +80,10 @@ async def _request(app, payload, start, clock):
             event = json.loads(data)
             typ = event.get("type")
             if typ == "message_start":
-                input_n = event["message"]["usage"]["input_tokens"]
+                usage = event["message"]["usage"]
+                input_n = usage["input_tokens"]
+                cache_read = usage.get("cache_read_input_tokens", 0)
+                cache_created = usage.get("cache_creation_input_tokens", 0)
             elif typ == "message_delta":
                 output_n = event["usage"]["output_tokens"]
                 stop_reason = event["delta"]["stop_reason"]
@@ -100,7 +104,9 @@ async def _request(app, payload, start, clock):
     await app(scope, receive, send)
     if status != 200 or failed or not stopped or input_n is None or output_n is None:
         raise RuntimeError(f"incomplete Messages stream (HTTP {status}, error_event={failed})")
-    return {"input_tokens":input_n, "output_tokens":output_n, "stop_reason":stop_reason,
+    return {"input_tokens":input_n, "cache_read_input_tokens":cache_read,
+            "cache_creation_input_tokens":cache_created, "rendered_input_tokens":input_n + cache_read + cache_created,
+            "output_tokens":output_n, "stop_reason":stop_reason,
             "ttft_ms":None if first is None else (first-start)*1000,
             "request_ms":(clock()-start)*1000}, gaps
 
@@ -130,7 +136,7 @@ async def measure_wave(app, bodies, output_limit, meter, cache_counter, clock=ti
 
 
 async def run_serving_matrix(engine, open_app, workloads, count_tokens, batches, output_limit, meter, page_size,
-                             on_row=None, delivery=None):
+                             on_row=None, delivery=None, modes=("plain", "dspark")):
     """A workload yields one independent (cold body, extended body) per client."""
     report = {"cases":[], "skipped":[], "failures":[]}
     for name, get_pair, available in workloads:
@@ -146,14 +152,12 @@ async def run_serving_matrix(engine, open_app, workloads, count_tokens, batches,
                 sizes.append(tuple(count_tokens(b) for b in pair))
             lengths = sizes[:clients]
             longest = max(max(s) for s in lengths)
-            if name == "local-captures" and min(min(s) for s in lengths) < DEFAULT_LENGTHS[0]:
-                raise ValueError("a captured turn has fewer than 250,000 rendered tokens; inputs were not padded")
             bound = resident_capacity(longest, output_limit, engine.global_kv_pages, engine.max_slots, page_size)
             base = {**base, "planned_input_tokens":lengths, "uniform_resident_capacity":bound}
             if longest + output_limit + 7 > engine.max_context or not bound:
                 report["skipped"].append({**base, "reason":"one full request plus output and verify headroom does not fit"})
                 continue
-            for mode in ("plain", "dspark"):
+            for mode in modes:
                 if mode == "dspark" and engine.dspark_weights is None:
                     report["skipped"].append({**base, "mode":mode, "reason":"no drafter loaded"})
                     continue
@@ -177,7 +181,7 @@ async def run_serving_matrix(engine, open_app, workloads, count_tokens, batches,
                                 break  # a failed cold wave cannot seed a comparable follow-up
                             if delivery is not None:
                                 result.update(delivery.metrics())
-                            if [r["input_tokens"] for r in result["requests"]] != [s[idx] for s in lengths]:
+                            if [r["rendered_input_tokens"] for r in result["requests"]] != [s[idx] for s in lengths]:
                                 raise RuntimeError("served input length differs from production-rendered workload")
                             row = {**base, "mode":mode, "phase":phase, "trial":trial,
                                    "peak_resident":engine.peak_resident, **result}

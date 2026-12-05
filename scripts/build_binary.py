@@ -1040,7 +1040,10 @@ def build_bundle(
                 else None
             ),
             "start_command": (
-                "VIRTUAL_ENV=~/tpu_venv ./torad-tpu-serve --host 127.0.0.1 --port 8090 "
+                "export VIRTUAL_ENV=~/tpu_venv; "
+                "export TORAD_TPU_PYTHON_HOME=\"$(\"$VIRTUAL_ENV/bin/python\" -I -c 'import sys; print(sys.base_prefix)')\"; "
+                'LD_LIBRARY_PATH="$TORAD_TPU_PYTHON_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" '
+                "./torad-tpu-serve --host 127.0.0.1 --port 8090 "
                 "--model https://packs.torad.ai/packs/afb72c67dad0c1c34424de631a9290595b6d1db55e346c001fc38db3efc59e2d.gguf "
                 "--dspark https://packs.torad.ai/packs/6b33335f190d39ffb57ce04a13ffeb11c6b162dfb55f0bfec037aab1ff27e7fa.gguf "
                 "--kv-mode int8 --max-context 327680 --max-batch-size 32 --draft-depth 7"

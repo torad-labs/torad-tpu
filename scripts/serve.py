@@ -26,7 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.benchmark import CompileMeter, DEFAULT_CLIENTS, DEFAULT_LENGTHS, TokenDelivery, run_serving_matrix
-from scripts.claude_code_workload import load_pair, source_pair, stdlib_chunks
+from scripts.claude_code_workload import captured_workloads, source_pair, stdlib_chunks
 
 if TYPE_CHECKING:
     from tokenizers import Tokenizer
@@ -224,16 +224,17 @@ def main() -> None:
     bench = p.add_mutually_exclusive_group()
     bench.add_argument("--no-bench", action="store_true")
     bench.add_argument("--bench-matrix", action="store_true",
-                       help="Benchmark concurrent 250K+ Messages requests on real weights, write JSON and exit.")
+                       help="Benchmark concurrent Messages requests on real weights, write JSON and exit.")
+    p.add_argument("--bench-modes", choices=("plain", "dspark"), nargs="+", default=("plain", "dspark"),
+                   help="Decode modes to measure; use dspark alone to compare production builds.")
     p.add_argument("--bench-batches", type=int, nargs="+", default=DEFAULT_CLIENTS, metavar="CLIENTS",
                    help="Simultaneous Messages clients, including any waiting for KV capacity (default: 1 4).")
-    inputs = p.add_mutually_exclusive_group()
-    inputs.add_argument("--bench-lengths", type=int, nargs="+", metavar="MIN_TOKENS",
-                        help="Cold coding-history token floors (default: 250000 291000).")
-    inputs.add_argument("--bench-traces", type=Path, nargs="+", metavar="PAIR.json",
-                        help="Explicit local sanitized cold/followup Messages bodies, one pair per client.")
+    p.add_argument("--bench-lengths", type=int, nargs="+", metavar="MIN_TOKENS",
+                   help="Bin captures by rendered cold input length (no padding); for generated public source, default: 250000 291000.")
+    p.add_argument("--bench-traces", type=Path, nargs="+", metavar="PAIR.json",
+                   help="Explicit sanitized cold/followup Messages bodies, one independent pair per client in each tier.")
     p.add_argument("--bench-output-tokens", type=int, default=256, help="Maximum output per request, subject to EOS.")
-    p.add_argument("--no-warmup", action="store_true", help="Skip server startup warmup (not matrix warmup).")
+    p.add_argument("--no-warmup", action="store_true", help="Skip planned startup warmup; matrix trials still report compilation separately.")
     p.add_argument(
         "--compile-cache-dir",
         default=os.environ.get("TORAD_TPU_COMPILE_CACHE_DIR", str(Path.home() / ".cache" / "torad-tpu-jax-cache")),
@@ -367,20 +368,7 @@ def main() -> None:
             fallback_pages=args.global_kv_pages,
             include_hybrid_near_ring=(args.kv_dtype == "hybrid_int4"),
         )
-    class MatrixEngine(LiveTPUv3Engine):
-        def begin_prefill(self, session_id, prompt_tokens):
-            session = super().begin_prefill(session_id, prompt_tokens)
-            self.peak_resident = max(self.peak_resident, len(self.sessions))
-            return session
-
-        def clear_idle_prefix_cache(self):
-            if self.sessions:
-                raise RuntimeError("benchmark cache reset requires an idle engine")
-            if self.prefix_cache is not None:
-                self._free_pages.extend(self.prefix_cache.clear())
-
-    engine_cls = MatrixEngine if args.bench_matrix else LiveTPUv3Engine
-    engine = engine_cls(
+    engine = LiveTPUv3Engine(
         weights,
         dspark_weights=dspark_w,
         max_context=args.max_context,
@@ -395,6 +383,9 @@ def main() -> None:
         quest_top_k_pages=(args.quest_topk_pages if args.quest_topk_pages > 0 else None),
     )
 
+    if not args.no_warmup:
+        engine.warmup_shapes()
+
     if args.bench_matrix:
         from models.inkling2_small.serving.http_app import _anthropic_to_openai_messages
         from models.inkling2_small.serving.chat_format import render_inkling2_prompt
@@ -405,7 +396,7 @@ def main() -> None:
             return len(tokenizer.encode(prompt, add_special_tokens=False).ids)
 
         if args.bench_traces:
-            workloads = [("local-captures", lambda lane: load_pair(args.bench_traces[lane]), len(args.bench_traces))]
+            workloads = captured_workloads(args.bench_traces, args.bench_lengths, count_tokens)
         else:
             chunks = stdlib_chunks()
             workloads = [(f"stdlib-code-{n}", lambda lane, n=n: source_pair(n, lane, chunks, count_tokens), None)
@@ -437,7 +428,7 @@ def main() -> None:
             report = asyncio.run(run_serving_matrix(engine, open_app, workloads, count_tokens, args.bench_batches,
                                                     args.bench_output_tokens, meter, BLOCKSPEC_PAGE_SIZE,
                                                     on_row=lambda row: print(json.dumps(row), flush=True),
-                                                    delivery=delivery))
+                                                    delivery=delivery, modes=args.bench_modes))
         finally:
             jax.monitoring.unregister_event_duration_listener(listener)
         report["runtime"] = {"jax": jax.__version__, "devices": [d.device_kind for d in engine.devices],
@@ -453,17 +444,15 @@ def main() -> None:
             raise SystemExit("No benchmark workload fits the configuration.")
         return
 
-    if not args.no_warmup:
-        engine.warmup_shapes()
-        if args.export_checkpoint and cache_dir_raw and cache_dir_raw.lower() != "none":
-            import threading
-            _cdir = Path(cache_dir_raw).expanduser()
-            _exp = args.export_checkpoint
-            threading.Thread(
-                target=lambda: upload_compile_cache_to_checkpoint(_cdir, _exp),
-                name="upload-compile-cache",
-                daemon=True,
-            ).start()
+    if not args.no_warmup and args.export_checkpoint and cache_dir_raw and cache_dir_raw.lower() != "none":
+        import threading
+        _cdir = Path(cache_dir_raw).expanduser()
+        _exp = args.export_checkpoint
+        threading.Thread(
+            target=lambda: upload_compile_cache_to_checkpoint(_cdir, _exp),
+            name="upload-compile-cache",
+            daemon=True,
+        ).start()
 
     bench_res = None
     if not args.no_bench:
