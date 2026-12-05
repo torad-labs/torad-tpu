@@ -183,6 +183,13 @@ def test_launcher_sigpipe_and_bundle_wheel_and_skip_tarball_contracts(tmp_path: 
     assert manifest["tarball"] is None
     assert manifest["r2_deploy"]["upload_command"] is None
 
+    # The published launch recipe must accept the advertised long window on the sharded model.
+    import shlex
+    recipe = shlex.split(manifest["r2_deploy"]["start_command"].split("./torad-tpu-serve ", 1)[1])
+    cfg = parse_server_args(recipe, environ={})
+    assert cfg.model.endswith("/tpu-v5p-w4a8")
+    assert (cfg.max_context, cfg.advertised_context) == (DEFAULT_MAX_CONTEXT, DEFAULT_ADVERTISED_CONTEXT)
+
     # C2: pyproject.toml includes uvicorn, Pillow, and pypdfium2
     pyproj = tomllib.loads((bb.REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     deps_lower = [d.lower() for d in pyproj["project"]["dependencies"]]
