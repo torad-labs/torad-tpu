@@ -1,0 +1,636 @@
+{
+  "ckpt": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
+  "elapsed_total_s": 1608.8,
+  "conversion": {
+    "e_hot": 64,
+    "boundary_layers": [
+      0,
+      1,
+      46,
+      47
+    ],
+    "mean_hot_route_coverage": 0.6746507124467329,
+    "min_hot_route_coverage": 0.43756103515625,
+    "max_hot_route_coverage": 0.919921875,
+    "expert_permutation_sha256": "f9b5f8c1068f96bf766e7d8dd4d3e56de350ff19b7c17413f88b8afe4b6a4a3a",
+    "convert_elapsed_s": 291.9
+  },
+  "hbm_budgets": {
+    "baseline_w4_int8": {
+      "pre_engine_hbm_gib_chip0": 73.992,
+      "recommended_pages": 3264,
+      "concurrent_400k_sessions": 8
+    },
+    "k8v4_for_only": {
+      "pre_engine_hbm_gib_chip0": 73.993,
+      "recommended_pages": 4032,
+      "concurrent_400k_sessions": 10
+    },
+    "combined_mixed_w3w4_k8v4_for": {
+      "pre_engine_hbm_gib_chip0": 62.632,
+      "hbm_saved_gib_chip0": 11.36,
+      "hbm_saved_gib_4chips": 45.44,
+      "recommended_pages": 6912,
+      "concurrent_400k_sessions": 17,
+      "full_capacity_alloc_verify": {
+        "allocated_pages": 6912,
+        "simultaneous_unique_400k_sessions": 17,
+        "hbm_used_gib_chip0": 91.22,
+        "hbm_limit_gib_chip0": 95.73,
+        "headroom_gib_chip0": 4.51,
+        "alloc_ok": true,
+        "alloc_s": 2.29
+      }
+    }
+  },
+  "arms": {
+    "baseline_w4_int8": {
+      "arm_name": "baseline_w4_int8",
+      "kv_mode": "int8",
+      "pre_engine_hbm_gib_chip0": 73.992,
+      "hbm_limit_gib_chip0": 95.728,
+      "depth_prefill_tok_s": {
+        "4096": 148.33725510296117,
+        "32768": 1477.0477525511017,
+        "131072": 8184.311496838169,
+        "262144": 7651.828454969263,
+        "393216": 7180.3886838589115
+      },
+      "needles": {
+        "131072": {
+          "prompt_tokens": 130491,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": true,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 3,
+          "total": 5,
+          "accuracy": 0.6,
+          "prefill_s": 45.48,
+          "prefill_tok_s": 2869.1,
+          "decode_tok_s": 4.1,
+          "dspark_mean_emitted": 5.333,
+          "sample_text": "We need answer exact verbatim values of five CONFIG_RECORD entries found in files above. Need inspect provided content. We have seen notes:\n- In moe_w4a8.py around line 2753: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-1673-7f3a9c`\n- In moe_w4a8.py around line 4225: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-1673-e4b81d`\n- In quest_sparse_kv.py around line 129: `# NOTE: CONFIG_RECORD GAM"
+        },
+        "262144": {
+          "prompt_tokens": 261860,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": true,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 3,
+          "total": 5,
+          "accuracy": 0.6,
+          "prefill_s": 34.61,
+          "prefill_tok_s": 7567.0,
+          "decode_tok_s": 336.4,
+          "dspark_mean_emitted": 3.705,
+          "sample_text": "We need answer exact verbatim values of five CONFIG_RECORD entries found in files above. Need inspect provided content. We have seen comments:\n- moe_w4a8.py near end: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-5366-7f3a9c`\n- gguf_stream_loader.py: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-5366-e4b81d`\n- safetensors_stream_loader.py: `# NOTE: CONFIG_RECORD GAMMA_PORT_CODE = port-23265-r"
+        },
+        "390000": {
+          "prompt_tokens": 389988,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": false,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 2,
+          "total": 5,
+          "accuracy": 0.4,
+          "prefill_s": 55.03,
+          "prefill_tok_s": 7086.9,
+          "decode_tok_s": 265.7,
+          "dspark_mean_emitted": 3.0,
+          "sample_text": "We need answer exact verbatim values of five CONFIG_RECORD entries found in files above. Need search provided content. We have seen some:\n- In gguf_stream_loader.py around line 577: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-4508-7f3a9c`\n- In sharded_checkpoint.py around line 1345: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-4508-e4b81d`\n- In adaptive_spec.py around line 641: `# NOTE: CO"
+        }
+      },
+      "coding_dspark": {
+        "32768": {
+          "prompt_tokens": 32313,
+          "generated_tokens": 125,
+          "steps": 32,
+          "mean_emitted": 3.906,
+          "alpha": 0.4152,
+          "prefill_tok_s": 8482.7,
+          "decode_tok_s": 367.1,
+          "sample_text": "The user asks to review last 3 modules read: flash_swa_prefill.py (multiple chunks), fused_ops.py. Actually \"last 3 modules read above\" \u2014 the reads cover flash_swa_prefill.py and fused_ops.py. Hmm, \"last 3 modules\" \u2014 perhaps the three read batches? The last reads were flash_swa_prefill.py chunks and"
+        },
+        "131072": {
+          "prompt_tokens": 130658,
+          "generated_tokens": 137,
+          "steps": 32,
+          "mean_emitted": 4.281,
+          "alpha": 0.4688,
+          "prefill_tok_s": 8111.4,
+          "decode_tok_s": 400.4,
+          "sample_text": "The user asks to review the last 3 modules read: moe_w4a8.py (batch 7), moe_mixed_w3w4.py (batch 4), and... wait, \"last 3 modules read above\" \u2014 the last three Read calls were batches 5, 6, 7? Actually the last three Read tool calls were:\n\n- Batch 5: moe_w4a8.py:385-449 (w8a8_dense_pallas_v3 etc.)\n- "
+        },
+        "390000": {
+          "prompt_tokens": 390315,
+          "generated_tokens": 179,
+          "steps": 32,
+          "mean_emitted": 5.594,
+          "alpha": 0.6562,
+          "prefill_tok_s": 7095.0,
+          "decode_tok_s": 484.2,
+          "sample_text": "The user asks for a review of the last 3 modules read: `compile_cache_manifest.py`, `compaction_guard.py`, and `compact_snapshot_and_autopin.py`. Wait \u2014 the last 3 modules read were:\n\n- Batch 25: `compaction_guard.py`, `compile_cache_manifest.py`\n- Batch 24: `client_disconnect_reclaimer.py`, `compac"
+        }
+      },
+      "overall_dspark_alpha": 0.5134,
+      "overall_dspark_mean_emitted": 4.594
+    },
+    "k8v4_for_only": {
+      "arm_name": "k8v4_for_only",
+      "kv_mode": "k8v4_for",
+      "pre_engine_hbm_gib_chip0": 73.993,
+      "hbm_limit_gib_chip0": 95.728,
+      "depth_prefill_tok_s": {
+        "4096": 146.12341808254556,
+        "32768": 1380.6215411530914,
+        "131072": 8141.552345797701,
+        "262144": 7606.088647515923,
+        "393216": 7133.967687589342
+      },
+      "needles": {
+        "131072": {
+          "prompt_tokens": 130491,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": true,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 3,
+          "total": 5,
+          "accuracy": 0.6,
+          "prefill_s": 46.15,
+          "prefill_tok_s": 2827.6,
+          "decode_tok_s": 4.0,
+          "dspark_mean_emitted": 5.467,
+          "sample_text": "We need answer exact verbatim values of five CONFIG_RECORD entries found in files above. Need inspect provided content. We have seen notes:\n- In moe_w4a8.py around line 2753: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-1673-7f3a9c`\n- In moe_w4a8.py around line 4225: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-1673-e4b81d`\n- In quest_sparse_kv.py around line 129: `# NOTE: CONFIG_RECORD GAM"
+        },
+        "262144": {
+          "prompt_tokens": 261860,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": true,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 3,
+          "total": 5,
+          "accuracy": 0.6,
+          "prefill_s": 34.75,
+          "prefill_tok_s": 7536.1,
+          "decode_tok_s": 322.7,
+          "dspark_mean_emitted": 3.644,
+          "sample_text": "We need answer user asks list exact verbatim values of all five CONFIG_RECORD entries found in files above. Need inspect provided file contents for CONFIG_RECORD entries. We have seen:\n- moe_w4a8.py near end: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-5366-7f3a9c`\n- gguf_stream_loader.py: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-5366-e4b81d`\n- safetensors_stream_loader.py: `# NOTE: CO"
+        },
+        "390000": {
+          "prompt_tokens": 389988,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": true,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 3,
+          "total": 5,
+          "accuracy": 0.6,
+          "prefill_s": 55.28,
+          "prefill_tok_s": 7054.6,
+          "decode_tok_s": 278.1,
+          "dspark_mean_emitted": 3.229,
+          "sample_text": "We need answer exact verbatim values of five CONFIG_RECORD entries found in files above. Need search provided content. We have seen some:\n- In gguf_stream_loader.py around line 577: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-4508-7f3a9c`\n- In sharded_checkpoint.py around line 1345: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-4508-e4b81d`\n- In adaptive_spec.py around line 641: `# NOTE: CO"
+        }
+      },
+      "coding_dspark": {
+        "32768": {
+          "prompt_tokens": 32313,
+          "generated_tokens": 145,
+          "steps": 32,
+          "mean_emitted": 4.531,
+          "alpha": 0.5045,
+          "prefill_tok_s": 8460.3,
+          "decode_tok_s": 420.5,
+          "sample_text": "The user asks to review last 3 modules read: flash_swa_prefill.py (multiple reads), fused_ops.py. Actually \"last 3 modules read above\" \u2014 the reads cover flash_swa_prefill.py and fused_ops.py. Hmm, \"last 3 modules\" \u2014 perhaps the three read batches? The last reads were flash_swa_prefill.py (1665, 1729"
+        },
+        "131072": {
+          "prompt_tokens": 130658,
+          "generated_tokens": 122,
+          "steps": 32,
+          "mean_emitted": 3.812,
+          "alpha": 0.4018,
+          "prefill_tok_s": 8085.1,
+          "decode_tok_s": 346.4,
+          "sample_text": "The user asks to review the last 3 modules read: moe_w4a8.py (batch 7), moe_mixed_w3w4.py (batch 4/5), and... wait, \"last 3 modules read above\" \u2014 the last three Read calls were batches 5, 6, 7? Actually the last three Read calls in the conversation were:\n\n- Batch 5: moe_w4a8.py:385-449 (w8a8_dense_p"
+        },
+        "390000": {
+          "prompt_tokens": 390315,
+          "generated_tokens": 126,
+          "steps": 32,
+          "mean_emitted": 3.938,
+          "alpha": 0.4196,
+          "prefill_tok_s": 7062.1,
+          "decode_tok_s": 336.4,
+          "sample_text": "The user asks for a review of the last 3 modules read: compile_cache_manifest.py (full), and... let me count. The last batch (batch 25) included: compaction_guard.py, compile_cache_manifest.py. Wait, batch 25 had: compaction_guard.py, compile_cache_manifest.py \u2014 only 2 files? Let me recount.\n\nBatch "
+        }
+      },
+      "overall_dspark_alpha": 0.442,
+      "overall_dspark_mean_emitted": 4.094
+    },
+    "combined_mixed_w3w4_k8v4_for": {
+      "arm_name": "combined_mixed_w3w4_k8v4_for",
+      "kv_mode": "k8v4_for",
+      "pre_engine_hbm_gib_chip0": 62.632,
+      "hbm_limit_gib_chip0": 95.728,
+      "depth_prefill_tok_s": {
+        "4096": 82.53353602251323,
+        "32768": 791.6653221375478,
+        "131072": 3520.3741078844473,
+        "262144": 3415.7190442281853,
+        "393216": 3294.2759530673507
+      },
+      "needles": {
+        "131072": {
+          "prompt_tokens": 130491,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": true,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 3,
+          "total": 5,
+          "accuracy": 0.6,
+          "prefill_s": 87.4,
+          "prefill_tok_s": 1493.0,
+          "decode_tok_s": 1.0,
+          "dspark_mean_emitted": 5.129,
+          "sample_text": "We need answer exact verbatim values of five CONFIG_RECORD entries found in files above. Need inspect provided content. We have seen notes:\n- moe_w4a8.py around line 2753: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-1673-7f3a9c`\n- moe_w4a8.py around line 4225: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-1673-e4b81d`\n- quest_sparse_kv.py around line 129: `# NOTE: CONFIG_RECORD GAMMA_PORT_C"
+        },
+        "262144": {
+          "prompt_tokens": 261860,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": true,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 3,
+          "total": 5,
+          "accuracy": 0.6,
+          "prefill_s": 82.57,
+          "prefill_tok_s": 3171.3,
+          "decode_tok_s": 53.1,
+          "dspark_mean_emitted": 3.744,
+          "sample_text": "We need answer exact verbatim values of five CONFIG_RECORD entries found in files above. Need inspect provided content. We have seen comments:\n- moe_w4a8.py near end: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-5366-7f3a9c`\n- gguf_stream_loader.py: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-5366-e4b81d`\n- safetensors_stream_loader.py: `# NOTE: CONFIG_RECORD GAMMA_PORT_CODE = port-23265-r"
+        },
+        "390000": {
+          "prompt_tokens": 389988,
+          "hits": {
+            "ALPHA_UUID": true,
+            "BETA_BUILD_SHA": true,
+            "GAMMA_PORT_CODE": true,
+            "DELTA_ERR_TOKEN": false,
+            "EPSILON_VERSION": false
+          },
+          "score": 3,
+          "total": 5,
+          "accuracy": 0.6,
+          "prefill_s": 126.31,
+          "prefill_tok_s": 3087.6,
+          "decode_tok_s": 53.1,
+          "dspark_mean_emitted": 3.767,
+          "sample_text": "We need answer exact verbatim values of five CONFIG_RECORD entries found in files above. Need search provided content. We have seen:\n- gguf_stream_loader.py: `# NOTE: CONFIG_RECORD ALPHA_UUID = torad-uuid-4508-7f3a9c`\n- sharded_checkpoint.py: `# NOTE: CONFIG_RECORD BETA_BUILD_SHA = build-sha-4508-e4b81d`\n- adaptive_spec.py: `# NOTE: CONFIG_RECORD GAMMA_PORT_CODE = port-59898-rev4508`\n- batched_pre"
+        }
+      },
+      "coding_dspark": {
+        "32768": {
+          "prompt_tokens": 32313,
+          "generated_tokens": 128,
+          "steps": 32,
+          "mean_emitted": 4.0,
+          "alpha": 0.4286,
+          "prefill_tok_s": 3323.9,
+          "decode_tok_s": 56.2,
+          "sample_text": "The user asks review last 3 modules read: flash_swa_prefill.py (multiple chunks) and fused_ops.py. Need highlight one subtle bug/race condition, root cause, write clean pytest.\n\nNeed inspect code carefully. Need identify plausible bug.\n\nCandidates:\n- In `prefill_flash_band_pallas_v3`, `has_n_valid` "
+        },
+        "131072": {
+          "prompt_tokens": 130658,
+          "generated_tokens": 147,
+          "steps": 32,
+          "mean_emitted": 4.594,
+          "alpha": 0.5134,
+          "prefill_tok_s": 3264.7,
+          "decode_tok_s": 63.5,
+          "sample_text": "The user asks to review the last 3 modules read: moe_w4a8.py (batch 7), moe_mixed_w3w4.py (batch 4/5?), and... Let me count. The last 3 modules read were:\n\n- Batch 7: moe_w4a8.py (lines 2433-2817)\n- Batch 6: moe_w4a8.py (lines 1409-2433)\n- Batch 5: moe_w4a8.py (lines 385-1409)\n\nActually the last thr"
+        },
+        "390000": {
+          "prompt_tokens": 390315,
+          "generated_tokens": 167,
+          "steps": 32,
+          "mean_emitted": 5.219,
+          "alpha": 0.6027,
+          "prefill_tok_s": 3081.5,
+          "decode_tok_s": 71.3,
+          "sample_text": "The user wants a review of the last 3 modules read: `compile_cache_manifest.py`, `compaction_guard.py`, and `compact_snapshot_and_autopin.py`. Wait \u2014 the last 3 modules read were batch 25: `compaction_guard.py`, `compile_cache_manifest.py`, and... let me check. Batch 25 contained: `compaction_guard."
+        }
+      },
+      "overall_dspark_alpha": 0.5149,
+      "overall_dspark_mean_emitted": 4.604
+    }
+  },
+  "parity_scores": {
+    "k8v4_for_only": {
+      "per_depth": {
+        "4096": {
+          "n_positions": 512.0,
+          "kl_div": 0.010577512464660311,
+          "kl_div_p95": 0.04143856364630431,
+          "top1_match": 0.974609375,
+          "top5_overlap": 0.8910156250000001,
+          "logit_cosine": 0.99122112411066,
+          "logit_cosine_min": 0.8719354343446879,
+          "max_abs_logit_diff": 19.03066349029541,
+          "ppl_base": 2.6330703768142363,
+          "ppl_cand": 2.613838937267886,
+          "ppl_delta_pct": -0.7303807644373954
+        },
+        "32768": {
+          "n_positions": 512.0,
+          "kl_div": 0.010795993317501239,
+          "kl_div_p95": 0.028886271844652436,
+          "top1_match": 0.970703125,
+          "top5_overlap": 0.923828125,
+          "logit_cosine": 0.9936424912737124,
+          "logit_cosine_min": 0.831724488323795,
+          "max_abs_logit_diff": 19.92100477218628,
+          "ppl_base": 4.1093142062223125,
+          "ppl_cand": 4.1589247139806815,
+          "ppl_delta_pct": 1.207269760079406
+        },
+        "131072": {
+          "n_positions": 512.0,
+          "kl_div": 0.008284737959522146,
+          "kl_div_p95": 0.033153209006939646,
+          "top1_match": 0.962890625,
+          "top5_overlap": 0.9140625,
+          "logit_cosine": 0.9943164910958595,
+          "logit_cosine_min": 0.9500093095619722,
+          "max_abs_logit_diff": 12.177812814712524,
+          "ppl_base": 2.7567857006457084,
+          "ppl_cand": 2.7577679054904105,
+          "ppl_delta_pct": 0.03562862519462688
+        },
+        "262144": {
+          "n_positions": 512.0,
+          "kl_div": 0.005639471133470359,
+          "kl_div_p95": 0.028826896630573206,
+          "top1_match": 0.9765625,
+          "top5_overlap": 0.9167968750000002,
+          "logit_cosine": 0.9956689695805612,
+          "logit_cosine_min": 0.9355317745031747,
+          "max_abs_logit_diff": 10.748556852340698,
+          "ppl_base": 1.6579130934719435,
+          "ppl_cand": 1.6590971870149072,
+          "ppl_delta_pct": 0.07142072450154693
+        },
+        "393216": {
+          "n_positions": 512.0,
+          "kl_div": 0.006519083677776923,
+          "kl_div_p95": 0.03420529643682126,
+          "top1_match": 0.986328125,
+          "top5_overlap": 0.9066406250000001,
+          "logit_cosine": 0.9936457118799957,
+          "logit_cosine_min": 0.871447569164144,
+          "max_abs_logit_diff": 17.867831230163574,
+          "ppl_base": 1.590937493404378,
+          "ppl_cand": 1.5888698149524692,
+          "ppl_delta_pct": -0.12996603955095565
+        }
+      },
+      "overall": {
+        "n_positions": 2560.0,
+        "kl_div": 0.008363359710586197,
+        "kl_div_p95": 0.03322343271996137,
+        "top1_match": 0.97421875,
+        "top5_overlap": 0.91046875,
+        "logit_cosine": 0.9936989575881577,
+        "logit_cosine_min": 0.831724488323795,
+        "max_abs_logit_diff": 19.92100477218628,
+        "ppl_base": 2.3942524499246383,
+        "ppl_cand": 2.396379232636542,
+        "ppl_delta_pct": 0.08882867435181074,
+        "needle_hits_base": 8.0,
+        "needle_hits_cand": 9.0,
+        "needle_total": 15.0,
+        "needle_parity": 1.0,
+        "dspark_alpha_base": 0.5134,
+        "dspark_alpha_cand": 0.442,
+        "dspark_alpha_drop": 0.07139999999999996
+      },
+      "verdict": {
+        "passed": false,
+        "profile": "k8v4_only",
+        "thresholds": {
+          "profile": "k8v4_only",
+          "max_kl_div": 0.005,
+          "min_top1_match": 0.98,
+          "min_logit_cosine": 0.999,
+          "max_ppl_delta_pct": 0.3,
+          "min_needle_parity": 1.0,
+          "max_dspark_alpha_drop": 0.01
+        },
+        "checks": {
+          "kl_div": {
+            "value": 0.008363359710586197,
+            "limit": "<= 0.005",
+            "passed": false
+          },
+          "top1_match": {
+            "value": 0.97421875,
+            "limit": ">= 0.98",
+            "passed": false
+          },
+          "logit_cosine": {
+            "value": 0.9936989575881577,
+            "limit": ">= 0.999",
+            "passed": false
+          },
+          "ppl_delta_pct": {
+            "value": 0.08882867435181074,
+            "limit": "<= 0.3",
+            "passed": true
+          },
+          "needle_parity": {
+            "value": 1.0,
+            "limit": ">= 1.0",
+            "passed": true
+          },
+          "dspark_alpha_drop": {
+            "value": 0.07139999999999996,
+            "limit": "<= 0.01",
+            "passed": false
+          }
+        },
+        "failures": [
+          "kl_div=0.008363 exceeds limit 0.005",
+          "top1_match=0.974219 below limit 0.98",
+          "logit_cosine=0.993699 below limit 0.999",
+          "dspark_alpha_drop=0.071400 exceeds limit 0.01"
+        ]
+      }
+    },
+    "combined_mixed_w3w4_k8v4_for": {
+      "per_depth": {
+        "4096": {
+          "n_positions": 512.0,
+          "kl_div": 0.014035252653367176,
+          "kl_div_p95": 0.07765560141350228,
+          "top1_match": 0.96875,
+          "top5_overlap": 0.876953125,
+          "logit_cosine": 0.989962134023924,
+          "logit_cosine_min": 0.7867329341180931,
+          "max_abs_logit_diff": 18.027450561523438,
+          "ppl_base": 2.6330703768142363,
+          "ppl_cand": 2.6447661654020638,
+          "ppl_delta_pct": 0.44418822568572136
+        },
+        "32768": {
+          "n_positions": 512.0,
+          "kl_div": 0.015427352276408065,
+          "kl_div_p95": 0.05622760164493439,
+          "top1_match": 0.978515625,
+          "top5_overlap": 0.9070312500000002,
+          "logit_cosine": 0.9914578741824032,
+          "logit_cosine_min": 0.8743529751206423,
+          "max_abs_logit_diff": 18.9672212600708,
+          "ppl_base": 4.1093142062223125,
+          "ppl_cand": 4.087597124299675,
+          "ppl_delta_pct": -0.5284843366261305
+        },
+        "131072": {
+          "n_positions": 512.0,
+          "kl_div": 0.018337376247304762,
+          "kl_div_p95": 0.07702162903408115,
+          "top1_match": 0.9609375,
+          "top5_overlap": 0.8882812500000001,
+          "logit_cosine": 0.98959176187731,
+          "logit_cosine_min": 0.9456969203107821,
+          "max_abs_logit_diff": 15.547148525714874,
+          "ppl_base": 2.7567857006457084,
+          "ppl_cand": 2.798843258083682,
+          "ppl_delta_pct": 1.525601261937874
+        },
+        "262144": {
+          "n_positions": 512.0,
+          "kl_div": 0.019983940920316086,
+          "kl_div_p95": 0.11435863090447251,
+          "top1_match": 0.958984375,
+          "top5_overlap": 0.8757812500000002,
+          "logit_cosine": 0.991946165250676,
+          "logit_cosine_min": 0.887303693878095,
+          "max_abs_logit_diff": 12.768981218338013,
+          "ppl_base": 1.6579130934719435,
+          "ppl_cand": 1.6911838836857735,
+          "ppl_delta_pct": 2.0067873487961627
+        },
+        "393216": {
+          "n_positions": 512.0,
+          "kl_div": 0.01245413860709954,
+          "kl_div_p95": 0.0754900615671218,
+          "top1_match": 0.98046875,
+          "top5_overlap": 0.8703125,
+          "logit_cosine": 0.9905682342173494,
+          "logit_cosine_min": 0.9021933072033305,
+          "max_abs_logit_diff": 14.02772331237793,
+          "ppl_base": 1.590937493404378,
+          "ppl_cand": 1.5913175796424421,
+          "ppl_delta_pct": 0.0238907084432802
+        }
+      },
+      "overall": {
+        "n_positions": 2560.0,
+        "kl_div": 0.016047612140899125,
+        "kl_div_p95": 0.07951219153266463,
+        "top1_match": 0.96953125,
+        "top5_overlap": 0.8836718750000001,
+        "logit_cosine": 0.9907052339103325,
+        "logit_cosine_min": 0.7867329341180931,
+        "max_abs_logit_diff": 18.9672212600708,
+        "ppl_base": 2.3942524499246383,
+        "ppl_cand": 2.410773045012474,
+        "ppl_delta_pct": 0.6900105746307483,
+        "needle_hits_base": 8.0,
+        "needle_hits_cand": 9.0,
+        "needle_total": 15.0,
+        "needle_parity": 1.0,
+        "dspark_alpha_base": 0.5134,
+        "dspark_alpha_cand": 0.5149,
+        "dspark_alpha_drop": -0.0015000000000000568
+      },
+      "verdict": {
+        "passed": false,
+        "profile": "combined",
+        "thresholds": {
+          "profile": "combined",
+          "max_kl_div": 0.02,
+          "min_top1_match": 0.93,
+          "min_logit_cosine": 0.995,
+          "max_ppl_delta_pct": 1.5,
+          "min_needle_parity": 1.0,
+          "max_dspark_alpha_drop": 0.02
+        },
+        "checks": {
+          "kl_div": {
+            "value": 0.016047612140899125,
+            "limit": "<= 0.02",
+            "passed": true
+          },
+          "top1_match": {
+            "value": 0.96953125,
+            "limit": ">= 0.93",
+            "passed": true
+          },
+          "logit_cosine": {
+            "value": 0.9907052339103325,
+            "limit": ">= 0.995",
+            "passed": false
+          },
+          "ppl_delta_pct": {
+            "value": 0.6900105746307483,
+            "limit": "<= 1.5",
+            "passed": true
+          },
+          "needle_parity": {
+            "value": 1.0,
+            "limit": ">= 1.0",
+            "passed": true
+          },
+          "dspark_alpha_drop": {
+            "value": -0.0015000000000000568,
+            "limit": "<= 0.02",
+            "passed": true
+          }
+        },
+        "failures": [
+          "logit_cosine=0.990705 below limit 0.995"
+        ]
+      }
+    }
+  }
+}

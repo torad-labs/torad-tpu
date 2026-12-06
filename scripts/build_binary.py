@@ -93,6 +93,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/spec.py",
         # Pallas TPU v5p kernels
         "models/inkling2_small/kernels/attention.py",
+        "models/inkling2_small/kernels/cptq_long_context.py",
         "models/inkling2_small/kernels/flash_swa_prefill.py",
         "models/inkling2_small/kernels/fused_ops.py",
         "models/inkling2_small/kernels/fwht_kv.py",
@@ -103,6 +104,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/kernels/moe_w4a8.py",
         "models/inkling2_small/kernels/quest_sparse_kv.py",
         "models/inkling2_small/kernels/sparsecore_moe.py",
+        "models/inkling2_small/kernels/w3a8_moe_fast_pallas.py",
         # Zero-disk streaming GGUF, mmproj & pre-quantized sharded checkpoint loaders
         "models/inkling2_small/loader/ggml_dequant.py",
         "models/inkling2_small/loader/gguf_stream_loader.py",
