@@ -522,7 +522,7 @@ def router_sigmoid_topk_v3(
 
 
 def router_matmul_sigmoid_topk_pallas_v3(
-    x_bf16: jax.Array,           # (T, D) bf16 (T <= 64, e.g. T=8 for B=1 plain & verify-8!)
+    x_bf16: jax.Array,           # (T, D) bf16 (T <= 256, grid-tiled across TensorCores for 64 < T <= 256)
     router_w: jax.Array,         # (L, D, E) or (D, E) bf16
     router_b: jax.Array,         # (L, E) or (E,) f32
     valid_tok: jax.Array | None = None,
@@ -531,11 +531,13 @@ def router_matmul_sigmoid_topk_pallas_v3(
     topk: int = NUM_EXPERTS_PER_TOK,
     route_scale: float,
     invalid_expert_id: int = -1,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Fused VMEM Pallas Router (`x @ router_w + sigmoid + bias + 8-pass top-k + norm`).
+    """Fused VMEM Pallas Router (`x @ router_w + sigmoid + bias + 8-pass top-k + norm`, `T <= 256`).
 
-    Eliminates HBM round-trip of `(T, 384)` router logits AND all `8 x 48 = 384` XLA
-    `iota_reduce_fusion` launches (`~0.14 ms` across 48L vs `~0.95 ms` unfused -> `-0.80 ms`!).
+    Eliminates HBM round-trip of `(T, 384)` router logits, `router_w_stack[layer_idx]` dynamic-slice
+    copies, AND all `8 x 48 = 384` XLA `iota_reduce_fusion` launches (`~1.1 ms` vs `~4.2 ms` across 48L).
+    For `64 < T <= 256` (`B=12..32` verify), tiles `T` into `64`-row blocks across both TensorCores.
     """
     is_3d = router_w.ndim == 3
     if is_3d and layer_idx is None:
@@ -545,10 +547,20 @@ def router_matmul_sigmoid_topk_pallas_v3(
     if t_orig == 0:
         return jnp.empty((0, topk), dtype=jnp.int32), jnp.empty((0, topk), dtype=jnp.float32)
 
+    is_interp = bool(interpret)
+    if not is_interp:
+        try:
+            from jax._src import config as jax_config
+
+            ctx_state = getattr(jax_config, "pallas_tpu_interpret_mode_context_manager", None)
+            is_interp = ctx_state is not None and ctx_state.value is not None
+        except Exception:
+            is_interp = False
+
     bk = 1536 if (d_dim % 1536 == 0) else (1024 if (d_dim % 1024 == 0) else (512 if (d_dim % 512 == 0) else d_dim))
     can_pallas = (
-        jax.default_backend() == "tpu"
-        and (t_orig <= 64)
+        (jax.default_backend() == "tpu" or is_interp)
+        and (t_orig <= 256)
         and (e_dim % TPU_LANES == 0)
         and (d_dim % TPU_LANES == 0)
         and (bk % TPU_LANES == 0)
@@ -563,7 +575,14 @@ def router_matmul_sigmoid_topk_pallas_v3(
             route_scale=route_scale, invalid_expert_id=invalid_expert_id,
         )
 
-    t_pad = ((t_orig + TPU_SUBLANES - 1) // TPU_SUBLANES) * TPU_SUBLANES
+    if t_orig <= 64:
+        block_t = ((t_orig + TPU_SUBLANES - 1) // TPU_SUBLANES) * TPU_SUBLANES
+        n_grid = 1
+        t_pad = block_t
+    else:
+        block_t = 64
+        n_grid = (t_orig + 63) // 64
+        t_pad = n_grid * 64
     pad_t = t_pad - t_orig
     x_in = jnp.pad(x_bf16.astype(jnp.bfloat16), ((0, pad_t), (0, 0))) if pad_t else x_bf16.astype(jnp.bfloat16)
     n_k_stages = d_dim // bk
@@ -591,6 +610,7 @@ def router_matmul_sigmoid_topk_pallas_v3(
         rb_spec = pl.BlockSpec((TPU_SUBLANES, e_dim), lambda _g, ly, v: (0, 0))
 
     def _kfn(ly_s, v_s, x_ref, rw_hbm, rb_ref, ids_ref, w_ref, w_vmem, sem_w):
+        pid = pl.program_id(0)
         l_i = ly_s[0]
 
         def _w_src(ks):
@@ -605,7 +625,7 @@ def router_matmul_sigmoid_topk_pallas_v3(
             pltpu.make_async_copy(_w_src(ks), w_vmem.at[sl], sem_w.at[sl]).wait()
 
         _start(0, 0)
-        x_t = x_ref[...]  # (t_pad, D) bf16
+        x_t = x_ref[...]  # (block_t, D) bf16
         if rb_is_chunked_8:
             rb_8 = rb_ref[...].astype(jnp.float32)  # (8, E) f32
             row_iota = jax.lax.broadcasted_iota(jnp.int32, (TPU_SUBLANES, e_dim), 0)
@@ -616,7 +636,7 @@ def router_matmul_sigmoid_topk_pallas_v3(
             )  # (1, E) f32
         else:
             b_row = rb_ref[0:1, :].astype(jnp.float32)  # (1, E) f32
-        acc = jnp.zeros((t_pad, e_dim), dtype=jnp.float32)
+        acc = jnp.zeros((block_t, e_dim), dtype=jnp.float32)
 
         for ks in range(n_k_stages):
             sl = ks & 1
@@ -630,7 +650,8 @@ def router_matmul_sigmoid_topk_pallas_v3(
             )
 
         if need_valid:
-            row_v_i32 = jnp.stack([v_s[r] for r in range(t_pad)], axis=0)
+            row_base = pid * block_t
+            row_v_i32 = jnp.stack([v_s[row_base + r] for r in range(block_t)], axis=0)
             row_valid_1d = row_v_i32 != 0
             row_valid_2d = row_v_i32[:, None] != 0
             acc = jnp.where(row_valid_2d, acc, jnp.float32(0.0))
@@ -641,10 +662,10 @@ def router_matmul_sigmoid_topk_pallas_v3(
         sel = probs + b_row
         neg = jnp.float32(ROUTER_CLAMP_NEG)
         sel = jnp.where(sel > neg, sel, neg)
-        iota = jax.lax.broadcasted_iota(jnp.int32, (t_pad, e_dim), 1)
+        iota = jax.lax.broadcasted_iota(jnp.int32, (block_t, e_dim), 1)
         masked = jnp.finfo(jnp.float32).min
 
-        w_sum = jnp.zeros((t_pad,), dtype=jnp.float32)
+        w_sum = jnp.zeros((block_t,), dtype=jnp.float32)
         w_cols: list[jax.Array] = []
         for j in range(topk):
             m = jnp.max(sel, axis=1, keepdims=True)
@@ -670,7 +691,7 @@ def router_matmul_sigmoid_topk_pallas_v3(
     cost_est = pl.CostEstimate(
         flops=int(2 * t_pad * d_dim * e_dim + 10 * t_pad * e_dim * topk),
         transcendentals=int(t_pad * e_dim),
-        bytes_accessed=int(d_dim * e_dim * 2 + t_pad * d_dim * 2 + e_dim * 4 + t_pad * topk * 8),
+        bytes_accessed=int(n_grid * d_dim * e_dim * 2 + t_pad * d_dim * 2 + e_dim * 4 + t_pad * topk * 8),
     )
 
     ids_out, w_out = pl.pallas_call(
@@ -681,22 +702,23 @@ def router_matmul_sigmoid_topk_pallas_v3(
         ],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            grid=(1,),
+            grid=(n_grid,),
             in_specs=[
-                pl.BlockSpec((t_pad, d_dim), lambda _g, ly, v: (0, 0)),
+                pl.BlockSpec((block_t, d_dim), lambda g, ly, v: (g, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 rb_spec,
             ],
             out_specs=[
-                pl.BlockSpec((t_pad, topk), lambda _g, ly, v: (0, 0)),
-                pl.BlockSpec((t_pad, topk), lambda _g, ly, v: (0, 0)),
+                pl.BlockSpec((block_t, topk), lambda g, ly, v: (g, 0)),
+                pl.BlockSpec((block_t, topk), lambda g, ly, v: (g, 0)),
             ],
             scratch_shapes=[
                 pltpu.VMEM((2, bk, e_dim), jnp.bfloat16),
                 pltpu.SemaphoreType.DMA((2,)),
             ],
         ),
-        compiler_params=_mosaic_cparams(("parallel",)),
+        compiler_params=_mosaic_cparams(("parallel",), interpret=is_interp),
+        interpret=interpret,
         cost_estimate=cost_est,
         name="inkling2_v5p_fused_router_matmul_topk",
     )(l_arr, v_smem, x_in, rw_bf16, rb_in)

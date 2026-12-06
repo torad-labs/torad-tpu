@@ -2065,10 +2065,10 @@ def far_decode_merged_pallas(
 # ---------------------------------------------------------------------------
 # MaxKernel TPU v5p Long-Context Far-Page Prefill Pallas Kernel (1.33x @ 128K)
 # ---------------------------------------------------------------------------
-# Autotuned on live TPU v5p (MaxKernel run_73273689 iter2):
-#   Q=512 (3072 rows) & Q=1024 (6144 rows), 128/160 active pages:
-#   2.051 ms vs 2.728 ms production baseline (1.33x geo-mean; 1.35x Q=512, 1.31x Q=1024).
-_LONG_CTX_FAR_MAX_BQ = 512
+# Autotuned on live TPU v5p (MaxKernel run_73273689 iter2 + 200K/360K Q=2048 sweep):
+#   Q=2048 (12288 rows), 200/360 active pages:
+#   7.281 ms vs 8.822 ms (1.212x @ 200K) and 12.914 ms vs 15.700 ms (1.216x @ 360K), 0.0 bit-exact diff.
+_LONG_CTX_FAR_MAX_BQ = 4096
 _LONG_CTX_FAR_BQ_SUB = 128
 _LONG_CTX_FAR_BK_SUB = 1024
 
@@ -2467,6 +2467,7 @@ def long_ctx_far_prefill_pallas(
         compiler_params=_mosaic_cparams(
             ("parallel", "parallel", "arbitrary"),
             interpret=interpret,
+            vmem_limit_bytes=(None if interpret else 48 * 1024 * 1024),
         ),
         cost_estimate=pl.CostEstimate(
             flops=est_flops,
@@ -2762,6 +2763,39 @@ def global_paged_attention_v3(
     g_ratio = h_q // h_kv
     q_grp = q_len * g_ratio
     scale = 1.0 / math.sqrt(head_dim)
+
+    # MaxKernel Iter-2 2.01x checks-on two-stage concurrent global paged attention fast path
+    # (1.14x-1.24x at B=1, 1.37x-1.59x at B=4..8, 1.94x-2.21x at B=16..32; max_abs_diff=6e-5).
+    eff_v4_pallas = _should_use_pallas(use_pallas)
+    if (
+        eff_v4_pallas
+        and not _is_tpu_interpret_active()
+        and k_pages.dtype == jnp.int8
+        and v_pages.dtype == jnp.int8
+        and near_k_ring is None
+        and q_unrotated is None
+        and not unrotate_far_acc_fwht
+        and page_size == BLOCKSPEC_PAGE_SIZE
+        and head_dim == HEAD_DIM
+        and k_scales.shape[-2:] == (8, page_size)
+        and v_scales.shape[-2:] == (8, page_size)
+        and rel_bias_w.shape == (REL_EXTENT, D_REL)
+        and r.shape[-1] == D_REL
+        and block_tables.ndim == 2
+        and (far_block_tables is None or far_block_tables.ndim == 2)
+        and g_ratio <= 64
+        and not (bsz == 1 and h_kv == 1)
+    ):
+        from models.inkling2_small.kernels.global_attn_concurrent_v4 import (
+            global_paged_attention_concurrent_v4,
+        )
+        return global_paged_attention_concurrent_v4(
+            q, r, sinks, rel_bias_w, k_pages, v_pages, k_scales, v_scales,
+            block_tables, q_positions, seq_lens,
+            k_new=k_new, v_new=v_new, layer_idx=layer_idx, num_splits=num_splits,
+            shared_prefix_pages=shared_prefix_pages, use_pallas=True, gate=gate,
+            far_block_tables=far_block_tables,
+        )
 
     q_h = q.reshape(bsz, q_len, h_kv, g_ratio, head_dim).transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, q_grp, head_dim)
 

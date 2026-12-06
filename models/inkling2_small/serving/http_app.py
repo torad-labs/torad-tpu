@@ -6686,7 +6686,7 @@ def run_v3_gguf_server(
 
     if staged:
         bg_workers_env = os.environ.get("TORAD_TPU_BG_WARMUP_WORKERS", "").strip()
-        bg_workers = max(1, int(bg_workers_env)) if bg_workers_env.isdigit() else 2
+        bg_workers = max(1, int(bg_workers_env)) if bg_workers_env.isdigit() else 1
         sec_kw: dict[str, Any] = {
             "tier": "secondary",
             "run_dummy_exec": False,

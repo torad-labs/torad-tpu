@@ -1096,3 +1096,54 @@ def test_moe_dedup_bench_runner_rejects_mismatched_outputs():
     nan[0, 0] = np.nan
     assert not bench.check_parity(old, nan, [4], 1e-2, 1e-2)["ok"]
     assert not bench.check_parity(old, old[:8], [], 1e-2, 1e-2)["ok"]
+
+
+def test_fast_pack_tp4_tiles_with_inv_parity_and_runs():
+    """Verify fast single-key TP4 packer matches ragged tile counts, run tables, and inverse scatter."""
+    rng = np.random.default_rng(7)
+    n_tok, k_dim, k_top, n_experts, tile_rows = 128, 128, 8, 32, 32
+    x_i8 = jnp.asarray(rng.integers(-100, 100, (n_tok, k_dim)), dtype=jnp.int8)
+    x_sc = jnp.asarray(rng.uniform(0.01, 0.2, (n_tok,)), dtype=jnp.float32)
+    ids = rng.integers(0, n_experts, (n_tok, k_top), dtype=np.int32)
+    wts = rng.uniform(0.05, 0.5, (n_tok, k_top)).astype(np.float32)
+    # Mask last 19 tokens (padded tail) to verify zero-leak invalid-route handling
+    ids[109:, :] = -1
+    wts[109:, :] = 0.0
+    ids_j, wts_j = jnp.asarray(ids), jnp.asarray(wts)
+    max_tiles = moe_mod.choose_moe_max_tiles(n_tok, k_top, n_experts, tile_rows=tile_rows)
+
+    tx, txs, trw, te, na, ue, ut0, uc, nr, tsi, tsv = moe_mod.fast_pack_tp4_tiles_with_inv(
+        x_i8, x_sc, ids_j, wts_j, n_experts=n_experts, max_tiles=max_tiles, tile_rows=tile_rows
+    )
+    # 1. Reconstruct x * rw per token via inverse map (exact equality with sum(x * rw) over valid routes)
+    vals = (tx.astype(jnp.float32) * txs[:, :, None] * trw[:, :, None]).reshape(max_tiles * tile_rows, k_dim)
+    got = jnp.sum(jnp.where(tsv[:, :, None], vals[tsi], 0.0), axis=1)
+    want = jnp.sum(
+        jnp.where(
+            (ids_j >= 0)[:, :, None],
+            (x_i8.astype(jnp.float32) * x_sc[:, None])[:, None, :] * wts_j[:, :, None],
+            0.0,
+        ),
+        axis=1,
+    )
+    np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=1e-5)
+    assert np.all(np.asarray(got[109:]) == 0.0)
+
+    # 2. Verify expert run table (u_eid, u_t0, u_cnt, n_runs) tiles cover exact active tile range [0..na)
+    n_runs_i = int(nr)
+    n_act_i = int(na)
+    assert int(jnp.sum(uc[:n_runs_i])) == n_act_i
+    te_np = np.asarray(te)
+    for r in range(n_runs_i):
+        e = int(ue[r])
+        t0 = int(ut0[r])
+        c = int(uc[r])
+        assert c >= 1
+        assert np.all(te_np[t0 : t0 + c] == e)
+
+    # 3. All-masked edge case -> n_runs == 0, n_act == 0, all outputs zero
+    _, _, _, _, na0, _, _, _, nr0, _, tsv0 = moe_mod.fast_pack_tp4_tiles_with_inv(
+        x_i8, x_sc, jnp.full_like(ids_j, -1), jnp.zeros_like(wts_j),
+        n_experts=n_experts, max_tiles=max_tiles, tile_rows=tile_rows,
+    )
+    assert int(na0) == 0 and int(nr0) == 0 and not bool(jnp.any(tsv0))

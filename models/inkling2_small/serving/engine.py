@@ -1039,7 +1039,7 @@ def _target_forward_core(
             x_ffn_8 = None
             x_ffn_masked, valid_tok_moe = mask_padded_moe_tokens(x_ffn, valid_batch, valid_tok_mask)
             x_flat = x_ffn_masked.reshape(n_tok, HIDDEN_SIZE)
-            if n_tok <= 64 and jax.default_backend() == "tpu":
+            if n_tok <= 256 and jax.default_backend() == "tpu":
                 topk_ids, topk_w = router_matmul_sigmoid_topk_pallas_v3(
                     x_flat,
                     router_w_stack,
@@ -8272,8 +8272,13 @@ class LiveTPUv3Engine:
                     ):
                         wave_fns.extend(paired_groups[idx_g])
                         idx_g += 1
-                    wave_reqs = [fn() for fn in wave_fns]
+                    wave_reqs = []
+                    for i_fn, fn in enumerate(wave_fns):
+                        if i_fn:
+                            time.sleep(0.02)
+                        wave_reqs.append(fn())
                     for program, _ in wave_reqs:
+                        time.sleep(0.02)
                         _compiled_result(program)
                     if idx_g < len(paired_groups):
                         on_wave_done()

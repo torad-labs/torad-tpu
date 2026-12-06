@@ -135,6 +135,26 @@ def test_router_sigmoid_topk_interpret_and_jax_parity(t_tok: int, dtype: jnp.dty
     assert max_err_j < 1e-6, f"T={t_tok} dtype={dtype} jax max_err={max_err_j:.3e}"
 
 
+@pytest.mark.parametrize("t_tok", [8, 24, 64, 96, 120, 128, 160, 256])
+def test_router_matmul_sigmoid_topk_pallas_t_up_to_256_interpret_and_lowering(t_tok: int):
+    from models.inkling2_small.kernels.inplace_kv_router import router_matmul_sigmoid_topk_pallas_v3
+
+    rng = np.random.default_rng(5100 + t_tok)
+    rw = jnp.asarray(rng.normal(0.0, 0.05, (8, 512, N_ROUTED_EXPERTS)), dtype=jnp.bfloat16)
+    rb = jnp.asarray(rng.normal(0.0, 0.1, (8, N_ROUTED_EXPERTS)), dtype=jnp.float32)
+    x = jnp.asarray(rng.normal(0.0, 0.5, (t_tok, 512)), dtype=jnp.bfloat16)
+    valid = jnp.asarray(rng.random(t_tok) > 0.25, dtype=jnp.bool_)
+
+    ids_p, w_p = router_matmul_sigmoid_topk_pallas_v3(
+        x, rw, rb, valid_tok=valid, layer_idx=jnp.int32(3),
+        topk=NUM_EXPERTS_PER_TOK, route_scale=ROUTE_SCALE, invalid_expert_id=-1, interpret=True,
+    )
+    logits = jnp.dot(x, rw[3], preferred_element_type=jnp.float32)
+    ref_ids, ref_w = _runner_router_ref(logits, rb[3], valid, route_scale=ROUTE_SCALE, invalid_expert_id=-1)
+    np.testing.assert_array_equal(np.asarray(ids_p), ref_ids)
+    np.testing.assert_allclose(np.asarray(w_p), ref_w, atol=2e-5, rtol=2e-5)
+
+
 @pytest.mark.parametrize("t_tok", [1, 8, 16, 64, 192])
 def test_router_valid_tok_masking_with_nans_and_zeros(t_tok: int):
     rng = np.random.default_rng(2000 + t_tok)
