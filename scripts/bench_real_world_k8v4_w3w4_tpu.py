@@ -1970,17 +1970,28 @@ def main(argv: list[str] | None = None) -> int:
     # Prefix ends at 10*1024 + 1020 -> 9 shared Far pages + 1 private Far/Near page + 1020 tail (crosses boundary on step 4!)
     sh_p_len = (shared_pgs + 1) * 1024 + 1020
     need_sh = sh_p_len + bd_toks + 1
-    if len(corpus_long) < need_sh + 2048:
-        corpus_long = _render_tool_history(tokenizer, chunks, need_sh + 4096, start_offset=3)
+    if len(corpus_long) < need_sh + 4096:
+        corpus_long = _render_tool_history(tokenizer, chunks, need_sh + 8192, start_offset=3)
+    while len(corpus_long) < need_sh:
+        corpus_long = corpus_long + corpus_long
     sh_prefix = corpus_long[:shared_len]
     priv_a = corpus_long[shared_len : shared_len + (need_sh - shared_len)]
-    priv_b_src = _render_tool_history(tokenizer, chunks, need_sh - shared_len + 512, start_offset=211)
-    priv_b = priv_b_src[: (need_sh - shared_len)]
+    priv_need = need_sh - shared_len
+    priv_b_src = _render_tool_history(tokenizer, chunks, priv_need + 4096, start_offset=211)
+    while len(priv_b_src) < priv_need:
+        priv_b_src = priv_b_src + priv_b_src
+    priv_b = priv_b_src[:priv_need]
 
     indep_p_len = 3 * 1024 + 1020  # 3 full pages + 1020 tail -> crosses page boundary on step 4!
     need_in = indep_p_len + bd_toks + 1
-    indep_a = _render_tool_history(tokenizer, chunks, need_in + 256, start_offset=41)[:need_in]
-    indep_b = _render_tool_history(tokenizer, chunks, need_in + 256, start_offset=317)[:need_in]
+    indep_a_src = _render_tool_history(tokenizer, chunks, need_in + 4096, start_offset=41)
+    while len(indep_a_src) < need_in:
+        indep_a_src = indep_a_src + indep_a_src
+    indep_a = indep_a_src[:need_in]
+    indep_b_src = _render_tool_history(tokenizer, chunks, need_in + 4096, start_offset=317)
+    while len(indep_b_src) < need_in:
+        indep_b_src = indep_b_src + indep_b_src
+    indep_b = indep_b_src[:need_in]
 
     batch_decode_prompts: dict[str, dict[str, Any]] = {
         "shared_prefix_b2": {
