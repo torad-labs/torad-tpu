@@ -37,7 +37,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from models.inkling2_small.spec import HEAD_DIM, REL_EXTENT, SLIDING_WINDOW_SIZE
+from models.inkling2_small.spec import D_REL, HEAD_DIM, REL_EXTENT, SLIDING_WINDOW_SIZE
 
 BLOCKSPEC_PAGE_SIZE = 1024
 LOG2E = 1.4426950408889634
