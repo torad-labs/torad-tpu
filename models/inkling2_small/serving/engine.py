@@ -8272,13 +8272,8 @@ class LiveTPUv3Engine:
                     ):
                         wave_fns.extend(paired_groups[idx_g])
                         idx_g += 1
-                    wave_reqs = []
-                    for i_fn, fn in enumerate(wave_fns):
-                        if i_fn:
-                            time.sleep(0.02)
-                        wave_reqs.append(fn())
+                    wave_reqs = [fn() for fn in wave_fns]
                     for program, _ in wave_reqs:
-                        time.sleep(0.02)
                         _compiled_result(program)
                     if idx_g < len(paired_groups):
                         on_wave_done()

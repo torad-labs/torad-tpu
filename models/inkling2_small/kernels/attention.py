@@ -2069,6 +2069,8 @@ def far_decode_merged_pallas(
 #   Q=2048 (12288 rows), 200/360 active pages:
 #   7.281 ms vs 8.822 ms (1.212x @ 200K) and 12.914 ms vs 15.700 ms (1.216x @ 360K), 0.0 bit-exact diff.
 _LONG_CTX_FAR_MAX_BQ = 4096
+_LONG_CTX_FAR_SHORT_MAX_BQ = 512
+_LONG_CTX_FAR_LARGE_Q_GRP_MIN = 8192  # Q >= 2048 @ G=6 (preserve fine n_valid tail-tile skipping for Q <= 1024)
 _LONG_CTX_FAR_BQ_SUB = 128
 _LONG_CTX_FAR_BK_SUB = 1024
 
@@ -2078,11 +2080,13 @@ def _choose_long_ctx_far_tiling(
     q_grp: int,
     page_size: int,
     *,
-    max_bq: int = _LONG_CTX_FAR_MAX_BQ,
+    max_bq: int | None = None,
     bq_sub: int = _LONG_CTX_FAR_BQ_SUB,
     bk_sub: int = _LONG_CTX_FAR_BK_SUB,
 ) -> tuple[int, int, int, int]:
     """Compute TPU-aligned `(q_pad, bq, bq_sub, bk_sub)` for `long_ctx_far_prefill_pallas`."""
+    if max_bq is None:
+        max_bq = _LONG_CTX_FAR_MAX_BQ if q_grp >= _LONG_CTX_FAR_LARGE_Q_GRP_MIN else _LONG_CTX_FAR_SHORT_MAX_BQ
     q_pad = ((q_grp + 127) // 128) * 128
     effective_bq_sub = min(bq_sub, max_bq, q_pad)
 

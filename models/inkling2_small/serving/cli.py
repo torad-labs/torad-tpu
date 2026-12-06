@@ -26,12 +26,12 @@ KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
 KV_MODE_CLI_CHOICES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4", "auto")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
-DEFAULT_MAX_CONTEXT = DEFAULT_PHYSICAL_MAX_CONTEXT  # 320 * 1024 = 327,680 (+32K compaction headroom)
+DEFAULT_MAX_CONTEXT = DEFAULT_PHYSICAL_MAX_CONTEXT  # 432 * 1024 = 442,368 (+32K compaction headroom above 400K)
 DEFAULT_MAX_BATCH_SIZE = 32
 DEFAULT_GLOBAL_KV_PAGES = 1280
 DEFAULT_DRAFT_DEPTH = 7
 DEFAULT_IDLE_OFFLOAD_TTL_S = 1800.0  # 30 minutes
-DEFAULT_HOST_KV_GB = 128.0
+DEFAULT_HOST_KV_GB = 224.0
 DEFAULT_KV_DISK_GB = 256.0
 DEFAULT_MODEL_ID = "inkling-2-small"
 DEFAULT_COMPACT_SNAPSHOTS = True
@@ -255,7 +255,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         default=_env_int(env, "TORAD_TPU_MAX_CONTEXT", DEFAULT_MAX_CONTEXT),
         help=(
             f"Physical maximum context window in tokens (env TORAD_TPU_MAX_CONTEXT, "
-            f"default {DEFAULT_MAX_CONTEXT} = 320K with +32K compaction headroom above 288K)."
+            f"default {DEFAULT_MAX_CONTEXT} = 432K with +32K compaction headroom above 400K)."
         ),
     )
     parser.add_argument(
@@ -308,7 +308,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         default=_env_float(env, "TORAD_TPU_HOST_KV_GB", DEFAULT_HOST_KV_GB),
         help=(
             "Host DDR5 RAM budget in GiB for Tier-2 offloaded KV pages "
-            "(env TORAD_TPU_HOST_KV_GB, default 128.0; 0 disables)."
+            "(env TORAD_TPU_HOST_KV_GB, default 224.0, auto-clamped to available RAM; 0 disables)."
         ),
     )
     parser.add_argument(

@@ -28,7 +28,7 @@ def test_cli_defaults_and_env_overrides():
     assert cfg.draft_depth == DEFAULT_DRAFT_DEPTH == 7
     assert cfg.kv_mode == "int8"
     assert cfg.idle_offload_ttl_s == DEFAULT_IDLE_OFFLOAD_TTL_S == 1800.0
-    assert cfg.host_kv_gb == DEFAULT_HOST_KV_GB == 128.0
+    assert cfg.host_kv_gb == DEFAULT_HOST_KV_GB == 224.0
 
     cfg_env = parse_server_args(
         ["--model", "gs://bucket/model.gguf", "--kv-mode", "hybrid_int4"],

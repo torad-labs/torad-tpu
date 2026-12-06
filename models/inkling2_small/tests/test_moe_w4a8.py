@@ -987,7 +987,7 @@ def test_serving_dispatch_with_flag_lowers_a_different_single_mosaic_program(mon
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(None, False), ("", False), ("0", False), ("false", False), ("1", True), (" 1 ", True), ("yes", False)],
+    [(None, True), ("", True), ("1", True), (" 1 ", True), ("yes", True), ("0", False), ("false", False), ("off", False), ("no", False)],
 )
 def test_prologue_quant_opt_in_is_read_from_the_environment_once(value, expected):
     env = {} if value is None else {moe_mod._PROLOGUE_QUANT_ENV: value}

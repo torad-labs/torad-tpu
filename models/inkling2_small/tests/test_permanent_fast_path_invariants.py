@@ -43,7 +43,7 @@ def test_permanent_production_cli_and_server_defaults():
     assert cfg.advertised_context == 409_600
     assert cfg.max_batch_size == 32
     assert cfg.draft_depth == 7
-    assert cfg.host_kv_gb == pytest.approx(128.0)
+    assert cfg.host_kv_gb == pytest.approx(224.0)
     assert cfg.idle_offload_ttl_s == pytest.approx(1800.0)
     assert cfg.kv_disk_gb == pytest.approx(256.0)
     assert cfg.disable_mmproj is False
@@ -52,7 +52,7 @@ def test_permanent_production_cli_and_server_defaults():
     sig = inspect.signature(http_mod.run_v3_gguf_server).parameters
     assert sig["draft_depth"].default == 7
     assert sig["idle_offload_ttl_s"].default == pytest.approx(1800.0)
-    assert sig["host_kv_gb"].default == pytest.approx(128.0)
+    assert sig["host_kv_gb"].default == pytest.approx(224.0)
     assert sig["kv_disk_gb"].default == pytest.approx(256.0)
     assert sig["disable_mmproj"].default is False
 
@@ -664,3 +664,38 @@ def test_permanent_untracked_token_cache_lockfree_health_and_unbuffered_sse():
 def test_permanent_ubuntu_2204_glibc_ceiling_enforced():
     """Cloud TPU v5p VMs run Ubuntu 22.04 (`glibc 2.35`); release bundles MUST reject `> 2.35`."""
     assert build_bin_mod.MAX_TPU_VM_GLIBC_VERSION == (2, 35)
+
+
+# ---------------------------------------------------------------------------
+# 9. Zero-Flag Production Winners & Short-Prefill Tail-Skip Invariants
+# ---------------------------------------------------------------------------
+def test_permanent_winners_default_on_and_short_prefill_fast_path():
+    """Proven v5p winners MUST be enabled out-of-the-box without hidden env vars, and `<2K`
+    partial prefill chunks MUST preserve fine-grained `n_valid_tokens` skipping and conflict-free
+    MoE gather indices.
+    """
+    from models.inkling2_small.kernels import attention as attn_mod
+
+    # 1. Prologue-quant MoE kernel is ON by default (opt-out only via 0/false/off/no).
+    assert moe_mod._prologue_quant_opt_in_from_env({}) is True
+    assert moe_mod._prologue_quant_opt_in_from_env({"TORAD_TPU_MOE_PROLOGUE_QUANT": "0"}) is False
+
+    # 2. Long-ctx far prefill preserves bq <= 512 for Q <= 1024 (<2K prompts) and uses 4096 at Q >= 2048.
+    for q_tok in (128, 256, 512, 1024):
+        _, bq, _, _ = attn_mod._choose_long_ctx_far_tiling(2, q_tok * 6, 1024)
+        assert bq <= 512, f"Q={q_tok} must keep bq<=512 for n_valid tail skipping, got {bq}"
+    _, bq_2048, _, _ = attn_mod._choose_long_ctx_far_tiling(2, 2048 * 6, 1024)
+    assert bq_2048 == 4096
+
+    # 3. fast_pack_tp4_tiles_with_inv spreads invalid tok_slot_idx (no slot-0 HBM bank conflicts).
+    x_i8 = jnp.zeros((64, 128), dtype=jnp.int8)
+    x_sc = jnp.ones((64,), dtype=jnp.float32)
+    ids = jnp.full((64, 8), -1, dtype=jnp.int32).at[:30].set(jnp.arange(8, dtype=jnp.int32)[None, :])
+    wts = jnp.zeros((64, 8), dtype=jnp.float32).at[:30].set(0.125)
+    packed = moe_mod.fast_pack_tp4_tiles_with_inv(
+        x_i8, x_sc, ids, wts, n_experts=16, max_tiles=32, tile_rows=32
+    )
+    tok_slot_idx, tok_slot_valid = packed[-2], packed[-1]
+    padded_idxs = np.asarray(tok_slot_idx)[~np.asarray(tok_slot_valid)]
+    assert padded_idxs.size == 34 * 8
+    assert len(set(padded_idxs.tolist())) > 64, "Invalid gather indices must spread across slots, not pile on 0"

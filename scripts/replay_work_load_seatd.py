@@ -580,6 +580,7 @@ def build_seatd_commands(
     permission_mode: str = "auto",
     allowed_tools: str = ALLOWED_READONLY_TOOLS,
     disallowed_tools: str = DISALLOWED_MUTATING_TOOLS,
+    direct_endpoint: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build `(declare_cmd, launch_cmd)` for a real Claude Code seat via seatd.
 
@@ -611,6 +612,14 @@ def build_seatd_commands(
         env_ctx,
         "--json",
     ]
+    if direct_endpoint:
+        ep = direct_endpoint.rstrip("/")
+        declare_cmd.extend([
+            "--env",
+            f"ANTHROPIC_BASE_URL={ep}",
+            "--env",
+            "ANTHROPIC_AUTH_TOKEN=local-bench",
+        ])
     if if_absent:
         declare_cmd.append("--if-absent")
     if seat_group:
@@ -637,7 +646,11 @@ def build_seatd_commands(
     if resume_seeded:
         launch_cmd = ["seatd", "resume", spec.seat_name, "--session", session_id, "--json"]
     else:
-        launch_cmd = ["seatd", "start", spec.seat_name, "--env", env_ctx, "--json"]
+        launch_cmd = ["seatd", "start", spec.seat_name, "--env", env_ctx]
+        if direct_endpoint:
+            ep = direct_endpoint.rstrip("/")
+            launch_cmd.extend(["--env", f"ANTHROPIC_BASE_URL={ep}", "--env", "ANTHROPIC_AUTH_TOKEN=local-bench"])
+        launch_cmd.append("--json")
     return declare_cmd, launch_cmd
 
 
@@ -4375,6 +4388,7 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                 permission_mode="auto",
                 allowed_tools=SOAK16_ALLOWED_TOOLS,
                 disallowed_tools=SOAK16_DISALLOWED_TOOLS,
+                direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
             )
             p0 = soak16_prompt_for_turn(spec, 0, sample_clone, lane_index=idx)
             print(
@@ -4441,12 +4455,15 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
             _cleanup_soak16_artifacts()
             return 2
 
-    routing_ok, routing_detail = verify_seatd_routing(args.model, args.server_url)
+    if getattr(args, "direct_endpoint", False):
+        routing_ok, routing_detail = True, f"direct Anthropic endpoint {args.server_url} (model={args.model})"
+    else:
+        routing_ok, routing_detail = verify_seatd_routing(args.model, args.server_url)
     if not routing_ok:
         print(f"ERROR: {routing_detail}", file=sys.stderr)
         _cleanup_soak16_artifacts()
         return 2
-    print(f"[soak16:preflight] Verified Splice routing: {routing_detail}")
+    print(f"[soak16:preflight] Verified routing: {routing_detail}")
 
     token_counter = make_production_token_counter(server_url=args.server_url, model_id=args.model)
 
@@ -4544,6 +4561,7 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                 permission_mode="auto",
                 allowed_tools=SOAK16_ALLOWED_TOOLS,
                 disallowed_tools=SOAK16_DISALLOWED_TOOLS,
+                direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
             )
             l_proc = _declare_and_launch_seat_guarded(spec, d_cmd, l_cmd, lr, ctx_label="active")
             if l_proc is None:
@@ -4664,6 +4682,7 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
                     permission_mode="auto",
                     allowed_tools=SOAK16_ALLOWED_TOOLS,
                     disallowed_tools=SOAK16_DISALLOWED_TOOLS,
+                    direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
                 )
                 l_proc = _declare_and_launch_seat_guarded(
                     spec, d_cmd, l_cmd, lr, ctx_label=f"cold rot {rot_idx}"
@@ -4886,6 +4905,7 @@ def run_replay(args: argparse.Namespace) -> int:
                 resume_seeded=(spec.seeded_history_tokens > 0),
                 add_dir=sandbox_dir,
                 if_absent=not args.force_clean_prefix,
+                direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
             )
             sample_prompt = _prompt_for_lane(spec, 0, corpus, idx + 1)
             print(
@@ -4926,7 +4946,10 @@ def run_replay(args: argparse.Namespace) -> int:
             _cleanup_temp_files()
             return 2
 
-    routing_ok, routing_detail = verify_seatd_routing(args.model, args.server_url)
+    if getattr(args, "direct_endpoint", False):
+        routing_ok, routing_detail = True, f"direct Anthropic endpoint {args.server_url} (model={args.model})"
+    else:
+        routing_ok, routing_detail = verify_seatd_routing(args.model, args.server_url)
     if not routing_ok:
         print(f"ERROR: {routing_detail}", file=sys.stderr)
         _cleanup_temp_files()
@@ -4985,6 +5008,7 @@ def run_replay(args: argparse.Namespace) -> int:
                     resume_seeded=resume_seeded,
                     add_dir=sandbox_dir,
                     if_absent=True,
+                    direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
                 )
                 d_proc = _run_cmd(declare_cmd, timeout=30.0, env=launch_env)
                 if d_proc.returncode != 0:
@@ -5203,6 +5227,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--force-clean-prefix", action="store_true", help="Stop/undeclare pre-existing seats with the same --seat-prefix before starting")
     ap.add_argument("--report-dir", default=str(REPO_ROOT / "reports"), help="Directory for JSON + Markdown reports")
     ap.add_argument("--keep-seats", action="store_true", help="Do not stop/undeclare seats or remove temp transcripts")
+    ap.add_argument("--direct-endpoint", action="store_true", help="Route seats directly to loopback --server-url via seatd --endpoint + ANTHROPIC_BASE_URL (skipping splice.toml)")
     ap.add_argument("--dry-run", action="store_true", help="Validate plan, snapshot parsing, and seatd commands without starting seats")
     return ap.parse_args(argv)
 

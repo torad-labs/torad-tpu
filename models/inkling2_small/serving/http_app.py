@@ -6400,7 +6400,7 @@ def run_v3_gguf_server(
     log_level: str,
     draft_depth: int = 7,
     idle_offload_ttl_s: float = 1800.0,
-    host_kv_gb: float = 128.0,
+    host_kv_gb: float = 224.0,
     kv_disk_cache_dir: Optional[str] = None,
     kv_disk_gb: float = 256.0,
     system_prefix_file: Optional[str] = None,
@@ -6686,7 +6686,7 @@ def run_v3_gguf_server(
 
     if staged:
         bg_workers_env = os.environ.get("TORAD_TPU_BG_WARMUP_WORKERS", "").strip()
-        bg_workers = max(1, int(bg_workers_env)) if bg_workers_env.isdigit() else 1
+        bg_workers = max(1, int(bg_workers_env)) if bg_workers_env.isdigit() else 2
         sec_kw: dict[str, Any] = {
             "tier": "secondary",
             "run_dummy_exec": False,

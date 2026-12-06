@@ -2500,8 +2500,12 @@ def fast_pack_tp4_tiles_with_inv(
     sorted_tok = order // jnp.int32(k_top)
     sorted_valid = sorted_exp < jnp.int32(n_experts)
 
-    counts = jnp.zeros((n_experts + 1,), dtype=jnp.int32).at[sorted_exp].add(sorted_valid.astype(jnp.int32))
-    exp_counts = counts[:n_experts]
+    counts = (
+        jnp.zeros((n_experts,), dtype=jnp.int32)
+        .at[jnp.where(sorted_valid, sorted_exp, jnp.int32(n_experts))]
+        .add(jnp.int32(1), mode="drop")
+    )
+    exp_counts = counts
     exp_tiles = (exp_counts + tile_rows - 1) // tile_rows
     exp_tile_start = jnp.cumsum(exp_tiles) - exp_tiles
     exp_assign_start = jnp.cumsum(exp_counts) - exp_counts
@@ -2512,28 +2516,28 @@ def fast_pack_tp4_tiles_with_inv(
     row_in_tile = rank_in_exp % tile_rows
 
     keep = sorted_valid & (tile_idx < max_tiles)
-    buf_slots = max_tiles * tile_rows + 1
-    flat_dst = jnp.where(keep, tile_idx * tile_rows + row_in_tile, max_tiles * tile_rows)
+    total_slots = max_tiles * tile_rows
+    flat_dst = jnp.where(keep, tile_idx * tile_rows + row_in_tile, jnp.int32(total_slots))
 
     dst_tok = (
-        jnp.full((buf_slots,), n_tok, dtype=jnp.int32)
+        jnp.full((total_slots,), n_tok, dtype=jnp.int32)
         .at[flat_dst]
-        .set(jnp.where(keep, sorted_tok, n_tok))[:-1]
+        .set(sorted_tok, mode="drop")
     )
     dst_rw = (
-        jnp.zeros((buf_slots,), dtype=jnp.float32)
+        jnp.zeros((total_slots,), dtype=jnp.float32)
         .at[flat_dst]
-        .set(jnp.where(keep, sorted_rw, jnp.float32(0.0)))[:-1]
+        .set(sorted_rw, mode="drop")
     )
 
     active_e_mask = exp_counts > 0
     n_runs = jnp.sum(active_e_mask.astype(jnp.int32))
     run_pos = jnp.cumsum(active_e_mask.astype(jnp.int32)) - 1
-    dst_run = jnp.where(active_e_mask, run_pos, n_experts)
+    dst_run = jnp.where(active_e_mask, run_pos, jnp.int32(n_experts))
     e_arange = jnp.arange(n_experts, dtype=jnp.int32)
-    u_eid = jnp.zeros((n_experts + 1,), dtype=jnp.int32).at[dst_run].set(e_arange)[:n_experts]
-    u_t0 = jnp.zeros((n_experts + 1,), dtype=jnp.int32).at[dst_run].set(exp_tile_start)[:n_experts]
-    u_cnt = jnp.zeros((n_experts + 1,), dtype=jnp.int32).at[dst_run].set(exp_tiles)[:n_experts]
+    u_eid = jnp.zeros((n_experts,), dtype=jnp.int32).at[dst_run].set(e_arange, mode="drop")
+    u_t0 = jnp.zeros((n_experts,), dtype=jnp.int32).at[dst_run].set(exp_tile_start, mode="drop")
+    u_cnt = jnp.zeros((n_experts,), dtype=jnp.int32).at[dst_run].set(exp_tiles, mode="drop")
 
     x_i8_pad = jnp.pad(x_i8, ((0, 1), (0, 0)))
     x_sc_pad = jnp.pad(x_sc, ((0, 1),))
@@ -2548,11 +2552,14 @@ def fast_pack_tp4_tiles_with_inv(
         .reshape(n_tok, k_top)
     )
     tok_slot_valid = inv_raw >= 0
-    tok_slot_idx = jnp.maximum(inv_raw, 0)
+    # Spread invalid gather indices across distinct HBM slots instead of clamping all padded
+    # tokens onto slot 0 (which causes a 2.1x HBM bank-conflict slowdown when n_valid < T).
+    spread_idx = (jnp.arange(n_assign, dtype=jnp.int32).reshape(n_tok, k_top)) % jnp.int32(total_slots)
+    tok_slot_idx = jnp.where(tok_slot_valid, inv_raw, spread_idx)
     tile_exp = (
-        jnp.zeros((max_tiles + 1,), dtype=jnp.int32)
-        .at[jnp.where(keep, tile_idx, max_tiles)]
-        .set(safe_exp)[:-1]
+        jnp.zeros((max_tiles,), dtype=jnp.int32)
+        .at[jnp.where(keep, tile_idx, jnp.int32(max_tiles))]
+        .set(safe_exp, mode="drop")
     )
     num_active_tiles = jnp.sum(exp_tiles)
     return (
@@ -4056,16 +4063,19 @@ def w4a8_moe_tp4_in_vmem_pallas(
 # `TORAD_TPU_MOE_PROLOGUE_QUANT` (below).
 _DEDUP_PROLOGUE_QUANT_MAX_TOKENS = 128
 
-# Serving opt-in for the prologue-quantized kernel. `moe_tp4_w4a8_forward` runs inside jit, so this is read
+# Serving toggle for the prologue-quantized kernel. `moe_tp4_w4a8_forward` runs inside jit, so this is read
 # once when the module is imported (before warmup traces any program) and is a constant while tracing:
-# nothing reads the environment per step or per token. Changing it needs a process restart, so every shape
-# warmup compiles is the shape serving dispatches. Unset or anything but `1` keeps the default kernel.
+# nothing reads the environment per step or per token. Default ON across all silicon-verified TP=4 shapes
+# (`T in (24, 32, 48, 64, 96, 128)`, bit-exact `max_abs_diff = 0.0`); set `0`/`false`/`off`/`no` to disable.
 _PROLOGUE_QUANT_ENV = "TORAD_TPU_MOE_PROLOGUE_QUANT"
 
 
 def _prologue_quant_opt_in_from_env(environ: Mapping[str, str] | None = None) -> bool:
     environ = os.environ if environ is None else environ
-    return environ.get(_PROLOGUE_QUANT_ENV, "").strip() == "1"
+    raw = environ.get(_PROLOGUE_QUANT_ENV, "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return True
 
 
 _PROLOGUE_QUANT_OPT_IN: bool = _prologue_quant_opt_in_from_env()
@@ -5592,11 +5602,12 @@ def moe_tp4_w4a8_forward(
             )
         y_flat = y_tiles.reshape(eff_max_tiles * eff_tr, d_dim)
         # Vectorized XLA gather-reduce beats SparseCore gather-reduce by 1.3x-1.5x across T=512..2048 on v5p.
+        # Mask in bf16 before f32 cast (NaN-safe select) with spread invalid indices to avoid HBM bank conflicts.
         y_tok_k = jnp.where(
             tok_slot_valid[:, :, None],
-            y_flat[tok_slot_idx].astype(jnp.float32),
-            jnp.float32(0.0),
-        )
+            y_flat[tok_slot_idx],
+            jnp.bfloat16(0.0),
+        ).astype(jnp.float32)
         local_bf16 = jnp.sum(y_tok_k, axis=1, dtype=jnp.float32).astype(jnp.bfloat16)
 
     if axis_name is not None:
