@@ -99,6 +99,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/kernels/global_attn_concurrent_v4.py",
         "models/inkling2_small/kernels/ici_overlap.py",
         "models/inkling2_small/kernels/inplace_kv_router.py",
+        "models/inkling2_small/kernels/moe_mixed_w3w4.py",
         "models/inkling2_small/kernels/moe_w4a8.py",
         "models/inkling2_small/kernels/quest_sparse_kv.py",
         "models/inkling2_small/kernels/sparsecore_moe.py",

@@ -2743,6 +2743,8 @@ def global_paged_attention_v3(
     near_v_sc: jax.Array | None = None,
     near_ring_pos: jax.Array | None = None,
     far_block_tables: jax.Array | None = None,
+    v_means_rot: jax.Array | None = None,
+    v_is_fwht_rotated: bool = False,
 ) -> jax.Array:
     """Exact Inkling 2 global paged attention supporting `qg=1`, `qg=8` (DSpark verify-8), & 291K+.
 
@@ -2770,12 +2772,14 @@ def global_paged_attention_v3(
 
     # MaxKernel Iter-2 2.01x checks-on two-stage concurrent global paged attention fast path
     # (1.14x-1.24x at B=1, 1.37x-1.59x at B=4..8, 1.94x-2.21x at B=16..32; max_abs_diff=6e-5).
+    # Also handles asymmetric `K=INT8, V=FoR+FWHT-INT4` (`k8v4_for`) natively in Stage 1 + Stage 2!
     eff_v4_pallas = _should_use_pallas(use_pallas)
+    is_asymmetric_k8v4 = (k_pages.dtype == jnp.int8) and (v_pages.dtype == jnp.int4)
     if (
-        eff_v4_pallas
-        and not _is_tpu_interpret_active()
+        (eff_v4_pallas or is_asymmetric_k8v4 or (v_means_rot is not None) or v_is_fwht_rotated)
+        and (not _is_tpu_interpret_active() or is_asymmetric_k8v4 or (v_means_rot is not None) or v_is_fwht_rotated)
         and k_pages.dtype in (jnp.int8, jnp.int4)
-        and v_pages.dtype == k_pages.dtype
+        and (v_pages.dtype == k_pages.dtype or is_asymmetric_k8v4)
         and near_k_ring is None
         and q_unrotated is None
         and not unrotate_far_acc_fwht
@@ -2788,7 +2792,7 @@ def global_paged_attention_v3(
         and block_tables.ndim == 2
         and (far_block_tables is None or far_block_tables.ndim == 2)
         and g_ratio <= 64
-        and not (bsz == 1 and h_kv == 1)
+        and not (bsz == 1 and h_kv == 1 and eff_v4_pallas and not is_asymmetric_k8v4)
     ):
         from models.inkling2_small.kernels.global_attn_concurrent_v4 import (
             global_paged_attention_concurrent_v4,
@@ -2797,8 +2801,10 @@ def global_paged_attention_v3(
             q, r, sinks, rel_bias_w, k_pages, v_pages, k_scales, v_scales,
             block_tables, q_positions, seq_lens,
             k_new=k_new, v_new=v_new, layer_idx=layer_idx, num_splits=num_splits,
-            shared_prefix_pages=shared_prefix_pages, use_pallas=True, gate=gate,
+            shared_prefix_pages=shared_prefix_pages, use_pallas=eff_v4_pallas, gate=gate,
             far_block_tables=far_block_tables,
+            v_means_rot=v_means_rot,
+            v_is_fwht_rotated=bool(v_is_fwht_rotated),
         )
 
     q_h = q.reshape(bsz, q_len, h_kv, g_ratio, head_dim).transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, q_grp, head_dim)

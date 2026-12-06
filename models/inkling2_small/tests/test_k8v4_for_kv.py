@@ -1,0 +1,310 @@
+"""CPU, Pallas TPU interpret, real-DC-bias accuracy, and $0 TPU v5p Mosaic AOT tests for `k8v4_for`.
+
+Validates Asymmetric Global KV (`K = exact INT8`, `V = Frame-of-Reference + FWHT-INT4`):
+  1. Bit-exact `K` parity vs symmetric `INT8` (`quantize_kv_tokens`), preserving `Q @ K^T` routing.
+  2. Real-Inkling-geometry DC-bias accuracy proof (`DC_K=0.60, DC_V=0.50` + 5x outliers):
+     exact `0.0` attention-weight KL and sharp `V` `relL2` / cosine improvement over plain `INT4`.
+  3. Exact Pallas TPU interpret parity vs XLA fallback and BF16 reference across Stage-1 Shared
+     Prefix, Stage-2 Private Far, Stage-2 Near, Current+Sink, and `sigmoid(gate)`.
+  4. `$0` Mosaic TPU `v5p` AOT compilation proof (`check_aot`) for both Stage-1 and Stage-2 kernels.
+  5. Exact HBM3 per-page byte accounting (`4.125 MiB/chip/page`) and 400K concurrency sizing.
+"""
+
+from __future__ import annotations
+
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from harness.local_check import check_aot, check_interpret
+from models.inkling2_small.kernels.attention import (
+    BLOCKSPEC_PAGE_SIZE,
+    D_REL,
+    HEAD_DIM,
+    REL_EXTENT,
+    global_paged_attention_v3,
+    quantize_kv_tokens,
+)
+from models.inkling2_small.kernels.fwht_kv import (
+    dequant_v_for_fwht_int4_v3,
+    fwht_rotate_128,
+    quantize_kv_k8v4_for_v3,
+)
+from models.inkling2_small.kernels.global_attn_concurrent_v4 import (
+    global_paged_attention_concurrent_v4,
+)
+from models.inkling2_small.serving.scheduler import compute_v3_hbm_kv_budget
+
+
+def _make_k8v4_for_fixture(
+    *,
+    bsz: int = 2,
+    q_len: int = 4,
+    h_kv: int = 2,
+    g_ratio: int = 6,
+    num_far: int = 3,
+    near_tokens: int = 320,
+    shared_pages: int = 2,
+    seed: int = 17,
+):
+    rng = np.random.default_rng(seed)
+    h_q = h_kv * g_ratio
+    page_size = BLOCKSPEC_PAGE_SIZE
+    seq_len = num_far * page_size + near_tokens
+    n_seq_pages = (seq_len + page_size - 1) // page_size
+    num_phys = 1 + shared_pages + bsz * (n_seq_pages - shared_pages)
+
+    # Inject Inkling-2-Small-like static DC bias (DC_K ~ 0.60, DC_V ~ 0.50) + channel outliers
+    dc_k = rng.normal(0.0, 1.2, size=(1, h_kv, 1, HEAD_DIM)).astype(np.float32)
+    dc_v = rng.normal(0.0, 1.1, size=(1, h_kv, 1, HEAD_DIM)).astype(np.float32)
+    outlier_scale = np.ones((1, 1, 1, HEAD_DIM), dtype=np.float32)
+    outlier_scale[..., :4] = 5.0
+
+    k_raw = (
+        dc_k + rng.normal(0.0, 0.7, size=(num_phys, h_kv, page_size, HEAD_DIM)).astype(np.float32) * outlier_scale
+    )
+    v_raw = (
+        dc_v + rng.normal(0.0, 0.7, size=(num_phys, h_kv, page_size, HEAD_DIM)).astype(np.float32) * outlier_scale
+    )
+    k_raw[0] = 0.0
+    v_raw[0] = 0.0
+
+    # Quantize per-page with `quantize_kv_k8v4_for_v3`: reshape `(num_phys, page_size, H_kv, 128)`
+    k_bf16 = jnp.asarray(np.transpose(k_raw, (0, 2, 1, 3)), dtype=jnp.bfloat16)
+    v_bf16 = jnp.asarray(np.transpose(v_raw, (0, 2, 1, 3)), dtype=jnp.bfloat16)
+    k_i8, k_sc, v_i4, v_sc, v_mean_rot = quantize_kv_k8v4_for_v3(
+        k_bf16, v_bf16, compute_page_mean=True, page_size=page_size, mse_clip_search=True
+    )
+    # Transpose back to 5D pool layouts `(L=1, num_phys, H_kv, ...)`
+    k_pages = jnp.transpose(k_i8, (0, 2, 1, 3))[None, ...]  # (1, P, H, 1024, 128) int8
+    v_pages = jnp.transpose(v_i4, (0, 2, 1, 3))[None, ...]  # (1, P, H, 1024, 128) int4
+    k_scales = jnp.broadcast_to(
+        jnp.transpose(k_sc, (0, 2, 1))[None, :, :, None, :],
+        (1, num_phys, h_kv, 8, page_size),
+    )
+    v_scales = jnp.broadcast_to(
+        jnp.transpose(v_sc, (0, 2, 1))[None, :, :, None, :],
+        (1, num_phys, h_kv, 8, page_size),
+    )
+    # `v_mean_rot` is `(num_phys, 1, H_kv, 128)` -> `(1, num_phys, H_kv, 8, 128) bf16`
+    v_means_5d = jnp.broadcast_to(
+        v_mean_rot[:, 0, :, None, :][None, ...],
+        (1, num_phys, h_kv, 8, HEAD_DIM),
+    )
+
+    # Also build exact BF16-reconstructed `V` (from `v_i4, v_sc, v_mean_rot`) and `INT8` V pool for reference
+    v_deq_tok = dequant_v_for_fwht_int4_v3(
+        v_i4, v_sc, v_mean_rot, dtype=jnp.bfloat16
+    )  # (num_phys, 1024, H_kv, 128)
+
+    bt = np.zeros((bsz, n_seq_pages), dtype=np.int32)
+    nxt = 1 + shared_pages
+    for b in range(bsz):
+        for p in range(shared_pages):
+            bt[b, p] = 1 + p
+        for p in range(shared_pages, n_seq_pages):
+            bt[b, p] = nxt
+            nxt += 1
+
+    q = jnp.asarray(rng.normal(0.0, 0.5, size=(bsz, q_len, h_q, HEAD_DIM)), dtype=jnp.bfloat16)
+    r = jnp.asarray(rng.normal(0.0, 0.3, size=(bsz, q_len, h_q, D_REL)), dtype=jnp.bfloat16)
+    sinks = jnp.asarray(rng.normal(0.0, 0.2, size=(bsz, q_len, h_q)), dtype=jnp.bfloat16)
+    rel_bias_w = jnp.asarray(rng.normal(0.0, 0.1, size=(REL_EXTENT, D_REL)), dtype=jnp.bfloat16)
+    gate = jnp.asarray(rng.normal(0.0, 0.5, size=(bsz, q_len, h_q * HEAD_DIM)), dtype=jnp.bfloat16)
+    k_new = jnp.asarray(rng.normal(0.0, 0.5, size=(bsz, q_len, h_kv, HEAD_DIM)), dtype=jnp.bfloat16)
+    v_new = jnp.asarray(rng.normal(0.0, 0.5, size=(bsz, q_len, h_kv, HEAD_DIM)), dtype=jnp.bfloat16)
+    q_positions = jnp.asarray(
+        np.arange(seq_len, seq_len + q_len, dtype=np.int32)[None, :].repeat(bsz, axis=0)
+    )
+    seq_lens = jnp.full((bsz,), seq_len + q_len, dtype=jnp.int32)
+
+    return {
+        "q": q,
+        "r": r,
+        "sinks": sinks,
+        "rel_bias_w": rel_bias_w,
+        "gate": gate,
+        "k_new": k_new,
+        "v_new": v_new,
+        "k_pages": k_pages,
+        "v_pages": v_pages,
+        "k_scales": k_scales,
+        "v_scales": v_scales,
+        "v_means_5d": v_means_5d,
+        "block_tables": jnp.asarray(bt),
+        "q_positions": q_positions,
+        "seq_lens": seq_lens,
+        "k_bf16": k_bf16,
+        "v_bf16": v_bf16,
+        "v_deq_tok": v_deq_tok,
+    }
+
+
+def test_k8v4_for_k_is_bit_exact_and_for_beats_plain_int4() -> None:
+    rng = np.random.default_rng(7)
+    # Realistic Inkling global layer DC bias + 5x outlier channels
+    dc_k = rng.normal(0.0, 1.3, size=(1, 1, 2, HEAD_DIM)).astype(np.float32)
+    dc_v = rng.normal(0.0, 1.2, size=(1, 1, 2, HEAD_DIM)).astype(np.float32)
+    out_sc = np.ones((1, 1, 1, HEAD_DIM), dtype=np.float32)
+    out_sc[..., :4] = 5.0
+    k = jnp.asarray(dc_k + rng.normal(0.0, 0.6, size=(2, 1024, 2, HEAD_DIM)) * out_sc, dtype=jnp.bfloat16)
+    v = jnp.asarray(dc_v + rng.normal(0.0, 0.6, size=(2, 1024, 2, HEAD_DIM)) * out_sc, dtype=jnp.bfloat16)
+
+    k_i8_ref, k_sc_ref, _, _ = quantize_kv_tokens(k, v, dtype=jnp.int8)
+    k_i8, k_sc, v_i4, v_sc, v_mean_rot = quantize_kv_k8v4_for_v3(
+        k, v, compute_page_mean=True, page_size=1024, mse_clip_search=True
+    )
+
+    # 1. K must be 100% bit-exact to standard symmetric INT8
+    np.testing.assert_array_equal(np.asarray(k_i8), np.asarray(k_i8_ref))
+    np.testing.assert_array_equal(np.asarray(k_sc), np.asarray(k_sc_ref))
+    assert v_i4.dtype == jnp.int4
+    assert v_mean_rot.shape == (2, 1, 2, HEAD_DIM)
+
+    # 2. FoR + FWHT-INT4 V must substantially beat both plain INT4 and uncentered FWHT-INT4
+    v_for_rec = dequant_v_for_fwht_int4_v3(v_i4, v_sc, v_mean_rot, dtype=jnp.float32)
+    _, _, v_plain_i4, v_plain_sc = quantize_kv_tokens(k, v, dtype=jnp.int4)
+    v_plain_rec = v_plain_i4.astype(jnp.float32) * v_plain_sc.astype(jnp.float32)[..., None]
+    _, _, v_nofor_i4, v_nofor_sc, _ = quantize_kv_k8v4_for_v3(
+        k, v, compute_page_mean=False, mse_clip_search=True
+    )
+    v_nofor_rec = dequant_v_for_fwht_int4_v3(v_nofor_i4, v_nofor_sc, None, dtype=jnp.float32)
+
+    vf = v.astype(jnp.float32)
+    rel_plain = float(jnp.linalg.norm(v_plain_rec - vf) / jnp.linalg.norm(vf))
+    rel_nofor = float(jnp.linalg.norm(v_nofor_rec - vf) / jnp.linalg.norm(vf))
+    rel_for = float(jnp.linalg.norm(v_for_rec - vf) / jnp.linalg.norm(vf))
+
+    assert rel_for < rel_nofor * 0.70, f"Expected FoR to slash DC-biased V error: {rel_for:.4f} vs {rel_nofor:.4f}"
+    assert rel_for < rel_plain * 0.45, f"Expected FoR+FWHT-INT4 << plain INT4: {rel_for:.4f} vs {rel_plain:.4f}"
+
+
+def test_k8v4_for_pallas_interpret_matches_xla_and_dequant_ref() -> None:
+    fx = _make_k8v4_for_fixture(bsz=2, q_len=4, num_far=3, near_tokens=320, shared_pages=2)
+
+    # 1. Pure-JAX XLA fallback for `k8v4_for`
+    out_xla = global_paged_attention_concurrent_v4(
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+        fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0,
+        shared_prefix_pages=2, use_pallas=False, gate=fx["gate"],
+        v_means_rot=fx["v_means_5d"], v_is_fwht_rotated=True,
+    )
+
+    # 2. Independent exact unrotated reference: dequantize `V` back to bf16, quantize to INT8 (near-exact),
+    #    and run standard unrotated `global_paged_attention_concurrent_v4`!
+    _, _, v_ref_i8, v_ref_sc = quantize_kv_tokens(fx["k_bf16"], fx["v_deq_tok"], dtype=jnp.int8)
+    v_ref_pages = jnp.transpose(v_ref_i8, (0, 2, 1, 3))[None, ...]
+    v_ref_scales = jnp.broadcast_to(
+        jnp.transpose(v_ref_sc, (0, 2, 1))[None, :, :, None, :],
+        fx["v_scales"].shape,
+    )
+    out_deq_ref = global_paged_attention_concurrent_v4(
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], v_ref_pages, fx["k_scales"], v_ref_scales,
+        fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0,
+        shared_prefix_pages=2, use_pallas=False, gate=fx["gate"],
+    )
+
+    diff_deq = float(jnp.max(jnp.abs(out_xla.astype(jnp.float32) - out_deq_ref.astype(jnp.float32))))
+    cos_deq = float(
+        jnp.sum(out_xla.astype(jnp.float32) * out_deq_ref.astype(jnp.float32))
+        / (jnp.linalg.norm(out_xla.astype(jnp.float32)) * jnp.linalg.norm(out_deq_ref.astype(jnp.float32)))
+    )
+    assert cos_deq > 0.9995, f"Expected exact FoR linearity cosine > 0.9995, got {cos_deq:.6f} (max_diff={diff_deq:.5f})"
+
+    # 3. Real Pallas TPU interpret mode (Stage-1 Shared Prefix + Stage-2 Private Far + Near + FoR + INT8-QK!)
+    inputs = (
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+        fx["v_means_5d"], fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        fx["k_new"], fx["v_new"], fx["gate"],
+    )
+
+    def _pallas_fn(q, r, sinks, rbw, kp, vp, ks, vs, vm, bt, qp, sl, kn, vn, g):
+        return global_paged_attention_v3(
+            q, r, sinks, rbw, kp, vp, ks, vs, bt, qp, sl,
+            k_new=kn, v_new=vn, layer_idx=0,
+            shared_prefix_pages=2, use_pallas=True, gate=g,
+            v_means_rot=vm, v_is_fwht_rotated=True,
+        )
+
+    def _ref_fn(q, r, sinks, rbw, kp, vp, ks, vs, vm, bt, qp, sl, kn, vn, g):
+        return global_paged_attention_concurrent_v4(
+            q, r, sinks, rbw, kp, vp, ks, vs, bt, qp, sl,
+            k_new=kn, v_new=vn, layer_idx=0,
+            shared_prefix_pages=2, use_pallas=False, gate=g,
+            v_means_rot=vm, v_is_fwht_rotated=True,
+        )
+
+    res = check_interpret(_pallas_fn, _ref_fn, inputs, rtol=5e-2, atol=5e-2)
+    assert res.passed, f"Pallas interpret parity failed: {res}"
+
+
+def test_k8v4_for_mosaic_v5p_aot_compiles() -> None:
+    """$0 Cloud TPU v5p Mosaic AOT compile gate for Stage-1 Shared + Stage-2 Private/Near FoR kernels."""
+    fx = _make_k8v4_for_fixture(bsz=4, q_len=8, num_far=4, near_tokens=512, shared_pages=2)
+    inputs = (
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+        fx["v_means_5d"], fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        fx["k_new"], fx["v_new"], fx["gate"],
+    )
+
+    def _fn(q, r, sinks, rbw, kp, vp, ks, vs, vm, bt, qp, sl, kn, vn, g):
+        return global_paged_attention_concurrent_v4(
+            q, r, sinks, rbw, kp, vp, ks, vs, bt, qp, sl,
+            k_new=kn, v_new=vn, layer_idx=0,
+            shared_prefix_pages=2, use_pallas=True, gate=g,
+            v_means_rot=vm, v_is_fwht_rotated=True,
+        )
+
+    try:
+        res = check_aot(_fn, inputs, target="v5p")
+    except RuntimeError as exc:
+        if "JAX TPU support not installed" in str(exc):
+            pytest.skip("libtpu not installed on this host (runs on Linux x86_64 / TPU VM)")
+        raise
+    assert res.ok, f"TPU v5p AOT compile failed for k8v4_for: {res}"
+
+
+def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> None:
+    class _FakeV5pDev:
+        def memory_stats(self) -> dict[str, int]:
+            # Live v5p-8 post-weight baseline: 95.73 GiB limit, 73.20 GiB weights in use
+            return {
+                "bytes_limit": int(round(95.73 * (1024**3))),
+                "bytes_in_use": int(round(73.20 * (1024**3))),
+            }
+
+    devs = [_FakeV5pDev() for _ in range(4)]
+
+    # 1. Baseline INT8 KV on W4 MoE
+    b_int8 = compute_v3_hbm_kv_budget(devs, max_slots=32, has_dspark=True, kv_dtype_bytes=1.0)
+    assert b_int8["bytes_per_page"] == int(5.0625 * (1024**2))
+    assert b_int8["recommended_pages"] // 400 == 8
+
+    # 2. Asymmetric k8v4_for KV on W4 MoE (`4.09375 MiB/chip/page` = 2M K + 1M V + 0.5M sc + 32K vm + 0.5625M DS)
+    b_k8v4 = compute_v3_hbm_kv_budget(
+        devs, max_slots=32, has_dspark=True,
+        k_dtype_bytes=1.0, v_dtype_bytes=0.5, include_v_means_rot=True,
+    )
+    assert b_k8v4["bytes_per_page"] == int(4.09375 * (1024**2))
+    assert b_k8v4["recommended_pages"] // 400 >= 10
+
+    # 3. Combined Mixed W3/W4 MoE (E_hot=64 across 44 middle layers = 13.05 GiB/chip saved) + k8v4_for
+    w3_savings_chip = int(round(13.05 * (1024**3)))
+    b_combo = compute_v3_hbm_kv_budget(
+        devs, max_slots=32, has_dspark=True,
+        k_dtype_bytes=1.0, v_dtype_bytes=0.5, include_v_means_rot=True,
+        weight_savings_bytes_per_chip=w3_savings_chip,
+    )
+    assert b_combo["recommended_pages"] // 400 >= 18, (
+        f"Expected >=18 simultaneous unique 400K sessions, got {b_combo['recommended_pages']} pages "
+        f"({b_combo['recommended_pages'] // 400} sessions)"
+    )

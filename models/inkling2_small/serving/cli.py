@@ -22,8 +22,8 @@ from models.inkling2_small.serving.compaction_guard import (
     resolve_advertised_context,
 )
 
-KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
-KV_MODE_CLI_CHOICES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4", "auto")
+KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4", "k8v4_for")
+KV_MODE_CLI_CHOICES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4", "k8v4_for", "auto")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
 DEFAULT_MAX_CONTEXT = DEFAULT_PHYSICAL_MAX_CONTEXT  # 432 * 1024 = 442,368 (+32K compaction headroom above 400K)

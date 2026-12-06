@@ -4443,6 +4443,10 @@ def compute_v3_hbm_kv_budget(
     shard_post_conv: bool = False,
     hybrid_near_ring_size: int = 2048,
     vision_bytes_per_chip: int = 0,
+    k_dtype_bytes: float | None = None,
+    v_dtype_bytes: float | None = None,
+    include_v_means_rot: bool = False,
+    weight_savings_bytes_per_chip: int = 0,
 ) -> dict[str, Any]:
     """Compute exact per-chip TPU HBM3 byte accounting and recommended `global_kv_pages`.
 
@@ -4498,19 +4502,27 @@ def compute_v3_hbm_kv_budget(
         dspark_state_bytes = 0
 
     # 3. Exact per-page paged KV bytes per chip (GlobalKVPoolV3 + optional DSpark Layer-2 INT8):
-    #    - main k_pages  + v_pages:  2 * num_global_layers * h_kv * page_size * head_dim * kv_dtype_bytes
+    #    - main k_pages  + v_pages:  num_global_layers * h_kv * page_size * head_dim * (k_bytes + v_bytes)
     #    - main k_scales + v_scales: 2 * num_global_layers * h_kv * 8 * page_size * 2 (bf16)
+    #    - optional FoR v_means_rot: num_global_layers * h_kv * 8 * head_dim * 2 (bf16 = 64 KiB/page)
     #    - dspark L2 k/v + scales:   2 * h_kv * page_size * head_dim * 1 + 2 * h_kv * 8 * page_size * 2
+    eff_k_b = float(kv_dtype_bytes) if k_dtype_bytes is None else float(k_dtype_bytes)
+    eff_v_b = float(kv_dtype_bytes) if v_dtype_bytes is None else float(v_dtype_bytes)
     kv_data_per_page = int(
-        round(2 * int(num_global_layers) * int(h_kv) * int(page_size) * int(head_dim) * float(kv_dtype_bytes))
+        round(int(num_global_layers) * int(h_kv) * int(page_size) * int(head_dim) * (eff_k_b + eff_v_b))
     )
     kv_scales_per_page = 2 * int(num_global_layers) * int(h_kv) * 8 * int(page_size) * 2
+    v_means_per_page = (
+        int(num_global_layers) * int(h_kv) * 8 * int(head_dim) * 2
+        if include_v_means_rot
+        else 0
+    )
     dspark_kv_per_page = (
         (2 * int(h_kv) * int(page_size) * int(head_dim) + 2 * int(h_kv) * 8 * int(page_size) * 2)
         if has_dspark
         else 0
     )
-    bytes_per_page = kv_data_per_page + kv_scales_per_page + dspark_kv_per_page
+    bytes_per_page = kv_data_per_page + kv_scales_per_page + v_means_per_page + dspark_kv_per_page
     reserve_bytes = int(round(float(reserve_xla_gib) * (1024**3)))
 
     stats: Optional[dict[str, Any]] = None
@@ -4544,7 +4556,7 @@ def compute_v3_hbm_kv_budget(
         }
 
     bytes_limit = int(stats["bytes_limit"])
-    bytes_in_use = int(stats["bytes_in_use"])
+    bytes_in_use = max(0, int(stats["bytes_in_use"]) - max(0, int(weight_savings_bytes_per_chip)))
     available_kv_bytes = (
         bytes_limit
         - bytes_in_use
@@ -4595,6 +4607,10 @@ def recommend_global_kv_pages(
     shard_post_conv: bool = False,
     hybrid_near_ring_size: int = 2048,
     vision_bytes_per_chip: int = 0,
+    k_dtype_bytes: float | None = None,
+    v_dtype_bytes: float | None = None,
+    include_v_means_rot: bool = False,
+    weight_savings_bytes_per_chip: int = 0,
 ) -> int:
     """Recommend `global_kv_pages` from post-weight `devices[0].memory_stats()` HBM3 headroom.
 
@@ -4622,6 +4638,10 @@ def recommend_global_kv_pages(
         shard_post_conv=shard_post_conv,
         hybrid_near_ring_size=hybrid_near_ring_size,
         vision_bytes_per_chip=vision_bytes_per_chip,
+        k_dtype_bytes=k_dtype_bytes,
+        v_dtype_bytes=v_dtype_bytes,
+        include_v_means_rot=include_v_means_rot,
+        weight_savings_bytes_per_chip=weight_savings_bytes_per_chip,
     )
     return int(budget["recommended_pages"])
 

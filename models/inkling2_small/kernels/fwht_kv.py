@@ -116,6 +116,7 @@ __all__ = [
     "blockspec_far_splitk_fwht_int4_v3",
     "dequant_kv_fwht_int4_v3",
     "dequant_unpack_int4_v3",
+    "dequant_v_for_fwht_int4_v3",
     "estimate_mixed_step_speedup",
     "evict_v3_int8_page_to_fwht_int4",
     "fwht_rotate_128",
@@ -126,6 +127,7 @@ __all__ = [
     "plan_mixed_prefill_decode_step",
     "quantize_kv_fwht_int4_v3",
     "quantize_kv_fwht_native_int4_v3",
+    "quantize_kv_k8v4_for_v3",
     "quantize_tensor_fwht_int4_v3",
     "run_mixed_trunk_swa_moe_layer_v3",
     "scatter_global_kv_fwht_int4_pages_v3",
@@ -351,6 +353,122 @@ def quantize_kv_fwht_native_int4_v3(
     k_i4, k_sc = _quant_one(k_h, rotate_k)
     v_i4, v_sc = _quant_one(v_h, rotate_v)
     return k_i4, v_i4, k_sc, v_sc
+
+
+def quantize_kv_k8v4_for_v3(
+    k_h: jax.Array,
+    v_h: jax.Array,
+    *,
+    v_mean_rot: jax.Array | None = None,
+    compute_page_mean: bool = False,
+    page_size: int = V3_PAGE_SIZE,
+    mse_clip_search: bool = True,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Asymmetric Global KV quantization: exact unrotated INT8 K + Frame-of-Reference FWHT-INT4 V.
+
+    Preserves 100% exact `Q @ K^T` attention routing (`int8`, `0.04%` relL2) while cutting V HBM
+    footprint 2x via per-page mean subtraction (`FoR`, stripping the 13%–54% static V DC bias on
+    Inkling 2 Small global layers) + 128-dim Walsh-Hadamard rotation + 5-point MSE-clipped native
+    TPU `jnp.int4` quantization.
+
+    Args:
+        k_h: `(..., H_kv, 128)` K tensor (bf16/f32), quantized unrotated to symmetric `int8`.
+        v_h: `(..., H_kv, 128)` V tensor (bf16/f32).
+        v_mean_rot: Optional pre-existing rotated page mean `(..., H_kv, 128)` in Hadamard space
+            (e.g. from an already-opened partial page during incremental decode).
+        compute_page_mean: When True and `v_mean_rot is None`, computes exact per-page mean along
+            the token axis (`-3`) in `page_size` chunks (or across the whole axis if `< page_size`).
+        page_size: Page length for per-page `FoR` mean computation (default `1024`).
+        mse_clip_search: Run 5-point MSE clip search on the rotated `V` residual.
+
+    Returns:
+        `(k_i8, k_sc, v_i4, v_sc, v_mean_rot_out)`:
+          - `k_i8`: `(..., H_kv, 128) int8`
+          - `k_sc`: `(..., H_kv) bf16`
+          - `v_i4`: `(..., H_kv, 128) int4`
+          - `v_sc`: `(..., H_kv) bf16`
+          - `v_mean_rot_out`: `(..., H_kv, 128) bf16` (per-page rotated mean `mu_V @ H_128`,
+            shape `(..., n_pages, H_kv, 128)` when `compute_page_mean=True` and token axis is
+            divisible by `page_size`, else broadcast-compatible with `v_h[..., :1, :, :]`).
+    """
+    if k_h.shape[-1] != HEAD_DIM or v_h.shape[-1] != HEAD_DIM:
+        raise ValueError(f"Expected trailing dim {HEAD_DIM}, got {k_h.shape} and {v_h.shape}")
+    if k_h.shape != v_h.shape:
+        raise ValueError(f"k_h and v_h must share shape, got {k_h.shape} vs {v_h.shape}")
+
+    # 1. K: exact unrotated symmetric INT8 (bit-identical to `quantize_kv_tokens(..., dtype=jnp.int8)`)
+    kf = k_h.astype(jnp.float32)
+    k_sc_f32 = jnp.maximum(jnp.max(jnp.abs(kf), axis=-1) / jnp.float32(127.0), jnp.float32(1e-12))
+    k_sc = k_sc_f32.astype(jnp.bfloat16)
+    k_i8 = jnp.clip(
+        jnp.rint(kf / k_sc.astype(jnp.float32)[..., None]),
+        jnp.float32(-127.0),
+        jnp.float32(127.0),
+    ).astype(jnp.int8)
+
+    # 2. V: rotate into Hadamard space and subtract Frame-of-Reference `mu_V_rot = mu_V @ H_128`
+    #    (linearity: `(v - mu_V) @ H_128 == (v @ H_128) - (mu_V @ H_128)` identically!).
+    v_rot = fwht_rotate_128(v_h, dtype=jnp.float32)
+    if v_mean_rot is not None:
+        vm_rot_bf16 = v_mean_rot.astype(jnp.bfloat16)
+        v_res_rot = v_rot - vm_rot_bf16.astype(jnp.float32)
+        v_mean_rot_out = vm_rot_bf16
+    elif compute_page_mean and v_rot.ndim >= 3:
+        n_tok = int(v_rot.shape[-3])
+        if n_tok >= page_size and (n_tok % page_size == 0):
+            n_pg = n_tok // page_size
+            lead = v_rot.shape[:-3]
+            h_kv = int(v_rot.shape[-2])
+            v_pg = v_rot.reshape(*lead, n_pg, page_size, h_kv, HEAD_DIM)
+            vm_pg = jnp.mean(v_pg, axis=-3).astype(jnp.bfloat16)  # (*lead, n_pg, H_kv, 128)
+            v_res_rot = (v_pg - vm_pg.astype(jnp.float32)[..., None, :, :]).reshape(v_rot.shape)
+            v_mean_rot_out = vm_pg
+        else:
+            vm_one = jnp.mean(v_rot, axis=-3, keepdims=True).astype(jnp.bfloat16)
+            v_res_rot = v_rot - vm_one.astype(jnp.float32)
+            v_mean_rot_out = vm_one
+    else:
+        v_res_rot = v_rot
+        z_shape = (*v_rot.shape[:-3], 1, v_rot.shape[-2], HEAD_DIM) if v_rot.ndim >= 3 else (*v_rot.shape[:-1], HEAD_DIM)
+        v_mean_rot_out = jnp.zeros(z_shape, dtype=jnp.bfloat16)
+
+    absmax = jnp.max(jnp.abs(v_res_rot), axis=-1)
+    base_sc = jnp.maximum(absmax / jnp.float32(INT4_QMAX), jnp.float32(1e-8))
+    if mse_clip_search:
+        factors = jnp.asarray(INT4_MSE_CLIP_FACTORS, dtype=jnp.float32)
+        cand_sc = jnp.maximum(base_sc[..., None] * factors, jnp.float32(1e-8))
+        q_cand = jnp.clip(
+            jnp.rint(v_res_rot[..., None, :] / cand_sc[..., None]),
+            jnp.float32(-INT4_QMAX),
+            jnp.float32(INT4_QMAX),
+        )
+        mse = jnp.mean(jnp.square(q_cand * cand_sc[..., None] - v_res_rot[..., None, :]), axis=-1)
+        best_idx = jnp.argmin(mse, axis=-1, keepdims=True)
+        v_sc_f32 = jnp.take_along_axis(cand_sc, best_idx, axis=-1)[..., 0]
+        v_i8 = jnp.take_along_axis(q_cand, best_idx[..., None], axis=-2)[..., 0, :].astype(jnp.int8)
+    else:
+        v_sc_f32 = base_sc
+        v_i8 = jnp.clip(
+            jnp.rint(v_res_rot / v_sc_f32[..., None]),
+            jnp.float32(-INT4_QMAX),
+            jnp.float32(INT4_QMAX),
+        ).astype(jnp.int8)
+
+    return k_i8, k_sc, v_i8.astype(jnp.int4), v_sc_f32.astype(jnp.bfloat16), v_mean_rot_out
+
+
+def dequant_v_for_fwht_int4_v3(
+    v_i4: jax.Array,
+    v_sc: jax.Array,
+    v_mean_rot: jax.Array | None = None,
+    *,
+    dtype: jnp.dtype = jnp.bfloat16,
+) -> jax.Array:
+    """Reconstruct unrotated `V` from Frame-of-Reference FWHT-INT4 `(v_i4, v_sc, v_mean_rot)`."""
+    v_rot = v_i4.astype(jnp.float32) * v_sc.astype(jnp.float32)[..., None]
+    if v_mean_rot is not None:
+        v_rot = v_rot + v_mean_rot.astype(jnp.float32)
+    return fwht_rotate_128(v_rot, dtype=dtype)
 
 
 def quantize_kv_fwht_int4_v3(

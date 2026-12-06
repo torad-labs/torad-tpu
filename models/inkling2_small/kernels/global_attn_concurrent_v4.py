@@ -93,14 +93,18 @@ def _start_far_page_dma_5d(
     phys_page: jax.Array,
     h_idx: jax.Array,
     slot,  # ring index, or (near bank, page within bank)
+    vm_hbm=None,
+    vm_vmem=None,
 ) -> None:
-    """Starts 4 async HBM -> VMEM page copies (`K, V, K_scale, V_scale`) sharing `dma_sem.at[slot]`."""
+    """Starts 4 (or 5 with FoR `v_means_rot`) async HBM -> VMEM copies sharing `dma_sem.at[slot]`."""
     hbm_idx = (layer_idx_s, phys_page, h_idx)
-    # Transfer: HBM -> VMEM (128 KiB int8 K + 128 KiB int8 V + 16 KiB bf16 ks + 16 KiB bf16 vs)
+    # Transfer: HBM -> VMEM (128 KiB int8 K + 64-128 KiB V + 16 KiB bf16 ks + 16 KiB bf16 vs [+ 2 KiB vm])
     pltpu.make_async_copy(k_hbm.at[hbm_idx], k_vmem.at[slot], dma_sem.at[slot]).start()
     pltpu.make_async_copy(v_hbm.at[hbm_idx], v_vmem.at[slot], dma_sem.at[slot]).start()
     pltpu.make_async_copy(ks_hbm.at[hbm_idx], ks_vmem.at[slot], dma_sem.at[slot]).start()
     pltpu.make_async_copy(vs_hbm.at[hbm_idx], vs_vmem.at[slot], dma_sem.at[slot]).start()
+    if vm_hbm is not None and vm_vmem is not None:
+        pltpu.make_async_copy(vm_hbm.at[hbm_idx], vm_vmem.at[slot], dma_sem.at[slot]).start()
 
 
 def _wait_far_page_dma_5d(
@@ -117,13 +121,17 @@ def _wait_far_page_dma_5d(
     phys_page: jax.Array,
     h_idx: jax.Array,
     slot,  # ring index, or (near bank, page within bank)
+    vm_hbm=None,
+    vm_vmem=None,
 ) -> None:
-    """Waits for all 4 async HBM -> VMEM page copies in `slot` to finish."""
+    """Waits for all 4 (or 5 with FoR `v_means_rot`) async HBM -> VMEM page copies in `slot`."""
     hbm_idx = (layer_idx_s, phys_page, h_idx)
     pltpu.make_async_copy(k_hbm.at[hbm_idx], k_vmem.at[slot], dma_sem.at[slot]).wait()
     pltpu.make_async_copy(v_hbm.at[hbm_idx], v_vmem.at[slot], dma_sem.at[slot]).wait()
     pltpu.make_async_copy(ks_hbm.at[hbm_idx], ks_vmem.at[slot], dma_sem.at[slot]).wait()
     pltpu.make_async_copy(vs_hbm.at[hbm_idx], vs_vmem.at[slot], dma_sem.at[slot]).wait()
+    if vm_hbm is not None and vm_vmem is not None:
+        pltpu.make_async_copy(vm_hbm.at[hbm_idx], vm_vmem.at[slot], dma_sem.at[slot]).wait()
 
 
 def _unroll(n):
@@ -182,7 +190,7 @@ def _rescale(stats, lane_max):
 
 def _qk_far256(q, pool, slot, off, scale_log2):
     """Load a single aligned 256x128 RHS, even for a 512-token update."""
-    k_ref, _, ks_ref, _ = pool  # VMEM: (slots, P, D), scales (slots, 8, P)
+    k_ref, ks_ref = pool[0], pool[2]  # VMEM: (slots, P, D), scales (slots, 8, P)
     sl = slice(off, off + 256)  # Static token interval within a valid page
     k = k_ref[slot, sl, :].astype(jnp.bfloat16)  # VMEM -> VREG (256, 128)
     raw = _qk(q, k)  # (R, 256) fp32
@@ -200,7 +208,7 @@ def _qk_far256_i8(q_pair, pool, slot, off, scale_log2):
     """Native INT8xINT8->INT32 MXU QK (zero K int8->bf16 unpack; 1-cycle int4->int8 unpack)."""
     del scale_log2  # Already folded into qsc_log2 (or ks_f32_scr in Stage 1)
     q_i8, qsc = q_pair
-    k_ref, _, ks_ref, _ = pool
+    k_ref, ks_ref = pool[0], pool[2]
     sl = slice(off, off + 256)
     k = k_ref[slot, sl, :]
     if k.dtype == jnp.int4:
@@ -220,18 +228,23 @@ def _max_halves(lg):
 
 
 def _add_pv256(pool, slot, off, lg, stats):
-    """Accumulate two lane groups sharing a maximum, without a tiled max."""
-    _, v_ref, _, vs_ref = pool
+    """Accumulate two lane groups sharing a maximum, with optional FoR `v_means_rot` FMA."""
+    v_ref, vs_ref = pool[1], pool[3]
     acc, m, mass = stats  # (R, 128) fp32, VREG
     sl = slice(off, off + 256)
     p0 = jnp.exp2(lg[:, :128] - m)  # (R, 128) fp32, VREG
     p1 = jnp.exp2(lg[:, 128:] - m)
-    mass = mass + (p0 + p1)  # Keep the lane sum deferred until the final page.
+    p_sum = p0 + p1
+    mass = mass + p_sum  # Keep the lane sum deferred until the final page.
     vs = vs_ref[slot, 0:1, sl].astype(jnp.float32)  # VMEM -> VREG (1, 256)
     p = jnp.concatenate(((p0 * vs[:, :128]).astype(jnp.bfloat16),
                          (p1 * vs[:, 128:]).astype(jnp.bfloat16)), axis=1)
     v = v_ref[slot, sl, :].astype(jnp.bfloat16)  # VMEM -> VREG (256, 128)
-    return acc + _pv(p, v), m, mass
+    acc = acc + _pv(p, v)
+    if len(pool) == 5:
+        vm = pool[4][slot, 0:1, :].astype(jnp.float32)  # (1, 128) fp32
+        acc = acc + jnp.sum(p_sum, axis=1, keepdims=True) * vm
+    return acc, m, mass
 
 
 def _finish_far256(pool, slot, off, lg, stats):
@@ -361,27 +374,34 @@ def _shared_tail(stage, rem, two, one, load_q, state, save):
         save(one(load_q, stage, (rem - 1,), state, 1.0))
 
 
-def shared_prefix_far_kernel(
+def _shared_prefix_far_body(
     bt_smem, meta_smem, q_ref, k_hbm, v_hbm, ks_hbm, vs_hbm,
     acc_out_ref, m_out_ref, l_out_ref, k_vmem, v_vmem, ks_vmem, vs_vmem,
     k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem, *,
     head_stride, n_sub_local, prefetch_slots, scale_log2,
+    vm_hbm=None, vm_vmem=None,
 ):
     """Stage 1. Grid (head or MQA row shard, 1). Exact BF16 (amortizes K unpack across all Q tiles)."""
     h = pl.program_id(0) * head_stride  # Scalar. MQA row shards use head zero.
     n_pages, layer = meta_smem[0], meta_smem[1]
     hbm = k_hbm, v_hbm, ks_hbm, vs_hbm
     ring = k_vmem, v_vmem, ks_vmem, vs_vmem
-    stage = k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr
+    stage = (
+        (k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, vm_vmem)
+        if vm_vmem is not None
+        else (k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr)
+    )
     refs = acc_out_ref, m_out_ref, l_out_ref
 
     def start(s, slot):
-        _start_far_page_dma_5d(*hbm, *ring, dma_sem, layer, bt_smem[0, s], h, slot)
+        _start_far_page_dma_5d(*hbm, *ring, dma_sem, layer, bt_smem[0, s], h, slot,
+                               vm_hbm=vm_hbm, vm_vmem=vm_vmem)
 
     def wait_unpack(s, slot):
-        _wait_far_page_dma_5d(*hbm, *ring, dma_sem, layer, bt_smem[0, s], h, slot)
-        _stage_half(ring, stage, slot, 0, scale_log2)
-        _stage_half(ring, stage, slot, 512, scale_log2)
+        _wait_far_page_dma_5d(*hbm, *ring, dma_sem, layer, bt_smem[0, s], h, slot,
+                              vm_hbm=vm_hbm, vm_vmem=vm_vmem)
+        _stage_half(ring, stage[:4], slot, 0, scale_log2)
+        _stage_half(ring, stage[:4], slot, 512, scale_log2)
 
     def prefetch(slot, _):
         @pl.when(slot < n_pages)
@@ -428,6 +448,37 @@ def shared_prefix_far_kernel(
     # VMEM -> HBM BlockSpec writeback. With no pages the initial triple is intact.
 
 
+def shared_prefix_far_kernel(
+    bt_smem, meta_smem, q_ref, k_hbm, v_hbm, ks_hbm, vs_hbm,
+    acc_out_ref, m_out_ref, l_out_ref, k_vmem, v_vmem, ks_vmem, vs_vmem,
+    k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem, *,
+    head_stride, n_sub_local, prefetch_slots, scale_log2,
+):
+    _shared_prefix_far_body(
+        bt_smem, meta_smem, q_ref, k_hbm, v_hbm, ks_hbm, vs_hbm,
+        acc_out_ref, m_out_ref, l_out_ref, k_vmem, v_vmem, ks_vmem, vs_vmem,
+        k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem,
+        head_stride=head_stride, n_sub_local=n_sub_local,
+        prefetch_slots=prefetch_slots, scale_log2=scale_log2,
+    )
+
+
+def shared_prefix_far_kernel_for(
+    bt_smem, meta_smem, q_ref, k_hbm, v_hbm, ks_hbm, vs_hbm, vm_hbm,
+    acc_out_ref, m_out_ref, l_out_ref, k_vmem, v_vmem, ks_vmem, vs_vmem, vm_vmem,
+    k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem, *,
+    head_stride, n_sub_local, prefetch_slots, scale_log2,
+):
+    _shared_prefix_far_body(
+        bt_smem, meta_smem, q_ref, k_hbm, v_hbm, ks_hbm, vs_hbm,
+        acc_out_ref, m_out_ref, l_out_ref, k_vmem, v_vmem, ks_vmem, vs_vmem,
+        k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem,
+        head_stride=head_stride, n_sub_local=n_sub_local,
+        prefetch_slots=prefetch_slots, scale_log2=scale_log2,
+        vm_hbm=vm_hbm, vm_vmem=vm_vmem,
+    )
+
+
 def _write_stats(refs, state):
     """Phase boundary: three (R, 128) fp32 spills, VREG -> VMEM."""
     a, m, l = refs
@@ -463,8 +514,8 @@ def _build_k_rel_T(rbw_ref, k_rel_T_scr, q_pos_smem, b, near_k_start, emit_q):
 
 def _near_chunk(ci, bank, near, k_rel_T_scr, q, r_blk, qp_lim, near_k_start,
                 state, scale_log2):
-    """One literal 256-token Near interval (exact BF16). Invalid scale lanes may be NaN."""
-    k_ref, v_ref, ks_ref, vs_ref = near
+    """One literal 256-token Near interval (exact BF16), with optional FoR `v_means_rot`."""
+    k_ref, v_ref, ks_ref, vs_ref = near[:4]
     page, sub = divmod(ci, 4)  # Python literals in the emitted instructions.
     sl = slice(sub * 256, (sub + 1) * 256)
     rb_sl = slice(ci * 256, (ci + 1) * 256)
@@ -487,16 +538,21 @@ def _near_chunk(ci, bank, near, k_rel_T_scr, q, r_blk, qp_lim, near_k_start,
     # Finite sentinel and explicit zero probabilities also handle all-masked rows.
     p0 = jnp.where(ok0, jnp.exp2(lg0 - m), 0.0)
     p1 = jnp.where(ok1, jnp.exp2(lg1 - m), 0.0)
+    p_sum = p0 + p1
     vs = vs_ref[bank, page, 0:1, sl].astype(jnp.float32)  # VMEM -> VREG
     p = jnp.concatenate((
         (p0 * jnp.where(ok0, vs[:, :128], 0.0)).astype(jnp.bfloat16),
         (p1 * jnp.where(ok1, vs[:, 128:], 0.0)).astype(jnp.bfloat16),
     ), axis=1)  # (R, 256) bf16
     v = v_ref[bank, page, sl, :].astype(jnp.bfloat16)  # (256, 128)
-    return acc + _pv(p, v), m, mass + (p0 + p1)
+    acc = acc + _pv(p, v)
+    if len(near) == 5:
+        vm = near[4][bank, page, 0:1, :].astype(jnp.float32)  # (1, 128) fp32
+        acc = acc + jnp.sum(p_sum, axis=1, keepdims=True) * vm
+    return acc, m, mass + p_sum
 
 
-def fused_priv_far_and_near_kernel(
+def _fused_priv_far_and_near_body(
     far_bt_smem, seq_meta_smem, q_pos_smem,
     q_ref, acc_init_ref, m_init_ref, l_init_ref, r_blk_ref, rbw_ref, qp_lim_ref,
     k_hbm, v_hbm, ks_hbm, vs_hbm, out_ref,
@@ -505,23 +561,16 @@ def fused_priv_far_and_near_kernel(
     k_rel_T_scr, acc_pr_scr, m_pr_scr, l_pr_scr, acc_nr_scr, m_nr_scr, l_nr_scr,
     far_sem, near_sem, *, head_axis, group_axis, seqs, q_pad, q_tokens, emit_q,
     scale_log2, one_page, two_pages, int8_qk: bool = False,
+    vm_hbm=None, vm_vmem=None, near_vm_vmem=None,
 ):
-    """Stage 2. Each (head, group) grid program owns S consecutive sequences.
-
-    SMEM inputs: (B_pad,F) physical IDs, (B_pad,8) metadata and positions, i32.
-    HBM: K/V (L,N,H,P,D) i8, scales (L,N,H,8,P) bf16. P=1024, D=128.
-    VMEM BlockSpecs: (1,1,S,R,D) q/r_blk/out bf16, init acc/m/l fp32 and
-    qp_lim i32; rbw_ref (16,7168) bf16. R is q_pad. HBM -> VMEM by BlockSpec.
-    VMEM scratch: far K/V (8,P,D), ks/vs (8,8,P); near K/V (2,2,P,D),
-    ks/vs (2,2,8,P), all in pool dtypes. k_rel_T_scr (D,2048) bf16 and six
-    (R,D) fp32 stats tiles. DMA semaphores: (8,) and (2,2), one per slot.
-    At S=24,R=32 the planned working set including buffered tiles is ~8.53 MiB.
-    """
+    """Stage 2. Each (head, group) grid program owns S consecutive sequences."""
     h = pl.program_id(head_axis)
     first_b = pl.program_id(group_axis) * seqs  # Index into this launch's SMEM rows
     hbm = k_hbm, v_hbm, ks_hbm, vs_hbm
-    ring = k_vmem, v_vmem, ks_vmem, vs_vmem
-    near = near_k_vmem, near_v_vmem, near_ks_vmem, near_vs_vmem
+    ring_dma = k_vmem, v_vmem, ks_vmem, vs_vmem
+    near_dma = near_k_vmem, near_v_vmem, near_ks_vmem, near_vs_vmem
+    ring = (*ring_dma, vm_vmem) if vm_vmem is not None else ring_dma
+    near = (*near_dma, near_vm_vmem) if near_vm_vmem is not None else near_dma
     pr_scr = acc_pr_scr, m_pr_scr, l_pr_scr
     nr_scr = acc_nr_scr, m_nr_scr, l_nr_scr
 
@@ -535,7 +584,8 @@ def fused_priv_far_and_near_kernel(
     def far_copy(op, b, start_col, layer, s):
         # nfar <= F-start_col. Every caller supplies 0 <= s < nfar.
         phys = far_bt_smem[b, start_col + s]  # SMEM -> scalar register
-        op(*hbm, *ring, far_sem, layer, phys, h, s & _PR_DMA_SLOT_MASK)
+        op(*hbm, *ring_dma, far_sem, layer, phys, h, s & _PR_DMA_SLOT_MASK,
+           vm_hbm=vm_hbm, vm_vmem=vm_vmem)
 
     def prologue(sb):
         b = first_b + sb
@@ -549,12 +599,14 @@ def fused_priv_far_and_near_kernel(
         _PR_PROLOGUE(prefetch, None)
         @pl.when(count > 0)
         def _start0():
-            _start_far_page_dma_5d(*hbm, *near, near_sem, layer,
-                                   seq_meta_smem[b, 1], h, (bank, 0))
+            _start_far_page_dma_5d(*hbm, *near_dma, near_sem, layer,
+                                   seq_meta_smem[b, 1], h, (bank, 0),
+                                   vm_hbm=vm_hbm, vm_vmem=near_vm_vmem)
         @pl.when(count > 4)
         def _start1():
-            _start_far_page_dma_5d(*hbm, *near, near_sem, layer,
-                                   seq_meta_smem[b, 2], h, (bank, 1))
+            _start_far_page_dma_5d(*hbm, *near_dma, near_sem, layer,
+                                   seq_meta_smem[b, 2], h, (bank, 1),
+                                   vm_hbm=vm_hbm, vm_vmem=near_vm_vmem)
 
     prologue(jnp.int32(0))  # First sequence only; later starts overlap the preceding Near.
     def sequence(sb, _):
@@ -605,13 +657,10 @@ def fused_priv_far_and_near_kernel(
         def _even_drain():
             spill_pr(state)
 
-        # Every far start for sb has been waited and consumed. The other near
-        # bank was drained two iterations apart. No speculative last-row lookup.
         @pl.when(sb + 1 < seqs)
         def _next_sequence():
             prologue(sb + 1)  # HBM -> VMEM while this sequence computes Near + merge
 
-        # Keep the 1-2 Near pages (with relative position bias) in exact BF16 while all Far pages use INT8-QK.
         def chunk(ci, state):
             return _near_chunk(ci, bank, near, k_rel_T_scr,
                                q_ref[0, 0, sb, :, :],
@@ -624,17 +673,18 @@ def fused_priv_far_and_near_kernel(
         @pl.when(count > 0)
         def _page0():
             _build_k_rel_T(rbw_ref, k_rel_T_scr, q_pos_smem, b, near_k_start, emit_q)
-            _wait_far_page_dma_5d(*hbm, *near, near_sem, layer,
-                                  seq_meta_smem[b, 1], h, (bank, 0))
-            # Static p0 intervals, including masked lanes of a short first page.
+            _wait_far_page_dma_5d(*hbm, *near_dma, near_sem, layer,
+                                  seq_meta_smem[b, 1], h, (bank, 0),
+                                  vm_hbm=vm_hbm, vm_vmem=near_vm_vmem)
             c = chunk(0, _empty_stats(q_pad))
             c = chunk(1, c)
             c = chunk(2, c)
             _write_stats(nr_scr, chunk(3, c))
         @pl.when(count > 4)
         def _page1():
-            _wait_far_page_dma_5d(*hbm, *near, near_sem, layer,
-                                  seq_meta_smem[b, 2], h, (bank, 1))
+            _wait_far_page_dma_5d(*hbm, *near_dma, near_sem, layer,
+                                  seq_meta_smem[b, 2], h, (bank, 1),
+                                  vm_hbm=vm_hbm, vm_vmem=near_vm_vmem)
             _write_stats(nr_scr, chunk(4, _read_stats(nr_scr)))
         def optional_chunk(ci):
             @pl.when(count > ci)
@@ -644,8 +694,6 @@ def fused_priv_far_and_near_kernel(
         optional_chunk(6)
         optional_chunk(7)
 
-        # VMEM -> VREG. Merge numerator and mass at one common base-2 maximum;
-        # l_init already includes the sink (one unit of mass with zero value).
         m0 = m_init_ref[0, 0, sb, :, :]
         mp, mn = m_pr_scr[...], m_nr_scr[...]
         m_all = jnp.maximum(jnp.maximum(m0, mp), mn)  # (R,128) fp32
@@ -654,8 +702,54 @@ def fused_priv_far_and_near_kernel(
                  + _sum_lanes(l_nr_scr[...]) * wn)
         acc_all = acc_init_ref[0, 0, sb, :, :] * w0 + acc_pr_scr[...] * wp + acc_nr_scr[...] * wn
         out_ref[0, 0, sb, :, :] = (acc_all / jnp.maximum(l_all, 1e-12)).astype(jnp.bfloat16)
-        # Store VREG -> VMEM. Each group writes back once, VMEM -> HBM.
     jax.lax.fori_loop(0, seqs, sequence, None)
+
+
+def fused_priv_far_and_near_kernel(
+    far_bt_smem, seq_meta_smem, q_pos_smem,
+    q_ref, acc_init_ref, m_init_ref, l_init_ref, r_blk_ref, rbw_ref, qp_lim_ref,
+    k_hbm, v_hbm, ks_hbm, vs_hbm, out_ref,
+    k_vmem, v_vmem, ks_vmem, vs_vmem,
+    near_k_vmem, near_v_vmem, near_ks_vmem, near_vs_vmem,
+    k_rel_T_scr, acc_pr_scr, m_pr_scr, l_pr_scr, acc_nr_scr, m_nr_scr, l_nr_scr,
+    far_sem, near_sem, *, head_axis, group_axis, seqs, q_pad, q_tokens, emit_q,
+    scale_log2, one_page, two_pages, int8_qk: bool = False,
+):
+    _fused_priv_far_and_near_body(
+        far_bt_smem, seq_meta_smem, q_pos_smem,
+        q_ref, acc_init_ref, m_init_ref, l_init_ref, r_blk_ref, rbw_ref, qp_lim_ref,
+        k_hbm, v_hbm, ks_hbm, vs_hbm, out_ref,
+        k_vmem, v_vmem, ks_vmem, vs_vmem,
+        near_k_vmem, near_v_vmem, near_ks_vmem, near_vs_vmem,
+        k_rel_T_scr, acc_pr_scr, m_pr_scr, l_pr_scr, acc_nr_scr, m_nr_scr, l_nr_scr,
+        far_sem, near_sem, head_axis=head_axis, group_axis=group_axis, seqs=seqs,
+        q_pad=q_pad, q_tokens=q_tokens, emit_q=emit_q, scale_log2=scale_log2,
+        one_page=one_page, two_pages=two_pages, int8_qk=int8_qk,
+    )
+
+
+def fused_priv_far_and_near_kernel_for(
+    far_bt_smem, seq_meta_smem, q_pos_smem,
+    q_ref, acc_init_ref, m_init_ref, l_init_ref, r_blk_ref, rbw_ref, qp_lim_ref,
+    k_hbm, v_hbm, ks_hbm, vs_hbm, vm_hbm, out_ref,
+    k_vmem, v_vmem, ks_vmem, vs_vmem, vm_vmem,
+    near_k_vmem, near_v_vmem, near_ks_vmem, near_vs_vmem, near_vm_vmem,
+    k_rel_T_scr, acc_pr_scr, m_pr_scr, l_pr_scr, acc_nr_scr, m_nr_scr, l_nr_scr,
+    far_sem, near_sem, *, head_axis, group_axis, seqs, q_pad, q_tokens, emit_q,
+    scale_log2, one_page, two_pages, int8_qk: bool = False,
+):
+    _fused_priv_far_and_near_body(
+        far_bt_smem, seq_meta_smem, q_pos_smem,
+        q_ref, acc_init_ref, m_init_ref, l_init_ref, r_blk_ref, rbw_ref, qp_lim_ref,
+        k_hbm, v_hbm, ks_hbm, vs_hbm, out_ref,
+        k_vmem, v_vmem, ks_vmem, vs_vmem,
+        near_k_vmem, near_v_vmem, near_ks_vmem, near_vs_vmem,
+        k_rel_T_scr, acc_pr_scr, m_pr_scr, l_pr_scr, acc_nr_scr, m_nr_scr, l_nr_scr,
+        far_sem, near_sem, head_axis=head_axis, group_axis=group_axis, seqs=seqs,
+        q_pad=q_pad, q_tokens=q_tokens, emit_q=emit_q, scale_log2=scale_log2,
+        one_page=one_page, two_pages=two_pages, int8_qk=int8_qk,
+        vm_hbm=vm_hbm, vm_vmem=vm_vmem, near_vm_vmem=near_vm_vmem,
+    )
 
 
 def _kv_elem_bytes(kv_dtype: jnp.dtype) -> int:
@@ -697,15 +791,20 @@ def _build_fused_stage2_cost_estimate(bsz, h_kv, q_pad, head_dim, page_size, est
 
 def _ring_scratch(prefix, pools):
     """Static on-chip page buffers. Never allocate scratch from an SMEM length."""
-    k, v, ks, vs = pools
+    k, v, ks, vs = pools[:4]
     pd = (*prefix, BLOCKSPEC_PAGE_SIZE, HEAD_DIM)
     sp = (*prefix, 8, BLOCKSPEC_PAGE_SIZE)
-    return (pltpu.VMEM(pd, k.dtype), pltpu.VMEM(pd, v.dtype),
+    base = (pltpu.VMEM(pd, k.dtype), pltpu.VMEM(pd, v.dtype),
             pltpu.VMEM(sp, ks.dtype), pltpu.VMEM(sp, vs.dtype))
+    if len(pools) == 5:
+        vm = pools[4]
+        return (*base, pltpu.VMEM((*prefix, 8, HEAD_DIM), vm.dtype))
+    return base
 
 
 def _launch_shared_prefix_chunk(q_stacked, pools, bt_1, meta_1, *, scale_log2, est_pages):
     """HBM (H,M,D) query slab. Split rows, not the page stream, for MQA."""
+    has_vm = len(pools) == 5
     h_kv, rows, d = q_stacked.shape
     n_sub = (rows + _SH_SUB_ROWS - 1) // _SH_SUB_ROWS
     mqa_2core = h_kv == 1 and n_sub >= 2
@@ -725,13 +824,15 @@ def _launch_shared_prefix_chunk(q_stacked, pools, bt_1, meta_1, *, scale_log2, e
                pltpu.VMEM(ss, jnp.float32), pltpu.VMEM(ss, jnp.float32),
                pltpu.SemaphoreType.DMA((_SH_STAGE_PAGES,)))
     out = jax.ShapeDtypeStruct(shape, jnp.float32)
+    kfn = shared_prefix_far_kernel_for if has_vm else shared_prefix_far_kernel
+    in_specs = [tile] + [hbm] * len(pools)
     a, m, l = pl.pallas_call(
-        functools.partial(shared_prefix_far_kernel, head_stride=int(not mqa_2core),
+        functools.partial(kfn, head_stride=int(not mqa_2core),
                           n_sub_local=n_sub_local, prefetch_slots=_unroll(min(_SH_STAGE_PAGES, bt_1.shape[1])),
                           scale_log2=scale_log2),
         out_shape=(out, out, out),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2, grid=(grid_g0, 1), in_specs=[tile, hbm, hbm, hbm, hbm],
+            num_scalar_prefetch=2, grid=(grid_g0, 1), in_specs=in_specs,
             out_specs=(tile, tile, tile), scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -740,7 +841,7 @@ def _launch_shared_prefix_chunk(q_stacked, pools, bt_1, meta_1, *, scale_log2, e
         ),
         cost_estimate=_build_shared_far_cost_estimate(
             h_kv, n_aligned, d, BLOCKSPEC_PAGE_SIZE, est_pages, pools[0].dtype),
-        name="inkling2_v5p_shared_prefix_far",
+        name="inkling2_v5p_shared_prefix_far_for" if has_vm else "inkling2_v5p_shared_prefix_far",
     )(bt_1, meta_1, q_4d, *pools)
     # Keep m/l replicated; avoid a strided HBM column extract just to broadcast
     # them again. The inter-stage merge is elementwise on this same H-major view.
@@ -822,9 +923,17 @@ def _fused_priv_far_and_near_single_qtile(
         else (512 if q_pad <= _PR_CHUNK_512_MAX_Q_ROWS else _FAR_SUB_PAGE_CHUNK)
     )
     pipeline = q_pad <= _PR_PIPELINED_MAX_Q_ROWS
+    has_vm = len(pools) == 5
+    kfn = fused_priv_far_and_near_kernel_for if has_vm else fused_priv_far_and_near_kernel
+    in_specs = [tile, tile, tile, tile, tile, weight_tile, lim_tile] + [hbm] * len(pools)
+    k_name = "inkling2_v5p_fused_priv_far_and_near"
+    if int8_qk:
+        k_name += "_i8qk"
+    if has_vm:
+        k_name += "_for"
     out_shape = (h, groups, seqs, q_pad, d)
     out = pl.pallas_call(
-        functools.partial(fused_priv_far_and_near_kernel,
+        functools.partial(kfn,
                           head_axis=head_axis, group_axis=group_axis, seqs=seqs, q_pad=q_pad,
                           q_tokens=q_tokens, emit_q=_unroll(q_tokens), scale_log2=scale_log2,
                           one_page=_make_page_stream(1, width, pipeline, int8_qk=int8_qk),
@@ -833,7 +942,7 @@ def _fused_priv_far_and_near_single_qtile(
         out_shape=jax.ShapeDtypeStruct(out_shape, jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3, grid=grid,
-            in_specs=[tile, tile, tile, tile, tile, weight_tile, lim_tile, hbm, hbm, hbm, hbm],
+            in_specs=in_specs,
             out_specs=tile, scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -842,7 +951,7 @@ def _fused_priv_far_and_near_single_qtile(
         ),
         cost_estimate=_build_fused_stage2_cost_estimate(
             b, h, q_pad, d, BLOCKSPEC_PAGE_SIZE, max(1, f // 2), pools[0].dtype),
-        name="inkling2_v5p_fused_priv_far_and_near_i8qk" if int8_qk else "inkling2_v5p_fused_priv_far_and_near",
+        name=k_name,
     )(far_bt_smem, seq_meta_smem, q_pos_smem, group(q_hb), group(acc_init),
       group(m_init_log2, NEG_INF), group(l_init), group(r_blk), rbw_pad_rev_T,
       group(lim), *pools)
@@ -919,14 +1028,14 @@ def _head_table(block_tables, h):
     return block_tables
 
 
-def _singleton_far(q_h, pools, bt, counts, scale_log2):
+def _singleton_far(q_h, pools, bt, counts, scale_log2, v_means_4d=None):
     """No-while XLA path for a single query sequence and KV head.
 
     Reduce independent per-page triples in parallel. Inactive logical entries
     select a live ID, then contribute zero mass; an empty stream reads no page.
     """
     _, _, rows, d = q_h.shape
-    kp, vp, ksc, vsc = pools
+    kp, vp, ksc, vsc = pools[:4]
     def empty(_):
         return (jnp.zeros((1, 1, rows, d), jnp.float32),
                 jnp.full((1, 1, rows), NEG_INF, jnp.float32),
@@ -945,10 +1054,14 @@ def _singleton_far(q_h, pools, bt, counts, scale_log2):
         vs = jnp.where(live[:, None], vsc[ids, 0, 0, :].astype(jnp.float32), 0.0)
         a = jnp.einsum("frp,fpd->frd", (prob * vs[:, None, :]).astype(jnp.bfloat16),
                        vp[ids, 0].astype(jnp.bfloat16), preferred_element_type=jnp.float32)
+        p_mass = jnp.sum(prob, axis=2)  # (F, rows)
+        if v_means_4d is not None:
+            vm = jnp.where(live[:, None], v_means_4d[ids, 0, 0, :].astype(jnp.float32), 0.0)  # (F, D)
+            a = a + p_mass[..., None] * vm[:, None, :]
         m = jnp.max(maximum, axis=0)
         w = jnp.exp2(maximum - m[None, :])  # (F,rows) fp32
         return (jnp.sum(a * w[..., None], axis=0)[None, None], m[None, None],
-                jnp.sum(jnp.sum(prob, axis=2) * w, axis=0)[None, None])
+                jnp.sum(p_mass * w, axis=0)[None, None])
     return jax.lax.cond(counts[0] > 0, reduce_pages, empty, None)
 
 
@@ -962,6 +1075,7 @@ def _far_pages_xla_ref(
     num_far_pages: jax.Array,
     *,
     scale_log2: float,
+    v_means_4d: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Exact pure-JAX reference for Far paged attention returning `(acc, m_log2, l)`."""
     bsz, h_kv, q_grp, head_dim = q_h.shape
@@ -978,7 +1092,7 @@ def _far_pages_xla_ref(
 
     if bsz == 1 and h_kv == 1:
         return _singleton_far(q_bf16, (k_pages_4d, v_pages_4d, k_scales_4d, v_scales_4d),
-                              bt, nfar_i32, scale_log2)
+                              bt, nfar_i32, scale_log2, v_means_4d=v_means_4d)
 
     def _one_seq(q_b, bt_b, nfar_b):
         def _page_step(p_idx, carry):
@@ -986,8 +1100,6 @@ def _far_pages_xla_ref(
 
             def _do_page(c):
                 a_p, m_p, l_p = c
-                # vmap may predicate the page branch. Do not use an inactive
-                # row's unwritten scale in a product, even in that lowering.
                 live = p_idx < nfar_b
                 col = jnp.minimum(p_idx, jnp.maximum(nfar_b - 1, 0))
                 phys = bt_b[:, col]  # (H,) bounded physical IDs, one per head
@@ -998,11 +1110,15 @@ def _far_pages_xla_ref(
                 m_new = jnp.maximum(m_p, m_c)
                 alpha = jnp.where(m_p > jnp.float32(-1e29), jnp.exp2(m_p - m_new), jnp.float32(0.0))
                 probs = jnp.exp2(lg - m_new[:, :, None])
+                p_mass = jnp.sum(probs, axis=-1)  # (H, q_grp)
                 vs = jnp.where(live, v_scales_4d[phys, heads, 0, :].astype(jnp.float32), 0.0)
                 p_vs = (probs * vs[:, None, :]).astype(jnp.bfloat16)
                 vp = v_pages_4d[phys, heads].astype(jnp.bfloat16)
                 pv = jnp.einsum("hqp,hpd->hqd", p_vs, vp, preferred_element_type=jnp.float32)
-                return a_p * alpha[:, :, None] + pv, m_new, l_p * alpha + jnp.sum(probs, axis=-1)
+                if v_means_4d is not None:
+                    vm = jnp.where(live, v_means_4d[phys, heads, 0, :].astype(jnp.float32), 0.0)  # (H, D)
+                    pv = pv + p_mass[:, :, None] * vm[:, None, :]
+                return a_p * alpha[:, :, None] + pv, m_new, l_p * alpha + p_mass
 
             return jax.lax.cond(p_idx < nfar_b, _do_page, lambda c: c, (acc_prev, m_prev, l_prev))
 
@@ -1051,6 +1167,8 @@ def _global_paged_attention_v3_xla_fallback(
     near_v_sc: jax.Array | None,
     near_ring_pos: jax.Array | None,
     far_block_tables: jax.Array | None,
+    v_means_rot_5d: jax.Array | None = None,
+    v_is_fwht_rotated: bool = False,
 ) -> jax.Array:
     """Pure-JAX fallback for CPU execution or specialized ring/unrotated modes."""
     bsz, q_len, h_q, head_dim = q.shape
@@ -1067,6 +1185,7 @@ def _global_paged_attention_v3_xla_fallback(
     vp_4d = v_pages_5d[li]
     ks_4d = k_scales_5d[li]
     vs_4d = v_scales_5d[li]
+    vm_4d = v_means_rot_5d[li] if v_means_rot_5d is not None else None
 
     q_h = q.reshape(bsz, q_len, h_kv, g_ratio, head_dim).transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, q_grp, head_dim)
     q_pos_min = jnp.min(q_positions, axis=1).astype(jnp.int32)
@@ -1074,7 +1193,8 @@ def _global_paged_attention_v3_xla_fallback(
     far_bt = block_tables if far_block_tables is None else far_block_tables
 
     acc_far, m_far_log2, l_far = _far_pages_xla_ref(
-        q_h, kp_4d, vp_4d, ks_4d, vs_4d, far_bt, num_far_pages, scale_log2=scale_log2
+        q_h, kp_4d, vp_4d, ks_4d, vs_4d, far_bt, num_far_pages, scale_log2=scale_log2,
+        v_means_4d=vm_4d,
     )
 
     if q_unrotated is not None:
@@ -1137,19 +1257,35 @@ def _global_paged_attention_v3_xla_fallback(
         vn_bf16,
         preferred_element_type=jnp.float32,
     )
+    if vm_4d is not None and near_k_ring is None:
+        vm_near = vm_4d[pids, hi, 0, :].astype(jnp.float32)  # (B, H, 2, D)
+        p_near_m0 = jnp.sum(p_near[:, :, :, :page_size], axis=-1)[..., None]  # (B, H, Q*g, 1)
+        p_near_m1 = jnp.sum(p_near[:, :, :, page_size:], axis=-1)[..., None]
+        acc_near = (
+            acc_near
+            + p_near_m0 * vm_near[:, :, 0:1, :]
+            + p_near_m1 * vm_near[:, :, 1:2, :]
+        )
 
     # Ring/unrotated and non-TPU modes still use genuine Far/Near/current/sink
     # statistics. Current and Near use the possibly unrotated Q; Far did not.
     ac, mc, lc = _current_and_sink(q_h.astype(jnp.bfloat16).transpose(1, 0, 2, 3),
                                     r_hb, sinks, rel_bias_w, q_positions,
                                     k_new, v_new, scale_log2)
+    if v_is_fwht_rotated:
+        from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
+        ac = fwht_rotate_128(ac, dtype=jnp.float32)
     mf, mn = m_far_log2.transpose(1, 0, 2), m_near_log2.transpose(1, 0, 2)
     m = jnp.maximum(jnp.maximum(mc, mf), mn)
     wc, wf, wn = jnp.exp2(mc - m), jnp.exp2(mf - m), jnp.exp2(mn - m)
     l = lc * wc + l_far.transpose(1, 0, 2) * wf + l_near.transpose(1, 0, 2) * wn
     a = (ac * wc[..., None] + acc_far.transpose(1, 0, 2, 3) * wf[..., None]
          + acc_near.transpose(1, 0, 2, 3) * wn[..., None])
-    return _output_hb(a / jnp.maximum(l[..., None], 1e-12), q_len, g_ratio, gate)
+    out_hb = (a / jnp.maximum(l[..., None], 1e-12)).astype(jnp.bfloat16)
+    if v_is_fwht_rotated:
+        from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
+        out_hb = fwht_rotate_128(out_hb, dtype=jnp.bfloat16)
+    return _output_hb(out_hb, q_len, g_ratio, gate)
 
 
 def global_paged_attention_concurrent_v4(
@@ -1181,6 +1317,8 @@ def global_paged_attention_concurrent_v4(
     near_ring_pos: jax.Array | None = None,
     far_block_tables: jax.Array | None = None,
     use_int8_qk: bool = True,
+    v_means_rot: jax.Array | None = None,
+    v_is_fwht_rotated: bool = False,
 ) -> jax.Array:
     """Orchestrates Stage 1 Shared-Prefix Far, XLA Pre-Merge, Stage 2 Fused Private+Near, and Gate."""
     del num_splits  # Superseded by Megacore-balanced single-pass Pallas schedule (`num_splits = 1`)
@@ -1193,6 +1331,7 @@ def global_paged_attention_concurrent_v4(
         v_pages_5d = v_pages[None, ...]
         k_scales_5d = k_scales[None, ...]
         v_scales_5d = v_scales[None, ...]
+        v_means_5d = v_means_rot[None, ...] if (v_means_rot is not None and v_means_rot.ndim == 4) else v_means_rot
         eff_layer_idx: jax.Array | int = 0
     else:
         if layer_idx is None:
@@ -1201,6 +1340,7 @@ def global_paged_attention_concurrent_v4(
         v_pages_5d = v_pages
         k_scales_5d = k_scales
         v_scales_5d = v_scales
+        v_means_5d = v_means_rot
         eff_layer_idx = layer_idx
 
     bsz, q_len, h_q, head_dim = q.shape
@@ -1216,9 +1356,14 @@ def global_paged_attention_concurrent_v4(
 
     far_bt = block_tables if far_block_tables is None else far_block_tables
     far_max_pages = far_bt.shape[-1]
-    pools = (k_pages_5d, v_pages_5d, k_scales_5d, v_scales_5d)
+    pools = (
+        (k_pages_5d, v_pages_5d, k_scales_5d, v_scales_5d, v_means_5d)
+        if v_means_5d is not None
+        else (k_pages_5d, v_pages_5d, k_scales_5d, v_scales_5d)
+    )
+    vm_ok = (v_means_5d is None) or (v_means_5d.ndim == 5 and v_means_5d.shape[-2:] == (8, head_dim))
     can_use_two_stage_pallas = (
-        _should_use_pallas(use_pallas) and near_k_ring is None and q_unrotated is None
+        _should_use_pallas(use_pallas) and near_k_ring is None and q_unrotated is None and vm_ok
         and page_size == BLOCKSPEC_PAGE_SIZE and head_dim == HEAD_DIM
         and k_scales_5d.shape[-2:] == (8, page_size) and v_scales_5d.shape[-2:] == (8, page_size)
         and rel_bias_w.shape == (REL_EXTENT, D_REL) and r.shape[-1] == D_REL
@@ -1228,11 +1373,13 @@ def global_paged_attention_concurrent_v4(
     )
     if not can_use_two_stage_pallas:
         return _global_paged_attention_v3_xla_fallback(
-            q, r, sinks, rel_bias_w, *pools, block_tables, q_positions, seq_lens,
+            q, r, sinks, rel_bias_w, k_pages_5d, v_pages_5d, k_scales_5d, v_scales_5d,
+            block_tables, q_positions, seq_lens,
             k_new=k_new, v_new=v_new, layer_idx=eff_layer_idx, gate=gate,
             q_unrotated=q_unrotated, near_k_ring=near_k_ring, near_v_ring=near_v_ring,
             near_k_sc=near_k_sc, near_v_sc=near_v_sc, near_ring_pos=near_ring_pos,
-            far_block_tables=far_block_tables)
+            far_block_tables=far_block_tables, v_means_rot_5d=v_means_5d,
+            v_is_fwht_rotated=bool(v_is_fwht_rotated))
 
     # Only entry Q transpose. Stage 1 stacks B*Q*g rows with a reshape; Stage 2
     # just groups B. r_hb retains Q and g separately to form the 8x16 diagonal.
@@ -1253,6 +1400,9 @@ def global_paged_attention_concurrent_v4(
     # Independent XLA branch: the current-step PV must not depend on shared m.
     acc_cs, m_cs, l_cs = _current_and_sink(q_hb, r_hb, sinks, rel_bias_w, q_positions,
                                             k_new, v_new, scale_log2)
+    if v_is_fwht_rotated:
+        from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
+        acc_cs = fwht_rotate_128(acc_cs, dtype=jnp.float32)
     use_shared_prefix = (bsz >= 2 and not
                          (isinstance(shared_prefix_pages, int) and shared_prefix_pages <= 0))
     if use_shared_prefix:
@@ -1298,6 +1448,9 @@ def global_paged_attention_concurrent_v4(
         q_hb, acc_init, m_init_log2, l_init, r_hb, rbw_pad_rev_T, qp_lim,
         q_positions, far_bt_clamped, seq_meta, pools, scale_log2=scale_log2,
         int8_qk=eff_int8_qk)
+    if v_is_fwht_rotated:
+        from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
+        out_hb = fwht_rotate_128(out_hb, dtype=jnp.bfloat16)
     return _output_hb(out_hb, q_len, g_ratio, gate)
 
 __all__ = [

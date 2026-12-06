@@ -6604,6 +6604,9 @@ def run_v3_gguf_server(
             max_slots=max_batch_size,
             has_dspark=(dspark_w is not None),
             kv_dtype_bytes=(0.5 if kv_mode in ("int4", "hybrid_int4") else 1.0),
+            k_dtype_bytes=(1.0 if kv_mode == "k8v4_for" else None),
+            v_dtype_bytes=(0.5 if kv_mode == "k8v4_for" else None),
+            include_v_means_rot=(kv_mode == "k8v4_for"),
             fallback_pages=max(1280, int(global_kv_pages)),
             include_hybrid_near_ring=(kv_mode == "hybrid_int4"),
         )
