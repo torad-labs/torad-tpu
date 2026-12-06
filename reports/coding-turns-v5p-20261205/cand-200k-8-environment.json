@@ -1,0 +1,31 @@
+{
+  "python": "3.12.16",
+  "versions": {
+    "jax": "0.12.1",
+    "jaxlib": "0.12.1",
+    "libtpu": "0.0.53.2",
+    "numpy": "2.5.5",
+    "tokenizers": "0.23.3",
+    "fastapi": "0.165.0",
+    "uvicorn": "0.55.0"
+  },
+  "devices": [
+    [
+      "tpu",
+      "TPU v5"
+    ],
+    [
+      "tpu",
+      "TPU v5"
+    ],
+    [
+      "tpu",
+      "TPU v5"
+    ],
+    [
+      "tpu",
+      "TPU v5"
+    ]
+  ],
+  "manifest_sha256": "7322e9e2e32ee0b2cf4f9b559750682b5cc294eb0844183dd19caebe42ad95e5"
+}

@@ -1,0 +1,17 @@
+| Measure | Cold baseline | Cold candidate | Follow-up baseline | Follow-up candidate |
+|---|---:|---:|---:|---:|
+| Completed / offered | 8/8 | 8/8 | 8/8 | 8/8 |
+| Rendered input tokens | 1,611,303 | 1,611,303 | 1,621,407 | 1,621,407 |
+| Wave wall time (s) | 256.72 | 208.88 | 6.22 | 6.04 |
+| First token p50 (s) | 130.97 | 106.39 | 2.08 | 2.66 |
+| First token p95 (s) | 256.59 | 208.47 | 5.72 | 5.98 |
+| Stream gap p95 (ms) | 10.63 | 10.09 | 15.20 | 32.64 |
+| Output tokens | 1,493 | 994 | 905 | 1,266 |
+| Aggregate output tokens/s | 5.82 | 4.76 | 145.59 | 209.58 |
+| Peak resident clients | 3 | 3 | 8 | 8 |
+| Matched prefix tokens | 3,072 | 3,072 | 1,609,017 | 1,607,993 |
+| Measured compile events | 0 | 0 | 0 | 0 |
+
+cold: wave time -18.63%; aggregate output tokens/s -18.18%; generated tokens -499.
+followup: wave time -2.82%; aggregate output tokens/s +43.95%; generated tokens +361.
+Raw JSON SHA-256 (baseline then candidate): 96d54f917be87f43bef97bb1e9174f37a7dc9a1f8c3a5ae7c8433bcf13e83ae1 bac034e90ee989d84768b4ef26e47239a94e4624bff589817e37fd79e78f8f80
