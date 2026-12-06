@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Two-stage exact paged GQA for TPU v5p.
 
 Head-major layout is common to the independent current-step calculation, the

@@ -96,6 +96,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/kernels/flash_swa_prefill.py",
         "models/inkling2_small/kernels/fused_ops.py",
         "models/inkling2_small/kernels/fwht_kv.py",
+        "models/inkling2_small/kernels/global_attn_concurrent_v4.py",
         "models/inkling2_small/kernels/ici_overlap.py",
         "models/inkling2_small/kernels/inplace_kv_router.py",
         "models/inkling2_small/kernels/moe_w4a8.py",
