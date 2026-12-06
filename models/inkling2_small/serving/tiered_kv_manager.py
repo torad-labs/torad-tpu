@@ -244,6 +244,7 @@ class KVPage:
     dspark_v: Any = None
     dspark_k_scales: Any = None
     dspark_v_scales: Any = None
+    v_means_rot: Any = None
     kv_mode: str | None = None
     fwht_rotated: bool | None = None
     int4_codec: str | None = None
@@ -267,6 +268,7 @@ class KVPage:
             dspark_v=None if self.dspark_v is None else np.ascontiguousarray(np.asarray(self.dspark_v)),
             dspark_k_scales=None if self.dspark_k_scales is None else np.ascontiguousarray(np.asarray(self.dspark_k_scales)),
             dspark_v_scales=None if self.dspark_v_scales is None else np.ascontiguousarray(np.asarray(self.dspark_v_scales)),
+            v_means_rot=None if self.v_means_rot is None else np.ascontiguousarray(np.asarray(self.v_means_rot)),
             kv_mode=self.kv_mode,
             fwht_rotated=self.fwht_rotated,
             int4_codec=self.int4_codec,
@@ -863,6 +865,7 @@ class TieredKVManagerV3:
             dspark_v=dv,
             dspark_k_scales=dks,
             dspark_v_scales=dvs,
+            v_means_rot=np_page.v_means_rot,
             kv_mode=np_page.kv_mode,
             fwht_rotated=np_page.fwht_rotated,
             int4_codec=np_page.int4_codec,

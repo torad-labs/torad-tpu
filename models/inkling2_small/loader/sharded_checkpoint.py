@@ -53,6 +53,10 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
+from models.inkling2_small.kernels.moe_mixed_w3w4 import (
+    MixedW3W4TP4ExpertWeights,
+    W3A8TP4ColdExpertWeights,
+)
 from models.inkling2_small.kernels.moe_w4a8 import (
     W4A8ExpertWeights,
     W4A8TP4ExpertWeights,
@@ -796,8 +800,18 @@ def _iter_named_leaves(
         leaves.append((f"main.swa.{f}", getattr(weights.swa, f)))
     for f in StackedGlobalDenseV3._fields:
         leaves.append((f"main.glob.{f}", getattr(weights.glob, f)))
-    for f in weights.moe._fields:
-        leaves.append((f"main.moe.{f}", getattr(weights.moe, f)))
+    if isinstance(weights.moe, MixedW3W4TP4ExpertWeights):
+        for f in W4A8TP4ExpertWeights._fields:
+            leaves.append((f"main.moe.w4_boundary.{f}", getattr(weights.moe.w4_boundary, f)))
+        for f in W4A8TP4ExpertWeights._fields:
+            leaves.append((f"main.moe.w4_hot.{f}", getattr(weights.moe.w4_hot, f)))
+        for f in W3A8TP4ColdExpertWeights._fields:
+            leaves.append((f"main.moe.w3_cold.{f}", getattr(weights.moe.w3_cold, f)))
+        leaves.append(("main.moe.layer_is_boundary", weights.moe.layer_is_boundary))
+        leaves.append(("main.moe.layer_bank_idx", weights.moe.layer_bank_idx))
+    else:
+        for f in weights.moe._fields:
+            leaves.append((f"main.moe.{f}", getattr(weights.moe, f)))
 
     if dspark_weights is not None:
         for f in TunedDSparkWeightsV3._fields:
@@ -832,13 +846,26 @@ def _reconstruct_pytrees(
     glob_w = StackedGlobalDenseV3(**glob_kwargs)
 
     moe_sharding = str(manifest["moe_sharding"])
-    if moe_sharding == "tp4":
-        moe_cls = W4A8TP4ExpertWeights
+    if moe_sharding == "mixed_w3w4_tp4":
+        moe: Any = MixedW3W4TP4ExpertWeights(
+            w4_boundary=W4A8TP4ExpertWeights(
+                **{f: arrays_by_name[f"main.moe.w4_boundary.{f}"] for f in W4A8TP4ExpertWeights._fields}
+            ),
+            w4_hot=W4A8TP4ExpertWeights(
+                **{f: arrays_by_name[f"main.moe.w4_hot.{f}"] for f in W4A8TP4ExpertWeights._fields}
+            ),
+            w3_cold=W3A8TP4ColdExpertWeights(
+                **{f: arrays_by_name[f"main.moe.w3_cold.{f}"] for f in W3A8TP4ColdExpertWeights._fields}
+            ),
+            layer_is_boundary=arrays_by_name["main.moe.layer_is_boundary"],
+            layer_bank_idx=arrays_by_name["main.moe.layer_bank_idx"],
+        )
+    elif moe_sharding == "tp4":
+        moe = W4A8TP4ExpertWeights(**{f: arrays_by_name[f"main.moe.{f}"] for f in W4A8TP4ExpertWeights._fields})
     elif moe_sharding == "ep4":
-        moe_cls = W4A8ExpertWeights
+        moe = W4A8ExpertWeights(**{f: arrays_by_name[f"main.moe.{f}"] for f in W4A8ExpertWeights._fields})
     else:
         raise ValueError(f"Unsupported moe_sharding in manifest: {moe_sharding!r}")
-    moe = moe_cls(**{f: arrays_by_name[f"main.moe.{f}"] for f in moe_cls._fields})
 
     ms = manifest["main_scalars"]
     perm_sha = _normalize_expert_permutation_sha256(
@@ -958,7 +985,12 @@ def save_sharded_checkpoint(
         else getattr(weights, "expert_permutation_sha256", IDENTITY_EXPERT_PERMUTATION_SHA256)
     )
     num_chips = int(weights.token_embd.shape[0])
-    moe_sharding = "tp4" if isinstance(weights.moe, W4A8TP4ExpertWeights) else "ep4"
+    if isinstance(weights.moe, MixedW3W4TP4ExpertWeights):
+        moe_sharding = "mixed_w3w4_tp4"
+    elif isinstance(weights.moe, W4A8TP4ExpertWeights):
+        moe_sharding = "tp4"
+    else:
+        moe_sharding = "ep4"
     leaves = _iter_named_leaves(weights, dspark_weights)
 
     has_tokenizer = False

@@ -359,6 +359,26 @@ class MixedW3W4TP4LayerWeights(NamedTuple):
     w3_cold: W3A8TP4ColdExpertWeights | None  # (E_cold, ...) packed 3-bit Hadamard+GPTQ (None on boundary layers)
 
 
+class MixedW3W4TP4ExpertWeights(NamedTuple):
+    """Stacked multi-layer Mixed W3/W4 TP=4 MoE weights for `LiveTPUv3Engine` `lax.scan`.
+
+    Every field is a pure `jax.Array` (or NamedTuple of `jax.Array`s) with leading chip axis `C`
+    when sharded across TPU chips via `jax.shard_map(..., in_specs=P("tp"))`, so JAX pytree
+    sharding and `lax.scan` over traced `layer_idx` work identically to `W4A8TP4ExpertWeights`:
+      - `w4_boundary`: `([C,] L_b, E_total, ...)` full-W4 bank for boundary layers (e.g. `0, 1, 46, 47`)
+      - `w4_hot`:      `([C,] L_m, E_hot, ...)` exact-W4 hot-expert bank for middle layers
+      - `w3_cold`:     `([C,] L_m, E_cold, ...)` packed 3-bit Hadamard+GPTQ cold-expert bank
+      - `layer_is_boundary`: `([C,] L) bool` selecting `w4_boundary` vs `(w4_hot, w3_cold)`
+      - `layer_bank_idx`:    `([C,] L) int32` indexing `0..L_b-1` (boundary) or `0..L_m-1` (middle)
+    """
+
+    w4_boundary: W4A8TP4ExpertWeights
+    w4_hot: W4A8TP4ExpertWeights
+    w3_cold: W3A8TP4ColdExpertWeights
+    layer_is_boundary: jax.Array
+    layer_bank_idx: jax.Array
+
+
 def plan_hot_cold_expert_permutation(
     activation_counts: np.ndarray,
     *,
@@ -467,6 +487,198 @@ def quantize_tp4_cold_experts_w3_hadamard_gptq(
         w_dn_u8=jnp.asarray(np.stack(w_dn_list, axis=0), dtype=jnp.uint8),
         w_dn_sc=dn_sc_arr,
     )
+
+
+def dequantize_w4a8_tp4_gu_dn_np(
+    w_gu_i4: np.ndarray | jax.Array,
+    w_gu_sc: np.ndarray | jax.Array,
+    w_dn_i4: np.ndarray | jax.Array,
+    w_dn_sc: np.ndarray | jax.Array,
+    *,
+    group_size: int = W4A8_DEFAULT_GROUP_SIZE,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Dequantize one layer of TP=4 `W4A8` weights `(E, K, 2*I_loc)` & `(E, I_loc, D)` to float32."""
+    gu_i4 = np.asarray(w_gu_i4, dtype=np.float32)
+    gu_sc = np.asarray(w_gu_sc, dtype=np.float32)
+    dn_i4 = np.asarray(w_dn_i4, dtype=np.float32)
+    dn_sc = np.asarray(w_dn_sc, dtype=np.float32)
+
+    e_cnt, k_dim, n_gu = gu_i4.shape
+    i_loc = dn_i4.shape[1]
+    d_dim = dn_i4.shape[2]
+    n_g_gu = k_dim // int(group_size)
+    n_g_dn = i_loc // int(group_size)
+    if k_dim % int(group_size) != 0 or i_loc % int(group_size) != 0:
+        raise ValueError(
+            f"W4 group_size={group_size} must divide K={k_dim} and I_loc={i_loc}"
+        )
+
+    w_gu = (
+        gu_i4.reshape(e_cnt, n_g_gu, int(group_size), n_gu)
+        * gu_sc[:, :n_g_gu, None, :]
+    ).reshape(e_cnt, k_dim, n_gu)
+    w_dn = (
+        dn_i4.reshape(e_cnt, n_g_dn, int(group_size), d_dim)
+        * dn_sc[:, :n_g_dn, None, :]
+    ).reshape(e_cnt, i_loc, d_dim)
+    return w_gu, w_dn
+
+
+def quantize_tp4_cold_experts_w3_from_gu_dn(
+    w_gu: np.ndarray,
+    w_dn: np.ndarray,
+    *,
+    h_in: np.ndarray | None = None,
+    x_calib: np.ndarray | None = None,
+    h_mid: np.ndarray | None = None,
+    mid_calib: np.ndarray | None = None,
+    damp_ratio: float = 0.01,
+) -> W3A8TP4ColdExpertWeights:
+    """Quantize `(E_cold, K, 2*I_loc)` packed Gate+Up and `(E_cold, I_loc, D)` Down to W3."""
+    e_cold = int(w_gu.shape[0])
+    w_gu_list = []
+    w_gu_sc_list = []
+    w_dn_list = []
+    w_dn_sc_list = []
+
+    for e in range(e_cold):
+        h_e = h_in[e] if (h_in is not None and h_in.ndim == 3) else h_in
+        x_e = x_calib[e] if (x_calib is not None and x_calib.ndim == 3) else x_calib
+        gu_u8, gu_sc = quantize_w3_hadamard_gptq_np(
+            np.asarray(w_gu[e], dtype=np.float64), hessian=h_e, x_calib=x_e, damp_ratio=damp_ratio
+        )
+        hm_e = h_mid[e] if (h_mid is not None and h_mid.ndim == 3) else h_mid
+        mc_e = mid_calib[e] if (mid_calib is not None and mid_calib.ndim == 3) else mid_calib
+        dn_u8, dn_sc = quantize_w3_hadamard_gptq_np(
+            np.asarray(w_dn[e], dtype=np.float64), hessian=hm_e, x_calib=mc_e, damp_ratio=damp_ratio
+        )
+        w_gu_list.append(gu_u8)
+        w_gu_sc_list.append(gu_sc)
+        w_dn_list.append(dn_u8)
+        w_dn_sc_list.append(dn_sc)
+
+    gu_sc_arr = pad_w4a8_scales_to_8(jnp.asarray(np.stack(w_gu_sc_list, axis=0), dtype=jnp.bfloat16))
+    dn_sc_arr = pad_w4a8_scales_to_8(jnp.asarray(np.stack(w_dn_sc_list, axis=0), dtype=jnp.bfloat16))
+    return W3A8TP4ColdExpertWeights(
+        w_gu_u8=jnp.asarray(np.stack(w_gu_list, axis=0), dtype=jnp.uint8),
+        w_gu_sc=gu_sc_arr,
+        w_dn_u8=jnp.asarray(np.stack(w_dn_list, axis=0), dtype=jnp.uint8),
+        w_dn_sc=dn_sc_arr,
+    )
+
+
+def convert_w4a8_tp4_stack_to_mixed_w3w4(
+    w4_stack: W4A8TP4ExpertWeights,
+    *,
+    boundary_layers: Sequence[int] = DEFAULT_W3_BOUNDARY_LAYERS,
+    e_hot: int = DEFAULT_W4_HOT_EXPERTS,
+    routing_counts: np.ndarray | None = None,
+    group_size_w4: int = W4A8_DEFAULT_GROUP_SIZE,
+    h_in_by_layer: dict[int, np.ndarray] | None = None,
+    x_calib_by_layer: dict[int, np.ndarray] | None = None,
+    h_mid_by_layer: dict[int, np.ndarray] | None = None,
+    mid_calib_by_layer: dict[int, np.ndarray] | None = None,
+    damp_ratio: float = 0.01,
+) -> tuple[MixedW3W4TP4ExpertWeights, np.ndarray]:
+    """Convert one chip's stacked `(L, E, ...)` `W4A8TP4ExpertWeights` into `MixedW3W4TP4ExpertWeights`.
+
+    Returns `(mixed_weights, perms_L_E)` where `perms_L_E[l]` is the expert permutation applied to
+    layer `l` (identity on boundary layers; descending hot->cold permutation on middle layers), so
+    the caller can permute `router_w` / `router_b` identically.
+    """
+    num_layers = int(w4_stack.w_gu_i4.shape[0])
+    num_experts = int(w4_stack.w_gu_i4.shape[1])
+    k_hot = int(e_hot)
+    if k_hot <= 0 or k_hot >= num_experts:
+        raise ValueError(f"e_hot must be in 1..{num_experts - 1}, got {k_hot}")
+
+    b_set = {int(l) for l in boundary_layers if 0 <= int(l) < num_layers}
+    if not b_set or len(b_set) >= num_layers:
+        raise ValueError(
+            f"Need at least 1 boundary layer and 1 middle layer for L={num_layers}; got boundary_layers={sorted(b_set)}"
+        )
+
+    b_layers = [l for l in range(num_layers) if l in b_set]
+    m_layers = [l for l in range(num_layers) if l not in b_set]
+
+    layer_is_boundary = np.zeros((num_layers,), dtype=np.bool_)
+    layer_bank_idx = np.zeros((num_layers,), dtype=np.int32)
+    perms = np.broadcast_to(np.arange(num_experts, dtype=np.int32)[None, :], (num_layers, num_experts)).copy()
+
+    for idx_b, l in enumerate(b_layers):
+        layer_is_boundary[l] = True
+        layer_bank_idx[l] = idx_b
+    for idx_m, l in enumerate(m_layers):
+        layer_is_boundary[l] = False
+        layer_bank_idx[l] = idx_m
+
+    # Boundary layers: zero modification, slice directly from W4 stack
+    b_idx_arr = jnp.asarray(b_layers, dtype=jnp.int32)
+    w4_boundary = W4A8TP4ExpertWeights(
+        w_gu_i4=w4_stack.w_gu_i4[b_idx_arr],
+        w_gu_sc=w4_stack.w_gu_sc[b_idx_arr],
+        w_dn_i4=w4_stack.w_dn_i4[b_idx_arr],
+        w_dn_sc=w4_stack.w_dn_sc[b_idx_arr],
+    )
+
+    hot_gu_i4, hot_gu_sc, hot_dn_i4, hot_dn_sc = [], [], [], []
+    cold_gu_u8, cold_gu_sc, cold_dn_u8, cold_dn_sc = [], [], [], []
+
+    for l in m_layers:
+        if routing_counts is not None:
+            perm, _ = plan_hot_cold_expert_permutation(routing_counts[l], e_hot=k_hot)
+        else:
+            perm = np.arange(num_experts, dtype=np.int32)
+        perms[l] = perm
+        hot_ids = jnp.asarray(perm[:k_hot], dtype=jnp.int32)
+        cold_ids = jnp.asarray(perm[k_hot:], dtype=jnp.int32)
+
+        hot_gu_i4.append(w4_stack.w_gu_i4[l, hot_ids])
+        hot_gu_sc.append(w4_stack.w_gu_sc[l, hot_ids])
+        hot_dn_i4.append(w4_stack.w_dn_i4[l, hot_ids])
+        hot_dn_sc.append(w4_stack.w_dn_sc[l, hot_ids])
+
+        w_gu_cold_f32, w_dn_cold_f32 = dequantize_w4a8_tp4_gu_dn_np(
+            w4_stack.w_gu_i4[l, cold_ids],
+            w4_stack.w_gu_sc[l, cold_ids],
+            w4_stack.w_dn_i4[l, cold_ids],
+            w4_stack.w_dn_sc[l, cold_ids],
+            group_size=group_size_w4,
+        )
+        w3_l = quantize_tp4_cold_experts_w3_from_gu_dn(
+            w_gu_cold_f32,
+            w_dn_cold_f32,
+            h_in=(h_in_by_layer.get(l) if h_in_by_layer else None),
+            x_calib=(x_calib_by_layer.get(l) if x_calib_by_layer else None),
+            h_mid=(h_mid_by_layer.get(l) if h_mid_by_layer else None),
+            mid_calib=(mid_calib_by_layer.get(l) if mid_calib_by_layer else None),
+            damp_ratio=damp_ratio,
+        )
+        cold_gu_u8.append(w3_l.w_gu_u8)
+        cold_gu_sc.append(w3_l.w_gu_sc)
+        cold_dn_u8.append(w3_l.w_dn_u8)
+        cold_dn_sc.append(w3_l.w_dn_sc)
+
+    w4_hot = W4A8TP4ExpertWeights(
+        w_gu_i4=jnp.stack(hot_gu_i4, axis=0),
+        w_gu_sc=jnp.stack(hot_gu_sc, axis=0),
+        w_dn_i4=jnp.stack(hot_dn_i4, axis=0),
+        w_dn_sc=jnp.stack(hot_dn_sc, axis=0),
+    )
+    w3_cold = W3A8TP4ColdExpertWeights(
+        w_gu_u8=jnp.stack(cold_gu_u8, axis=0),
+        w_gu_sc=jnp.stack(cold_gu_sc, axis=0),
+        w_dn_u8=jnp.stack(cold_dn_u8, axis=0),
+        w_dn_sc=jnp.stack(cold_dn_sc, axis=0),
+    )
+    mixed = MixedW3W4TP4ExpertWeights(
+        w4_boundary=w4_boundary,
+        w4_hot=w4_hot,
+        w3_cold=w3_cold,
+        layer_is_boundary=jnp.asarray(layer_is_boundary, dtype=jnp.bool_),
+        layer_bank_idx=jnp.asarray(layer_bank_idx, dtype=jnp.int32),
+    )
+    return mixed, perms
 
 
 # ---------------------------------------------------------------------------
@@ -882,9 +1094,125 @@ def moe_tp4_mixed_w3w4_forward(
     return out_loc
 
 
+def moe_tp4_mixed_w3w4_stacked_forward(
+    x: jax.Array,
+    topk_ids: jax.Array,
+    topk_weights: jax.Array,
+    weights: MixedW3W4TP4ExpertWeights,
+    *,
+    layer_idx: jax.Array | int,
+    group_size_w4: int = W4A8_DEFAULT_GROUP_SIZE,
+    max_tiles: int | None = None,
+    tile_rows: int | None = None,
+    axis_name: str | None = "tp",
+    situ_beta: float = MLP_GATE_SOFTCAP,
+    situ_linear_beta: float = MLP_UP_SOFTCAP,
+    use_pallas: bool | None = None,
+    x_padded8: jax.Array | None = None,
+    return_padded8: bool = False,
+    interpret: bool = False,
+) -> jax.Array:
+    """Stacked 48-layer Mixed W3/W4 TP=4 MoE forward for traced `layer_idx` inside `lax.scan`.
+
+    Boundary layers (`weights.layer_is_boundary[layer_idx] == True`) run pure `W4A8` with zero
+    W3 overhead; middle layers split `topk_ids` at `e_hot = weights.w4_hot.w_gu_i4.shape[1]`
+    into exact `W4` hot experts + `W3` Hadamard+GPTQ cold experts with a single TP `psum`.
+    """
+    li = jnp.asarray(layer_idx, dtype=jnp.int32)
+    is_boundary = weights.layer_is_boundary[li]
+    b_idx = weights.layer_bank_idx[li]
+    e_hot = int(weights.w4_hot.w_gu_i4.shape[1])
+    n_tok = int(x.shape[0])
+
+    eff_pallas = (
+        (_is_tpu_backend() or bool(interpret) or _is_tpu_interpret_mode(False))
+        if use_pallas is None
+        else bool(use_pallas)
+    )
+
+    def _run_boundary(_):
+        return moe_tp4_w4a8_forward(
+            x,
+            topk_ids,
+            topk_weights,
+            weights.w4_boundary,
+            layer_idx=b_idx,
+            group_size=group_size_w4,
+            max_tiles=max_tiles,
+            tile_rows=tile_rows,
+            axis_name=axis_name,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            use_pallas=use_pallas,
+            x_padded8=x_padded8,
+            return_padded8=return_padded8,
+        )
+
+    def _run_middle(_):
+        is_hot = (topk_ids >= 0) & (topk_ids < e_hot)
+        is_cold = topk_ids >= e_hot
+        hot_ids = jnp.where(is_hot, topk_ids, jnp.int32(-1))
+        hot_w = jnp.where(is_hot, topk_weights, jnp.asarray(0.0, dtype=topk_weights.dtype))
+        cold_ids = jnp.where(is_cold, topk_ids - jnp.int32(e_hot), jnp.int32(-1))
+        cold_w = jnp.where(is_cold, topk_weights, jnp.asarray(0.0, dtype=topk_weights.dtype))
+
+        out_hot = moe_tp4_w4a8_forward(
+            x,
+            hot_ids,
+            hot_w,
+            weights.w4_hot,
+            layer_idx=b_idx,
+            group_size=group_size_w4,
+            max_tiles=max_tiles,
+            tile_rows=tile_rows,
+            axis_name=None,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            use_pallas=use_pallas,
+            x_padded8=x_padded8,
+            return_padded8=False,
+        )
+
+        if eff_pallas:
+            out_cold = w3a8_moe_tp4_pallas(
+                x,
+                cold_ids,
+                cold_w,
+                weights.w3_cold,
+                layer_idx=b_idx,
+                max_tiles=max_tiles,
+                tile_rows=tile_rows,
+                axis_name=None,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                interpret=interpret,
+            )
+        else:
+            out_cold = w3a8_moe_tp4_ref(
+                x,
+                cold_ids,
+                cold_w,
+                weights.w3_cold,
+                layer_idx=b_idx,
+                axis_name=None,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+            )
+
+        out_loc = (out_hot.astype(jnp.float32) + out_cold.astype(jnp.float32)).astype(jnp.bfloat16)
+        if return_padded8 and n_tok == 1:
+            out_loc = jnp.pad(out_loc, ((0, 7), (0, 0)))
+        if axis_name is not None:
+            return jax.lax.psum(out_loc, axis_name=axis_name)
+        return out_loc
+
+    return jax.lax.cond(is_boundary, _run_boundary, _run_middle, None)
+
+
 __all__ = [
     "DEFAULT_W3_BOUNDARY_LAYERS",
     "DEFAULT_W4_HOT_EXPERTS",
+    "MixedW3W4TP4ExpertWeights",
     "MixedW3W4TP4LayerWeights",
     "W3A8TP4ColdExpertWeights",
     "W3_BLOCK_HADAMARD",
@@ -894,10 +1222,14 @@ __all__ = [
     "block_fwht_64_axis0_np",
     "block_fwht_64_last",
     "compute_mixed_w3w4_hbm_savings_bytes",
+    "convert_w4a8_tp4_stack_to_mixed_w3w4",
+    "dequantize_w4a8_tp4_gu_dn_np",
     "get_h64_sign_bf16",
     "moe_tp4_mixed_w3w4_forward",
+    "moe_tp4_mixed_w3w4_stacked_forward",
     "pack_w3_bitplane_np",
     "plan_hot_cold_expert_permutation",
+    "quantize_tp4_cold_experts_w3_from_gu_dn",
     "quantize_tp4_cold_experts_w3_hadamard_gptq",
     "quantize_w3_hadamard_gptq_np",
     "unpack_w3_bitplane_block64_i8",

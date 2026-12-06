@@ -51,7 +51,12 @@ def build_batch_restore_gkv_pages_fn(mesh: Mesh) -> Callable:
 
     def _body(gkv, phys_pages, page_batch):
         g = jax.tree.map(lambda a: a[0], gkv)
-        kp, vp, ks_1x, vs_1x = jax.tree.map(lambda a: a[0], page_batch)
+        pb = jax.tree.map(lambda a: a[0], page_batch)
+        if len(pb) == 5:
+            kp, vp, ks_1x, vs_1x, vm_1x = pb
+        else:
+            kp, vp, ks_1x, vs_1x = pb
+            vm_1x = None
         # kp: (L, K, H_kv, P, D), g.k_pages: (L, pool_sz, H_kv, P, D)
         pool_sz = int(g.k_pages.shape[1])
         valid = (phys_pages > 0) & (phys_pages < pool_sz)
@@ -74,6 +79,16 @@ def build_batch_restore_gkv_pages_fn(mesh: Mesh) -> Callable:
             k_scales=g.k_scales.at[l_idx, safe_phys].set(ks_8x.astype(g.k_scales.dtype), mode="drop"),
             v_scales=g.v_scales.at[l_idx, safe_phys].set(vs_8x.astype(g.v_scales.dtype), mode="drop"),
         )
+        if vm_1x is not None and getattr(g, "v_means_rot", None) is not None:
+            vm_8x = jnp.broadcast_to(
+                vm_1x[:, :, :, None, :],
+                (vm_1x.shape[0], vm_1x.shape[1], vm_1x.shape[2], g.v_means_rot.shape[3], vm_1x.shape[3]),
+            )
+            out = out._replace(
+                v_means_rot=g.v_means_rot.at[l_idx, safe_phys].set(
+                    vm_8x.astype(g.v_means_rot.dtype), mode="drop"
+                )
+            )
         if getattr(g, "quest_k_min", None) is not None:
             out = out._replace(**restored_page_quest_bounds_v3(g, l_idx, safe_phys, kp, ks_1x))
         return jax.tree.map(lambda a: a[None, ...], out)
@@ -108,6 +123,8 @@ def pack_host_pages_for_batch_restore(
     v_list: list[np.ndarray] = []
     ks_list: list[np.ndarray] = []
     vs_list: list[np.ndarray] = []
+    has_vm = any(getattr(kv_p, "v_means_rot", None) is not None for kv_p in kv_pages)
+    vm_list: list[np.ndarray] = []
     for kv_p in kv_pages:
         ka = np.asarray(kv_p.k)
         va = np.asarray(kv_p.v)
@@ -118,6 +135,11 @@ def pack_host_pages_for_batch_restore(
         v_list.append(va)
         ks_list.append(np.asarray(kv_p.k_scales))
         vs_list.append(np.asarray(kv_p.v_scales))
+        if has_vm:
+            vm = getattr(kv_p, "v_means_rot", None)
+            if vm is None:
+                vm = np.zeros(ka.shape[:3] + (ka.shape[-1],), dtype=np.asarray(kv_p.v_scales).dtype)
+            vm_list.append(np.asarray(vm))
 
     # Each leaf is `(tp, L, H_kv, P, D)` (or `(tp, L, H_kv, P)` for scales); stack along axis=2 (`K`)!
     def _stack_and_pad(arrs: list[np.ndarray]) -> np.ndarray:
@@ -131,12 +153,15 @@ def pack_host_pages_for_batch_restore(
 
     phys_arr = np.zeros((batch_cap,), dtype=np.int32)
     phys_arr[:n] = np.asarray(phys_pages, dtype=np.int32)
-    return phys_arr, (
+    packed_tup: tuple[np.ndarray, ...] = (
         _stack_and_pad(k_list),
         _stack_and_pad(v_list),
         _stack_and_pad(ks_list),
         _stack_and_pad(vs_list),
     )
+    if has_vm:
+        packed_tup = packed_tup + (_stack_and_pad(vm_list),)
+    return phys_arr, packed_tup
 
 
 def build_batch_restore_dkv_pages_fn(mesh: Mesh) -> Callable:

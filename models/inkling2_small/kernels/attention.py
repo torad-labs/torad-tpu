@@ -2119,22 +2119,23 @@ def _choose_long_ctx_far_tiling(
     return q_pad, bq, effective_bq_sub, effective_bk_sub
 
 
-def _long_ctx_far_prefill_kernel(
-    bt_smem,            # (max_pages,) i32 in SMEM
-    nfar_qb_smem,       # (n_q_blocks,) i32 in SMEM (per-Q-block active far-page count)
-    active_pages_smem,  # (1,) i32 in SMEM (max(1, max(nfar_qb)) dynamic grid trip count)
-    layer_smem,         # (1,) i32 in SMEM (stacked 5D layer index; consumed by BlockSpec)
-    q_ref,              # (bq, head_dim) bf16 in VMEM (resident across pages)
-    k_ref,              # (page_size, head_dim) int8/int4/bf16 in VMEM (double-buffered)
-    v_ref,              # (page_size, head_dim) int8/int4/bf16 in VMEM (double-buffered)
-    ks_ref,             # (8, page_size) bf16/f32 in VMEM (double-buffered)
-    vs_ref,             # (8, page_size) bf16/f32 in VMEM (double-buffered)
-    out_ref,            # (bq, head_dim) f32 in VMEM (in-place accumulator -> normalized out)
-    lse_ref,            # (8, bq) f32 in VMEM (compact epilogue natural-log LSE output)
-    m_scr,              # (bq, head_dim) f32 in VMEM scratch (running log2 max)
-    l_scr,              # (bq, head_dim) f32 in VMEM scratch (running exp2 sum)
-    k_bf16_scr,         # (page_size, head_dim) bf16 in VMEM scratch
-    v_bf16_scr,         # (page_size, head_dim) bf16 in VMEM scratch
+def _long_ctx_far_prefill_impl(
+    bt_smem,
+    nfar_qb_smem,
+    active_pages_smem,
+    layer_smem,
+    q_ref,
+    k_ref,
+    v_ref,
+    ks_ref,
+    vs_ref,
+    vm_ref,
+    out_ref,
+    lse_ref,
+    m_scr,
+    l_scr,
+    k_bf16_scr,
+    v_bf16_scr,
     *,
     bq_sub: int,
     bk_sub: int,
@@ -2169,6 +2170,7 @@ def _long_ctx_far_prefill_kernel(
     def _body():
         tasks = [(u, k) for k in range(n_k) for u in range(n_sub)]
         num_tasks = len(tasks)
+        vm_row = vm_ref[0:1, :].astype(jnp.float32) if vm_ref is not None else None
 
         k_converted: set[int] = set()
         v_converted: set[int] = set()
@@ -2223,7 +2225,7 @@ def _long_ctx_far_prefill_kernel(
             s_tile: jax.Array,
             u_idx: int,
             k_idx: int,
-        ) -> tuple[jax.Array, jax.Array]:
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
             u0 = u_idx * bq_sub
             u1 = u0 + bq_sub
             logits = s_tile * ks_cache[k_idx]
@@ -2239,12 +2241,15 @@ def _long_ctx_far_prefill_kernel(
             l_prev = l_scr[u0:u1, 0:1]
             l_new = l_prev * alpha + p_sum
             l_scr[u0:u1, :] = jnp.broadcast_to(l_new, (bq_sub, head_dim))
-            return p_bf16, alpha
+            return p_bf16, alpha, p_sum
 
-        def _update_acc(u_idx: int, alpha: jax.Array, pv: jax.Array) -> None:
+        def _update_acc(u_idx: int, alpha: jax.Array, pv: jax.Array, p_sum: jax.Array) -> None:
             u0 = u_idx * bq_sub
             u1 = u0 + bq_sub
-            out_ref[u0:u1, :] = out_ref[u0:u1, :] * alpha + pv
+            if vm_row is not None:
+                out_ref[u0:u1, :] = out_ref[u0:u1, :] * alpha + pv + p_sum * vm_row
+            else:
+                out_ref[u0:u1, :] = out_ref[u0:u1, :] * alpha + pv
 
         u_0, k_0 = tasks[0]
         _ensure_k(k_0)
@@ -2252,7 +2257,7 @@ def _long_ctx_far_prefill_kernel(
         _ensure_v(k_0)
         if num_tasks > 1:
             _ensure_k(tasks[1][1])
-        p_prev, alpha_prev = _online_softmax(s_prev, u_0, k_0)
+        p_prev, alpha_prev, psum_prev = _online_softmax(s_prev, u_0, k_0)
 
         for t in range(1, num_tasks):
             u_cur, k_cur = tasks[t]
@@ -2262,12 +2267,12 @@ def _long_ctx_far_prefill_kernel(
             _ensure_v(k_cur)
             if t + 1 < num_tasks:
                 _ensure_k(tasks[t + 1][1])
-            _update_acc(u_prev, alpha_prev, pv_prev)
-            p_prev, alpha_prev = _online_softmax(s_cur, u_cur, k_cur)
+            _update_acc(u_prev, alpha_prev, pv_prev, psum_prev)
+            p_prev, alpha_prev, psum_prev = _online_softmax(s_cur, u_cur, k_cur)
 
         u_last, k_last = tasks[-1]
         pv_last = _dot_pv(p_prev, k_last)
-        _update_acc(u_last, alpha_prev, pv_last)
+        _update_acc(u_last, alpha_prev, pv_last, psum_prev)
 
     @pl.when(p_idx == last_p)
     def _epilogue():
@@ -2292,6 +2297,34 @@ def _long_ctx_far_prefill_kernel(
             lse_ref[:, e0:e1] = lse_e.T[:8, :]
 
 
+def _long_ctx_far_prefill_kernel(
+    bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
+    q_ref, k_ref, v_ref, ks_ref, vs_ref,
+    out_ref, lse_ref, m_scr, l_scr, k_bf16_scr, v_bf16_scr,
+    *, bq_sub: int, bk_sub: int, conv_chunk: int, scale_log2: float,
+):
+    _long_ctx_far_prefill_impl(
+        bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
+        q_ref, k_ref, v_ref, ks_ref, vs_ref, None,
+        out_ref, lse_ref, m_scr, l_scr, k_bf16_scr, v_bf16_scr,
+        bq_sub=bq_sub, bk_sub=bk_sub, conv_chunk=conv_chunk, scale_log2=scale_log2,
+    )
+
+
+def _long_ctx_far_prefill_kernel_vm(
+    bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
+    q_ref, k_ref, v_ref, ks_ref, vs_ref, vm_ref,
+    out_ref, lse_ref, m_scr, l_scr, k_bf16_scr, v_bf16_scr,
+    *, bq_sub: int, bk_sub: int, conv_chunk: int, scale_log2: float,
+):
+    _long_ctx_far_prefill_impl(
+        bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
+        q_ref, k_ref, v_ref, ks_ref, vs_ref, vm_ref,
+        out_ref, lse_ref, m_scr, l_scr, k_bf16_scr, v_bf16_scr,
+        bq_sub=bq_sub, bk_sub=bk_sub, conv_chunk=conv_chunk, scale_log2=scale_log2,
+    )
+
+
 def long_ctx_far_prefill_pallas(
     q_h: jax.Array,
     k_pages: jax.Array,
@@ -2305,13 +2338,15 @@ def long_ctx_far_prefill_pallas(
     scale: float = 1.0 / math.sqrt(HEAD_DIM),
     use_pallas: bool | None = None,
     n_valid_q_rows: jax.Array | int | None = None,
+    v_means_rot: jax.Array | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Single-kernel Megacore TPU v5p Far-page paged INT8/INT4 chunked prefill attention.
 
     Supports both 4D `(num_pages, H_kv, P, D)` per-layer buffers (`layer_idx=None`) and
     5D `(L_glob, num_pages, H_kv, P, D)` stacked global KV pools (`layer_idx=l`), plus
-    per-Q-block `n_valid_q_rows` tail skipping and NaN-poisoned unused page immunity.
+    per-Q-block `n_valid_q_rows` tail skipping, Frame-of-Reference `v_means_rot` FMA, and
+    NaN-poisoned unused page immunity.
 
     Args:
         q_h: `(H_kv, q_grp, HEAD_DIM)` `bfloat16`/`float32`
@@ -2319,6 +2354,7 @@ def long_ctx_far_prefill_pallas(
         k_scales, v_scales: `([L_glob,] num_pages, H_kv, 8, PAGE_SIZE)` `bfloat16`/`float32` (row 0 = active scale)
         block_table: `(max_pages,)` `int32`
         num_far_pages: scalar `int32` (`0 <= num_far_pages <= max_pages`)
+        v_means_rot: optional `([L_glob,] num_pages, H_kv, 8, HEAD_DIM)` `bfloat16` FoR rotated page means
 
     Returns:
         `(out_far, lse_far)`:
@@ -2350,12 +2386,31 @@ def long_ctx_far_prefill_pallas(
         if n_valid_q_rows is not None:
             nv_r = jnp.asarray(n_valid_q_rows, dtype=jnp.int32).reshape(())
             nfar_ref = jnp.where(nv_r > 0, nfar_ref, jnp.int32(0))
-        a_s, m_s, l_s = _far_splitk_ref(
-            q_in_r, kp, vp, ks, vs, block_table[None, :], nfar_ref, num_splits=1, scale=scale
-        )
-        af = a_s[0, 0, :, :q_grp, :]
-        mf = m_s[0, 0, :, :q_grp]
-        lf = l_s[0, 0, :, :q_grp]
+        if v_means_rot is not None:
+            from models.inkling2_small.kernels.global_attn_concurrent_v4 import _far_pages_xla_ref
+
+            vm_4d = v_means_rot[layer_idx] if v_means_rot.ndim == 5 else v_means_rot
+            af_b, m2_b, lf_b = _far_pages_xla_ref(
+                q_in_r,
+                kp,
+                vp,
+                ks,
+                vs,
+                block_table[None, :],
+                nfar_ref,
+                scale_log2=float(scale * LOG2E),
+                v_means_4d=vm_4d,
+            )
+            af = af_b[0, :, :q_grp, :]
+            mf = m2_b[0, :, :q_grp] * jnp.float32(1.0 / LOG2E)
+            lf = lf_b[0, :, :q_grp]
+        else:
+            a_s, m_s, l_s = _far_splitk_ref(
+                q_in_r, kp, vp, ks, vs, block_table[None, :], nfar_ref, num_splits=1, scale=scale
+            )
+            af = a_s[0, 0, :, :q_grp, :]
+            mf = m_s[0, 0, :, :q_grp]
+            lf = l_s[0, 0, :, :q_grp]
         if n_valid_q_rows is not None:
             q_pad_t, bq_t, _, _ = _choose_long_ctx_far_tiling(h_kv, q_grp, page_size)
             del q_pad_t
@@ -2409,6 +2464,7 @@ def long_ctx_far_prefill_pallas(
 
     kv_blk = (None, None, None, page_size, head_dim) if is_5d else (None, None, page_size, head_dim)
     sc_blk = (None, None, None, 8, page_size) if is_5d else (None, None, 8, page_size)
+    vm_blk = (None, None, None, 8, head_dim) if is_5d else (None, None, 8, head_dim)
 
     kv_bits = (
         jnp.iinfo(k_pages.dtype).bits
@@ -2435,9 +2491,25 @@ def long_ctx_far_prefill_pallas(
         else False
     )
 
+    in_specs_list = [
+        pl.BlockSpec((None, bq, head_dim), _q_idx, memory_space=pltpu.MemorySpace.VMEM),
+        pl.BlockSpec(kv_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM),
+        pl.BlockSpec(kv_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM),
+        pl.BlockSpec(sc_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM),
+        pl.BlockSpec(sc_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM),
+    ]
+    call_args: tuple[Any, ...] = (
+        bt_i32, nfar_per_qb, active_pages_arr, layer_arr, q_in, k_pages, v_pages, k_scales, v_scales
+    )
+    k_fn = _long_ctx_far_prefill_kernel
+    if v_means_rot is not None:
+        in_specs_list.append(pl.BlockSpec(vm_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM))
+        call_args = call_args + (v_means_rot,)
+        k_fn = _long_ctx_far_prefill_kernel_vm
+
     out_far_pad, lse_pad = pl.pallas_call(
         functools.partial(
-            _long_ctx_far_prefill_kernel,
+            k_fn,
             bq_sub=bq_sub,
             bk_sub=bk_sub,
             conv_chunk=conv_chunk,
@@ -2450,13 +2522,7 @@ def long_ctx_far_prefill_pallas(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(h_kv, n_q_blocks, active_pages),
-            in_specs=[
-                pl.BlockSpec((None, bq, head_dim), _q_idx, memory_space=pltpu.MemorySpace.VMEM),
-                pl.BlockSpec(kv_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM),
-                pl.BlockSpec(kv_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM),
-                pl.BlockSpec(sc_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM),
-                pl.BlockSpec(sc_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM),
-            ],
+            in_specs=in_specs_list,
             out_specs=(
                 pl.BlockSpec((None, bq, head_dim), _out_idx, memory_space=pltpu.MemorySpace.VMEM),
                 pl.BlockSpec((None, 8, bq), _lse_idx, memory_space=pltpu.MemorySpace.VMEM),
@@ -2479,8 +2545,8 @@ def long_ctx_far_prefill_pallas(
             bytes_accessed=est_bytes,
         ),
         interpret=pallas_interp,
-        name="inkling2_v5p_long_ctx_far_prefill",
-    )(bt_i32, nfar_per_qb, active_pages_arr, layer_arr, q_in, k_pages, v_pages, k_scales, v_scales)
+        name=("inkling2_v5p_long_ctx_far_prefill_for" if v_means_rot is not None else "inkling2_v5p_long_ctx_far_prefill"),
+    )(*call_args)
 
     out_far = out_far_pad if q_pad == q_grp else out_far_pad[:, :q_grp, :]
     lse_far = lse_pad[:, 0, :q_grp]
@@ -4302,6 +4368,8 @@ def _scan_prior_pages_for_queries(
     layer_idx: jax.Array | int | None,
     sliding_window: int,
     scale: float,
+    v_means_rot: jax.Array | None = None,
+    v_is_fwht_rotated: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Scan `n_window_pages` prior cached KV pages with deferred scale and zero-gather Toeplitz rel_bias."""
     is_5d = k_pages.ndim == 5
@@ -4360,9 +4428,23 @@ def _scan_prior_pages_for_queries(
             probs = jnp.where(valid_p[None, :, :], jnp.exp2((lg - m_new[:, :, None]) * LOG2E), 0.0)
             l_new = l_c * alpha + jnp.sum(probs, axis=-1)
             probs_vs = (probs * vs_f32[:, None, :]).astype(jnp.bfloat16)
-            a_new = a_c * alpha[:, :, None] + jnp.einsum(
+            pv_p = jnp.einsum(
                 "hqp,hpd->hqd", probs_vs, vp_bf16, preferred_element_type=jnp.float32
             )
+            if v_means_rot is not None:
+                num_vm_p = int(v_means_rot.shape[1 if v_means_rot.ndim == 5 else 0])
+                safe_phys_vm = jnp.clip(phys_p, 0, max(num_vm_p - 1, 0))
+                if v_means_rot.ndim == 5:
+                    li_vm = jnp.asarray(0 if layer_idx is None else layer_idx, dtype=jnp.int32)
+                    vm_p = v_means_rot[li_vm, safe_phys_vm, :, 0, :].astype(jnp.float32)
+                else:
+                    vm_p = v_means_rot[safe_phys_vm, :, 0, :].astype(jnp.float32)
+                pv_p = pv_p + jnp.sum(probs, axis=-1, keepdims=True) * vm_p[:, None, :]
+            if v_is_fwht_rotated:
+                from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
+
+                pv_p = fwht_rotate_128(pv_p, dtype=jnp.float32)
+            a_new = a_c * alpha[:, :, None] + pv_p
             return (m_new, l_new, a_new)
 
         return jax.lax.cond(has_any, _do_page, lambda _: carry, None), None
@@ -4459,6 +4541,8 @@ def chunked_prefill_attention_v3(
     q_unrotated: jax.Array | None = None,
     unrotate_far_acc_fwht: bool = False,
     unrotate_near_pages_fwht: bool = False,
+    v_means_rot: jax.Array | None = None,
+    v_is_fwht_rotated: bool = False,
     near_k_ring: jax.Array | None = None,
     near_v_ring: jax.Array | None = None,
     near_k_sc: jax.Array | None = None,
@@ -4541,7 +4625,7 @@ def chunked_prefill_attention_v3(
 
         def _run_far(state):
             m_c, l_c, a_c = state
-            if use_long_ctx_far:
+            if use_long_ctx_far or (v_means_rot is not None):
                 out_f, lse_f = long_ctx_far_prefill_pallas(
                     q_h,
                     k_pages,
@@ -4552,8 +4636,9 @@ def chunked_prefill_attention_v3(
                     num_far_pages,
                     layer_idx=layer_idx,
                     scale=scale,
-                    use_pallas=True,
+                    use_pallas=(True if use_long_ctx_far else eff_far_pallas),
                     n_valid_q_rows=(n_valid_i32 * g_ratio if n_valid_i32 is not None else None),
+                    v_means_rot=v_means_rot,
                     interpret=interpret,
                 )
                 mf = lse_f
@@ -4574,7 +4659,7 @@ def chunked_prefill_attention_v3(
                 ws = jnp.exp2((m_s_raw - mf[None, :, :]) * LOG2E)
                 lf = jnp.sum(l_s_raw * ws, axis=0)
                 af = jnp.sum(a_s * ws[:, :, :, None], axis=0)
-            if unrotate_far_acc_fwht:
+            if unrotate_far_acc_fwht or v_is_fwht_rotated:
                 from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
 
                 af = fwht_rotate_128(af, dtype=jnp.float32)
@@ -4632,6 +4717,8 @@ def chunked_prefill_attention_v3(
                 layer_idx=layer_idx,
                 q_padded_len=n_tiles * 128,
                 unrotate_fwht=unrotate_near_pages_fwht,
+                v_means_rot=v_means_rot,
+                v_is_fwht_rotated=v_is_fwht_rotated,
                 near_k_ring=near_k_ring,
                 near_v_ring=near_v_ring,
                 near_k_sc=near_k_sc,
@@ -4762,6 +4849,7 @@ def chunked_prefill_attention_v3(
                             k_pages, v_pages, k_scales, v_scales, block_table,
                             start_pos_i32, num_far_pages, n_near_p,
                             is_swa=False, layer_idx=layer_idx, sliding_window=sliding_window, scale=scale,
+                            v_means_rot=v_means_rot, v_is_fwht_rotated=v_is_fwht_rotated,
                         ),
                         lambda s: s,
                         (m_t, l_t, a_t),
@@ -4938,6 +5026,7 @@ def chunked_prefill_attention_v3(
                         k_pages, v_pages, k_scales, v_scales, block_table,
                         start_pos_i32, num_far_pages, n_near_pages,
                         is_swa=False, layer_idx=layer_idx, sliding_window=sliding_window, scale=scale,
+                        v_means_rot=v_means_rot, v_is_fwht_rotated=v_is_fwht_rotated,
                     ),
                     lambda s: s,
                     (m_d, l_d, acc_d),

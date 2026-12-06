@@ -1314,6 +1314,8 @@ def build_global_prefill_kv_band_v3(
     layer_idx: jax.Array | int | None = None,
     q_padded_len: int,
     unrotate_fwht: bool = False,
+    v_means_rot: jax.Array | None = None,
+    v_is_fwht_rotated: bool = False,
     near_k_ring: jax.Array | None = None,
     near_v_ring: jax.Array | None = None,
     near_k_sc: jax.Array | None = None,
@@ -1370,10 +1372,24 @@ def build_global_prefill_kv_band_v3(
         vs_2 = vs_g.transpose(1, 0, 2).reshape(h_kv, 2048)
         kdq = kp_2 * ks_2[..., None]
         vdq = vp_2 * vs_2[..., None]
+        if v_means_rot is not None:
+            num_vm_pages = int(v_means_rot.shape[1 if v_means_rot.ndim == 5 else 0])
+            pids_vm = jnp.clip(jnp.stack([p0, p1]), 0, max(num_vm_pages - 1, 0))
+            if v_means_rot.ndim == 5:
+                li_vm = jnp.asarray(0 if layer_idx is None else layer_idx, dtype=jnp.int32)
+                vm_2 = v_means_rot[li_vm, pids_vm, :, 0, :]
+            else:
+                vm_2 = v_means_rot[pids_vm, :, 0, :]
+            vm_band = jnp.repeat(vm_2.transpose(1, 0, 2), 1024, axis=1)
+            vdq = (vdq.astype(jnp.float32) + vm_band.astype(jnp.float32)).astype(jnp.bfloat16)
         if unrotate_fwht:
             from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
 
             kdq = fwht_rotate_128(kdq)
+            vdq = fwht_rotate_128(vdq)
+        elif v_is_fwht_rotated:
+            from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
+
             vdq = fwht_rotate_128(vdq)
 
         # Right-align `[far_end .. start_pos)` so `start_pos - 1` sits at index 2047!

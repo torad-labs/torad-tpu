@@ -58,6 +58,10 @@ from models.inkling2_small.kernels.flash_swa_prefill import (
     build_swa_q8_ring_mask_v3,
     swa_fused_q8_pallas_v3,
 )
+from models.inkling2_small.kernels.moe_mixed_w3w4 import (
+    MixedW3W4TP4ExpertWeights,
+    moe_tp4_mixed_w3w4_stacked_forward,
+)
 from models.inkling2_small.kernels.moe_w4a8 import (
     W4A8_DEFAULT_GROUP_SIZE,
     W4A8TP4ExpertWeights,
@@ -85,8 +89,10 @@ from models.inkling2_small.kernels.fused_ops import (
     split_swa_qkvgrs,
 )
 from models.inkling2_small.kernels.fwht_kv import (
+    dequant_v_for_fwht_int4_v3,
     fwht_rotate_128,
     quantize_kv_fwht_native_int4_v3,
+    quantize_kv_k8v4_for_v3,
 )
 from models.inkling2_small.kernels.ici_overlap import (
     psum_scatter_depthwise_conv_allgather_v3,
@@ -458,6 +464,7 @@ class GlobalKVPoolV3(NamedTuple):
     near_ring_pos: jax.Array | None = None  # optional (C, slot_table_size, 2048) int32 (-1 if empty)
     quest_k_min: jax.Array | None = None    # optional (C, 8, num_pages, H_kv=2, 128) bf16
     quest_k_max: jax.Array | None = None    # optional (C, 8, num_pages, H_kv=2, 128) bf16
+    v_means_rot: jax.Array | None = None    # optional (C, 8, num_pages, H_kv=2, 8, 128) bf16 (k8v4_for FoR page mean)
 
 
 class SessionSlotStatesV3(NamedTuple):
@@ -830,6 +837,11 @@ def _target_forward_core(
 
     # Keep large KV pools & conv state tables READ-ONLY inside `lax.scan`!
     g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro = gkv.k_pages, gkv.v_pages, gkv.k_scales, gkv.v_scales
+    g_vm_ro = gkv.v_means_rot
+    is_k8v4_for = g_vm_ro is not None
+    is_k8v4_full_page_pf = bool(
+        is_k8v4_for and is_prefill and (q_len >= BLOCKSPEC_PAGE_SIZE) and (q_len % BLOCKSPEC_PAGE_SIZE == 0)
+    )
     has_hybrid_near = gkv.near_k_ring is not None
     g_nkr_ro = gkv.near_k_ring
     g_nvr_ro = gkv.near_v_ring
@@ -961,7 +973,7 @@ def _target_forward_core(
     use_fused_post_conv_m1 = bool(
         pad_m1_to_8
         and (not post_conv_is_sharded)
-        and isinstance(moe_w, W4A8TP4ExpertWeights)
+        and isinstance(moe_w, (W4A8TP4ExpertWeights, MixedW3W4TP4ExpertWeights))
         and (swa_w.attn_post_conv.ndim == 3 and swa_w.attn_post_conv.shape[-2] == 8 and swa_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
         and (swa_w.ffn_post_conv.ndim == 3 and swa_w.ffn_post_conv.shape[-2] == 8 and swa_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
         and (glob_w.attn_post_conv.ndim == 3 and glob_w.attn_post_conv.shape[-2] == 8 and glob_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
@@ -1089,7 +1101,19 @@ def _target_forward_core(
             moe_axis = None
         else:
             moe_axis = "tp" if (ici_wire_mode == "bf16" or (ici_wire_mode == "auto" and n_tok < 32)) else None
-        if isinstance(moe_w, W4A8TP4ExpertWeights):
+        if isinstance(moe_w, MixedW3W4TP4ExpertWeights):
+            moe_raw = moe_tp4_mixed_w3w4_stacked_forward(
+                x_flat, topk_ids, topk_w, moe_w,
+                layer_idx=jnp.int32(il),
+                group_size_w4=group_size,
+                max_tiles=moe_max_tiles,
+                axis_name=moe_axis,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                x_padded8=x_ffn_8,
+                return_padded8=use_fused_post_conv_m1,
+            )
+        elif isinstance(moe_w, W4A8TP4ExpertWeights):
             moe_raw = moe_tp4_w4a8_forward(
                 x_flat, topk_ids, topk_w, moe_w,
                 layer_idx=jnp.int32(il),
@@ -1578,6 +1602,7 @@ def _target_forward_core(
 
         # Global KV quantization:
         #   - `hybrid_int4`: Near 2048-token unrotated INT8 ring + Far FWHT-INT4 (K & V + 5-pt MSE clip search)!
+        #   - `k8v4_for`: Exact unrotated INT8 K + Frame-of-Reference (FoR) + H_128 FWHT-INT4 V!
         #   - `int4`: FWHT-rotated (q_h, k_h) + INT4 paged pool.
         #   - `int8`: lossless symmetric INT8 paged pool.
         if has_hybrid_near:
@@ -1603,6 +1628,66 @@ def _target_forward_core(
             nvq_t = nvq.transpose(0, 2, 1, 3)
             nks_t = nksc.transpose(0, 2, 1)    # (B, 2, Q) bf16
             nvs_t = nvsc.transpose(0, 2, 1)
+            gvm_upd = jnp.zeros((1,), dtype=jnp.bfloat16)
+        elif is_k8v4_for:
+            assert g_vm_ro is not None
+            q_for_far = q_h
+            vm_existing = g_vm_ro[blk_idx, write_phys_pages, :, 0, :]  # (B, Q, 2, 128) bf16
+            if is_k8v4_full_page_pf:
+                n_pg_vm = q_len // BLOCKSPEC_PAGE_SIZE
+                v_pg = v_h.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE, 2, HEAD_DIM)
+                m_pg = tok_mask_2d.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)
+                cnt_pg = jnp.maximum(jnp.sum(m_pg.astype(jnp.float32), axis=2, keepdims=True), jnp.float32(1.0))
+                v_sum_pg = jnp.sum(
+                    jnp.where(m_pg[:, :, :, None, None], v_pg.astype(jnp.float32), jnp.float32(0.0)),
+                    axis=2,
+                )
+                vm_fresh = fwht_rotate_128(
+                    (v_sum_pg / cnt_pg[:, :, :, None]).astype(jnp.bfloat16), dtype=jnp.bfloat16
+                )  # (B, n_pg_vm, 2, 128)
+                is_fresh_pg = (write_page_offs.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)[:, :, 0] == 0) & m_pg[:, :, 0]
+                vm_tok = jnp.where(
+                    is_fresh_pg[:, :, None, None, None],
+                    vm_fresh[:, :, None, :, :],
+                    vm_existing.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE, 2, HEAD_DIM),
+                ).reshape(bsz, q_len, 2, HEAD_DIM)
+                gvm_upd = vm_fresh
+            else:
+                is_off0 = (write_page_offs == 0) & tok_mask_2d
+                has_fresh = jnp.any(is_off0, axis=1)
+                fresh_phys = jnp.sum(jnp.where(is_off0, write_phys_pages, jnp.int32(0)), axis=1)
+                in_fresh = has_fresh[:, None] & (write_phys_pages == fresh_phys[:, None])
+                if is_prefill:
+                    in_fresh_valid = in_fresh & tok_mask_2d
+                    cnt_f = jnp.maximum(
+                        jnp.sum(in_fresh_valid.astype(jnp.float32), axis=1, keepdims=True), jnp.float32(1.0)
+                    )
+                    v_sum_f = jnp.sum(
+                        jnp.where(in_fresh_valid[:, :, None, None], v_h.astype(jnp.float32), jnp.float32(0.0)),
+                        axis=1,
+                    )
+                    vm_fresh_b = fwht_rotate_128(
+                        (v_sum_f / cnt_f[:, :, None]).astype(jnp.bfloat16), dtype=jnp.bfloat16
+                    )
+                else:
+                    vm_fresh_b = jnp.zeros((bsz, 2, HEAD_DIM), dtype=jnp.bfloat16)
+                vm_tok = jnp.where(in_fresh[:, :, None, None], vm_fresh_b[:, None, :, :], vm_existing)
+                gvm_upd = vm_fresh_b
+            gkq, gksc, gvq, gvsc, _ = quantize_kv_k8v4_for_v3(
+                k_h.reshape(n_tok, 2, HEAD_DIM),
+                v_h.reshape(n_tok, 2, HEAD_DIM),
+                v_mean_rot=vm_tok.reshape(n_tok, 2, HEAD_DIM),
+                compute_page_mean=False,
+                mse_clip_search=True,
+            )
+            k_new_q = (gkq.astype(jnp.bfloat16) * gksc.astype(jnp.bfloat16)[..., None]).reshape(
+                bsz, q_len, 2, HEAD_DIM
+            )
+            v_new_q = dequant_v_for_fwht_int4_v3(
+                gvq, gvsc, vm_tok.reshape(n_tok, 2, HEAD_DIM)
+            ).reshape(bsz, q_len, 2, HEAD_DIM)
+            nkq_t = nvq_t = jnp.zeros((1,), dtype=jnp.int8)
+            nks_t = nvs_t = jnp.zeros((1,), dtype=jnp.bfloat16)
         else:
             if g_kp_ro.dtype == jnp.int4:
                 q_for_far = fwht_rotate_128(q_h)
@@ -1623,6 +1708,7 @@ def _target_forward_core(
             )
             nkq_t = nvq_t = jnp.zeros((1,), dtype=jnp.int8)
             nks_t = nvs_t = jnp.zeros((1,), dtype=jnp.bfloat16)
+            gvm_upd = jnp.zeros((1,), dtype=jnp.bfloat16)
 
         # Global Paged Attention (strictly read-only on 5D `g_kp_ro/g_vp_ro` + quantized `k_new_q/v_new_q`!)
         if is_prefill:
@@ -1651,6 +1737,8 @@ def _target_forward_core(
                     gate=g_p[0],
                     q_unrotated=(q_h[0] if has_hybrid_near else None),
                     unrotate_far_acc_fwht=has_hybrid_near,
+                    v_means_rot=(g_vm_ro if is_k8v4_for else None),
+                    v_is_fwht_rotated=is_k8v4_for,
                     near_k_ring=(g_nkr_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
                     near_v_ring=(g_nvr_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
                     near_k_sc=(g_nks_ro[blk_idx, slot_ids[0]] if has_hybrid_near else None),
@@ -1671,6 +1759,8 @@ def _target_forward_core(
                         gate=g_p[_bi],
                         q_unrotated=(q_h[_bi] if has_hybrid_near else None),
                         unrotate_far_acc_fwht=has_hybrid_near,
+                        v_means_rot=(g_vm_ro if is_k8v4_for else None),
+                        v_is_fwht_rotated=is_k8v4_for,
                         near_k_ring=(g_nkr_ro[blk_idx, slot_ids[_bi]] if has_hybrid_near else None),
                         near_v_ring=(g_nvr_ro[blk_idx, slot_ids[_bi]] if has_hybrid_near else None),
                         near_k_sc=(g_nks_ro[blk_idx, slot_ids[_bi]] if has_hybrid_near else None),
@@ -1723,6 +1813,8 @@ def _target_forward_core(
                 gate=g_p,
                 q_unrotated=(q_h if has_hybrid_near else None),
                 unrotate_far_acc_fwht=has_hybrid_near,
+                v_means_rot=(g_vm_ro if is_k8v4_for else None),
+                v_is_fwht_rotated=is_k8v4_for,
                 near_k_ring=(g_nkr_ro[blk_idx, slot_ids] if has_hybrid_near else None),
                 near_v_ring=(g_nvr_ro[blk_idx, slot_ids] if has_hybrid_near else None),
                 near_k_sc=(g_nks_ro[blk_idx, slot_ids] if has_hybrid_near else None),
@@ -1797,7 +1889,7 @@ def _target_forward_core(
 
         blk_delta = (
             swa_deltas,
-            gkq, gvq, gksc, gvsc,
+            gkq, gvq, gksc, gvsc, gvm_upd,
             nkq_t, nvq_t, nks_t, nvs_t,
             _conv_out(k_win), _conv_out(v_win), g_ap_delta, fp_out,
         )
@@ -1822,7 +1914,7 @@ def _target_forward_core(
         )
     (
         all_swa_deltas,
-        all_gkq, all_gvq, all_gksc, all_gvsc,
+        all_gkq, all_gvq, all_gksc, all_gvsc, all_gvm,
         all_nkq, all_nvq, all_nks, all_nvs,
         all_g_ck, all_g_cv, all_g_cap, all_g_cfp,
     ) = all_deltas
@@ -2058,6 +2150,37 @@ def _target_forward_core(
     else:
         new_q_kmin, new_q_kmax = None, None
 
+    if is_k8v4_for:
+        assert g_vm_ro is not None
+        num_vm_pages = int(g_vm_ro.shape[1])
+        if is_k8v4_full_page_pf:
+            n_pg_vm = q_len // BLOCKSPEC_PAGE_SIZE
+            phys_pg = write_phys_pages.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)[:, :, 0]
+            valid_pg = (
+                (write_page_offs.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)[:, :, 0] == 0)
+                & global_write_mask.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)[:, :, 0]
+            )
+            safe_phys_pg = jnp.where(valid_pg, phys_pg, jnp.int32(num_vm_pages))
+            l_idx_vm = jnp.arange(num_blocks, dtype=jnp.int32)[:, None, None]
+            vm_bcast = jnp.broadcast_to(
+                all_gvm[:, :, :, :, None, :],
+                (num_blocks, bsz, n_pg_vm, 2, 8, HEAD_DIM),
+            )
+            g_vm: jax.Array | None = g_vm_ro.at[l_idx_vm, safe_phys_pg[None, :, :]].set(vm_bcast, mode="drop")
+        else:
+            is_off0_w = (write_page_offs == 0) & global_write_mask
+            has_fresh_w = jnp.any(is_off0_w, axis=1)
+            fresh_phys_w = jnp.sum(jnp.where(is_off0_w, write_phys_pages, jnp.int32(0)), axis=1)
+            safe_phys_w = jnp.where(has_fresh_w, fresh_phys_w, jnp.int32(num_vm_pages))
+            l_idx_vm = jnp.arange(num_blocks, dtype=jnp.int32)[:, None]
+            vm_bcast = jnp.broadcast_to(
+                all_gvm[:, :, :, None, :],
+                (num_blocks, bsz, 2, 8, HEAD_DIM),
+            )
+            g_vm = g_vm_ro.at[l_idx_vm, safe_phys_w[None, :]].set(vm_bcast, mode="drop")
+    else:
+        g_vm = None
+
     new_gkv = GlobalKVPoolV3(
         k_pages=g_kp,
         v_pages=g_vp,
@@ -2070,6 +2193,7 @@ def _target_forward_core(
         near_ring_pos=g_nrp,
         quest_k_min=new_q_kmin,
         quest_k_max=new_q_kmax,
+        v_means_rot=g_vm,
     )
     new_slots = SessionSlotStatesV3(
         swa_k_ring=swa_kr, swa_v_ring=swa_vr, swa_k_sc=swa_ks, swa_v_sc=swa_vs,
@@ -3786,7 +3910,10 @@ class LiveTPUv3Engine:
             )
         self.weights = weights
         self.dspark_weights = dspark_weights
-        if isinstance(weights.moe, W4A8TP4ExpertWeights):
+        if isinstance(weights.moe, MixedW3W4TP4ExpertWeights):
+            self.num_layers = int(weights.moe.layer_is_boundary.shape[1])
+            self.experts_per_chip = int(weights.moe.w4_boundary.w_gu_i4.shape[2])
+        elif isinstance(weights.moe, W4A8TP4ExpertWeights):
             self.num_layers = int(weights.moe.w_gu_i4.shape[1])
             self.experts_per_chip = int(weights.moe.w_gu_i4.shape[2])
         else:
@@ -3810,10 +3937,11 @@ class LiveTPUv3Engine:
             resolved_kv_mode = "int4" if jnp.dtype(global_kv_dtype) == jnp.dtype(jnp.int4) else "int8"
         else:
             resolved_kv_mode = str(global_kv_mode).strip().lower()
-            if resolved_kv_mode not in ("int8", "int4", "hybrid_int4"):
+            if resolved_kv_mode not in ("int8", "int4", "hybrid_int4", "k8v4_for"):
                 raise ValueError(f"Unsupported global_kv_mode={global_kv_mode!r}")
         self.global_kv_mode = resolved_kv_mode
-        eff_kv_dtype = jnp.int4 if self.global_kv_mode in ("int4", "hybrid_int4") else jnp.int8
+        eff_k_dtype = jnp.int4 if self.global_kv_mode in ("int4", "hybrid_int4") else jnp.int8
+        eff_v_dtype = jnp.int4 if self.global_kv_mode in ("int4", "hybrid_int4", "k8v4_for") else jnp.int8
         self.dspark_ctx_len = int(dspark_ctx_len)
         self.dspark_swa_len = min(DSPARK_SWA_RING_SIZE, self.dspark_ctx_len)
         # None = auto-enable lossless confidence-trimmed verify for batched decode (b_pad >= 4),
@@ -3845,11 +3973,12 @@ class LiveTPUv3Engine:
                 (self.num_chips,) + per_chip_shape, self.sharding_tp, arrs
             )
 
-        # Allocate resident Global Paged KV pool (+ optional 2048-slot Near INT8 ring) + SWA ring + 4-way sharded ShortConv
+        # Allocate resident Global Paged KV pool (+ optional 2048-slot Near INT8 ring or FoR v_means_rot)
         is_hyb = self.global_kv_mode == "hybrid_int4"
+        is_k8v4 = self.global_kv_mode == "k8v4_for"
         self.gkv = GlobalKVPoolV3(
-            k_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), eff_kv_dtype),
-            v_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), eff_kv_dtype),
+            k_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), eff_k_dtype),
+            v_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), eff_v_dtype),
             k_scales=_alloc((self.num_global_layers, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
             v_scales=_alloc((self.num_global_layers, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
             near_k_ring=(
@@ -3893,6 +4022,11 @@ class LiveTPUv3Engine:
                     fill_val=-jnp.inf,
                 )
                 if self.quest_top_k_pages is not None
+                else None
+            ),
+            v_means_rot=(
+                _alloc((self.num_global_layers, self.page_pool_size, 2, 8, HEAD_DIM), jnp.bfloat16)
+                if is_k8v4
                 else None
             ),
         )
@@ -4597,12 +4731,21 @@ class LiveTPUv3Engine:
     def _build_extract_gkv_page_fn(self):
         def _body(gkv, phys_page):
             g = jax.tree.map(lambda a: a[0], gkv)
-            out = (
-                g.k_pages[:, phys_page],
-                g.v_pages[:, phys_page],
-                g.k_scales[:, phys_page, :, 0, :],
-                g.v_scales[:, phys_page, :, 0, :],
-            )
+            if g.v_means_rot is not None:
+                out = (
+                    g.k_pages[:, phys_page],
+                    g.v_pages[:, phys_page].astype(jnp.int8),
+                    g.k_scales[:, phys_page, :, 0, :],
+                    g.v_scales[:, phys_page, :, 0, :],
+                    g.v_means_rot[:, phys_page, :, 0, :],
+                )
+            else:
+                out = (
+                    g.k_pages[:, phys_page],
+                    g.v_pages[:, phys_page],
+                    g.k_scales[:, phys_page, :, 0, :],
+                    g.v_scales[:, phys_page, :, 0, :],
+                )
             return jax.tree.map(lambda a: a[None, ...], out)
 
         return jax.jit(
@@ -4629,7 +4772,12 @@ class LiveTPUv3Engine:
     def _build_restore_gkv_page_fn(self):
         def _body(gkv, phys_page, page_tup):
             g = jax.tree.map(lambda a: a[0], gkv)
-            kp, vp, ks_1x, vs_1x = jax.tree.map(lambda a: a[0], page_tup)
+            pt = jax.tree.map(lambda a: a[0], page_tup)
+            if len(pt) == 5:
+                kp, vp, ks_1x, vs_1x, vm_1x = pt
+            else:
+                kp, vp, ks_1x, vs_1x = pt
+                vm_1x = None
             ks_8x = jnp.broadcast_to(ks_1x[:, :, None, :], g.k_scales[:, 0].shape)
             vs_8x = jnp.broadcast_to(vs_1x[:, :, None, :], g.v_scales[:, 0].shape)
             out = g._replace(
@@ -4638,6 +4786,11 @@ class LiveTPUv3Engine:
                 k_scales=g.k_scales.at[:, phys_page].set(ks_8x.astype(g.k_scales.dtype)),
                 v_scales=g.v_scales.at[:, phys_page].set(vs_8x.astype(g.v_scales.dtype)),
             )
+            if vm_1x is not None and g.v_means_rot is not None:
+                vm_8x = jnp.broadcast_to(vm_1x[:, :, None, :], g.v_means_rot[:, 0].shape)
+                out = out._replace(
+                    v_means_rot=g.v_means_rot.at[:, phys_page].set(vm_8x.astype(g.v_means_rot.dtype))
+                )
             if g.quest_k_min is not None:
                 # Bounds of the page as restored (a sub-page tail's zero padding included).
                 l_all = jnp.arange(g.k_pages.shape[0], dtype=jnp.int32)
@@ -4811,12 +4964,21 @@ class LiveTPUv3Engine:
             page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
         ) or host_page is None:
             return
-        if len(host_page) == 8:
+        if len(host_page) == 9:
+            kp, vp, ks, vs, vm, dkp, dvp, dks, dvs = host_page
+            raw_page = KVPage(
+                k=kp, v=vp, k_scales=ks, v_scales=vs, v_means_rot=vm,
+                dspark_k=dkp, dspark_v=dvp, dspark_k_scales=dks, dspark_v_scales=dvs,
+            )
+        elif len(host_page) == 8:
             kp, vp, ks, vs, dkp, dvp, dks, dvs = host_page
             raw_page = KVPage(
                 k=kp, v=vp, k_scales=ks, v_scales=vs,
                 dspark_k=dkp, dspark_v=dvp, dspark_k_scales=dks, dspark_v_scales=dvs,
             )
+        elif len(host_page) == 5:
+            kp, vp, ks, vs, vm = host_page
+            raw_page = KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs, v_means_rot=vm)
         else:
             kp, vp, ks, vs = host_page
             raw_page = KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs)
