@@ -1244,7 +1244,7 @@ def w3a8_moe_tp4_pallas(
                 h64 = h64_ref[...]  # (64, 64) bf16
                 rot_chunks = []
                 for g in range(n_g_dn):
-                    m_g = mid_bf16[:, pl.ds(g * W3_GROUP_SIZE, W3_GROUP_SIZE)]  # (bm, 64) bf16
+                    m_g = mid_bf16[:, g * W3_GROUP_SIZE : (g + 1) * W3_GROUP_SIZE]  # (bm, 64) bf16
                     r_g = (
                         jax.lax.dot_general(
                             m_g,
@@ -1268,7 +1268,7 @@ def w3a8_moe_tp4_pallas(
                     c0 = ci * bn_dn
                     dn_acc = jnp.zeros((bm, bn_dn), dtype=jnp.float32)
                     for g in range(n_g_dn):
-                        m_g = mid_i8[:, pl.ds(g * W3_GROUP_SIZE, W3_GROUP_SIZE)]  # (bm, 64) int8
+                        m_g = mid_i8[:, g * W3_GROUP_SIZE : (g + 1) * W3_GROUP_SIZE]  # (bm, 64) int8
                         p_g = wdn_ref[0, pl.ds(g * 24, 24), pl.ds(c0, bn_dn)]  # (24, bn_dn) uint8
                         w_g = unpack_w3_bitplane_block64_i8(p_g)  # (64, bn_dn) int8
                         dot_g = jax.lax.dot_general(
@@ -1354,7 +1354,7 @@ def _should_use_fast_w3(use_fast_w3: bool | None) -> bool:
         return bool(use_fast_w3)
     import os
 
-    return os.environ.get("TORAD_W3A8_FAST_PALLAS", "0") == "1"
+    return os.environ.get("TORAD_W3A8_FAST_PALLAS", "1") != "0"
 
 
 def moe_tp4_mixed_w3w4_forward(

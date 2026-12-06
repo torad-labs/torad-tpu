@@ -350,8 +350,7 @@ def w3a8_moe_tp4_dedup_in_vmem_pallas(
         dn_w_vmem,
         dn_s_vmem,
         sub_x_i8_vmem,
-        y_hi_vmem,
-        y_lo_vmem,
+        y_hilo_vmem,
         acc_out_vmem,
         act_tb_s,
         sem_gu_w,
@@ -468,7 +467,8 @@ def w3a8_moe_tp4_dedup_in_vmem_pallas(
 
                     tok_vec_1d = jnp.stack(tok_list, axis=0)
                     tok_col_2d = tok_vec_1d[:, None]
-                    tok_row_2d = jnp.broadcast_to(tok_vec_1d[None, :], (b_t, bm))
+                    tok_vec_2x = jnp.stack(tok_list + tok_list, axis=0)
+                    tok_row_2x = jnp.broadcast_to(tok_vec_2x[None, :], (b_t, 2 * bm))
                     row_xsc = jnp.stack(xsc_list, axis=0)[:, None]
                     row_rw = jnp.stack(rw_list, axis=0)[:, None]
 
@@ -554,29 +554,27 @@ def w3a8_moe_tp4_dedup_in_vmem_pallas(
                         )
                         y_hi = y_sub.astype(jnp.bfloat16)
                         y_lo = (y_sub - y_hi.astype(jnp.float32)).astype(jnp.bfloat16)
-                        y_hi_vmem[:, pl.ds(c0, dn_sub)] = y_hi
-                        y_lo_vmem[:, pl.ds(c0, dn_sub)] = y_lo
+                        y_hilo_vmem[:, pl.ds(c0, dn_sub)] = jnp.concatenate([y_hi, y_lo], axis=0)
 
                     @pl.when(is_last_sub & has_next2)
                     def _pref_next2_dn():
                         _start_dn(sl, u_exp_s[next2_u])
 
+                    # Fused 2-way BF16 split scatter in ONE MXU dot per `dn_sub` (matches moe_w4a8.py & avoids 8x8 i1 relayout!)
                     def _scatter_active_tb(act_i, _):
                         tb = act_tb_s[act_i]
                         t0 = tb << jnp.int32(bt_shift)
-                        s_bf16 = jnp.where(
-                            (t0 + jax.lax.broadcasted_iota(jnp.int32, (b_t, bm), 0)) == tok_row_2d,
-                            jnp.bfloat16(1.0),
-                            jnp.bfloat16(0.0),
-                        )
+                        s_bf16_2x = jnp.where(
+                            (t0 + jax.lax.broadcasted_iota(jnp.int32, (b_t, 2 * bm), 0)) == tok_row_2x,
+                            jnp.float32(1.0),
+                            jnp.float32(0.0),
+                        ).astype(jnp.bfloat16)
                         for sub in range(n_dn_sub):
                             c0 = sub * dn_sub
-                            yh = y_hi_vmem[:, pl.ds(c0, dn_sub)]
-                            yl = y_lo_vmem[:, pl.ds(c0, dn_sub)]
                             delta = jax.lax.dot(
-                                s_bf16, yh, preferred_element_type=jnp.float32
-                            ) + jax.lax.dot(
-                                s_bf16, yl, preferred_element_type=jnp.float32
+                                s_bf16_2x,
+                                y_hilo_vmem[:, pl.ds(c0, dn_sub)],
+                                preferred_element_type=jnp.float32,
                             )
                             acc_out_vmem[tb, :, pl.ds(c0, dn_sub)] = (
                                 acc_out_vmem[tb, :, pl.ds(c0, dn_sub)] + delta
@@ -638,8 +636,7 @@ def w3a8_moe_tp4_dedup_in_vmem_pallas(
                     pltpu.VMEM((2, k_dn_packed, d_dim), jnp.uint8),
                     pltpu.VMEM((2, dn_sc_rows, d_dim), w_dn_sc.dtype),
                     pltpu.VMEM((bm, k_dim), jnp.int8),
-                    pltpu.VMEM((bm, d_dim), jnp.bfloat16),
-                    pltpu.VMEM((bm, d_dim), jnp.bfloat16),
+                    pltpu.VMEM((2 * bm, d_dim), jnp.bfloat16),
                     pltpu.VMEM((n_t_blks, b_t, d_dim), jnp.float32),
                     pltpu.SMEM((bm + 1,), jnp.int32),
                     pltpu.SemaphoreType.DMA((2,)),
