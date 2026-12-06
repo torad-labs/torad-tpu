@@ -12,8 +12,11 @@ import pytest
 from harness.local_check import check_aot, check_interpret
 from models.inkling2_small.kernels.cptq_long_context import (
     CPTQ_ARCHIVE_SCHEMA_VERSION,
+    accumulate_shard_local_mid_grams_jax,
     canonical_mixed_perm_sha256,
     compute_cptq_repair_operator_np,
+    compute_native_router_topk_jax,
+    evaluate_cold_layer_output_f32_jax,
     load_cptq_calib_archive,
     quantize_layer_mixed_w3w4_cptq_single_chip,
     save_cptq_calib_archive,
@@ -288,3 +291,151 @@ def test_w3a8_fast_kernels_mosaic_v5p_aot_compile_at_594b_dims(n_tok: int, mode:
             pytest.skip("libtpu not installed on this host (runs on Linux x86_64 / TPU VM)")
         raise
     assert res.generated_code_bytes > 0, f"TPU v5p AOT compile failed for {mode} T={n_tok}: {res}"
+
+
+def test_cptq_routed_row_gathering_is_exact_and_archive_compatible_with_converter(tmp_path: Path) -> None:
+    """Verifies routed-row-only mid-Gram/output exactness AND `h_mid_c<c>_<l>` converter compatibility."""
+    from scripts.convert_mixed_w3w4_moe import load_calib_archive
+
+    rng = np.random.default_rng(77)
+    n_tok, e_cold, k_dim, i_loc, d_dim = 128, 6, 128, 128, 128
+    xq = jnp.asarray(rng.normal(0.0, 1.0, size=(n_tok, k_dim)), dtype=jnp.float32)
+    xr = jnp.asarray(rng.normal(0.0, 1.0, size=(n_tok, k_dim)), dtype=jnp.float32)
+    ids = np.full((n_tok, 2), -1, dtype=np.int32)
+    w = np.zeros((n_tok, 2), dtype=np.float32)
+    for t in range(0, n_tok, 4):
+        ids[t, 0] = t % e_cold
+        w[t, 0] = 0.6
+        ids[t, 1] = (t + 1) % e_cold
+        w[t, 1] = 0.4
+    w_gu_ref = jnp.asarray(rng.normal(0.0, 0.2, size=(e_cold, k_dim, 2 * i_loc)), dtype=jnp.float32)
+    w_gu_q = w_gu_ref + jnp.asarray(rng.normal(0.0, 0.02, size=(e_cold, k_dim, 2 * i_loc)), dtype=jnp.float32)
+    w_dn_q = jnp.asarray(rng.normal(0.0, 0.2, size=(e_cold, i_loc, d_dim)), dtype=jnp.float32)
+
+    max_routed = int(np.max(np.bincount(ids[ids >= 0], minlength=e_cold)))
+    assert max_routed < 32
+    h_full, g_full, ws_full = accumulate_shard_local_mid_grams_jax(
+        xq, xr, jnp.asarray(ids), jnp.asarray(w), w_gu_ref, w_gu_q, max_rows_per_expert=None
+    )
+    h_cap, g_cap, ws_cap = accumulate_shard_local_mid_grams_jax(
+        xq, xr, jnp.asarray(ids), jnp.asarray(w), w_gu_ref, w_gu_q, max_rows_per_expert=32
+    )
+    np.testing.assert_allclose(np.asarray(h_cap), np.asarray(h_full), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_cap), np.asarray(g_full), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(float(ws_cap), float(ws_full), rtol=1e-6, atol=1e-6)
+
+    y_full = evaluate_cold_layer_output_f32_jax(
+        xq, jnp.asarray(ids), jnp.asarray(w), w_gu_q, w_dn_q, max_rows_per_expert=None
+    )
+    y_cap = evaluate_cold_layer_output_f32_jax(
+        xq, jnp.asarray(ids), jnp.asarray(w), w_gu_q, w_dn_q, max_rows_per_expert=32
+    )
+    np.testing.assert_allclose(np.asarray(y_cap), np.asarray(y_full), rtol=1e-5, atol=1e-5)
+
+    arc = tmp_path / "compat_cptq.npz"
+    save_cptq_calib_archive(
+        arc,
+        routing_counts=np.ones((4, 8), dtype=np.float64),
+        h_in_by_layer={2: np.eye(64, dtype=np.float32)},
+        h_mid_by_layer_chip={(2, 0): np.eye(64, dtype=np.float32) * 1.5, (2, 1): np.eye(64, dtype=np.float32) * 2.5},
+        g_mid_by_layer_chip={(2, 0): np.eye(64, dtype=np.float32) * 1.4},
+    )
+    h_in_c, _, h_mid_c, _ = load_calib_archive(arc)
+    assert 2 in h_in_c and 2 in h_mid_c
+    assert h_mid_c[2].shape == (2, 64, 64)
+    np.testing.assert_allclose(h_mid_c[2][0], np.eye(64) * 1.5, atol=1e-6)
+    np.testing.assert_allclose(h_mid_c[2][1], np.eye(64) * 2.5, atol=1e-6)
+
+
+def test_native_int8_router_and_needle_final_answer_stripping() -> None:
+    """Verifies INT8 router parity and that needle scoring ignores thinking scratchpads."""
+    from scripts.bench_real_world_k8v4_w3w4_tpu import score_needle_bindings
+
+    rng = np.random.default_rng(91)
+    x = jnp.asarray(rng.normal(0.0, 1.0, size=(8, 128)), dtype=jnp.bfloat16)
+    rw_f = rng.normal(0.0, 0.5, size=(128, 32)).astype(np.float32)
+    rw_sc = np.max(np.abs(rw_f), axis=0) / 127.0
+    rw_i8 = jnp.asarray(np.clip(np.rint(rw_f / np.maximum(rw_sc[None, :], 1e-12)), -127, 127), dtype=jnp.int8)
+    rb = jnp.asarray(rng.normal(0.0, 0.05, size=(32,)), dtype=jnp.bfloat16)
+    ids, w = compute_native_router_topk_jax(x, rw_i8, rb, jnp.asarray(rw_sc, dtype=jnp.bfloat16), route_scale=2.5, k_top=4)
+    assert ids.shape == (8, 4) and w.shape == (8, 4)
+    np.testing.assert_allclose(np.asarray(jnp.sum(w, axis=1)), np.full((8,), 2.5), rtol=1e-4, atol=1e-4)
+
+    kv = [("ALPHA_UUID", "torad-uuid-1234-abcd"), ("BETA_BUILD_SHA", "build-sha-1234-ef99")]
+    only_thoughts = "<|content_thinking|>ALPHA_UUID = torad-uuid-1234-abcd\nBETA_BUILD_SHA = build-sha-1234-ef99"
+    assert score_needle_bindings(only_thoughts, kv) == {"ALPHA_UUID": False, "BETA_BUILD_SHA": False}
+    with_answer = (
+        "<|content_thinking|>BETA_BUILD_SHA = build-sha-1234-ef99\n"
+        "<|content_text|>ALPHA_UUID = torad-uuid-1234-abcd\n"
+        "<|content_model_end_sampling|>"
+    )
+    assert score_needle_bindings(with_answer, kv) == {"ALPHA_UUID": True, "BETA_BUILD_SHA": False}
+
+
+def test_w3a8_fast_kernels_stacked_4d_traced_layer_uneven_routes_and_tp4_psum() -> None:
+    """Tests stacked 4D weights (traced nonzero layer_idx), uneven/cancelling routes, and 4-chip TP4 psum."""
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    layers = [_make_cold_bank(100 + l, e_cold=6, k_dim=256, i_loc=192, d_dim=256)[0] for l in range(3)]
+    stacked = W3A8TP4ColdExpertWeights(
+        w_gu_u8=jnp.stack([w.w_gu_u8 for w in layers], axis=0),
+        w_gu_sc=jnp.stack([w.w_gu_sc for w in layers], axis=0),
+        w_dn_u8=jnp.stack([w.w_dn_u8 for w in layers], axis=0),
+        w_dn_sc=jnp.stack([w.w_dn_sc for w in layers], axis=0),
+    )
+    rng = np.random.default_rng(109)
+    # Uneven routes: expert 0 gets 15 tokens (>bm=8 -> 2 subtiles), expert 5 gets 1 token, others 0!
+    x = jnp.asarray(rng.normal(0.0, 0.5, size=(16, 256)), dtype=jnp.bfloat16)
+    ids_np = np.full((16, 4), -1, dtype=np.int32)
+    ids_np[:14, 0] = 0
+    ids_np[0, 1] = 5
+    ids_np[15, 2] = 0
+    w_np = np.where(ids_np >= 0, rng.uniform(0.2, 0.5, size=(16, 4)), 0.0).astype(np.float32)
+    ids = jnp.asarray(ids_np)
+    rw = jnp.asarray(w_np)
+    is_interp = jax.default_backend() != "tpu"
+
+    def _run_dedup(xi, ii, wi, li):
+        return w3a8_moe_tp4_dedup_in_vmem_pallas(
+            xi, ii, wi, stacked, layer_idx=li, axis_name=None, interpret=is_interp
+        )
+
+    def _run_prefill(xi, ii, wi, li):
+        return w3a8_moe_tp4_prefill_pipelined_pallas(
+            xi, ii, wi, stacked, layer_idx=li, tile_rows=8, axis_name=None, interpret=is_interp
+        )
+
+    def _run_ref(xi, ii, wi, li):
+        return w3a8_moe_tp4_ref(xi, ii, wi, stacked, layer_idx=li, axis_name=None)
+
+    li_traced = jnp.int32(2)
+    ref_out = np.asarray(_run_ref(x, ids, rw, li_traced), dtype=np.float32)
+    dedup_out = np.asarray(_run_dedup(x, ids, rw, li_traced), dtype=np.float32)
+    prefill_out = np.asarray(_run_prefill(x, ids, rw, li_traced), dtype=np.float32)
+    np.testing.assert_allclose(dedup_out, ref_out, rtol=3e-2, atol=3e-2)
+    np.testing.assert_allclose(prefill_out, ref_out, rtol=3e-2, atol=3e-2)
+
+    devs = jax.devices()
+    if len(devs) >= 4:
+        mesh = Mesh(np.array(devs[:4]), ("tp",))
+        sh_stacked = W3A8TP4ColdExpertWeights(
+            w_gu_u8=jnp.stack([stacked.w_gu_u8] * 4, axis=0),
+            w_gu_sc=jnp.stack([stacked.w_gu_sc] * 4, axis=0),
+            w_dn_u8=jnp.stack([stacked.w_dn_u8] * 4, axis=0),
+            w_dn_sc=jnp.stack([stacked.w_dn_sc] * 4, axis=0),
+        )
+
+        def _tp4_body(xi, ii, wi, sw):
+            sw_loc = jax.tree.map(lambda a: a[0], sw)
+            return w3a8_moe_tp4_dedup_in_vmem_pallas(
+                xi, ii, wi, sw_loc, layer_idx=jnp.int32(2), axis_name="tp", interpret=is_interp
+            )
+
+        tp4_out = jax.shard_map(
+            _tp4_body,
+            mesh=mesh,
+            in_specs=(P(), P(), P(), P("tp")),
+            out_specs=P(),
+            check_vma=False,
+        )(x, ids, rw, sh_stacked)
+        np.testing.assert_allclose(np.asarray(tp4_out, dtype=np.float32), 4.0 * ref_out, rtol=4e-2, atol=4e-2)

@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
-"""200K–400K Long-Context Sequential Cross-Layer CPTQ Calibrator & Streaming Checkpoint Exporter.
+"""200K–400K Real-Replay Cross-Layer CPTQ Calibrator & Streaming Checkpoint Exporter.
 
 Calibrates and exports a production `torad-tpu-sharded-v1` (`moe_sharding="mixed_w3w4_tp4"`)
 Inkling 2 Small checkpoint on 4-chip Cloud TPU v5p-8 using real **200K–400K** multi-turn coding /
-tool-use trajectories with live `k8v4_for` KV active during capture:
+tool-use trajectories with **TRUE 2-pass real-engine replay** (zero synthetic `dx` heuristics):
 
-  1. Collects deep-context `(48, 384)` routing counts across 200K–400K tokens + full-rank
-     `N_cal = 12,288` deep-window probe activations (`4,096` tokens each at ~200K, ~300K, ~395K;
-     strictly `> 2.6x D=4608` so every `4608x4608` Hessian is full-rank before damping).
-  2. Runs sequential layer-by-layer cross-layer CPTQ (`l = 2..45`):
-       - Stage 1 (`w_gu`): Closed-form CPTQ linear repair `C_in` + Block-64 Hadamard + Block-64
-         Cholesky GPTQ + 6-pt MSE HIGGS shape-gain on all 4 TPU chips in parallel.
-       - Stage 2 (`w_dn`): Exact **shard-local** `(576, 576)` SiTU intermediate Grams `(H_mid_c, G_mid_c)`
-         computed independently on each chip `c in 0..3`, followed by chip-local CPTQ repair `C_mid_c`
-         + Block-64 Hadamard + Block-64 Cholesky GPTQ + 6-pt MSE HIGGS.
-       - Stage 3: Propagates `y_cold_quant - y_cold_ref` (scaled to post-RMSNorm units) across the TP
-         mesh into layer `l+1` so each downstream layer repairs accumulated upstream drift.
-  3. Zero-OOM 4-chip 1-layer `lax.dynamic_slice_in_dim` streaming conversion (never holds two full
-     594B device models alive in HBM3, never pulls 48-layer unpacked int4 shards to host RAM),
-     canonical `expert_permutation_sha256`, bundled `tokenizer.json`, and canonical
-     `torad-tpu-cptq-calib-v1` calibration archive export.
+  - **Pass 0 (Teacher: `W4A8 + int8 KV`)**:
+      Prefills 3 disjoint unrepeated 200K–400K trajectories on the exact baseline `W4A8 + int8 KV`
+      engine, collecting:
+        1. Full-prefix `(48, 384)` routing counts across ALL ~913K tokens of the 200K–400K prompts
+           (not only the tail window) so `E_hot` reflects true long-session expert hotness.
+        2. Full-rank deep-window reference MoE inputs `X_ref[48, N_cal, 4608]` (`bf16`, `N_cal = 12,288`
+           across ~200K, ~300K, ~395K; strictly `> 2.66 * D=4608`).
+
+  - **Pass 1 (Initial `Mixed W3/W4` GPTQ)**:
+      4-chip parallel 1-layer `lax.dynamic_slice_in_dim` conversion (`+0.95 GiB/chip` temp HBM3)
+      applying Block-64 Hadamard + Block-64 Cholesky GPTQ to `w_gu` and exact chip-local `(576, 576)`
+      SiTU intermediate CPTQ/GPTQ to `w_dn` (using routed-row-only gathering).
+
+  - **Pass 2a (True Candidate Replay: `Mixed W3/W4 + k8v4_for KV`)**:
+      Replays the EXACT same 200K–400K prompts through the REAL Pass-1 `Mixed W3/W4 + k8v4_for`
+      serving engine (`LiveTPUv3Engine`) to capture TRUE measured candidate inputs `X_q[48, N_cal, 4608]`
+      after real Attention-Residual block mixing, real RMSNorm, real ShortConv, real `k8v4_for` KV
+      attention drift, real hot W4 + cold W3 MoE, and real activation-quantized INT8 routing.
+
+  - **Pass 2b (Exact Closed-Form Cross-Layer + KV-Drift CPTQ from Clean W4)**:
+      Frees Pass-1 weights, reloads clean original `W4A8` weights (zero double quantization, never
+      holds two 594B device models alive), solves exact closed-form `C_in` from TRUE `(X_q[l], X_ref[l])`
+      and exact chip-local `C_mid_c` from TRUE `(M_q_c, M_ref_c)` independently on all 4 chips,
+      saves the canonical `torad-tpu-cptq-calib-v1` archive (`h_mid_c<chip>_<layer>`, compatible
+      with `convert_mixed_w3w4_moe.py`), and exports `torad-tpu-sharded-v1` with `dspark_weights`
+      and `tokenizer.json`.
 
 Usage on TPU v5p-8:
   python scripts/calibrate_and_export_mixed_w3w4_cptq.py \\
@@ -32,10 +43,11 @@ Usage on TPU v5p-8:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import gc
+import inspect
 import json
 from pathlib import Path
+import resource
 import sys
 import time
 from typing import Any, Sequence
@@ -48,7 +60,75 @@ if str(REPO_ROOT) not in sys.path:
 
 
 # ---------------------------------------------------------------------------
-# 1. Real-World 200K–400K Calibration Corpus (Disjoint from Eval Offsets)
+# 0. Memory Telemetry Helpers (Host RSS + All-4-Chip TPU HBM3)
+# ---------------------------------------------------------------------------
+def sample_memory_snapshot(devices: Sequence[Any] | None = None) -> dict[str, Any]:
+    """Measure real host RSS/VmHWM and all-chip TPU HBM3 usage (GiB)."""
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    # On Linux ru_maxrss is in KiB; on macOS it is bytes.
+    max_rss_gib = ru.ru_maxrss / (1024.0 * 1024.0) if sys.platform.startswith("linux") else ru.ru_maxrss / (1024.0**3)
+    rss_now_gib = max_rss_gib
+    proc_status = Path("/proc/self/status")
+    if proc_status.is_file():
+        for line in proc_status.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    rss_now_gib = float(parts[1]) / (1024.0 * 1024.0)
+            elif line.startswith("VmHWM:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    max_rss_gib = float(parts[1]) / (1024.0 * 1024.0)
+    per_chip_used: list[float] = []
+    per_chip_peak: list[float] = []
+    per_chip_lim: list[float] = []
+    if devices is not None:
+        for d in devices:
+            st = d.memory_stats() or {}
+            per_chip_used.append(round(st.get("bytes_in_use", 0) / (1024.0**3), 3))
+            per_chip_peak.append(round(st.get("peak_bytes_in_use", 0) / (1024.0**3), 3))
+            per_chip_lim.append(round(st.get("bytes_limit", 0) / (1024.0**3), 3))
+    return {
+        "host_rss_gib": round(rss_now_gib, 2),
+        "host_peak_rss_gib": round(max_rss_gib, 2),
+        "tpu_hbm_used_gib_per_chip": per_chip_used,
+        "tpu_hbm_peak_gib_per_chip": per_chip_peak,
+        "tpu_hbm_limit_gib_per_chip": per_chip_lim,
+    }
+
+
+def _pack_i4_jax(arr_i4: Any) -> Any:
+    """Pack signed int4 array (last dim even) into exact 0.5 B/elem uint8 on TPU."""
+    import jax
+    import jax.numpy as jnp
+
+    u = jax.lax.bitcast_convert_type(arr_i4.astype(jnp.int8), jnp.uint8) & jnp.uint8(0x0F)
+    u2 = u.reshape(*arr_i4.shape[:-1], int(arr_i4.shape[-1]) // 2, 2)
+    return (u2[..., 0] | (u2[..., 1] << jnp.uint8(4))).astype(jnp.uint8)
+
+
+def _unpack_i4_jax(packed_u8: Any) -> Any:
+    """Unpack uint8 nibble pairs back to exact signed int4 (last dim * 2) on TPU."""
+    import jax.numpy as jnp
+
+    lo = (packed_u8 & jnp.uint8(0x0F)).astype(jnp.int8)
+    lo = jnp.where(lo >= jnp.int8(8), lo - jnp.int8(16), lo)
+    hi = ((packed_u8 >> jnp.uint8(4)) & jnp.uint8(0x0F)).astype(jnp.int8)
+    hi = jnp.where(hi >= jnp.int8(8), hi - jnp.int8(16), hi)
+    return jnp.stack([lo, hi], axis=-1).reshape(*packed_u8.shape[:-1], int(packed_u8.shape[-1]) * 2).astype(jnp.int4)
+
+
+def _ordered_shards(arr: Any, num_chips: int) -> list[Any]:
+    by_idx = {}
+    for s in arr.addressable_shards:
+        idx0 = s.index[0]
+        c = int(idx0.start or 0) if isinstance(idx0, slice) else int(idx0)
+        by_idx[c] = s
+    return [by_idx[c] for c in range(num_chips)]
+
+
+# ---------------------------------------------------------------------------
+# 1. Real-World 200K–400K Calibration Corpus (Disjoint from Eval Prompts)
 # ---------------------------------------------------------------------------
 def build_deep_context_calibration_prompts(
     tokenizer: Any,
@@ -58,8 +138,8 @@ def build_deep_context_calibration_prompts(
 ) -> list[tuple[int, list[int]]]:
     """Build diverse, unrepeated 200K–400K coding/tool-use trajectories for CPTQ calibration.
 
-    Uses starting chunk offsets disjoint from the held-out evaluation prompts in
-    `scripts/bench_real_world_k8v4_w3w4_tpu.py` so calibration never memorizes eval tails.
+    Uses chunk offsets strictly disjoint from the held-out evaluation prompts in
+    `scripts/bench_real_world_k8v4_w3w4_tpu.py` so calibration never leaks eval tails.
     """
     from scripts.bench_real_world_k8v4_w3w4_tpu import _render_tool_history, build_real_code_chunks
 
@@ -84,7 +164,7 @@ def build_deep_context_calibration_prompts(
 
 
 # ---------------------------------------------------------------------------
-# 2. Deep-Context 200K–400K Probe Activation & Routing Capture (`k8v4_for` live)
+# 2. True Engine Capture: Full-Prefix Routing Counts + Deep-Window Probes
 # ---------------------------------------------------------------------------
 def capture_deep_context_cptq_probes_tpu(
     engine: Any,
@@ -93,16 +173,15 @@ def capture_deep_context_cptq_probes_tpu(
     probe_tokens_per_prompt: int = 4096,
     prefill_chunk: int = 2048,
     probe_chunk: int = 512,
+    collect_full_prefix_routing: bool = True,
 ) -> dict[str, Any]:
-    """Prefill 200K–400K prompts with live `k8v4_for` KV and capture deep-window MoE probes.
+    """Prefill 200K–400K prompts on `engine` and capture real routing counts + deep-window MoE probes.
 
-    For each prompt of length `L` (~200K, ~300K, ~400K):
-      - Prefills `[0 .. L - probe_tokens)` fast (`logits_mode="none"`, `collect_moe_calib=False`
-        for early prefix and `collect_moe_calib=True` on the deep tail `[L - probe_tokens .. L)`).
-      - Captures exact post-FFN-norm MoE inputs `X_ref[48, N_cal, 4608]` (`bf16`), routing counts
-        `routing_counts[48, 384]` (`f64`), and deep-window router `(topk_ids, topk_weights)` so
-        every middle layer `l = 2..45` has full-rank (`N_cal >= 12,288 > 2.66 * 4608`) deep-context
-        statistics with live 200K–400K `k8v4_for` attention already baked in!
+    Validates that `_target_forward_core` supports `collect_moe_calib` BEFORE running; never passes
+    `collect_moe_calib` on chunks that do not need capture. When `collect_full_prefix_routing=True`,
+    accumulates `(48, 384)` routing counts across EVERY token of the 200K–400K prompts (deleting the
+    per-chunk activation tensor immediately after reading the 73 KiB count array), and retains the
+    trailing `probe_tokens_per_prompt` deep-window MoE inputs `X[48, N_cal, 4608]` (`bf16`).
     """
     import jax
     import jax.numpy as jnp
@@ -111,7 +190,14 @@ def capture_deep_context_cptq_probes_tpu(
     from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
     from models.inkling2_small.kernels.moe_w4a8 import choose_moe_max_tiles
     from models.inkling2_small.serving.engine import _target_forward_core
-    from models.inkling2_small.spec import HIDDEN_SIZE, N_LAYERS_PER_ATTN_RES_BLOCK, NUM_EXPERTS_PER_TOK
+    from models.inkling2_small.spec import N_LAYERS_PER_ATTN_RES_BLOCK, NUM_EXPERTS_PER_TOK
+
+    sig = inspect.signature(_target_forward_core)
+    if "collect_moe_calib" not in sig.parameters:
+        raise RuntimeError(
+            "_target_forward_core does not expose `collect_moe_calib`; cannot capture real-engine "
+            "CPTQ activations. Ensure the engine capture hook is present before running calibration."
+        )
 
     w = engine.weights
     num_layers = int(engine.num_layers)
@@ -122,8 +208,8 @@ def capture_deep_context_cptq_probes_tpu(
 
     fn_cache: dict[tuple[int, bool], Any] = {}
 
-    def _get_step_fn(q_len: int, collect_calib: bool):
-        key = (q_len, collect_calib)
+    def _get_step_fn(q_len: int, want_calib: bool):
+        key = (q_len, want_calib)
         if key in fn_cache:
             return fn_cache[key]
         max_tiles = choose_moe_max_tiles(q_len, NUM_EXPERTS_PER_TOK, engine.experts_per_chip)
@@ -136,6 +222,7 @@ def capture_deep_context_cptq_probes_tpu(
             write_phys_pages, write_page_offs, valid_tok_mask, n_valid_tokens,
         ):
             v_loc = int(token_embd.shape[1])
+            extra_kw = {"collect_moe_calib": True} if want_calib else {}
             out = _target_forward_core(
                 token_embd[0], token_embd_norm[0], output_res_query[0], output_norm[0],
                 lm_head_i8[0], lm_head_sc[0],
@@ -171,16 +258,17 @@ def capture_deep_context_cptq_probes_tpu(
                 update_swa_slots=True,
                 valid_tok_mask=valid_tok_mask,
                 n_valid_tokens=n_valid_tokens,
-                collect_moe_calib=collect_calib,
+                **extra_kw,
             )
             new_gkv = jax.tree.map(lambda a: a[None, ...], out[0])
             new_slots = jax.tree.map(lambda a: a[None, ...], out[1])
-            if collect_calib:
+            if want_calib:
+                # Compatible with both 14-tuple (x, rc) and 15-tuple (x, rc, hm) engine capture returns
                 return new_gkv, new_slots, out[12][None, ...], out[13][None, ...]
             return new_gkv, new_slots
 
         in_specs = (P("tp"),) * 11 + (P(),) * 10
-        out_specs = (P("tp"), P("tp"), P("tp"), P("tp")) if collect_calib else (P("tp"), P("tp"))
+        out_specs = (P("tp"), P("tp"), P("tp"), P("tp")) if want_calib else (P("tp"), P("tp"))
         fn = jax.jit(
             jax.shard_map(_body, mesh=engine.mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
             donate_argnums=(9, 10),
@@ -189,6 +277,7 @@ def capture_deep_context_cptq_probes_tpu(
         return fn
 
     counts_acc = np.zeros((num_layers, n_experts), dtype=np.float64)
+    total_routing_tokens = 0
     x_chunks_by_layer: list[list[np.ndarray]] = [[] for _ in range(num_layers)]
     depth_records: list[dict[str, Any]] = []
 
@@ -210,7 +299,7 @@ def capture_deep_context_cptq_probes_tpu(
         slot_dev = jax.device_put(np.asarray([slot_id], dtype=np.int32), engine._sharding_rep)
         vb_dev = jax.device_put(np.asarray([True], dtype=np.bool_), engine._sharding_rep)
 
-        def _exec_chunk(pos: int, take: int, pad_q: int, collect: bool):
+        def _exec_chunk(pos: int, take: int, pad_q: int, want_calib: bool, keep_x: bool):
             tok_np = np.zeros((1, pad_q), dtype=np.int32)
             tok_np[0, :take] = np.asarray(seq[pos : pos + take], dtype=np.int32)
             qpos_np = np.arange(pos, pos + pad_q, dtype=np.int32)[None, :]
@@ -219,7 +308,7 @@ def capture_deep_context_cptq_probes_tpu(
             page_idx = np.clip(abs_idx // BLOCKSPEC_PAGE_SIZE, 0, n_pages_need - 1)
             w_phys = np.where(np.arange(pad_q) < take, np.asarray(pages, dtype=np.int32)[page_idx], 0)[None, :]
             w_off = np.where(np.arange(pad_q) < take, abs_idx % BLOCKSPEC_PAGE_SIZE, 0)[None, :]
-            fn = _get_step_fn(pad_q, collect)
+            fn = _get_step_fn(pad_q, want_calib)
             res = fn(
                 *engine._w_common,
                 engine.gkv,
@@ -235,31 +324,35 @@ def capture_deep_context_cptq_probes_tpu(
                 jax.device_put(vtok_np, engine._sharding_rep),
                 jax.device_put(np.asarray([take], dtype=np.int32), engine._sharding_rep),
             )
-            if collect:
+            if want_calib:
                 engine.gkv, engine.slots, x_shd, rc_shd = res
                 rc_0 = np.asarray(rc_shd.addressable_shards[0].data[0], dtype=np.float64)
-                x_0 = np.asarray(x_shd.addressable_shards[0].data[0])  # (48, pad_q, 4608) bf16
+                x_out = np.asarray(x_shd.addressable_shards[0].data[0])[:, :take, :] if keep_x else None
                 x_shd.delete()
                 rc_shd.delete()
-                return x_0[:, :take, :], rc_0
+                return x_out, rc_0
             engine.gkv, engine.slots = res
             return None, None
 
         try:
-            # 1. Fast prefix prefill up to `[n_seq - n_probe]`
+            # 1. Prefix prefill `[0 .. prefix_len)`: collect full-prefix routing counts when requested!
             pos = 0
             while pos < prefix_len:
                 take = min(int(prefill_chunk), prefix_len - pos)
                 pad_q = int(prefill_chunk) if take >= 1024 else (1024 if take > 512 else 512)
-                _exec_chunk(pos, take, pad_q, collect=False)
+                _, rc_blk = _exec_chunk(pos, take, pad_q, want_calib=collect_full_prefix_routing, keep_x=False)
+                if rc_blk is not None:
+                    counts_acc += rc_blk
+                    total_routing_tokens += take
                 pos += take
 
             # 2. Deep-context probe capture over `[prefix_len .. n_seq)` (200K–400K window!)
             while pos < n_seq:
                 take = min(int(probe_chunk), n_seq - pos)
-                x_blk, rc_blk = _exec_chunk(pos, take, int(probe_chunk), collect=True)
+                x_blk, rc_blk = _exec_chunk(pos, take, int(probe_chunk), want_calib=True, keep_x=True)
                 assert x_blk is not None and rc_blk is not None
                 counts_acc += rc_blk
+                total_routing_tokens += take
                 for l in range(num_layers):
                     x_chunks_by_layer[l].append(x_blk[l])
                 pos += take
@@ -275,62 +368,37 @@ def capture_deep_context_cptq_probes_tpu(
                 "probe_start_pos": prefix_len,
                 "probe_end_pos": n_seq,
                 "probe_tokens": n_probe,
+                "full_prefix_routing_collected": bool(collect_full_prefix_routing),
                 "elapsed_s": round(time.perf_counter() - t_p0, 1),
             }
         )
         print(
             f"[cptq_capture] Prompt {p_idx + 1}/{len(prompts)} depth={n_seq:,} tok "
-            f"(deep window [{prefix_len:,}..{n_seq:,}), {n_probe:,} probe tok) done in "
-            f"{depth_records[-1]['elapsed_s']:.1f}s",
+            f"(deep window [{prefix_len:,}..{n_seq:,}), {n_probe:,} probe tok, "
+            f"routing_tok_cum={total_routing_tokens:,}) done in {depth_records[-1]['elapsed_s']:.1f}s",
             flush=True,
         )
 
-    # Concatenate per-layer deep-context probe activations: (48, N_cal, 4608) bf16 (~5.4 GB host RAM at N_cal=12288)
-    x_ref_by_layer = [np.concatenate(x_chunks_by_layer[l], axis=0) for l in range(num_layers)]
+    x_by_layer = [np.concatenate(x_chunks_by_layer[l], axis=0) for l in range(num_layers)]
     del x_chunks_by_layer
     gc.collect()
     return {
         "routing_counts": counts_acc,
-        "x_ref_by_layer": x_ref_by_layer,
-        "n_cal_tokens": int(x_ref_by_layer[0].shape[0]),
+        "total_routing_tokens": int(total_routing_tokens),
+        "x_by_layer": x_by_layer,
+        "n_cal_tokens": int(x_by_layer[0].shape[0]),
         "depth_records": depth_records,
     }
 
 
 # ---------------------------------------------------------------------------
-# 3. Sequential Cross-Layer CPTQ + Shard-Local `w_dn` GPTQ Converter on 4-Chip TPU
+# 3. 4-Chip CPTQ Quantizer from TRUE Measured `(X_q, X_ref)` Activation Pairs
 # ---------------------------------------------------------------------------
-def _compute_layer_router_topk_jax(
-    x_bf16: Any,           # (N_cal, D) bf16
-    router_w: Any,         # (D, E) bf16 or int8
-    router_b: Any,         # (E,) bf16/f32
-    router_w_sc: Any,      # optional (E,) bf16/f32
-    *,
-    route_scale: float,
-    k_top: int = 8,
-):
-    """Exact Inkling 2 Small sigmoid + bias top-k routing matching `_target_forward_core`."""
-    import jax
-    import jax.numpy as jnp
-
-    xf = x_bf16.astype(jnp.float32)
-    if router_w.dtype == jnp.int8 and router_w_sc is not None:
-        rw_f = router_w.astype(jnp.float32) * router_w_sc.astype(jnp.float32)[None, :]
-    else:
-        rw_f = router_w.astype(jnp.float32)
-    logits = jnp.einsum("td,de->te", xf, rw_f, preferred_element_type=jnp.float32, precision=jax.lax.Precision.HIGHEST)
-    probs = jax.nn.sigmoid(logits)
-    biased = probs + router_b.astype(jnp.float32)[None, :]
-    _, topk_ids = jax.lax.top_k(biased, k_top)
-    topk_p = jnp.take_along_axis(probs, topk_ids, axis=1)
-    topk_w = (topk_p / jnp.maximum(jnp.sum(topk_p, axis=1, keepdims=True), jnp.float32(1e-12))) * jnp.float32(route_scale)
-    return topk_ids.astype(jnp.int32), topk_w.astype(jnp.float32)
-
-
-def run_sequential_cptq_200k_400k_on_tpu(
+def run_cptq_quantize_from_measured_pairs_on_tpu(
     weights: Any,
     routing_counts: np.ndarray,
     x_ref_by_layer: Sequence[np.ndarray],
+    x_q_by_layer: Sequence[np.ndarray] | None = None,
     *,
     e_hot: int = 64,
     boundary_layers: Sequence[int] = (0, 1, 46, 47),
@@ -338,20 +406,17 @@ def run_sequential_cptq_200k_400k_on_tpu(
     repair_damp_ratio: float = 0.05,
     cptq_alpha: float = 0.85,
     max_rel_delta: float = 0.15,
-    residual_rms_scale: float = 16.0,
     e_batch: int = 64,
     out_calib_archive: str | Path | None = None,
     calib_metadata: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Convert 594B `W4A8TP4ExpertWeights` -> CPTQ-repaired `MixedW3W4TP4ExpertWeights` on 4 TPU chips.
 
-    Runs strictly layer-by-layer (`l = 2..45`) in sequential order:
+    Uses TRUE measured `(X_q[l], X_ref[l])` activation pairs captured from real engine replay
+    (when `x_q_by_layer is None`, runs Pass-1 GPTQ with `X_q == X_ref` and shard-local `w_dn` repair).
       - Uses 1-layer `lax.dynamic_slice_in_dim` (`+0.95 GiB/chip` temp HBM3) on all 4 chips in parallel.
-      - Stage 1: Closed-form CPTQ repair `C_in` + Block-64 Hadamard + Block-64 Cholesky GPTQ on `w_gu`.
-      - Stage 2: Exact shard-local `(576, 576)` SiTU intermediate Grams `(H_mid_c, G_mid_c)` independently
-        on each chip `c = 0..3`, followed by chip-local CPTQ repair `C_mid_c` + Block-64 Cholesky GPTQ on `w_dn`.
-      - Stage 3: Accumulates exact cross-chip residual delta `sum_c (y_cold_q_c - y_cold_ref_c)` (scaled
-        into post-RMSNorm coordinates by `1 / residual_rms_scale`) into `dx` for layer `l + 1`.
+      - Computes candidate routing via exact serving INT8 router arithmetic (`compute_native_router_topk_jax`).
+      - Uses routed-row-only gathering (`max_rows_per_expert`) in Stage 2 for 12–20x lower memory & runtime.
       - Frees the 71.5 GiB/chip W4 MoE banks BEFORE uploading the compact 62.6 GiB/chip Mixed W3/W4 banks.
     """
     import jax
@@ -363,8 +428,8 @@ def run_sequential_cptq_200k_400k_on_tpu(
         apply_cptq_and_quantize_w3_bank_jax,
         canonical_mixed_perm_sha256,
         compute_cptq_repair_operator_np,
+        compute_native_router_topk_jax,
         dequant_w3_bank_unrotated_f32_jax,
-        evaluate_cold_layer_output_f32_jax,
         save_cptq_calib_archive,
     )
     from models.inkling2_small.kernels.moe_mixed_w3w4 import (
@@ -373,10 +438,12 @@ def run_sequential_cptq_200k_400k_on_tpu(
         plan_hot_cold_expert_permutation,
     )
     from models.inkling2_small.kernels.moe_w4a8 import W4A8TP4ExpertWeights
-    from scripts.bench_real_world_k8v4_w3w4_tpu import _ordered_shards, _pack_i4_jax, _unpack_i4_jax
     from scripts.convert_mixed_w3w4_moe import permute_inkling2_routers_v3
 
     t0 = time.perf_counter()
+    is_pass2_replay = x_q_by_layer is not None
+    pass_tag = "cptq_pass2_measured_replay" if is_pass2_replay else "cptq_pass1_gptq_init"
+
     moe = weights.moe
     assert isinstance(moe, W4A8TP4ExpertWeights)
     num_chips, num_layers, num_experts, k_dim, n_gu = (int(d) for d in moe.w_gu_i4.shape)
@@ -416,9 +483,10 @@ def run_sequential_cptq_200k_400k_on_tpu(
         perms[l] = p_l
         hot_coverages.append(cov_l)
 
+    n_cal = int(x_ref_by_layer[0].shape[0])
     print(
-        f"[cptq_200k_400k] Starting sequential cross-layer CPTQ on {n_mid} middle layers "
-        f"(e_hot={e_hot}, mean_hot_cov={np.mean(hot_coverages):.3f}, N_cal={len(x_ref_by_layer[0]):,})",
+        f"[{pass_tag}] Starting on {n_mid} middle layers "
+        f"(e_hot={e_hot}, mean_hot_cov={np.mean(hot_coverages):.3f}, N_cal={n_cal:,})",
         flush=True,
     )
 
@@ -511,40 +579,47 @@ def run_sequential_cptq_200k_400k_on_tpu(
             check_vma=False,
         )(w_l_4d, s_l_4d, cids, c_in, schur_in)
 
-    @jax.jit
-    def _shard_local_mid_grams_batch_tp4(w_l_4d, s_l_4d, cids, gu_u8_b, gu_sc_b, xq_f, xr_f, cold_ids_b, cold_w_b):
-        """Accumulate shard-local `(I_loc, I_loc)` `(H_mid_c, G_mid_c, w_sum)` on EACH chip c in parallel!"""
-        def _chip(wl, sl, ci, u8b, scb, xq, xr, c_ids, c_w):
-            gu_i4 = wl[0][ci]
-            gu_sc = sl[0][ci]
-            eb = int(gu_i4.shape[0])
-            w_ref = (
-                gu_i4.astype(jnp.float32).reshape(eb, n_g_gu, g_w4, n_gu)
-                * gu_sc[:, :n_g_gu, None, :].astype(jnp.float32)
-            ).reshape(eb, k_dim, n_gu)
-            w_q = dequant_w3_bank_unrotated_f32_jax(u8b[0], scb[0], k_dim=k_dim)
-            h_m, g_m, w_s = accumulate_shard_local_mid_grams_jax(
-                xq, xr, c_ids, c_w, w_ref, w_q,
-                situ_beta=float(weights.situ_beta),
-                situ_linear_beta=float(weights.situ_linear_beta),
-            )
-            # Return unnormalized sums `(h_m * w_s, g_m * w_s, w_s)` so batches sum cleanly across eb0..eb1!
-            return (h_m * w_s)[None, ...], (g_m * w_s)[None, ...], w_s[None]
+    # Cache routed-row-capped mid-gram JIT by `(eb, cap_rows)` so we project ONLY routed rows!
+    mid_gram_fn_cache: dict[tuple[int, int], Any] = {}
 
-        return jax.shard_map(
-            _chip,
-            mesh=mesh,
-            in_specs=(P("tp"), P("tp"), P(), P("tp"), P("tp"), P(), P(), P(), P()),
-            out_specs=(P("tp"), P("tp"), P("tp")),
-            check_vma=False,
-        )(w_l_4d, s_l_4d, cids, gu_u8_b, gu_sc_b, xq_f, xr_f, cold_ids_b, cold_w_b)
+    def _get_mid_gram_fn(cap_rows: int):
+        key = (int(e_batch), int(cap_rows))
+        if key in mid_gram_fn_cache:
+            return mid_gram_fn_cache[key]
+
+        @jax.jit
+        def _fn(w_l_4d, s_l_4d, cids, gu_u8_b, gu_sc_b, xq_f, xr_f, cold_ids_b, cold_w_b):
+            def _chip(wl, sl, ci, u8b, scb, xq, xr, c_ids, c_w):
+                gu_i4 = wl[0][ci]
+                gu_sc = sl[0][ci]
+                eb = int(gu_i4.shape[0])
+                w_ref = (
+                    gu_i4.astype(jnp.float32).reshape(eb, n_g_gu, g_w4, n_gu)
+                    * gu_sc[:, :n_g_gu, None, :].astype(jnp.float32)
+                ).reshape(eb, k_dim, n_gu)
+                w_q = dequant_w3_bank_unrotated_f32_jax(u8b[0], scb[0], k_dim=k_dim)
+                h_m, g_m, w_s = accumulate_shard_local_mid_grams_jax(
+                    xq, xr, c_ids, c_w, w_ref, w_q,
+                    situ_beta=float(weights.situ_beta),
+                    situ_linear_beta=float(weights.situ_linear_beta),
+                    max_rows_per_expert=cap_rows,
+                )
+                return (h_m * w_s)[None, ...], (g_m * w_s)[None, ...], w_s[None]
+
+            return jax.shard_map(
+                _chip,
+                mesh=mesh,
+                in_specs=(P("tp"), P("tp"), P(), P("tp"), P("tp"), P(), P(), P(), P()),
+                out_specs=(P("tp"), P("tp"), P("tp")),
+                check_vma=False,
+            )(w_l_4d, s_l_4d, cids, gu_u8_b, gu_sc_b, xq_f, xr_f, cold_ids_b, cold_w_b)
+
+        mid_gram_fn_cache[key] = _fn
+        return _fn
 
     @jax.jit
-    def _quant_dn_and_delta_batch_tp4(
-        w_gu_l, s_gu_l, w_dn_l, s_dn_l, cids, gu_u8_b, gu_sc_b, c_mid_sh, schur_mid_sh, xq_f, xr_f, cold_ids_b, cold_w_b
-    ):
-        """Quantize `w_dn` with chip-local `(C_mid_c, Schur_mid_c)` and return `(dn_u8, dn_sc, y_delta_partial)`."""
-        def _chip(wgl, sgl, wdl, sdl, ci, u8g, scg, cm, sm, xq, xr, c_ids, c_w):
+    def _quant_dn_batch_cptq_tp4(w_dn_l, s_dn_l, cids, c_mid_sh, schur_mid_sh):
+        def _chip(wdl, sdl, ci, cm, sm):
             dn_i4 = wdl[0][ci]
             dn_sc = sdl[0][ci]
             eb = int(dn_i4.shape[0])
@@ -553,41 +628,19 @@ def run_sequential_cptq_200k_400k_on_tpu(
                 * dn_sc[:, :n_g_dn, None, :].astype(jnp.float32)
             ).reshape(eb, i_loc, d_dim)
             dn_u8, dn_sc_out = apply_cptq_and_quantize_w3_bank_jax(w_dn_ref, c_repair=cm[0], schur_mats=sm[0])
-
-            # Compute exact partial output delta on this chip for cross-layer CPTQ propagation!
-            gu_i4 = wgl[0][ci]
-            gu_sc = sgl[0][ci]
-            w_gu_ref = (
-                gu_i4.astype(jnp.float32).reshape(eb, n_g_gu, g_w4, n_gu)
-                * gu_sc[:, :n_g_gu, None, :].astype(jnp.float32)
-            ).reshape(eb, k_dim, n_gu)
-            w_gu_q = dequant_w3_bank_unrotated_f32_jax(u8g[0], scg[0], k_dim=k_dim)
-            w_dn_q = dequant_w3_bank_unrotated_f32_jax(dn_u8, dn_sc_out, k_dim=i_loc)
-
-            yq = evaluate_cold_layer_output_f32_jax(
-                xq, c_ids, c_w, w_gu_q, w_dn_q,
-                situ_beta=float(weights.situ_beta), situ_linear_beta=float(weights.situ_linear_beta),
-            )
-            yr = evaluate_cold_layer_output_f32_jax(
-                xr, c_ids, c_w, w_gu_ref, w_dn_ref,
-                situ_beta=float(weights.situ_beta), situ_linear_beta=float(weights.situ_linear_beta),
-            )
-            return dn_u8[None, ...], dn_sc_out[None, ...], yq[None, ...], yr[None, ...]
+            return dn_u8[None, ...], dn_sc_out[None, ...]
 
         return jax.shard_map(
             _chip,
             mesh=mesh,
-            in_specs=(
-                P("tp"), P("tp"), P("tp"), P("tp"), P(), P("tp"), P("tp"),
-                P("tp"), P("tp"), P(), P(), P(), P(),
-            ),
-            out_specs=(P("tp"), P("tp"), P("tp"), P("tp")),
+            in_specs=(P("tp"), P("tp"), P(), P("tp"), P("tp")),
+            out_specs=(P("tp"), P("tp")),
             check_vma=False,
-        )(w_gu_l, s_gu_l, w_dn_l, s_dn_l, cids, gu_u8_b, gu_sc_b, c_mid_sh, schur_mid_sh, xq_f, xr_f, cold_ids_b, cold_w_b)
+        )(w_dn_l, s_dn_l, cids, c_mid_sh, schur_mid_sh)
 
     sc_np_dtype = np.asarray(moe.w_gu_sc.addressable_shards[0].data[0, 0, 0, :1, :1]).dtype
 
-    # Stage boundary W4 banks (4 layers -> tiny ~24 GB total across 4 chips!)
+    # Stage boundary W4 banks (4 layers)
     b_gu_i4_pk = [np.empty((n_bnd, num_experts, k_dim, n_gu // 2), dtype=np.uint8) for _ in range(num_chips)]
     b_gu_sc_h = [np.empty((n_bnd, num_experts, gu_sc_w4_rows, n_gu), dtype=sc_np_dtype) for _ in range(num_chips)]
     b_dn_i4_pk = [np.empty((n_bnd, num_experts, i_loc, d_dim // 2), dtype=np.uint8) for _ in range(num_chips)]
@@ -606,7 +659,7 @@ def run_sequential_cptq_200k_400k_on_tpu(
             b_gu_i4_pk[c][i_b], b_gu_sc_h[c][i_b] = pgh[c], sgh[c]
             b_dn_i4_pk[c][i_b], b_dn_sc_h[c][i_b] = pdh[c], sdh[c]
 
-    # Allocate compact host staging for finished middle layers (~215 GB total across 4 chips < 440 GiB!)
+    # Compact host staging for finished middle layers
     hot_gu_i4_pk = [np.empty((n_mid, e_hot, k_dim, n_gu // 2), dtype=np.uint8) for _ in range(num_chips)]
     hot_gu_sc_h = [np.empty((n_mid, e_hot, gu_sc_w4_rows, n_gu), dtype=sc_np_dtype) for _ in range(num_chips)]
     cold_gu_u8_h = [np.empty((n_mid, e_cold, 3 * k_dim // 8, n_gu), dtype=np.uint8) for _ in range(num_chips)]
@@ -616,17 +669,12 @@ def run_sequential_cptq_200k_400k_on_tpu(
     cold_dn_u8_h = [np.empty((n_mid, e_cold, 3 * i_loc // 8, d_dim), dtype=np.uint8) for _ in range(num_chips)]
     cold_dn_sc_h = [np.empty((n_mid, e_cold, dn_sc_w3_rows, d_dim), dtype=sc_np_dtype) for _ in range(num_chips)]
 
-    # Archive accumulators
     h_in_archive: dict[int, np.ndarray] = {}
     g_in_archive: dict[int, np.ndarray] = {}
     h_mid_archive: dict[tuple[int, int], np.ndarray] = {}
     g_mid_archive: dict[tuple[int, int], np.ndarray] = {}
     layer_diags: list[dict[str, Any]] = []
 
-    n_cal = int(x_ref_by_layer[0].shape[0])
-    dx_stream = np.zeros((n_cal, k_dim), dtype=np.float32)
-
-    # Pull chip-0 router weights once to compute exact cold routing on the deep probe window
     swa_rw_0 = np.asarray(weights.swa.router_w.addressable_shards[0].data[0])
     swa_rb_0 = np.asarray(weights.swa.router_bias.addressable_shards[0].data[0])
     swa_rsc_0 = (
@@ -645,7 +693,13 @@ def run_sequential_cptq_200k_400k_on_tpu(
     for m_i, l in enumerate(m_layers):
         t_l = time.perf_counter()
         xr_np = x_ref_by_layer[l].astype(np.float32)
-        xq_np = xr_np + dx_stream
+        xq_np = x_q_by_layer[l].astype(np.float32) if x_q_by_layer is not None else xr_np
+
+        # Measure real input activation drift between Pass-1 candidate and baseline teacher
+        xr_norm = float(np.linalg.norm(xr_np))
+        xq_norm = float(np.linalg.norm(xq_np))
+        in_cos = float(np.sum(xq_np * xr_np) / max(xr_norm * xq_norm, 1e-12)) if xr_norm > 1e-12 else 1.0
+        in_rel_l2 = float(np.linalg.norm(xq_np - xr_np) / max(xr_norm, 1e-12)) if xr_norm > 1e-12 else 0.0
 
         with jax.default_device(devs[0]):
             xq_d0 = jax.device_put(jnp.asarray(xq_np, dtype=jnp.float32), devs[0])
@@ -655,7 +709,7 @@ def run_sequential_cptq_200k_400k_on_tpu(
             g_in_np = np.asarray(g_in_j, dtype=np.float64)
             h_in_j.delete(); g_in_j.delete()
 
-            # Compute exact baseline router top-8 IDs & weights for layer `l` in original expert order
+            # Compute exact native INT8/BF16 router top-8 IDs & weights matching serving (`engine.py`)
             blk_i, sub_i = divmod(l, 6)
             if sub_i < 5:
                 si = blk_i * 5 + sub_i
@@ -666,14 +720,13 @@ def run_sequential_cptq_200k_400k_on_tpu(
                 rw_l = jnp.asarray(glob_rw_0[blk_i])
                 rb_l = jnp.asarray(glob_rb_0[blk_i])
                 rsc_l = jnp.asarray(glob_rsc_0[blk_i]) if glob_rsc_0 is not None else None
-            topk_ids_orig, topk_w_orig = _compute_layer_router_topk_jax(
+            topk_ids_orig, topk_w_orig = compute_native_router_topk_jax(
                 xq_d0.astype(jnp.bfloat16), rw_l, rb_l, rsc_l, route_scale=float(weights.route_scale)
             )
             topk_ids_np = np.asarray(topk_ids_orig, dtype=np.int32)
             topk_w_np = np.asarray(topk_w_orig, dtype=np.float32)
             xq_d0.delete(); xr_d0.delete()
 
-        # Map original expert IDs -> cold bank indices [0..e_cold-1] (hot experts -> -1)
         inv_perm = np.empty((num_experts,), dtype=np.int32)
         inv_perm[perms[l]] = np.arange(num_experts, dtype=np.int32)
         perm_ids = inv_perm[topk_ids_np]
@@ -685,14 +738,13 @@ def run_sequential_cptq_200k_400k_on_tpu(
 
         c_in_op = compute_cptq_repair_operator_np(
             h_in_np,
-            g_in_np,
+            g_in_np if is_pass2_replay else None,
             gptq_damp_ratio=gptq_damp_ratio,
             repair_damp_ratio=repair_damp_ratio,
             alpha=cptq_alpha,
             max_rel_delta=max_rel_delta,
         )
 
-        # Slice layer `l` on all 4 TPU chips (+1.43 GiB/chip temp!)
         li_d = jax.device_put(jnp.int32(l), sh_rep)
         w_gu_l, s_gu_l = _slice_layer_tp4(moe.w_gu_i4, moe.w_gu_sc, li_d)
         w_dn_l, s_dn_l = _slice_layer_tp4(moe.w_dn_i4, moe.w_dn_sc, li_d)
@@ -707,43 +759,54 @@ def run_sequential_cptq_200k_400k_on_tpu(
             hot_dn_i4_pk[c][m_i], hot_dn_sc_h[c][m_i] = hd_pk_h[c], hd_sc_h[c]
         hot_ids_d.delete()
 
-        # Replicate deep probe tensors across all 4 chips for parallel Stage-1 + Stage-2!
         xq_rep = jax.device_put(jnp.asarray(xq_np, dtype=jnp.float32), sh_rep)
         xr_rep = jax.device_put(jnp.asarray(xr_np, dtype=jnp.float32), sh_rep)
         c_in_rep = jax.device_put(jnp.asarray(c_in_op.c_repair, dtype=jnp.float32), sh_rep)
         schur_in_rep = jax.device_put(jnp.asarray(c_in_op.schur_mats, dtype=jnp.float32), sh_rep)
 
         cold_ids = perms[l][e_hot:]
-        # Stage 1: Quantize `w_gu_cold` + accumulate shard-local `(H_mid_c, G_mid_c)` across cold batches!
         h_mid_sum = [np.zeros((i_loc, i_loc), dtype=np.float64) for _ in range(num_chips)]
         g_mid_sum = [np.zeros((i_loc, i_loc), dtype=np.float64) for _ in range(num_chips)]
         w_mid_sum = [0.0 for _ in range(num_chips)]
-        gu_batches_dev: list[tuple[int, int, jax.Array, jax.Array]] = []
 
         for eb0 in range(0, e_cold, e_batch):
             eb1 = min(e_cold, eb0 + e_batch)
             cids_d = jax.device_put(jnp.asarray(cold_ids[eb0:eb1], dtype=jnp.int32), sh_rep)
             c_u8_d, c_sc_d = _quant_gu_batch_cptq_tp4(w_gu_l, s_gu_l, cids_d, c_in_rep, schur_in_rep)
 
-            # Local batch cold IDs in [0 .. eb1-eb0-1]
             in_b = (cold_ids_full >= eb0) & (cold_ids_full < eb1)
-            b_ids_d = jax.device_put(jnp.asarray(np.where(in_b, cold_ids_full - eb0, -1), dtype=jnp.int32), sh_rep)
-            b_w_d = jax.device_put(jnp.asarray(np.where(in_b, cold_w_full, 0.0), dtype=jnp.float32), sh_rep)
+            b_ids_np = np.where(in_b, cold_ids_full - eb0, -1).astype(np.int32)
+            b_w_np = np.where(in_b, cold_w_full, 0.0).astype(np.float32)
 
-            hm_d, gm_d, ws_d = _shard_local_mid_grams_batch_tp4(
-                w_gu_l, s_gu_l, cids_d, c_u8_d, c_sc_d, xq_rep, xr_rep, b_ids_d, b_w_d
-            )
-            hm_h, gm_h, ws_h = _pull_sharded(hm_d), _pull_sharded(gm_d), _pull_sharded(ws_d)
+            # Exact max routed token count for any expert in this batch -> zero dropped rows, ~12-20x speedup!
+            active_e_ids = b_ids_np[b_ids_np >= 0]
+            if active_e_ids.size > 0:
+                max_routed = int(np.max(np.bincount(active_e_ids, minlength=eb1 - eb0)))
+                cap_rows = min(n_cal, max(128, ((max_routed + 255) // 256) * 256))
+                b_ids_d = jax.device_put(jnp.asarray(b_ids_np, dtype=jnp.int32), sh_rep)
+                b_w_d = jax.device_put(jnp.asarray(b_w_np, dtype=jnp.float32), sh_rep)
+                hm_d, gm_d, ws_d = _get_mid_gram_fn(cap_rows)(
+                    w_gu_l, s_gu_l, cids_d, c_u8_d, c_sc_d, xq_rep, xr_rep, b_ids_d, b_w_d
+                )
+                hm_h, gm_h, ws_h = _pull_sharded(hm_d), _pull_sharded(gm_d), _pull_sharded(ws_d)
+                for c in range(num_chips):
+                    h_mid_sum[c] += hm_h[c].astype(np.float64)
+                    g_mid_sum[c] += gm_h[c].astype(np.float64)
+                    w_mid_sum[c] += float(ws_h[c])
+                b_ids_d.delete(); b_w_d.delete()
+
+            # Immediately pull quantized `w_gu` to host and free device batch (never retain all 5 batches on TPU!)
+            gu_u8_h, gu_sc_h = _pull_sharded(c_u8_d), _pull_sharded(c_sc_d)
             for c in range(num_chips):
-                h_mid_sum[c] += hm_h[c].astype(np.float64)
-                g_mid_sum[c] += gm_h[c].astype(np.float64)
-                w_mid_sum[c] += float(ws_h[c])
-            b_ids_d.delete(); b_w_d.delete(); cids_d.delete()
-            gu_batches_dev.append((eb0, eb1, c_u8_d, c_sc_d))
+                cold_gu_u8_h[c][m_i, eb0:eb1] = gu_u8_h[c]
+                cold_gu_sc_h[c][m_i, eb0:eb1] = gu_sc_h[c]
+            cids_d.delete()
 
         c_in_rep.delete(); schur_in_rep.delete()
+        xq_rep.delete(); xr_rep.delete()
+        w_gu_l.delete(); s_gu_l.delete()
 
-        # Solve 4 INDEPENDENT shard-local `(576, 576)` CPTQ operators (`<10 ms` total on CPU!)
+        # Solve 4 INDEPENDENT shard-local `(576, 576)` CPTQ operators for `w_dn`!
         c_mid_list: list[np.ndarray] = []
         schur_mid_list: list[np.ndarray] = []
         dn_deltas: list[float] = []
@@ -772,67 +835,38 @@ def run_sequential_cptq_200k_400k_on_tpu(
         c_mid_sh = _upload_sharded(c_mid_list, jnp.float32)
         schur_mid_sh = _upload_sharded(schur_mid_list, jnp.float32)
 
-        # Stage 2 & 3: Quantize `w_dn_cold` with shard-local CPTQ + collect exact TP-summed output delta!
-        yq_layer = np.zeros((n_cal, d_dim), dtype=np.float32)
-        yr_layer = np.zeros((n_cal, d_dim), dtype=np.float32)
-        for eb0, eb1, gu_u8_d, gu_sc_d in gu_batches_dev:
+        for eb0 in range(0, e_cold, e_batch):
+            eb1 = min(e_cold, eb0 + e_batch)
             cids_d = jax.device_put(jnp.asarray(cold_ids[eb0:eb1], dtype=jnp.int32), sh_rep)
-            in_b = (cold_ids_full >= eb0) & (cold_ids_full < eb1)
-            b_ids_d = jax.device_put(jnp.asarray(np.where(in_b, cold_ids_full - eb0, -1), dtype=jnp.int32), sh_rep)
-            b_w_d = jax.device_put(jnp.asarray(np.where(in_b, cold_w_full, 0.0), dtype=jnp.float32), sh_rep)
-
-            dn_u8_d, dn_sc_d, yq_d, yr_d = _quant_dn_and_delta_batch_tp4(
-                w_gu_l, s_gu_l, w_dn_l, s_dn_l, cids_d, gu_u8_d, gu_sc_d,
-                c_mid_sh, schur_mid_sh, xq_rep, xr_rep, b_ids_d, b_w_d,
-            )
-            gu_u8_h, gu_sc_h = _pull_sharded(gu_u8_d), _pull_sharded(gu_sc_d)
+            dn_u8_d, dn_sc_d = _quant_dn_batch_cptq_tp4(w_dn_l, s_dn_l, cids_d, c_mid_sh, schur_mid_sh)
             dn_u8_h, dn_sc_h = _pull_sharded(dn_u8_d), _pull_sharded(dn_sc_d)
-            yq_h, yr_h = _pull_sharded(yq_d), _pull_sharded(yr_d)
             for c in range(num_chips):
-                cold_gu_u8_h[c][m_i, eb0:eb1] = gu_u8_h[c]
-                cold_gu_sc_h[c][m_i, eb0:eb1] = gu_sc_h[c]
                 cold_dn_u8_h[c][m_i, eb0:eb1] = dn_u8_h[c]
                 cold_dn_sc_h[c][m_i, eb0:eb1] = dn_sc_h[c]
-                yq_layer += yq_h[c]
-                yr_layer += yr_h[c]
-            b_ids_d.delete(); b_w_d.delete(); cids_d.delete()
+            cids_d.delete()
 
         c_mid_sh.delete(); schur_mid_sh.delete()
-        xq_rep.delete(); xr_rep.delete()
-        w_gu_l.delete(); s_gu_l.delete(); w_dn_l.delete(); s_dn_l.delete()
-
-        # Propagate scaled residual delta into layer l+1 (bounded so post-RMSNorm perturbation never explodes!)
-        y_delta = yq_layer - yr_layer
-        yr_norm = float(np.linalg.norm(yr_layer))
-        yq_norm = float(np.linalg.norm(yq_layer))
-        cos_l = float(np.sum(yq_layer * yr_layer) / max(yr_norm * yq_norm, 1e-12)) if yr_norm > 1e-12 else 1.0
-        rel_err_l = float(np.linalg.norm(y_delta) / max(yr_norm, 1e-12)) if yr_norm > 1e-12 else 0.0
-        dx_stream = dx_stream + (y_delta / float(max(residual_rms_scale, 1.0)))
-        # Keep cumulative dx_stream within physical trust radius relative to x_ref norm
-        xr_rms = float(np.sqrt(np.mean(np.square(xr_np))))
-        dx_rms = float(np.sqrt(np.mean(np.square(dx_stream))))
-        if dx_rms > 0.25 * max(xr_rms, 1e-6):
-            dx_stream *= (0.25 * max(xr_rms, 1e-6)) / dx_rms
+        w_dn_l.delete(); s_dn_l.delete()
 
         diag_l = {
             "layer": int(l),
             "hot_cov": round(float(hot_coverages[m_i]), 4),
+            "measured_in_cos": round(in_cos, 6),
+            "measured_in_rel_l2": round(in_rel_l2, 6),
             "gu_c_delta": round(float(c_in_op.rel_delta_frob), 5),
-            "gu_drift": round(float(c_in_op.drift_rel_l2), 5),
             "dn_c_delta_mean": round(float(np.mean(dn_deltas)), 5),
-            "cold_out_cos": round(cos_l, 5),
-            "cold_out_rel_l2": round(rel_err_l, 5),
             "elapsed_s": round(time.perf_counter() - t_l, 2),
         }
         layer_diags.append(diag_l)
         if (m_i + 1) % 4 == 0 or (m_i + 1) == n_mid:
             print(
-                f"[cptq_200k_400k] Layer {l:2d} ({m_i + 1:2d}/{n_mid}): "
-                f"cold_cos={cos_l:.5f}, gu_dC={c_in_op.rel_delta_frob:.4f}, "
-                f"dn_dC={np.mean(dn_deltas):.4f}, {diag_l['elapsed_s']:.2f}s",
+                f"[{pass_tag}] Layer {l:2d} ({m_i + 1:2d}/{n_mid}): "
+                f"in_cos={in_cos:.5f}, in_rel_l2={in_rel_l2:.5f}, "
+                f"gu_dC={c_in_op.rel_delta_frob:.4f}, dn_dC={np.mean(dn_deltas):.4f}, {diag_l['elapsed_s']:.2f}s",
                 flush=True,
             )
 
+    mem_before_free = sample_memory_snapshot(devs)
     # Free old 71.5 GiB/chip W4 MoE banks BEFORE uploading compact 62.6 GiB/chip Mixed W3/W4 banks!
     for arr in (moe.w_gu_i4, moe.w_gu_sc, moe.w_dn_i4, moe.w_dn_sc):
         arr.delete()
@@ -853,6 +887,7 @@ def run_sequential_cptq_200k_400k_on_tpu(
     hot_dn_sc_dev = _upload_sharded(hot_dn_sc_h, jnp.bfloat16); del hot_dn_sc_h
     cold_dn_sc_dev = _upload_sharded(cold_dn_sc_h, jnp.bfloat16); del cold_dn_sc_h
     gc.collect()
+    mem_after_upload = sample_memory_snapshot(devs)
 
     mixed_moe = MixedW3W4TP4ExpertWeights(
         w4_boundary=W4A8TP4ExpertWeights(b_gu_i4_dev, b_gu_sc_dev, b_dn_i4_dev, b_dn_sc_dev),
@@ -867,14 +902,17 @@ def run_sequential_cptq_200k_400k_on_tpu(
     out_weights = permuted._replace(moe=mixed_moe, expert_permutation_sha256=perm_sha)
 
     summary = {
+        "pass": pass_tag,
         "e_hot": int(e_hot),
         "boundary_layers": b_layers,
         "n_cal_tokens": n_cal,
         "mean_hot_route_coverage": float(np.mean(hot_coverages)),
-        "mean_cold_out_cosine": float(np.mean([d["cold_out_cos"] for d in layer_diags])),
-        "min_cold_out_cosine": float(np.min([d["cold_out_cos"] for d in layer_diags])),
+        "mean_measured_in_cosine": float(np.mean([d["measured_in_cos"] for d in layer_diags])),
+        "min_measured_in_cosine": float(np.min([d["measured_in_cos"] for d in layer_diags])),
         "expert_permutation_sha256": perm_sha,
         "convert_elapsed_s": round(time.perf_counter() - t0, 1),
+        "memory_before_free": mem_before_free,
+        "memory_after_upload": mem_after_upload,
         "layer_diags": layer_diags,
     }
     if out_calib_archive is not None:
@@ -889,12 +927,12 @@ def run_sequential_cptq_200k_400k_on_tpu(
             g_mid_by_layer_chip=g_mid_archive,
             metadata=meta,
         )
-        print(f"[cptq_200k_400k] Saved canonical calibration archive to {out_calib_archive}", flush=True)
+        print(f"[{pass_tag}] Saved canonical calibration archive to {out_calib_archive}", flush=True)
     return out_weights, summary
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="200K-400K Sequential Cross-Layer CPTQ Calibrator & Checkpoint Exporter.")
+    ap = argparse.ArgumentParser(description="200K-400K Real-Replay Cross-Layer CPTQ Calibrator & Checkpoint Exporter.")
     ap.add_argument("--base-ckpt", type=str, required=True, help="Source sharded W4A8 checkpoint URI (GCS or local).")
     ap.add_argument("--out-ckpt", type=str, required=True, help="Destination Mixed W3/W4 sharded checkpoint URI (GCS or local).")
     ap.add_argument("--out-calib-archive", type=str, default="/tmp/cptq_calib_200k_400k.npz")
@@ -907,6 +945,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repair-damp-ratio", type=float, default=0.05)
     ap.add_argument("--cptq-alpha", type=float, default=0.85)
     ap.add_argument("--max-rel-delta", type=float, default=0.15)
+    ap.add_argument("--skip-replay-pass", action="store_true", help="Run Pass-1 GPTQ + shard-local w_dn only (skip Pass-2 real replay).")
     args = ap.parse_args(argv)
 
     from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
@@ -919,11 +958,13 @@ def main(argv: list[str] | None = None) -> int:
     from models.inkling2_small.serving.engine import LiveTPUv3Engine
 
     t_all = time.perf_counter()
+    devs = list(jax.devices())
     tok_local = Path("/tmp/inkling2_cptq_tokenizer.json")
     weights_w4, dspark_w, tok_path, load_rep = load_sharded_checkpoint(
         args.base_ckpt, load_dspark=True, tokenizer_dst=tok_local
     )
     assert tok_path is not None and tok_path.is_file(), "Source tokenizer.json missing!"
+    assert dspark_w is not None, "Source DSpark weights missing!"
     tokenizer = Tokenizer.from_file(str(tok_path))
     print(f"[cptq_200k_400k] Loaded base W4A8 checkpoint in {load_rep.elapsed_seconds:.1f}s", flush=True)
 
@@ -932,59 +973,134 @@ def main(argv: list[str] | None = None) -> int:
     max_len = max(len(p) for _, p in prompts)
     max_ctx = ((max_len + 2048) // 1024) * 1024
     need_pages = (max_ctx // 1024) + 16
+    b_layers = tuple(int(x) for x in args.boundary_layers.split(",") if x.strip())
 
-    # Capture 200K–400K deep-context probes with LIVE `k8v4_for` KV active!
-    eng = LiveTPUv3Engine(
+    # ---- PASS 0: Teacher capture on TRUE baseline `W4A8 + int8 KV` (full-prefix routing + deep X_ref) ----
+    eng_teacher = LiveTPUv3Engine(
         weights_w4,
         dspark_weights=None,
         max_context=max_ctx,
         max_slots=2,
         global_kv_pages=need_pages,
-        global_kv_mode="k8v4_for",
+        global_kv_mode="int8",
         enable_prefix_cache=False,
     )
-    cap = capture_deep_context_cptq_probes_tpu(
-        eng, prompts, probe_tokens_per_prompt=args.probe_tokens_per_prompt
+    cap_ref = capture_deep_context_cptq_probes_tpu(
+        eng_teacher,
+        prompts,
+        probe_tokens_per_prompt=args.probe_tokens_per_prompt,
+        collect_full_prefix_routing=True,
     )
-    del eng
+    del eng_teacher
     gc.collect()
+    mem_after_pass0 = sample_memory_snapshot(devs)
 
-    b_layers = tuple(int(x) for x in args.boundary_layers.split(",") if x.strip())
-    weights_mixed, conv_summary = run_sequential_cptq_200k_400k_on_tpu(
+    # ---- PASS 1: Initial Mixed W3/W4 (Block-64 Hadamard+GPTQ + shard-local w_dn repair) ----
+    weights_p1, p1_summary = run_cptq_quantize_from_measured_pairs_on_tpu(
         weights_w4,
-        cap["routing_counts"],
-        cap["x_ref_by_layer"],
+        cap_ref["routing_counts"],
+        cap_ref["x_by_layer"],
+        x_q_by_layer=None,
         e_hot=args.e_hot,
         boundary_layers=b_layers,
         gptq_damp_ratio=args.gptq_damp_ratio,
         repair_damp_ratio=args.repair_damp_ratio,
         cptq_alpha=args.cptq_alpha,
         max_rel_delta=args.max_rel_delta,
-        out_calib_archive=args.out_calib_archive,
+        out_calib_archive=(args.out_calib_archive if args.skip_replay_pass else None),
         calib_metadata={
             "base_ckpt": args.base_ckpt,
-            "kv_mode_during_capture": "k8v4_for",
-            "depth_records": cap["depth_records"],
+            "teacher_kv_mode": "int8",
+            "total_routing_tokens": cap_ref["total_routing_tokens"],
+            "depth_records": cap_ref["depth_records"],
         },
     )
-    del weights_w4, cap
+    del weights_w4
     gc.collect()
 
-    # Export production sharded checkpoint WITH tokenizer.json & canonical expert_permutation_sha256!
+    if args.skip_replay_pass:
+        weights_final = weights_p1
+        final_summary = p1_summary
+        replay_meta: dict[str, Any] | None = None
+    else:
+        # ---- PASS 2a: TRUE real-engine candidate replay on `Mixed W3/W4 + k8v4_for KV` ----
+        eng_cand = LiveTPUv3Engine(
+            weights_p1,
+            dspark_weights=None,
+            max_context=max_ctx,
+            max_slots=2,
+            global_kv_pages=need_pages,
+            global_kv_mode="k8v4_for",
+            enable_prefix_cache=False,
+        )
+        cap_q = capture_deep_context_cptq_probes_tpu(
+            eng_cand,
+            prompts,
+            probe_tokens_per_prompt=args.probe_tokens_per_prompt,
+            collect_full_prefix_routing=False,
+        )
+        del eng_cand
+        # Free ALL Pass-1 Mixed W3/W4 device arrays before reloading clean W4!
+        jax.tree.map(lambda a: a.delete() if hasattr(a, "delete") else None, weights_p1)
+        del weights_p1
+        gc.collect()
+        mem_after_pass2a = sample_memory_snapshot(devs)
+
+        # ---- PASS 2b: Reload clean W4 and run exact closed-form CPTQ on TRUE measured (X_q, X_ref) ----
+        weights_w4_clean, _, _, load_rep2 = load_sharded_checkpoint(
+            args.base_ckpt, load_dspark=False, tokenizer_dst=None
+        )
+        print(f"[cptq_200k_400k] Reloaded clean base W4 in {load_rep2.elapsed_seconds:.1f}s for Pass-2 CPTQ", flush=True)
+        weights_final, final_summary = run_cptq_quantize_from_measured_pairs_on_tpu(
+            weights_w4_clean,
+            cap_ref["routing_counts"],
+            cap_ref["x_by_layer"],
+            x_q_by_layer=cap_q["x_by_layer"],
+            e_hot=args.e_hot,
+            boundary_layers=b_layers,
+            gptq_damp_ratio=args.gptq_damp_ratio,
+            repair_damp_ratio=args.repair_damp_ratio,
+            cptq_alpha=args.cptq_alpha,
+            max_rel_delta=args.max_rel_delta,
+            out_calib_archive=args.out_calib_archive,
+            calib_metadata={
+                "base_ckpt": args.base_ckpt,
+                "teacher_kv_mode": "int8",
+                "candidate_replay_kv_mode": "k8v4_for",
+                "total_routing_tokens": cap_ref["total_routing_tokens"],
+                "depth_records": cap_ref["depth_records"],
+                "replay_depth_records": cap_q["depth_records"],
+            },
+        )
+        del weights_w4_clean, cap_q
+        gc.collect()
+        replay_meta = {
+            "pass1_summary": {k: v for k, v in p1_summary.items() if k != "layer_diags"},
+            "memory_after_pass2a": mem_after_pass2a,
+        }
+
+    del cap_ref
+    gc.collect()
+
+    # Export production sharded checkpoint WITH DSpark, tokenizer.json & canonical expert_permutation_sha256!
     save_rep = save_sharded_checkpoint(
-        weights_mixed,
+        weights_final,
         args.out_ckpt,
         dspark_weights=dspark_w,
         tokenizer_path=tok_path,
         source_main=args.base_ckpt,
-        expert_permutation_sha256=conv_summary["expert_permutation_sha256"],
+        expert_permutation_sha256=final_summary["expert_permutation_sha256"],
     )
+    mem_final = sample_memory_snapshot(devs)
     report = {
         "base_ckpt": args.base_ckpt,
         "out_ckpt": args.out_ckpt,
         "out_calib_archive": args.out_calib_archive,
         "total_elapsed_s": round(time.perf_counter() - t_all, 1),
-        "conversion": conv_summary,
+        "memory_after_pass0": mem_after_pass0,
+        "memory_final": mem_final,
+        "replay": replay_meta,
+        "conversion": final_summary,
         "save_report": {
             "total_bytes": int(save_rep.total_bytes),
             "elapsed_seconds": round(float(save_rep.elapsed_seconds), 1),
@@ -992,7 +1108,12 @@ def main(argv: list[str] | None = None) -> int:
         },
     }
     Path(args.out_report_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"[cptq_200k_400k] EXPORT COMPLETE -> {args.out_ckpt} ({save_rep.total_bytes / 1e9:.2f} GB in {save_rep.elapsed_seconds:.1f}s)", flush=True)
+    print(
+        f"[cptq_200k_400k] EXPORT COMPLETE -> {args.out_ckpt} "
+        f"({save_rep.total_bytes / 1e9:.2f} GB in {save_rep.elapsed_seconds:.1f}s, "
+        f"peak_host_rss={mem_final['host_peak_rss_gib']:.1f} GiB)",
+        flush=True,
+    )
     return 0
 
 

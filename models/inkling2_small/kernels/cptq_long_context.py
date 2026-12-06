@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any, NamedTuple, Sequence
 
 import jax
@@ -44,15 +45,18 @@ import numpy as np
 from models.inkling2_small.kernels.moe_mixed_w3w4 import (
     W3_BLOCK_HADAMARD,
     W3_GROUP_SIZE,
+    W3_INV_SQRT_64,
+    W3_MIDPOINT_MAX,
     W3_MSE_CLIP_FACTORS,
     W3A8TP4ColdExpertWeights,
+    block_fwht_64_axis0_np,
     block_fwht_64_last,
-    precompute_gptq_block64_schur_np,
-    quantize_w3_bank_jax,
+    get_h64_sign_bf16,
     unpack_w3_bitplane_i8,
 )
 from models.inkling2_small.kernels.moe_w4a8 import (
     W4A8_DEFAULT_GROUP_SIZE,
+    pad_w4a8_scales_to_8,
     situ_activation,
 )
 from models.inkling2_small.serving.moe_expert_load_tracker import (
@@ -69,6 +73,210 @@ DEFAULT_CPTQ_DAMP_RATIO: float = 0.02
 DEFAULT_CPTQ_REPAIR_DAMP_RATIO: float = 0.05
 DEFAULT_CPTQ_ALPHA: float = 0.85
 DEFAULT_CPTQ_MAX_REL_DELTA: float = 0.15
+
+_H_MID_CANON_RE = re.compile(r"^(h_mid|g_mid)_c(\d+)_(\d+)$")
+
+
+# ---------------------------------------------------------------------------
+# Self-Contained Block-64 Schur & TPU-Vectorized W3 Bank Quantizer
+# (Zero dependency on uncommitted helpers in moe_mixed_w3w4.py!)
+# ---------------------------------------------------------------------------
+def pack_w3_bitplane_jax(q_codes: jax.Array) -> jax.Array:
+    """Pack `(..., K, N)` 3-bit codes `q in [0..7]` (`K % 64 == 0`) into `(..., 3 * K // 8, N) uint8`."""
+    q = jnp.asarray(q_codes, dtype=jnp.uint8)
+    k_dim = int(q.shape[-2])
+    n_dim = int(q.shape[-1])
+    if k_dim % W3_GROUP_SIZE != 0:
+        raise ValueError(f"Expected K % 64 == 0, got {q.shape}")
+    n_blk = k_dim // W3_GROUP_SIZE
+    lead = q.shape[:-2]
+    qb = q.reshape(*lead, n_blk, 8, 8, n_dim)
+    u3 = jnp.uint8(3)
+    u1 = jnp.uint8(1)
+    lo0 = (
+        (qb[..., 0, :, :] & u3)
+        | ((qb[..., 1, :, :] & u3) << jnp.uint8(2))
+        | ((qb[..., 2, :, :] & u3) << jnp.uint8(4))
+        | ((qb[..., 3, :, :] & u3) << jnp.uint8(6))
+    )
+    lo1 = (
+        (qb[..., 4, :, :] & u3)
+        | ((qb[..., 5, :, :] & u3) << jnp.uint8(2))
+        | ((qb[..., 6, :, :] & u3) << jnp.uint8(4))
+        | ((qb[..., 7, :, :] & u3) << jnp.uint8(6))
+    )
+    hi = jnp.zeros(lo0.shape, dtype=jnp.uint8)
+    for j in range(8):
+        hi = hi | (((qb[..., j, :, :] >> jnp.uint8(2)) & u1) << jnp.uint8(j))
+    packed = jnp.concatenate([lo0, lo1, hi], axis=-2)
+    return packed.reshape(*lead, n_blk * 24, n_dim)
+
+
+def precompute_gptq_block64_schur_np(
+    hessian: np.ndarray,
+    *,
+    damp_ratio: float = 0.01,
+) -> np.ndarray:
+    """Precompute per-block Schur compensation matrices `(n_blk, K, 64) float32` ONCE per layer/chip."""
+    h_raw = np.asarray(hessian, dtype=np.float64)
+    k_dim = int(h_raw.shape[0])
+    if h_raw.shape != (k_dim, k_dim) or k_dim % W3_GROUP_SIZE != 0:
+        raise ValueError(f"Expected square (K, K) Hessian with K % 64 == 0, got {h_raw.shape}")
+    n_blk = k_dim // W3_GROUP_SIZE
+
+    h_tmp = block_fwht_64_axis0_np(h_raw)
+    h_rot = block_fwht_64_axis0_np(h_tmp.T).T
+    diag_mean = float(np.mean(np.diag(h_rot)))
+    damp = max(1e-8, float(damp_ratio) * max(diag_mean, 1e-8))
+    h_damped = 0.5 * (h_rot + h_rot.T) + damp * np.eye(k_dim, dtype=np.float64)
+
+    u_inv: np.ndarray | None = None
+    for mult in (1.0, 4.0, 16.0, 64.0, 256.0):
+        try:
+            l_chol = np.linalg.cholesky(h_damped)
+            l_inv = np.linalg.solve(l_chol, np.eye(k_dim, dtype=np.float64))
+            h_inv = l_inv.T @ l_inv
+            u_inv = np.linalg.cholesky(0.5 * (h_inv + h_inv.T)).T
+            break
+        except np.linalg.LinAlgError:
+            h_damped = h_damped + (damp * mult) * np.eye(k_dim, dtype=np.float64)
+
+    m_all = np.zeros((n_blk, k_dim, W3_GROUP_SIZE), dtype=np.float32)
+    if u_inv is None:
+        return m_all
+    for bi in range(n_blk - 1):
+        r0 = bi * W3_GROUP_SIZE
+        r1 = r0 + W3_GROUP_SIZE
+        u_bb = u_inv[r0:r1, r0:r1]
+        u_rest = u_inv[r0:r1, r1:]
+        try:
+            m_all[bi, r1:, :] = np.linalg.solve(u_bb, u_rest).T.astype(np.float32)
+        except np.linalg.LinAlgError:
+            pass
+    return m_all
+
+
+def quantize_w3_bank_jax(
+    w_bank: jax.Array,
+    *,
+    schur_mats: jax.Array | None = None,
+    clip_factors: Sequence[float] = W3_MSE_CLIP_FACTORS,
+) -> tuple[jax.Array, jax.Array]:
+    """TPU-vectorized Block-64 Hadamard + Block-GPTQ + 6-pt MSE HIGGS W3 quantizer on `(E, K, N)`."""
+    e_cnt, k_dim, n_dim = int(w_bank.shape[0]), int(w_bank.shape[1]), int(w_bank.shape[2])
+    if k_dim % W3_GROUP_SIZE != 0:
+        raise ValueError(f"Expected K % 64 == 0, got {w_bank.shape}")
+    n_blk = k_dim // W3_GROUP_SIZE
+
+    h64 = get_h64_sign_bf16().astype(jnp.float32) * jnp.float32(W3_INV_SQRT_64)
+    w_rot0 = jnp.einsum(
+        "ij,ebjn->ebin",
+        h64,
+        w_bank.astype(jnp.float32).reshape(e_cnt, n_blk, W3_GROUP_SIZE, n_dim),
+        preferred_element_type=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+    ).reshape(e_cnt, k_dim, n_dim)
+
+    factors = jnp.asarray(clip_factors, dtype=jnp.float32)
+
+    def _quant_blk(w_b: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        absmax = jnp.max(jnp.abs(w_b), axis=1)
+        base_sc = jnp.maximum(absmax / jnp.float32(W3_MIDPOINT_MAX), jnp.float32(1e-12))
+
+        def _eval_factor(c_f):
+            sc_try = jnp.maximum(base_sc * c_f, jnp.float32(1e-12))
+            q_code = jnp.clip(
+                jnp.floor((w_b / sc_try[:, None, :] + jnp.float32(8.0)) * jnp.float32(0.5)),
+                jnp.float32(0.0),
+                jnp.float32(7.0),
+            )
+            q_mid = q_code * jnp.float32(2.0) - jnp.float32(7.0)
+            num = jnp.sum(w_b * q_mid, axis=1)
+            den = jnp.maximum(jnp.sum(q_mid * q_mid, axis=1), jnp.float32(1e-12))
+            sc_opt = jnp.maximum(num / den, jnp.float32(1e-12))
+            err = jnp.sum(jnp.square(w_b - q_mid * sc_opt[:, None, :]), axis=1)
+            return err, q_code.astype(jnp.uint8), sc_opt
+
+        errs, qs, scs = jax.vmap(_eval_factor)(factors)
+        best = jnp.argmin(errs, axis=0)
+        best_sc = jnp.take_along_axis(scs, best[None, :, :], axis=0)[0]
+        best_q = jnp.take_along_axis(qs, best[None, :, None, :], axis=0)[0]
+        sc_bf16 = best_sc.astype(jnp.bfloat16)
+        w_q = (best_q.astype(jnp.float32) * jnp.float32(2.0) - jnp.float32(7.0)) * sc_bf16.astype(jnp.float32)[:, None, :]
+        return best_q, sc_bf16, w_q
+
+    if schur_mats is None:
+        w_blks = w_rot0.reshape(e_cnt, n_blk, W3_GROUP_SIZE, n_dim).transpose(1, 0, 2, 3)
+        q_blks, sc_blks, _ = jax.vmap(_quant_blk)(w_blks)
+        q_all = q_blks.transpose(1, 0, 2, 3).reshape(e_cnt, k_dim, n_dim)
+        sc_all = sc_blks.transpose(1, 0, 2)
+    else:
+        m_arr = jnp.asarray(schur_mats, dtype=jnp.float32)
+
+        def _scan_blk(w_cur, inp):
+            bi, m_bi = inp
+            w_b = jax.lax.dynamic_slice(w_cur, (0, bi * W3_GROUP_SIZE, 0), (e_cnt, W3_GROUP_SIZE, n_dim))
+            q_b, sc_b, w_q = _quant_blk(w_b)
+            err = w_b - w_q
+            delta = jnp.einsum(
+                "kd,edn->ekn",
+                m_bi,
+                err,
+                preferred_element_type=jnp.float32,
+                precision=jax.lax.Precision.HIGHEST,
+            )
+            return w_cur - delta, (q_b, sc_b)
+
+        _, (q_blks, sc_blks) = jax.lax.scan(
+            _scan_blk,
+            w_rot0,
+            (jnp.arange(n_blk, dtype=jnp.int32), m_arr),
+        )
+        q_all = q_blks.transpose(1, 0, 2, 3).reshape(e_cnt, k_dim, n_dim)
+        sc_all = sc_blks.transpose(1, 0, 2)
+
+    return pack_w3_bitplane_jax(q_all), pad_w4a8_scales_to_8(sc_all)
+
+
+def compute_native_router_topk_jax(
+    x_bf16: jax.Array,             # (N_tok, D) bf16/f32
+    router_w: jax.Array,           # (D, E) int8 or bf16
+    router_b: jax.Array,           # (E,) bf16/f32
+    router_w_sc: jax.Array | None, # (E,) bf16/f32 when router_w is int8
+    *,
+    route_scale: float,
+    k_top: int = 8,
+) -> tuple[jax.Array, jax.Array]:
+    """Exact serving router arithmetic matching `engine.py` / `inplace_kv_router.py`.
+
+    Uses activation-quantized `INT8 x INT8 -> INT32` dot when `router_w` is quantized INT8,
+    and BF16 dot otherwise, followed by sigmoid + bias top-k and normalized `route_scale`.
+    """
+    if router_w.dtype == jnp.int8 and router_w_sc is not None:
+        xf = x_bf16.astype(jnp.float32)
+        xam = jnp.max(jnp.abs(xf), axis=-1, keepdims=True)
+        xsc = jnp.where(xam > 0.0, xam * jnp.float32(1.0 / 127.0), jnp.float32(0.0))
+        xinv = jnp.where(xsc > 0.0, jnp.float32(1.0) / jnp.maximum(xsc, jnp.float32(1e-12)), jnp.float32(0.0))
+        xi8 = jnp.clip(jnp.rint(xf * xinv), jnp.float32(-127.0), jnp.float32(127.0)).astype(jnp.int8)
+        acc_i32 = jax.lax.dot_general(
+            xi8,
+            router_w,
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.int32,
+        )
+        logits = acc_i32.astype(jnp.float32) * (xsc * router_w_sc.astype(jnp.float32)[None, :])
+    else:
+        logits = jnp.dot(
+            x_bf16.astype(jnp.bfloat16),
+            router_w.astype(jnp.bfloat16),
+            preferred_element_type=jnp.float32,
+        )
+    probs = jax.nn.sigmoid(logits)
+    biased = probs + router_b.astype(jnp.float32)[None, :]
+    _, topk_ids = jax.lax.top_k(biased, k_top)
+    topk_p = jnp.take_along_axis(probs, topk_ids, axis=1)
+    topk_w = (topk_p / jnp.maximum(jnp.sum(topk_p, axis=1, keepdims=True), jnp.float32(1e-12))) * jnp.float32(route_scale)
+    return topk_ids.astype(jnp.int32), topk_w.astype(jnp.float32)
 
 
 class CPTQRepairOperator(NamedTuple):
@@ -239,14 +447,15 @@ def accumulate_shard_local_mid_grams_jax(
     *,
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
+    max_rows_per_expert: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Compute exact shard-local `(I_loc, I_loc)` down-projection Gram `H_mid` & cross-Gram `G_mid`.
 
     Runs independently on each TP chip `c in 0..3` using that chip's own `I_loc = 576` Gate+Up slice
-    (directly solving Astra finding #19: never broadcasts chip 0's intermediate Hessian to chips 1..3).
-
-    Every routed `(token, cold_expert)` pair contributes weighted by `w_route^2` (exact L2 weight of
-    that route in the final layer MoE output `sum_k w_k * (M_k @ W_dn_k)`!).
+    (never broadcasts chip 0's intermediate Hessian to chips 1..3). When `max_rows_per_expert` is set
+    (>= max routed tokens for any expert in this batch), gathers ONLY routed rows per expert instead
+    of projecting all `N_tok` rows — cutting compute and peak activation memory by ~12-20x with zero
+    dropped tokens.
 
     Returns `(h_mid (I_loc, I_loc) f32, g_mid (I_loc, I_loc) f32, total_weight scalar f32)`.
     """
@@ -255,34 +464,40 @@ def accumulate_shard_local_mid_grams_jax(
     i_loc = int(w_gu_ref_f32.shape[-1]) // 2
     xq_f = x_q.astype(jnp.float32)
     xr_f = x_ref.astype(jnp.float32)
+    cap_rows = n_tok if (max_rows_per_expert is None or int(max_rows_per_expert) >= n_tok) else max(1, int(max_rows_per_expert))
 
     valid = (cold_ids >= 0) & (cold_ids < e_cold) & (cold_weights > 0.0)
-    # Build (E_cold, N_tok) per-expert route weight mask so we scan cleanly across experts with bounded memory!
-    # For each token t and top-k slot k, scatter w_route^2 into expert e.
     w2 = jnp.where(valid, jnp.square(cold_weights.astype(jnp.float32)), jnp.float32(0.0))
     safe_ids = jnp.where(valid, cold_ids, jnp.int32(0))
 
-    # Sum w^2 for each (expert, token) pair via one-hot reduction (small: N_tok <= 12288, K_top=8)
-    # Scan over experts e = 0..E_cold-1 to keep peak memory O(N_tok * 2 * I_loc) (~28 MB)!
     def _scan_exp(carry, e_idx):
         h_acc, g_acc, w_acc = carry
-        # Per-token weight for expert e_idx: (N_tok,)
         match = (safe_ids == e_idx) & valid
         tok_w2 = jnp.sum(jnp.where(match, w2, jnp.float32(0.0)), axis=1)  # (N_tok,)
         e_tot = jnp.sum(tok_w2)
 
         def _do_expert(_):
-            sqrt_w = jnp.sqrt(tok_w2)[:, None]  # (N_tok, 1)
+            if cap_rows < n_tok:
+                # Gather strictly the active routed rows first (zero wasted projection on unrouted rows!)
+                order = jnp.argsort(tok_w2 <= jnp.float32(0.0))
+                sel = order[:cap_rows]
+                xq_sel = xq_f[sel]
+                xr_sel = xr_f[sel]
+                sqrt_w = jnp.sqrt(tok_w2[sel])[:, None]
+            else:
+                xq_sel = xq_f
+                xr_sel = xr_f
+                sqrt_w = jnp.sqrt(tok_w2)[:, None]
             gu_q = jnp.einsum(
                 "tk,kn->tn",
-                xq_f,
+                xq_sel,
                 w_gu_q_f32[e_idx],
                 preferred_element_type=jnp.float32,
                 precision=jax.lax.Precision.HIGHEST,
             )
             gu_r = jnp.einsum(
                 "tk,kn->tn",
-                xr_f,
+                xr_sel,
                 w_gu_ref_f32[e_idx],
                 preferred_element_type=jnp.float32,
                 precision=jax.lax.Precision.HIGHEST,
@@ -322,12 +537,14 @@ def evaluate_cold_layer_output_f32_jax(
     *,
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
+    max_rows_per_expert: int | None = None,
 ) -> jax.Array:
-    """Exact shard-local FP32 cold-bank MoE partial output `(N_tok, D)` for CPTQ state propagation."""
+    """Exact shard-local FP32 cold-bank MoE partial output `(N_tok, D)` with routed-row gathering."""
     n_tok = int(x.shape[0])
     e_cold = int(w_gu_f32.shape[0])
     d_dim = int(w_dn_f32.shape[-1])
     xf = x.astype(jnp.float32)
+    cap_rows = n_tok if (max_rows_per_expert is None or int(max_rows_per_expert) >= n_tok) else max(1, int(max_rows_per_expert))
 
     valid = (cold_ids >= 0) & (cold_ids < e_cold) & (cold_weights > 0.0)
     w_v = jnp.where(valid, cold_weights.astype(jnp.float32), jnp.float32(0.0))
@@ -339,9 +556,18 @@ def evaluate_cold_layer_output_f32_jax(
         active = jnp.any(tok_w > jnp.float32(0.0))
 
         def _do_e(_):
+            if cap_rows < n_tok:
+                order = jnp.argsort(tok_w <= jnp.float32(0.0))
+                sel = order[:cap_rows]
+                x_sel = xf[sel]
+                w_sel = tok_w[sel]
+            else:
+                sel = None
+                x_sel = xf
+                w_sel = tok_w
             gu = jnp.einsum(
                 "tk,kn->tn",
-                xf,
+                x_sel,
                 w_gu_f32[e_idx],
                 preferred_element_type=jnp.float32,
                 precision=jax.lax.Precision.HIGHEST,
@@ -356,7 +582,9 @@ def evaluate_cold_layer_output_f32_jax(
                 preferred_element_type=jnp.float32,
                 precision=jax.lax.Precision.HIGHEST,
             )
-            return y_acc + dn * tok_w[:, None]
+            if sel is not None:
+                return y_acc.at[sel].add(dn * w_sel[:, None])
+            return y_acc + dn * w_sel[:, None]
 
         return jax.lax.cond(active, _do_e, lambda _: y_acc, None), None
 
@@ -528,10 +756,11 @@ def save_cptq_calib_archive(
             payload[f"g_in_{int(l)}"] = np.asarray(mat, dtype=np.float32)
     if h_mid_by_layer_chip:
         for (l, c), mat in sorted(h_mid_by_layer_chip.items()):
-            payload[f"h_mid_{int(l)}_chip{int(c)}"] = np.asarray(mat, dtype=np.float32)
+            # Canonical `h_mid_c<chip>_<layer>` key format matching `convert_mixed_w3w4_moe.load_calib_archive`
+            payload[f"h_mid_c{int(c)}_{int(l)}"] = np.asarray(mat, dtype=np.float32)
     if g_mid_by_layer_chip:
         for (l, c), mat in sorted(g_mid_by_layer_chip.items()):
-            payload[f"g_mid_{int(l)}_chip{int(c)}"] = np.asarray(mat, dtype=np.float32)
+            payload[f"g_mid_c{int(c)}_{int(l)}"] = np.asarray(mat, dtype=np.float32)
     np.savez(dst, **payload)
     return dst
 
@@ -551,7 +780,14 @@ def load_cptq_calib_archive(path: str | Path) -> dict[str, Any]:
     h_mid: dict[tuple[int, int], np.ndarray] = {}
     g_mid: dict[tuple[int, int], np.ndarray] = {}
     for k in z.files:
-        if k.startswith("h_in_"):
+        m_can = _H_MID_CANON_RE.match(k)
+        if m_can is not None:
+            kind, c_s, l_s = m_can.group(1), int(m_can.group(2)), int(m_can.group(3))
+            if kind == "h_mid":
+                h_mid[(l_s, c_s)] = np.asarray(z[k], dtype=np.float64)
+            else:
+                g_mid[(l_s, c_s)] = np.asarray(z[k], dtype=np.float64)
+        elif k.startswith("h_in_"):
             h_in[int(k[5:])] = np.asarray(z[k], dtype=np.float64)
         elif k.startswith("g_in_"):
             g_in[int(k[5:])] = np.asarray(z[k], dtype=np.float64)
@@ -586,10 +822,14 @@ __all__ = [
     "apply_cptq_and_quantize_w3_bank_jax",
     "canonical_mixed_perm_sha256",
     "compute_cptq_repair_operator_np",
+    "compute_native_router_topk_jax",
     "dequant_w3_bank_unrotated_f32_jax",
     "evaluate_cold_layer_output_f32_jax",
     "load_cptq_calib_archive",
+    "pack_w3_bitplane_jax",
+    "precompute_gptq_block64_schur_np",
     "quantize_layer_mixed_w3w4_cptq_single_chip",
+    "quantize_w3_bank_jax",
     "save_cptq_calib_archive",
     "unpack_tp4_gu_to_situ_f32_jax",
 ]
