@@ -44,11 +44,13 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import inspect
 import json
 from pathlib import Path
 import resource
 import sys
+import tempfile
 import time
 from typing import Any, Sequence
 
@@ -206,12 +208,17 @@ def capture_deep_context_cptq_probes_tpu(
     n_experts = int(w.swa.router_bias.shape[-1])
     pb = int(engine.PAGE_BUCKETS[0])
 
-    fn_cache: dict[tuple[int, bool], Any] = {}
+    fn_cache: dict[tuple[int, str], Any] = {}
 
-    def _get_step_fn(q_len: int, want_calib: bool):
-        key = (q_len, want_calib)
+    def _get_step_fn(q_len: int, mode: str):
+        # mode in ("none", "counts_only", "full"):
+        #   - "none": no calib output
+        #   - "counts_only": returns ONLY 72 KiB (48, 384) routing counts (avoids 864 MiB/chip activation return!)
+        #   - "full": returns (48, q_len, 4608) activations + (48, 384) routing counts
+        key = (q_len, mode)
         if key in fn_cache:
             return fn_cache[key]
+        want_calib = mode != "none"
         max_tiles = choose_moe_max_tiles(q_len, NUM_EXPERTS_PER_TOK, engine.experts_per_chip)
         n_splits = min(16, max(1, pb))
 
@@ -262,13 +269,19 @@ def capture_deep_context_cptq_probes_tpu(
             )
             new_gkv = jax.tree.map(lambda a: a[None, ...], out[0])
             new_slots = jax.tree.map(lambda a: a[None, ...], out[1])
-            if want_calib:
-                # Compatible with both 14-tuple (x, rc) and 15-tuple (x, rc, hm) engine capture returns
+            if mode == "full":
                 return new_gkv, new_slots, out[12][None, ...], out[13][None, ...]
+            if mode == "counts_only":
+                return new_gkv, new_slots, out[13][None, ...]
             return new_gkv, new_slots
 
         in_specs = (P("tp"),) * 11 + (P(),) * 10
-        out_specs = (P("tp"), P("tp"), P("tp"), P("tp")) if want_calib else (P("tp"), P("tp"))
+        if mode == "full":
+            out_specs = (P("tp"), P("tp"), P("tp"), P("tp"))
+        elif mode == "counts_only":
+            out_specs = (P("tp"), P("tp"), P("tp"))
+        else:
+            out_specs = (P("tp"), P("tp"))
         fn = jax.jit(
             jax.shard_map(_body, mesh=engine.mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False),
             donate_argnums=(9, 10),
@@ -299,7 +312,7 @@ def capture_deep_context_cptq_probes_tpu(
         slot_dev = jax.device_put(np.asarray([slot_id], dtype=np.int32), engine._sharding_rep)
         vb_dev = jax.device_put(np.asarray([True], dtype=np.bool_), engine._sharding_rep)
 
-        def _exec_chunk(pos: int, take: int, pad_q: int, want_calib: bool, keep_x: bool):
+        def _exec_chunk(pos: int, take: int, pad_q: int, mode: str):
             tok_np = np.zeros((1, pad_q), dtype=np.int32)
             tok_np[0, :take] = np.asarray(seq[pos : pos + take], dtype=np.int32)
             qpos_np = np.arange(pos, pos + pad_q, dtype=np.int32)[None, :]
@@ -308,7 +321,7 @@ def capture_deep_context_cptq_probes_tpu(
             page_idx = np.clip(abs_idx // BLOCKSPEC_PAGE_SIZE, 0, n_pages_need - 1)
             w_phys = np.where(np.arange(pad_q) < take, np.asarray(pages, dtype=np.int32)[page_idx], 0)[None, :]
             w_off = np.where(np.arange(pad_q) < take, abs_idx % BLOCKSPEC_PAGE_SIZE, 0)[None, :]
-            fn = _get_step_fn(pad_q, want_calib)
+            fn = _get_step_fn(pad_q, mode)
             res = fn(
                 *engine._w_common,
                 engine.gkv,
@@ -324,23 +337,29 @@ def capture_deep_context_cptq_probes_tpu(
                 jax.device_put(vtok_np, engine._sharding_rep),
                 jax.device_put(np.asarray([take], dtype=np.int32), engine._sharding_rep),
             )
-            if want_calib:
+            if mode == "full":
                 engine.gkv, engine.slots, x_shd, rc_shd = res
                 rc_0 = np.asarray(rc_shd.addressable_shards[0].data[0], dtype=np.float64)
-                x_out = np.asarray(x_shd.addressable_shards[0].data[0])[:, :take, :] if keep_x else None
+                x_out = np.asarray(x_shd.addressable_shards[0].data[0])[:, :take, :]
                 x_shd.delete()
                 rc_shd.delete()
                 return x_out, rc_0
+            if mode == "counts_only":
+                engine.gkv, engine.slots, rc_shd = res
+                rc_0 = np.asarray(rc_shd.addressable_shards[0].data[0], dtype=np.float64)
+                rc_shd.delete()
+                return None, rc_0
             engine.gkv, engine.slots = res
             return None, None
 
         try:
-            # 1. Prefix prefill `[0 .. prefix_len)`: collect full-prefix routing counts when requested!
+            # 1. Prefix prefill `[0 .. prefix_len)`: compiled counts_only mode avoids returning 864 MiB/chip activations!
             pos = 0
+            pf_mode = "counts_only" if collect_full_prefix_routing else "none"
             while pos < prefix_len:
                 take = min(int(prefill_chunk), prefix_len - pos)
                 pad_q = int(prefill_chunk) if take >= 1024 else (1024 if take > 512 else 512)
-                _, rc_blk = _exec_chunk(pos, take, pad_q, want_calib=collect_full_prefix_routing, keep_x=False)
+                _, rc_blk = _exec_chunk(pos, take, pad_q, mode=pf_mode)
                 if rc_blk is not None:
                     counts_acc += rc_blk
                     total_routing_tokens += take
@@ -349,7 +368,7 @@ def capture_deep_context_cptq_probes_tpu(
             # 2. Deep-context probe capture over `[prefix_len .. n_seq)` (200K–400K window!)
             while pos < n_seq:
                 take = min(int(probe_chunk), n_seq - pos)
-                x_blk, rc_blk = _exec_chunk(pos, take, int(probe_chunk), want_calib=True, keep_x=True)
+                x_blk, rc_blk = _exec_chunk(pos, take, int(probe_chunk), mode="full")
                 assert x_blk is not None and rc_blk is not None
                 counts_acc += rc_blk
                 total_routing_tokens += take
@@ -903,12 +922,13 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
 
     summary = {
         "pass": pass_tag,
+        "down_gram_mode": "student_routed_fp32_approx",
         "e_hot": int(e_hot),
         "boundary_layers": b_layers,
         "n_cal_tokens": n_cal,
         "mean_hot_route_coverage": float(np.mean(hot_coverages)),
-        "mean_measured_in_cosine": float(np.mean([d["measured_in_cos"] for d in layer_diags])),
-        "min_measured_in_cosine": float(np.min([d["measured_in_cos"] for d in layer_diags])),
+        "mean_input_cosine_pre_repair": float(np.mean([d["measured_in_cos"] for d in layer_diags])),
+        "min_input_cosine_pre_repair": float(np.min([d["measured_in_cos"] for d in layer_diags])),
         "expert_permutation_sha256": perm_sha,
         "convert_elapsed_s": round(time.perf_counter() - t0, 1),
         "memory_before_free": mem_before_free,
@@ -954,19 +974,33 @@ def main(argv: list[str] | None = None) -> int:
     from tokenizers import Tokenizer
     import jax
 
-    from models.inkling2_small.loader.sharded_checkpoint import load_sharded_checkpoint, save_sharded_checkpoint
+    from models.inkling2_small.loader.sharded_checkpoint import (
+        MANIFEST_FILENAME,
+        _read_small_object,
+        load_sharded_checkpoint,
+        save_sharded_checkpoint,
+    )
     from models.inkling2_small.serving.engine import LiveTPUv3Engine
+    from scripts.bench_real_world_k8v4_w3w4_tpu import _shutdown_engine_release_hbm
 
     t_all = time.perf_counter()
     devs = list(jax.devices())
-    tok_local = Path("/tmp/inkling2_cptq_tokenizer.json")
+    tok_tmp_dir = Path(tempfile.mkdtemp(prefix="torad_cptq_tok_"))
+    tok_local = tok_tmp_dir / "base_tokenizer.json"
+    base_manifest_bytes = _read_small_object(args.base_ckpt, MANIFEST_FILENAME)
+    base_manifest_sha256 = hashlib.sha256(base_manifest_bytes).hexdigest()
     weights_w4, dspark_w, tok_path, load_rep = load_sharded_checkpoint(
         args.base_ckpt, load_dspark=True, tokenizer_dst=tok_local
     )
     assert tok_path is not None and tok_path.is_file(), "Source tokenizer.json missing!"
     assert dspark_w is not None, "Source DSpark weights missing!"
+    base_tok_sha256 = hashlib.sha256(tok_path.read_bytes()).hexdigest()
     tokenizer = Tokenizer.from_file(str(tok_path))
-    print(f"[cptq_200k_400k] Loaded base W4A8 checkpoint in {load_rep.elapsed_seconds:.1f}s", flush=True)
+    print(
+        f"[cptq_200k_400k] Loaded base W4A8 checkpoint in {load_rep.elapsed_seconds:.1f}s "
+        f"(manifest_sha={base_manifest_sha256[:16]}, tok_sha={base_tok_sha256[:16]})",
+        flush=True,
+    )
 
     depths = [int(x) for x in args.depths.split(",") if x.strip()]
     prompts = build_deep_context_calibration_prompts(tokenizer, depths=depths)
@@ -985,14 +1019,17 @@ def main(argv: list[str] | None = None) -> int:
         global_kv_mode="int8",
         enable_prefix_cache=False,
     )
-    cap_ref = capture_deep_context_cptq_probes_tpu(
-        eng_teacher,
-        prompts,
-        probe_tokens_per_prompt=args.probe_tokens_per_prompt,
-        collect_full_prefix_routing=True,
-    )
-    del eng_teacher
-    gc.collect()
+    try:
+        cap_ref = capture_deep_context_cptq_probes_tpu(
+            eng_teacher,
+            prompts,
+            probe_tokens_per_prompt=args.probe_tokens_per_prompt,
+            collect_full_prefix_routing=True,
+        )
+    finally:
+        _shutdown_engine_release_hbm(eng_teacher)
+        del eng_teacher
+        gc.collect()
     mem_after_pass0 = sample_memory_snapshot(devs)
 
     # ---- PASS 1: Initial Mixed W3/W4 (Block-64 Hadamard+GPTQ + shard-local w_dn repair) ----
@@ -1010,6 +1047,8 @@ def main(argv: list[str] | None = None) -> int:
         out_calib_archive=(args.out_calib_archive if args.skip_replay_pass else None),
         calib_metadata={
             "base_ckpt": args.base_ckpt,
+            "base_manifest_sha256": base_manifest_sha256,
+            "tokenizer_sha256": base_tok_sha256,
             "teacher_kv_mode": "int8",
             "total_routing_tokens": cap_ref["total_routing_tokens"],
             "depth_records": cap_ref["depth_records"],
@@ -1033,20 +1072,29 @@ def main(argv: list[str] | None = None) -> int:
             global_kv_mode="k8v4_for",
             enable_prefix_cache=False,
         )
-        cap_q = capture_deep_context_cptq_probes_tpu(
-            eng_cand,
-            prompts,
-            probe_tokens_per_prompt=args.probe_tokens_per_prompt,
-            collect_full_prefix_routing=False,
-        )
-        del eng_cand
+        try:
+            cap_q = capture_deep_context_cptq_probes_tpu(
+                eng_cand,
+                prompts,
+                probe_tokens_per_prompt=args.probe_tokens_per_prompt,
+                collect_full_prefix_routing=False,
+            )
+        finally:
+            _shutdown_engine_release_hbm(eng_cand)
+            del eng_cand
         # Free ALL Pass-1 Mixed W3/W4 device arrays before reloading clean W4!
         jax.tree.map(lambda a: a.delete() if hasattr(a, "delete") else None, weights_p1)
         del weights_p1
         gc.collect()
         mem_after_pass2a = sample_memory_snapshot(devs)
 
-        # ---- PASS 2b: Reload clean W4 and run exact closed-form CPTQ on TRUE measured (X_q, X_ref) ----
+        # ---- PASS 2b: Verify immutable base manifest SHA and reload clean W4 for Pass-2 CPTQ ----
+        reload_manifest_sha = hashlib.sha256(_read_small_object(args.base_ckpt, MANIFEST_FILENAME)).hexdigest()
+        if reload_manifest_sha != base_manifest_sha256:
+            raise RuntimeError(
+                f"Base checkpoint manifest mutated between Pass 0 ({base_manifest_sha256[:16]}) "
+                f"and Pass 2b ({reload_manifest_sha[:16]}); refusing mismatched reload."
+            )
         weights_w4_clean, _, _, load_rep2 = load_sharded_checkpoint(
             args.base_ckpt, load_dspark=False, tokenizer_dst=None
         )
@@ -1065,6 +1113,8 @@ def main(argv: list[str] | None = None) -> int:
             out_calib_archive=args.out_calib_archive,
             calib_metadata={
                 "base_ckpt": args.base_ckpt,
+                "base_manifest_sha256": base_manifest_sha256,
+                "tokenizer_sha256": base_tok_sha256,
                 "teacher_kv_mode": "int8",
                 "candidate_replay_kv_mode": "k8v4_for",
                 "total_routing_tokens": cap_ref["total_routing_tokens"],

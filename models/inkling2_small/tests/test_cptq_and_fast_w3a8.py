@@ -415,27 +415,77 @@ def test_w3a8_fast_kernels_stacked_4d_traced_layer_uneven_routes_and_tp4_psum() 
     np.testing.assert_allclose(dedup_out, ref_out, rtol=3e-2, atol=3e-2)
     np.testing.assert_allclose(prefill_out, ref_out, rtol=3e-2, atol=3e-2)
 
+    # Gate A check 1: TWO distinct runtime `layer_idx` values (0 and 2) through ONE compiled executable!
+    dedup_jit = jax.jit(_run_dedup)
+    prefill_jit = jax.jit(_run_prefill)
+    for li_val in (0, 2):
+        li_j = jnp.int32(li_val)
+        ref_l = np.asarray(_run_ref(x, ids, rw, li_j), dtype=np.float32)
+        np.testing.assert_allclose(np.asarray(dedup_jit(x, ids, rw, li_j), dtype=np.float32), ref_l, rtol=3e-2, atol=3e-2)
+        np.testing.assert_allclose(np.asarray(prefill_jit(x, ids, rw, li_j), dtype=np.float32), ref_l, rtol=3e-2, atol=3e-2)
+
+    # Gate A check 2: Cancellation-sensitive positive routes (expert 1 ~= -expert 0 on w_dn)!
+    c_e0_gu, c_e0_dn = _make_cold_bank(501, e_cold=1, k_dim=256, i_loc=192, d_dim=256)[1:]
+    cancel_w = quantize_tp4_cold_experts_w3_hadamard_gptq(
+        np.concatenate([c_e0_gu[:, :, :192], c_e0_gu[:, :, :192]], axis=0),
+        np.concatenate([c_e0_gu[:, :, 192:], c_e0_gu[:, :, 192:]], axis=0),
+        np.concatenate([c_e0_dn, -0.95 * c_e0_dn], axis=0),
+    )
+    cancel_ids = jnp.broadcast_to(jnp.asarray([[0, 1]], dtype=jnp.int32), (16, 2))
+    cancel_rw = jnp.full((16, 2), 0.5, dtype=jnp.float32)
+    cancel_ref = np.asarray(w3a8_moe_tp4_ref(x, cancel_ids, cancel_rw, cancel_w, axis_name=None), dtype=np.float32)
+    cancel_dedup = np.asarray(
+        w3a8_moe_tp4_dedup_in_vmem_pallas(x, cancel_ids, cancel_rw, cancel_w, axis_name=None, interpret=is_interp),
+        dtype=np.float32,
+    )
+    cancel_pref = np.asarray(
+        w3a8_moe_tp4_prefill_pipelined_pallas(x, cancel_ids, cancel_rw, cancel_w, tile_rows=8, axis_name=None, interpret=is_interp),
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(cancel_dedup, cancel_ref, rtol=5e-2, atol=3e-2)
+    np.testing.assert_allclose(cancel_pref, cancel_ref, rtol=5e-2, atol=3e-2)
+
+    # Gate A check 3: 4-device TP4 `shard_map` with 4 DISTINCT shards (BOTH dedup AND prefill)!
     devs = jax.devices()
     if len(devs) >= 4:
         mesh = Mesh(np.array(devs[:4]), ("tp",))
+        per_chip_stacked = []
+        ref_sum = np.zeros_like(ref_out)
+        for c in range(4):
+            c_layers = [_make_cold_bank(200 + c * 10 + l, e_cold=6, k_dim=256, i_loc=192, d_dim=256)[0] for l in range(3)]
+            c_st = W3A8TP4ColdExpertWeights(
+                w_gu_u8=jnp.stack([w.w_gu_u8 for w in c_layers], axis=0),
+                w_gu_sc=jnp.stack([w.w_gu_sc for w in c_layers], axis=0),
+                w_dn_u8=jnp.stack([w.w_dn_u8 for w in c_layers], axis=0),
+                w_dn_sc=jnp.stack([w.w_dn_sc for w in c_layers], axis=0),
+            )
+            per_chip_stacked.append(c_st)
+            ref_sum += np.asarray(w3a8_moe_tp4_ref(x, ids, rw, c_st, layer_idx=jnp.int32(2), axis_name=None), dtype=np.float32)
+
         sh_stacked = W3A8TP4ColdExpertWeights(
-            w_gu_u8=jnp.stack([stacked.w_gu_u8] * 4, axis=0),
-            w_gu_sc=jnp.stack([stacked.w_gu_sc] * 4, axis=0),
-            w_dn_u8=jnp.stack([stacked.w_dn_u8] * 4, axis=0),
-            w_dn_sc=jnp.stack([stacked.w_dn_sc] * 4, axis=0),
+            w_gu_u8=jnp.stack([s.w_gu_u8 for s in per_chip_stacked], axis=0),
+            w_gu_sc=jnp.stack([s.w_gu_sc for s in per_chip_stacked], axis=0),
+            w_dn_u8=jnp.stack([s.w_dn_u8 for s in per_chip_stacked], axis=0),
+            w_dn_sc=jnp.stack([s.w_dn_sc for s in per_chip_stacked], axis=0),
         )
 
-        def _tp4_body(xi, ii, wi, sw):
+        def _tp4_dedup(xi, ii, wi, sw):
             sw_loc = jax.tree.map(lambda a: a[0], sw)
             return w3a8_moe_tp4_dedup_in_vmem_pallas(
                 xi, ii, wi, sw_loc, layer_idx=jnp.int32(2), axis_name="tp", interpret=is_interp
             )
 
-        tp4_out = jax.shard_map(
-            _tp4_body,
-            mesh=mesh,
-            in_specs=(P(), P(), P(), P("tp")),
-            out_specs=P(),
-            check_vma=False,
+        def _tp4_prefill(xi, ii, wi, sw):
+            sw_loc = jax.tree.map(lambda a: a[0], sw)
+            return w3a8_moe_tp4_prefill_pipelined_pallas(
+                xi, ii, wi, sw_loc, layer_idx=jnp.int32(2), tile_rows=8, axis_name="tp", interpret=is_interp
+            )
+
+        tp4_dedup_out = jax.shard_map(
+            _tp4_dedup, mesh=mesh, in_specs=(P(), P(), P(), P("tp")), out_specs=P(), check_vma=False
         )(x, ids, rw, sh_stacked)
-        np.testing.assert_allclose(np.asarray(tp4_out, dtype=np.float32), 4.0 * ref_out, rtol=4e-2, atol=4e-2)
+        tp4_pref_out = jax.shard_map(
+            _tp4_prefill, mesh=mesh, in_specs=(P(), P(), P(), P("tp")), out_specs=P(), check_vma=False
+        )(x, ids, rw, sh_stacked)
+        np.testing.assert_allclose(np.asarray(tp4_dedup_out, dtype=np.float32), ref_sum, rtol=4e-2, atol=4e-2)
+        np.testing.assert_allclose(np.asarray(tp4_pref_out, dtype=np.float32), ref_sum, rtol=4e-2, atol=4e-2)
