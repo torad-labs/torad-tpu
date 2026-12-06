@@ -37,11 +37,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+import gc
 import json
 from pathlib import Path
 import sys
+import tempfile
 import time
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import numpy as np
 
@@ -94,6 +96,118 @@ def _log_softmax_f64(logits: np.ndarray) -> np.ndarray:
     return shifted - lse
 
 
+class LogitParityAccumulator:
+    """Streaming FP64 distribution parity reducer with O(sub_batch * V) host memory."""
+
+    def __init__(self, *, sub_batch: int = 64) -> None:
+        self.sub_batch = max(1, int(sub_batch))
+        self.n_positions: int = 0
+        self.kl_sum: float = 0.0
+        self._kl_chunks: list[np.ndarray] = []
+        self.top1_matches: int = 0
+        self.top5_overlap_sum: float = 0.0
+        self.cos_sum: float = 0.0
+        self.cos_min: float = float("inf")
+        self.max_abs_diff: float = 0.0
+        self.n_targets: int = 0
+        self.nll_base_sum: float = 0.0
+        self.nll_cand_sum: float = 0.0
+
+    def update(
+        self,
+        base_logits: np.ndarray,
+        cand_logits: np.ndarray,
+        *,
+        target_ids: np.ndarray | None = None,
+        base_target_ids: np.ndarray | None = None,
+        cand_target_ids: np.ndarray | None = None,
+    ) -> "LogitParityAccumulator":
+        if base_target_ids is not None and cand_target_ids is not None:
+            bt = np.asarray(base_target_ids, dtype=np.int64).reshape(-1)
+            ct = np.asarray(cand_target_ids, dtype=np.int64).reshape(-1)
+            if not np.array_equal(bt, ct):
+                raise ValueError("Target token IDs mismatch between baseline and candidate chunks")
+            if target_ids is None:
+                target_ids = bt
+        b_all = np.asarray(base_logits)
+        c_all = np.asarray(cand_logits)
+        if b_all.shape != c_all.shape or b_all.ndim != 2 or b_all.shape[0] == 0:
+            raise ValueError(
+                f"Expected matching non-empty 2D (N, V) logits, got {b_all.shape} vs {c_all.shape}"
+            )
+        tgt_all: np.ndarray | None = None
+        if target_ids is not None:
+            tgt_all = np.asarray(target_ids, dtype=np.int64).reshape(-1)
+            if tgt_all.shape[0] != b_all.shape[0]:
+                raise ValueError(f"target_ids length {tgt_all.shape[0]} != N={b_all.shape[0]}")
+
+        n_rows, vocab = b_all.shape
+        k_ov = min(5, vocab)
+        for s0 in range(0, n_rows, self.sub_batch):
+            s1 = min(n_rows, s0 + self.sub_batch)
+            b = np.asarray(b_all[s0:s1], dtype=np.float64)
+            c = np.asarray(c_all[s0:s1], dtype=np.float64)
+            if not (np.all(np.isfinite(b)) and np.all(np.isfinite(c))):
+                raise ValueError("Non-finite logits encountered during parity evaluation")
+
+            log_p = _log_softmax_f64(b)
+            log_q = _log_softmax_f64(c)
+            p = np.exp(log_p)
+            kl_per_pos = np.maximum(0.0, np.sum(p * (log_p - log_q), axis=-1))
+            self.kl_sum += float(np.sum(kl_per_pos))
+            self._kl_chunks.append(kl_per_pos.astype(np.float64, copy=False))
+
+            top1_b = np.argmax(b, axis=-1)
+            top1_c = np.argmax(c, axis=-1)
+            self.top1_matches += int(np.sum(top1_b == top1_c))
+
+            top5_b = np.argpartition(-b, k_ov - 1, axis=-1)[:, :k_ov]
+            top5_c = np.argpartition(-c, k_ov - 1, axis=-1)[:, :k_ov]
+            for i in range(b.shape[0]):
+                self.top5_overlap_sum += len(set(top5_b[i].tolist()) & set(top5_c[i].tolist())) / float(k_ov)
+
+            b_norm = np.linalg.norm(b, axis=-1)
+            c_norm = np.linalg.norm(c, axis=-1)
+            cos_per_pos = np.sum(b * c, axis=-1) / np.maximum(b_norm * c_norm, 1e-12)
+            self.cos_sum += float(np.sum(cos_per_pos))
+            self.cos_min = min(self.cos_min, float(np.min(cos_per_pos)))
+            self.max_abs_diff = max(self.max_abs_diff, float(np.max(np.abs(b - c))))
+            self.n_positions += int(b.shape[0])
+
+            if tgt_all is not None:
+                tgt = tgt_all[s0:s1]
+                rows = np.arange(b.shape[0])
+                self.nll_base_sum += float(np.sum(-log_p[rows, tgt]))
+                self.nll_cand_sum += float(np.sum(-log_q[rows, tgt]))
+                self.n_targets += int(b.shape[0])
+        return self
+
+    def finalize(self) -> dict[str, float]:
+        if self.n_positions <= 0:
+            raise ValueError("Cannot finalize LogitParityAccumulator with zero positions")
+        kl_all = np.concatenate(self._kl_chunks, axis=0) if self._kl_chunks else np.zeros((1,), dtype=np.float64)
+        n = float(self.n_positions)
+        out: dict[str, float] = {
+            "n_positions": n,
+            "kl_div": float(self.kl_sum / n),
+            "kl_div_p95": float(np.percentile(kl_all, 95)),
+            "top1_match": float(self.top1_matches / n),
+            "top5_overlap": float(self.top5_overlap_sum / n),
+            "logit_cosine": float(self.cos_sum / n),
+            "logit_cosine_min": float(self.cos_min),
+            "max_abs_logit_diff": float(self.max_abs_diff),
+        }
+        if self.n_targets > 0:
+            mean_nll_b = self.nll_base_sum / float(self.n_targets)
+            mean_nll_c = self.nll_cand_sum / float(self.n_targets)
+            ppl_b = float(np.exp(min(mean_nll_b, 80.0)))
+            ppl_c = float(np.exp(min(mean_nll_c, 80.0)))
+            out["ppl_base"] = ppl_b
+            out["ppl_cand"] = ppl_c
+            out["ppl_delta_pct"] = float(((ppl_c - ppl_b) / max(ppl_b, 1e-12)) * 100.0)
+        return out
+
+
 def compute_logit_parity_metrics(
     base_logits: np.ndarray,
     cand_logits: np.ndarray,
@@ -101,62 +215,7 @@ def compute_logit_parity_metrics(
     target_ids: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Compute exact FP64 distribution parity metrics between `(N, V)` base and candidate logits."""
-    b = np.asarray(base_logits, dtype=np.float64)
-    c = np.asarray(cand_logits, dtype=np.float64)
-    if b.shape != c.shape or b.ndim != 2 or b.shape[0] == 0:
-        raise ValueError(f"Expected matching non-empty 2D (N, V) logits, got {b.shape} vs {c.shape}")
-
-    if not (np.all(np.isfinite(b)) and np.all(np.isfinite(c))):
-        raise ValueError("Non-finite logits encountered during parity evaluation")
-
-    log_p = _log_softmax_f64(b)
-    log_q = _log_softmax_f64(c)
-    p = np.exp(log_p)
-    kl_per_pos = np.maximum(0.0, np.sum(p * (log_p - log_q), axis=-1))
-
-    top1_b = np.argmax(b, axis=-1)
-    top1_c = np.argmax(c, axis=-1)
-    top1_match = float(np.mean(top1_b == top1_c))
-
-    k_ov = min(5, b.shape[1])
-    top5_b = np.argpartition(-b, k_ov - 1, axis=-1)[:, :k_ov]
-    top5_c = np.argpartition(-c, k_ov - 1, axis=-1)[:, :k_ov]
-    ov = [
-        len(set(top5_b[i].tolist()) & set(top5_c[i].tolist())) / float(k_ov)
-        for i in range(b.shape[0])
-    ]
-
-    b_norm = np.linalg.norm(b, axis=-1)
-    c_norm = np.linalg.norm(c, axis=-1)
-    cos_per_pos = np.sum(b * c, axis=-1) / np.maximum(b_norm * c_norm, 1e-12)
-
-    out: dict[str, float] = {
-        "n_positions": float(b.shape[0]),
-        "kl_div": float(np.mean(kl_per_pos)),
-        "kl_div_p95": float(np.percentile(kl_per_pos, 95)),
-        "top1_match": top1_match,
-        "top5_overlap": float(np.mean(ov)),
-        "logit_cosine": float(np.mean(cos_per_pos)),
-        "logit_cosine_min": float(np.min(cos_per_pos)),
-        "max_abs_logit_diff": float(np.max(np.abs(b - c))),
-    }
-
-    if target_ids is not None:
-        tgt = np.asarray(target_ids, dtype=np.int64).reshape(-1)
-        if tgt.shape[0] != b.shape[0]:
-            raise ValueError(f"target_ids length {tgt.shape[0]} != N={b.shape[0]}")
-        rows = np.arange(b.shape[0])
-        nll_b = -log_p[rows, tgt]
-        nll_c = -log_q[rows, tgt]
-        mean_nll_b = float(np.mean(nll_b))
-        mean_nll_c = float(np.mean(nll_c))
-        ppl_b = float(np.exp(min(mean_nll_b, 80.0)))
-        ppl_c = float(np.exp(min(mean_nll_c, 80.0)))
-        out["ppl_base"] = ppl_b
-        out["ppl_cand"] = ppl_c
-        out["ppl_delta_pct"] = float(((ppl_c - ppl_b) / max(ppl_b, 1e-12)) * 100.0)
-
-    return out
+    return LogitParityAccumulator().update(base_logits, cand_logits, target_ids=target_ids).finalize()
 
 
 def evaluate_parity_gate(
@@ -164,10 +223,17 @@ def evaluate_parity_gate(
     *,
     profile: str = "combined",
     thresholds: ParityGateThresholds | None = None,
+    require_complete: bool = True,
 ) -> dict[str, Any]:
-    """Apply hard pass/fail thresholds to parity metrics and return structured verdict."""
+    """Apply hard pass/fail thresholds to parity metrics and return structured verdict.
+
+    When `require_complete=True` (default), missing retrieval (`needle_parity`), draft-acceptance
+    (`dspark_alpha_drop`), or perplexity (`ppl_delta_pct`) measurements fail the gate rather than
+    silently passing on logit metrics alone.
+    """
     thr = thresholds if thresholds is not None else GATE_PROFILES[profile]
     failures: list[str] = []
+    missing_checks: list[str] = []
     checks: dict[str, dict[str, Any]] = {}
 
     def _check_le(name: str, val: float, limit: float) -> None:
@@ -182,21 +248,37 @@ def evaluate_parity_gate(
         if not ok:
             failures.append(f"{name}={val:.6f} below limit {limit}")
 
+    def _record_missing(name: str, limit_str: str) -> None:
+        missing_checks.append(name)
+        checks[name] = {"value": None, "limit": limit_str, "passed": False, "missing": True}
+        if require_complete:
+            failures.append(f"{name} missing (required for complete {thr.profile} verdict)")
+
     _check_le("kl_div", float(metrics["kl_div"]), thr.max_kl_div)
     _check_ge("top1_match", float(metrics["top1_match"]), thr.min_top1_match)
     _check_ge("logit_cosine", float(metrics["logit_cosine"]), thr.min_logit_cosine)
 
-    if "ppl_delta_pct" in metrics and metrics["ppl_delta_pct"] is not None:
+    if metrics.get("ppl_delta_pct") is not None:
         _check_le("ppl_delta_pct", float(metrics["ppl_delta_pct"]), thr.max_ppl_delta_pct)
+    else:
+        _record_missing("ppl_delta_pct", f"<= {thr.max_ppl_delta_pct}")
 
-    if "needle_parity" in metrics and metrics["needle_parity"] is not None:
+    if metrics.get("needle_parity") is not None:
         _check_ge("needle_parity", float(metrics["needle_parity"]), thr.min_needle_parity)
+    else:
+        _record_missing("needle_parity", f">= {thr.min_needle_parity}")
 
-    if "dspark_alpha_drop" in metrics and metrics["dspark_alpha_drop"] is not None:
+    if metrics.get("dspark_alpha_drop") is not None:
         _check_le("dspark_alpha_drop", float(metrics["dspark_alpha_drop"]), thr.max_dspark_alpha_drop)
+    else:
+        _record_missing("dspark_alpha_drop", f"<= {thr.max_dspark_alpha_drop}")
 
+    complete = len(missing_checks) == 0
     return {
         "passed": len(failures) == 0,
+        "complete": complete,
+        "evaluation_scope": "complete" if complete else "partial_logits_only",
+        "missing_checks": missing_checks,
         "profile": thr.profile,
         "thresholds": asdict(thr),
         "checks": checks,
@@ -204,21 +286,48 @@ def evaluate_parity_gate(
     }
 
 
+def validate_profile_candidate_config(
+    *,
+    profile: str,
+    base_ckpt: str,
+    cand_ckpt: str | None,
+    cand_kv_mode: str,
+    cand_weights: Any | None = None,
+) -> None:
+    """Ensure the candidate configuration actually exercises what `profile` claims to gate."""
+    from models.inkling2_small.kernels.moe_mixed_w3w4 import MixedW3W4TP4ExpertWeights
+
+    if profile == "combined":
+        if not cand_ckpt:
+            raise ValueError(
+                "Profile 'combined' requires an explicit Mixed W3/W4 --cand-ckpt (refusing to fall back to W4 --base-ckpt)"
+            )
+        if cand_kv_mode != "k8v4_for":
+            raise ValueError(
+                f"Profile 'combined' requires --cand-kv-mode=k8v4_for, got {cand_kv_mode!r}"
+            )
+        if cand_weights is not None and not isinstance(cand_weights.moe, MixedW3W4TP4ExpertWeights):
+            raise ValueError(
+                f"Profile 'combined' requires MixedW3W4TP4ExpertWeights candidate checkpoint, "
+                f"got {type(cand_weights.moe).__name__} from {cand_ckpt!r}"
+            )
+    elif profile == "k8v4_only":
+        if cand_kv_mode != "k8v4_for":
+            raise ValueError(
+                f"Profile 'k8v4_only' requires --cand-kv-mode=k8v4_for, got {cand_kv_mode!r}"
+            )
+
+
 # ---------------------------------------------------------------------------
 # 2. LiveTPUv3Engine Teacher-Forced Full-Vocab Logit & DSpark Canary Runners
 # ---------------------------------------------------------------------------
-def collect_teacher_forced_logits_v3(
+def iter_teacher_forced_logit_chunks_v3(
     engine: Any,
     sequences: Sequence[Sequence[int]],
     *,
     chunk_size: int = 1024,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Run teacher-forced chunked prefill through `LiveTPUv3Engine` and collect exact `(N, V)` logits.
-
-    Uses `_target_forward_core(..., logits_mode='all', return_logits_loc=True)` on the exact same
-    `engine.gkv` and `engine.slots` pools as production serving, returning `(logits_N_V, target_ids_N)`
-    where row `i` predicts `seq[pos + 1]` from `seq[:pos + 1]`.
-    """
+) -> Iterator[tuple[int, int, np.ndarray, np.ndarray]]:
+    """Stream teacher-forced `(seq_idx, start_pos, logits_chunk_f32, targets_i64)` without holding all chunks in RAM."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -305,14 +414,10 @@ def collect_teacher_forced_logits_v3(
         fn_cache[q_len] = fn
         return fn
 
-    all_logits: list[np.ndarray] = []
-    all_targets: list[np.ndarray] = []
-
     for s_idx, raw_seq in enumerate(sequences):
         seq = [int(t) for t in raw_seq]
         if len(seq) < 2:
             continue
-        sid = f"__parity_eval_{s_idx}"
         n_pages_need = (len(seq) + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
         slot_id = engine._free_slots.pop()
         pages = [engine._free_pages.pop() for _ in range(n_pages_need)]
@@ -363,13 +468,32 @@ def collect_teacher_forced_logits_v3(
                 # logits_sharded: (C, 1, pad_q, V_loc) -> (take, V_unpad)
                 lg_np = np.asarray(logits_sharded, dtype=np.float32)[:, 0, :take, :]
                 lg_full = np.transpose(lg_np, (1, 0, 2)).reshape(take, -1)[:, :v_unpad]
-                all_logits.append(lg_full)
-                all_targets.append(np.asarray(seq[pos + 1 : pos + 1 + take], dtype=np.int64))
+                tgt_chunk = np.asarray(seq[pos + 1 : pos + 1 + take], dtype=np.int64)
+                yield s_idx, pos, lg_full, tgt_chunk
                 pos += take
         finally:
             engine._free_pages.extend(pages)
             engine._free_slots.append(slot_id)
 
+
+def collect_teacher_forced_logits_v3(
+    engine: Any,
+    sequences: Sequence[Sequence[int]],
+    *,
+    chunk_size: int = 1024,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run teacher-forced chunked prefill through `LiveTPUv3Engine` and collect `(N, V)` logits.
+
+    For large contexts, prefer `iter_teacher_forced_logit_chunks_v3` + `LogitParityAccumulator` to
+    keep host RAM O(chunk_size * V).
+    """
+    all_logits: list[np.ndarray] = []
+    all_targets: list[np.ndarray] = []
+    for _s_idx, _pos, lg_chunk, tgt_chunk in iter_teacher_forced_logit_chunks_v3(
+        engine, sequences, chunk_size=chunk_size
+    ):
+        all_logits.append(lg_chunk)
+        all_targets.append(tgt_chunk)
     return np.concatenate(all_logits, axis=0), np.concatenate(all_targets, axis=0)
 
 
@@ -638,7 +762,7 @@ def run_synthetic_smoke(
     gc.collect()
 
     metrics = compute_logit_parity_metrics(base_lg, cand_lg, target_ids=tgt)
-    verdict = evaluate_parity_gate(metrics, profile=profile)
+    verdict = evaluate_parity_gate(metrics, profile=profile, require_complete=False)
     return {
         "mode": "synthetic_smoke",
         "num_layers": num_layers,
@@ -664,6 +788,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-context", type=int, default=32768)
     ap.add_argument("--global-kv-pages", type=int, default=64)
     ap.add_argument("--dspark-steps", type=int, default=8, help="DSpark canary decode steps per prompt (0 to skip).")
+    ap.add_argument(
+        "--allow-partial-logits-only",
+        action="store_true",
+        help="Allow an explicitly labeled partial logits-only verdict when retrieval/DSpark checks are omitted.",
+    )
     ap.add_argument("--synthetic-smoke", action="store_true", help="Run $0 4-device CPU smoke test of the eval harness.")
     ap.add_argument("--out-json", type=str, default=None)
     return ap.parse_args(argv)
@@ -685,7 +814,17 @@ def main(argv: list[str] | None = None) -> int:
     from models.inkling2_small.loader.sharded_checkpoint import load_sharded_checkpoint
     from models.inkling2_small.serving.engine import LiveTPUv3Engine
 
+    try:
+        validate_profile_candidate_config(
+            profile=args.profile,
+            base_ckpt=args.base_ckpt,
+            cand_ckpt=args.cand_ckpt,
+            cand_kv_mode=args.cand_kv_mode,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     cand_ckpt = args.cand_ckpt or args.base_ckpt
+
     prompts: list[list[int]] = []
     if args.prompts_jsonl:
         for line in Path(args.prompts_jsonl).read_text(encoding="utf-8").splitlines():
@@ -696,48 +835,99 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("Provide --prompts-jsonl with at least one {'token_ids': [...]} sequence.")
 
     t0 = time.perf_counter()
-    base_w, base_ds, _, _ = load_sharded_checkpoint(args.base_ckpt, load_dspark=(args.dspark_steps > 0))
-    eng_base = LiveTPUv3Engine(
-        base_w,
-        dspark_weights=base_ds,
-        max_context=args.max_context,
-        max_slots=4,
-        global_kv_pages=args.global_kv_pages,
-        global_kv_mode=args.base_kv_mode,
-        enable_prefix_cache=False,
-    )
-    base_lg, tgt = collect_teacher_forced_logits_v3(eng_base, prompts, chunk_size=args.chunk_size)
-    base_ds_m = (
-        measure_dspark_acceptance_v3(eng_base, prompts[:4], decode_steps=args.dspark_steps)
-        if (args.dspark_steps > 0 and base_ds is not None)
-        else None
-    )
-    del eng_base, base_w, base_ds
+    with tempfile.TemporaryDirectory(prefix="torad_parity_chunks_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        chunk_meta: list[tuple[int, int, Path, Path]] = []
 
-    cand_w, cand_ds, _, _ = load_sharded_checkpoint(cand_ckpt, load_dspark=(args.dspark_steps > 0))
-    eng_cand = LiveTPUv3Engine(
-        cand_w,
-        dspark_weights=cand_ds,
-        max_context=args.max_context,
-        max_slots=4,
-        global_kv_pages=args.global_kv_pages,
-        global_kv_mode=args.cand_kv_mode,
-        enable_prefix_cache=False,
-    )
-    cand_lg, _ = collect_teacher_forced_logits_v3(eng_cand, prompts, chunk_size=args.chunk_size)
-    cand_ds_m = (
-        measure_dspark_acceptance_v3(eng_cand, prompts[:4], decode_steps=args.dspark_steps)
-        if (args.dspark_steps > 0 and cand_ds is not None)
-        else None
-    )
+        base_w, base_ds, _, _ = load_sharded_checkpoint(args.base_ckpt, load_dspark=(args.dspark_steps > 0))
+        eng_base = LiveTPUv3Engine(
+            base_w,
+            dspark_weights=base_ds,
+            max_context=args.max_context,
+            max_slots=4,
+            global_kv_pages=args.global_kv_pages,
+            global_kv_mode=args.base_kv_mode,
+            enable_prefix_cache=False,
+        )
+        for ch_idx, (s_idx, pos, lg_chunk, tgt_chunk) in enumerate(
+            iter_teacher_forced_logit_chunks_v3(eng_base, prompts, chunk_size=args.chunk_size)
+        ):
+            lg_path = tmp_dir / f"base_lg_{ch_idx:06d}.npy"
+            tg_path = tmp_dir / f"base_tg_{ch_idx:06d}.npy"
+            np.save(lg_path, lg_chunk)
+            np.save(tg_path, tgt_chunk)
+            chunk_meta.append((s_idx, pos, lg_path, tg_path))
+            del lg_chunk, tgt_chunk
+        base_ds_m = (
+            measure_dspark_acceptance_v3(eng_base, prompts[:4], decode_steps=args.dspark_steps)
+            if (args.dspark_steps > 0 and base_ds is not None)
+            else None
+        )
+        del eng_base, base_w, base_ds
+        gc.collect()
 
-    metrics = compute_logit_parity_metrics(base_lg, cand_lg, target_ids=tgt)
+        cand_w, cand_ds, _, _ = load_sharded_checkpoint(cand_ckpt, load_dspark=(args.dspark_steps > 0))
+        validate_profile_candidate_config(
+            profile=args.profile,
+            base_ckpt=args.base_ckpt,
+            cand_ckpt=cand_ckpt,
+            cand_kv_mode=args.cand_kv_mode,
+            cand_weights=cand_w,
+        )
+        eng_cand = LiveTPUv3Engine(
+            cand_w,
+            dspark_weights=cand_ds,
+            max_context=args.max_context,
+            max_slots=4,
+            global_kv_pages=args.global_kv_pages,
+            global_kv_mode=args.cand_kv_mode,
+            enable_prefix_cache=False,
+        )
+        acc = LogitParityAccumulator()
+        cand_chunks_seen = 0
+        for ch_idx, (s_idx, pos, cand_lg_chunk, cand_tgt_chunk) in enumerate(
+            iter_teacher_forced_logit_chunks_v3(eng_cand, prompts, chunk_size=args.chunk_size)
+        ):
+            if ch_idx >= len(chunk_meta):
+                raise RuntimeError("Candidate produced more logit chunks than baseline")
+            exp_s_idx, exp_pos, lg_path, tg_path = chunk_meta[ch_idx]
+            if (s_idx, pos) != (exp_s_idx, exp_pos):
+                raise RuntimeError(
+                    f"Aligned chunk mismatch at {ch_idx}: base=({exp_s_idx},{exp_pos}) vs cand=({s_idx},{pos})"
+                )
+            base_lg_chunk = np.load(lg_path)
+            base_tgt_chunk = np.load(tg_path)
+            acc.update(
+                base_lg_chunk,
+                cand_lg_chunk,
+                base_target_ids=base_tgt_chunk,
+                cand_target_ids=cand_tgt_chunk,
+            )
+            del base_lg_chunk, base_tgt_chunk, cand_lg_chunk, cand_tgt_chunk
+            lg_path.unlink(missing_ok=True)
+            tg_path.unlink(missing_ok=True)
+            cand_chunks_seen += 1
+        if cand_chunks_seen != len(chunk_meta):
+            raise RuntimeError(f"Chunk count mismatch: base={len(chunk_meta)} vs cand={cand_chunks_seen}")
+        cand_ds_m = (
+            measure_dspark_acceptance_v3(eng_cand, prompts[:4], decode_steps=args.dspark_steps)
+            if (args.dspark_steps > 0 and cand_ds is not None)
+            else None
+        )
+        del eng_cand, cand_w, cand_ds
+        gc.collect()
+
+    metrics = acc.finalize()
     if base_ds_m is not None and cand_ds_m is not None:
         metrics["dspark_alpha_base"] = base_ds_m["alpha"]
         metrics["dspark_alpha_cand"] = cand_ds_m["alpha"]
         metrics["dspark_alpha_drop"] = float(base_ds_m["alpha"] - cand_ds_m["alpha"])
 
-    verdict = evaluate_parity_gate(metrics, profile=args.profile)
+    verdict = evaluate_parity_gate(
+        metrics,
+        profile=args.profile,
+        require_complete=(not args.allow_partial_logits_only),
+    )
     report = {
         "mode": "parity_gate",
         "base_ckpt": args.base_ckpt,

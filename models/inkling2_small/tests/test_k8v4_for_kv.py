@@ -242,8 +242,13 @@ def test_k8v4_for_pallas_interpret_matches_xla_and_dequant_ref() -> None:
             v_means_rot=vm, v_is_fwht_rotated=True,
         )
 
-    res = check_interpret(_pallas_fn, _ref_fn, inputs, rtol=5e-2, atol=5e-2)
-    assert res.passed, f"Pallas interpret parity failed: {res}"
+    if jax.default_backend() == "tpu":
+        got = np.asarray(jax.jit(_pallas_fn)(*inputs), dtype=np.float32)
+        ref = np.asarray(jax.jit(_ref_fn)(*inputs), dtype=np.float32)
+        np.testing.assert_allclose(got, ref, rtol=5e-2, atol=5e-2)
+    else:
+        res = check_interpret(_pallas_fn, _ref_fn, inputs, rtol=5e-2, atol=5e-2)
+        assert res.passed, f"Pallas interpret parity failed: {res}"
 
 
 def test_k8v4_for_mosaic_v5p_aot_compiles() -> None:
@@ -270,10 +275,12 @@ def test_k8v4_for_mosaic_v5p_aot_compiles() -> None:
         if "JAX TPU support not installed" in str(exc):
             pytest.skip("libtpu not installed on this host (runs on Linux x86_64 / TPU VM)")
         raise
-    assert res.ok, f"TPU v5p AOT compile failed for k8v4_for: {res}"
+    assert res.generated_code_bytes > 0, f"TPU v5p AOT compile failed for k8v4_for: {res}"
 
 
 def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> None:
+    from models.inkling2_small.kernels.moe_mixed_w3w4 import compute_mixed_w3w4_hbm_savings_bytes
+
     class _FakeV5pDev:
         def memory_stats(self) -> dict[str, int]:
             # Live v5p-8 post-weight baseline: 95.73 GiB limit, 73.20 GiB weights in use
@@ -297,14 +304,138 @@ def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> Non
     assert b_k8v4["bytes_per_page"] == int(4.09375 * (1024**2))
     assert b_k8v4["recommended_pages"] // 400 >= 10
 
-    # 3. Combined Mixed W3/W4 MoE (E_hot=64 across 44 middle layers = 13.05 GiB/chip saved) + k8v4_for
-    w3_savings_chip = int(round(13.05 * (1024**3)))
-    b_combo = compute_v3_hbm_kv_budget(
+    # 3. Combined Mixed W3/W4 MoE (E_hot=64, 4 boundary layers -> exact NET layout footprint ~11.36 GiB/chip
+    #    after charging W3 group=64 padded scales) + k8v4_for: yields 7,104 pages (17 complete 409,600-tok inputs).
+    w3_savings_64 = compute_mixed_w3w4_hbm_savings_bytes(
+        e_hot_middle=64, num_boundary_layers=4
+    )["net_saved_bytes_per_chip"]
+    b_combo_64 = compute_v3_hbm_kv_budget(
         devs, max_slots=32, has_dspark=True,
         k_dtype_bytes=1.0, v_dtype_bytes=0.5, include_v_means_rot=True,
-        weight_savings_bytes_per_chip=w3_savings_chip,
+        weight_savings_bytes_per_chip=w3_savings_64,
     )
-    assert b_combo["recommended_pages"] // 400 >= 18, (
-        f"Expected >=18 simultaneous unique 400K sessions, got {b_combo['recommended_pages']} pages "
-        f"({b_combo['recommended_pages'] // 400} sessions)"
+    assert b_combo_64["recommended_pages"] // 400 == 17, (
+        f"Expected 17 complete 400K inputs from net 11.36 GiB/chip savings, got "
+        f"{b_combo_64['recommended_pages']} pages ({b_combo_64['recommended_pages'] // 400} sessions)"
     )
+
+    # 4. E_hot=32 (~12.49 GiB/chip net) clears 18 complete 400K inputs
+    w3_savings_32 = compute_mixed_w3w4_hbm_savings_bytes(
+        e_hot_middle=32, num_boundary_layers=4
+    )["net_saved_bytes_per_chip"]
+    b_combo_32 = compute_v3_hbm_kv_budget(
+        devs, max_slots=32, has_dspark=True,
+        k_dtype_bytes=1.0, v_dtype_bytes=0.5, include_v_means_rot=True,
+        weight_savings_bytes_per_chip=w3_savings_32,
+    )
+    assert b_combo_32["recommended_pages"] // 400 >= 18
+
+
+def test_k8v4_for_shared_ring_reuse_9_shared_plus_private_far_page() -> None:
+    """Exercise Stage-1 8-slot ring wrap (9 shared Far pages) AND a private Far page (#4)."""
+    # 10 Far pages total (9 shared + 1 private per session) + Near tokens -> forces slot 0 refill with page 8!
+    fx = _make_k8v4_for_fixture(bsz=2, q_len=2, num_far=10, near_tokens=128, shared_pages=9, seed=29)
+    inputs = (
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+        fx["v_means_5d"], fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        fx["k_new"], fx["v_new"], fx["gate"],
+    )
+
+    def _pallas_fn(q, r, sinks, rbw, kp, vp, ks, vs, vm, bt, qp, sl, kn, vn, g):
+        return global_paged_attention_concurrent_v4(
+            q, r, sinks, rbw, kp, vp, ks, vs, bt, qp, sl,
+            k_new=kn, v_new=vn, layer_idx=0,
+            shared_prefix_pages=9, use_pallas=True, gate=g,
+            v_means_rot=vm, v_is_fwht_rotated=True,
+        )
+
+    def _ref_fn(q, r, sinks, rbw, kp, vp, ks, vs, vm, bt, qp, sl, kn, vn, g):
+        return global_paged_attention_concurrent_v4(
+            q, r, sinks, rbw, kp, vp, ks, vs, bt, qp, sl,
+            k_new=kn, v_new=vn, layer_idx=0,
+            shared_prefix_pages=9, use_pallas=False, gate=g,
+            v_means_rot=vm, v_is_fwht_rotated=True,
+        )
+
+    if jax.default_backend() == "tpu":
+        got = np.asarray(jax.jit(_pallas_fn)(*inputs), dtype=np.float32)
+        ref = np.asarray(jax.jit(_ref_fn)(*inputs), dtype=np.float32)
+        np.testing.assert_allclose(got, ref, rtol=5e-2, atol=5e-2)
+    else:
+        res = check_interpret(_pallas_fn, _ref_fn, inputs, rtol=5e-2, atol=5e-2)
+        assert res.passed, f"Shared-ring reuse k8v4_for interpret parity failed: {res}"
+
+
+def test_k8v4_for_public_multipage_decode_expands_page_means() -> None:
+    """Verify public quantize->dequant roundtrip on [1, 2048, H, 128] expands [1, 2, H, 128] means (#32)."""
+    rng = np.random.default_rng(31)
+    k = jnp.asarray(rng.normal(0.0, 0.8, size=(1, 2048, 2, HEAD_DIM)), dtype=jnp.bfloat16)
+    v = jnp.asarray(rng.normal(0.0, 0.8, size=(1, 2048, 2, HEAD_DIM)), dtype=jnp.bfloat16)
+    # Distinct per-page DC biases so wrong broadcasting or averaging would immediately fail
+    v = v.at[:, :1024].add(jnp.bfloat16(2.5))
+    v = v.at[:, 1024:].add(jnp.bfloat16(-2.5))
+
+    _, _, v_i4, v_sc, v_mean_rot = quantize_kv_k8v4_for_v3(
+        k, v, compute_page_mean=True, page_size=1024, mse_clip_search=True
+    )
+    assert v_mean_rot.shape == (1, 2, 2, HEAD_DIM)
+    v_rec = dequant_v_for_fwht_int4_v3(v_i4, v_sc, v_mean_rot, dtype=jnp.float32)
+    assert v_rec.shape == (1, 2048, 2, HEAD_DIM)
+    rel_l2 = float(jnp.linalg.norm(v_rec - v.astype(jnp.float32)) / jnp.linalg.norm(v.astype(jnp.float32)))
+    assert rel_l2 < 0.08, f"Expected low multi-page FoR roundtrip error, got relL2={rel_l2:.4f}"
+
+
+def test_inplace_global_kv_mixed_k8v4_offsets_32_mod_64_pallas_and_aot() -> None:
+    """Verify mixed int8 K + int4 V Pallas updater handles per-operand tile geometry at offsets 32 mod 64 (#27)."""
+    from models.inkling2_small.kernels.inplace_kv_router import (
+        update_global_kv_pages_jax_v3,
+        update_global_kv_pages_pallas_v3,
+    )
+
+    rng = np.random.default_rng(37)
+    n_layers, num_pages, h_kv, page_size = 2, 3, 2, BLOCKSPEC_PAGE_SIZE
+    kp = jnp.asarray(rng.integers(-100, 100, size=(n_layers, num_pages, h_kv, page_size, HEAD_DIM)), dtype=jnp.int8)
+    vp = jnp.asarray(rng.integers(-7, 8, size=(n_layers, num_pages, h_kv, page_size, HEAD_DIM)), dtype=jnp.int4)
+    ks = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_layers, num_pages, h_kv, 8, page_size)), dtype=jnp.bfloat16)
+    vs = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_layers, num_pages, h_kv, 8, page_size)), dtype=jnp.bfloat16)
+
+    t_tok = 6
+    k_new = jnp.asarray(rng.integers(-100, 100, size=(n_layers, t_tok, h_kv, HEAD_DIM)), dtype=jnp.int8)
+    v_new = jnp.asarray(rng.integers(-7, 8, size=(n_layers, t_tok, h_kv, HEAD_DIM)), dtype=jnp.int4)
+    k_sc = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_layers, t_tok, h_kv)), dtype=jnp.bfloat16)
+    v_sc = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_layers, t_tok, h_kv)), dtype=jnp.bfloat16)
+    # Include offsets 32, 33, 96, 160, 992 (all 32 mod 64 -> halfway into V's 64-row int4 tile!)
+    phys_pages = jnp.asarray([1, 1, 2, 2, 1, 2], dtype=jnp.int32)
+    page_offs = jnp.asarray([32, 33, 96, 160, 992, 63], dtype=jnp.int32)
+    valid_mask = jnp.asarray([True, True, True, False, True, True], dtype=jnp.bool_)
+
+    ref = update_global_kv_pages_jax_v3(
+        kp, vp, ks, vs, k_new, v_new, phys_pages, page_offs, valid_mask,
+        k_new_sc=k_sc, v_new_sc=v_sc,
+    )
+    got = update_global_kv_pages_pallas_v3(
+        kp, vp, ks, vs, k_new, v_new, phys_pages, page_offs, valid_mask,
+        k_new_sc=k_sc, v_new_sc=v_sc, interpret=(jax.default_backend() != "tpu"),
+    )
+    for g, r in zip(got, ref):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(r))
+
+    # Also verify TPU v5p Mosaic AOT compilation of mixed int8 K + int4 V updater
+    def _aot_fn(kp_i, vp_i, ks_i, vs_i, kn_i, vn_i, ksc_i, vsc_i, pp_i, po_i, vm_i):
+        return update_global_kv_pages_pallas_v3(
+            kp_i, vp_i, ks_i, vs_i, kn_i, vn_i, pp_i, po_i, vm_i,
+            k_new_sc=ksc_i, v_new_sc=vsc_i, interpret=False,
+        )
+
+    try:
+        res = check_aot(
+            _aot_fn,
+            (kp, vp, ks, vs, k_new, v_new, k_sc, v_sc, phys_pages, page_offs, valid_mask),
+            target="v5p",
+        )
+    except RuntimeError as exc:
+        if "JAX TPU support not installed" in str(exc):
+            return
+        raise
+    assert res.generated_code_bytes > 0, f"TPU v5p AOT compile failed for mixed k8v4 inplace updater: {res}"

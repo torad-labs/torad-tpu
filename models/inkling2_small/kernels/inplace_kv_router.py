@@ -2276,7 +2276,8 @@ def update_global_kv_pages_pallas_v3(
     if t_tok == 0:
         return (kp[0], vp[0], ks[0], vs[0]) if is_4d else (kp, vp, ks, vs)
 
-    tr_dst, tr_src = _tpu_kv_row_tile(kp.dtype, page_size)
+    k_tr_dst, k_tr_src = _tpu_kv_row_tile(kp.dtype, page_size)
+    v_tr_dst, v_tr_src = _tpu_kv_row_tile(vp.dtype, page_size)
     sc_lanes = page_size if page_size < TPU_LANES else TPU_LANES
     if page_size >= TPU_LANES and page_size % TPU_LANES != 0:
         raise ValueError(f"page_size={page_size} must be < 128 or divisible by 128 for TPU DMA")
@@ -2292,12 +2293,14 @@ def update_global_kv_pages_pallas_v3(
     safe_pp = jnp.where(v_bool, pp_flat, jnp.int32(0))
     safe_po = jnp.where(v_bool, po_flat, jnp.int32(0))
 
-    t_pad = max(tr_src, ((t_tok + tr_src - 1) // tr_src) * tr_src)
+    k_t_pad = max(k_tr_src, ((t_tok + k_tr_src - 1) // k_tr_src) * k_tr_src)
+    v_t_pad = max(v_tr_src, ((t_tok + v_tr_src - 1) // v_tr_src) * v_tr_src)
     kq_in = kq.transpose(0, 2, 1, 3)  # (L, H, T, D)
     vq_in = vq.transpose(0, 2, 1, 3)
-    if t_pad > t_tok:
-        kq_in = jnp.pad(kq_in, ((0, 0), (0, 0), (0, t_pad - t_tok), (0, 0)))
-        vq_in = jnp.pad(vq_in, ((0, 0), (0, 0), (0, t_pad - t_tok), (0, 0)))
+    if k_t_pad > t_tok:
+        kq_in = jnp.pad(kq_in, ((0, 0), (0, 0), (0, k_t_pad - t_tok), (0, 0)))
+    if v_t_pad > t_tok:
+        vq_in = jnp.pad(vq_in, ((0, 0), (0, 0), (0, v_t_pad - t_tok), (0, 0)))
 
     sc_t_pad = max(TPU_LANES, ((t_tok + TPU_LANES - 1) // TPU_LANES) * TPU_LANES)
     ksc_in = ksc.transpose(0, 2, 1)  # (L, H, T)
@@ -2306,7 +2309,8 @@ def update_global_kv_pages_pallas_v3(
         ksc_in = jnp.pad(ksc_in, ((0, 0), (0, 0), (0, sc_t_pad - t_tok)))
         vsc_in = jnp.pad(vsc_in, ((0, 0), (0, 0), (0, sc_t_pad - t_tok)))
 
-    kv_upcast = _is_sub32_int_dtype(kp.dtype)
+    k_upcast = _is_sub32_int_dtype(kp.dtype)
+    v_upcast = _is_sub32_int_dtype(vp.dtype)
 
     def _gkv_kern(
         pp_ref,
@@ -2341,10 +2345,15 @@ def update_global_kv_pages_pallas_v3(
         def _upd():
             pg = pp_ref[t]
             off = po_ref[t]
-            t_base = 0 if page_size < tr_dst else (off // tr_dst) * tr_dst
-            in_tile = off - t_base
-            src_base = (t // tr_src) * tr_src
-            src_in = t - src_base
+            k_t_base = 0 if page_size < k_tr_dst else (off // k_tr_dst) * k_tr_dst
+            k_in_tile = off - k_t_base
+            k_src_base = (t // k_tr_src) * k_tr_src
+            k_src_in = t - k_src_base
+
+            v_t_base = 0 if page_size < v_tr_dst else (off // v_tr_dst) * v_tr_dst
+            v_in_tile = off - v_t_base
+            v_src_base = (t // v_tr_src) * v_tr_src
+            v_src_in = t - v_src_base
 
             sc_base = 0 if page_size < TPU_LANES else (off // sc_lanes) * sc_lanes
             sc_in = off - sc_base
@@ -2352,16 +2361,16 @@ def update_global_kv_pages_pallas_v3(
             sc_src_in = t - sc_src_base
 
             c1 = pltpu.make_async_copy(
-                kp_out.at[l, pg, :, pl.ds(t_base, tr_dst), :], kt_vmem, sem.at[0]
+                kp_out.at[l, pg, :, pl.ds(k_t_base, k_tr_dst), :], kt_vmem, sem.at[0]
             )
             c2 = pltpu.make_async_copy(
-                vp_out.at[l, pg, :, pl.ds(t_base, tr_dst), :], vt_vmem, sem.at[1]
+                vp_out.at[l, pg, :, pl.ds(v_t_base, v_tr_dst), :], vt_vmem, sem.at[1]
             )
             c3 = pltpu.make_async_copy(
-                kq_hbm.at[l, :, pl.ds(src_base, tr_src), :], ksrc_vmem, sem.at[2]
+                kq_hbm.at[l, :, pl.ds(k_src_base, k_tr_src), :], ksrc_vmem, sem.at[2]
             )
             c4 = pltpu.make_async_copy(
-                vq_hbm.at[l, :, pl.ds(src_base, tr_src), :], vsrc_vmem, sem.at[3]
+                vq_hbm.at[l, :, pl.ds(v_src_base, v_tr_src), :], vsrc_vmem, sem.at[3]
             )
             c5 = pltpu.make_async_copy(
                 ks_out.at[l, pg, :, :, pl.ds(sc_base, sc_lanes)], kst_vmem, sem.at[4]
@@ -2380,38 +2389,43 @@ def update_global_kv_pages_pallas_v3(
             for c in (c1, c2, c3, c4, c5, c6, c7, c8):
                 c.wait()
 
-            src_rows_3d = jax.lax.broadcasted_iota(jnp.int32, (h_kv, tr_src, head_dim), 1)
-            dst_rows_3d = jax.lax.broadcasted_iota(jnp.int32, (h_kv, tr_dst, head_dim), 1)
-            if kv_upcast:
+            k_src_rows_3d = jax.lax.broadcasted_iota(jnp.int32, (h_kv, k_tr_src, head_dim), 1)
+            k_dst_rows_3d = jax.lax.broadcasted_iota(jnp.int32, (h_kv, k_tr_dst, head_dim), 1)
+            if k_upcast:
                 kp_row = jnp.sum(
-                    jnp.where(src_rows_3d == src_in, ksrc_vmem[...].astype(jnp.int32), 0),
-                    axis=1,
-                    keepdims=True,
-                )
-                vp_row = jnp.sum(
-                    jnp.where(src_rows_3d == src_in, vsrc_vmem[...].astype(jnp.int32), 0),
+                    jnp.where(k_src_rows_3d == k_src_in, ksrc_vmem[...].astype(jnp.int32), 0),
                     axis=1,
                     keepdims=True,
                 )
                 kt_vmem[...] = jnp.where(
-                    dst_rows_3d == in_tile, kp_row, kt_vmem[...].astype(jnp.int32)
+                    k_dst_rows_3d == k_in_tile, kp_row, kt_vmem[...].astype(jnp.int32)
                 ).astype(kp.dtype)
-                vt_vmem[...] = jnp.where(
-                    dst_rows_3d == in_tile, vp_row, vt_vmem[...].astype(jnp.int32)
-                ).astype(vp.dtype)
             else:
                 kp_row = jnp.sum(
-                    jnp.where(src_rows_3d == src_in, ksrc_vmem[...].astype(jnp.float32), 0.0),
+                    jnp.where(k_src_rows_3d == k_src_in, ksrc_vmem[...].astype(jnp.float32), 0.0),
                     axis=1,
                     keepdims=True,
                 ).astype(kp.dtype)
+                kt_vmem[...] = jnp.where(k_dst_rows_3d == k_in_tile, kp_row, kt_vmem[...])
+
+            v_src_rows_3d = jax.lax.broadcasted_iota(jnp.int32, (h_kv, v_tr_src, head_dim), 1)
+            v_dst_rows_3d = jax.lax.broadcasted_iota(jnp.int32, (h_kv, v_tr_dst, head_dim), 1)
+            if v_upcast:
                 vp_row = jnp.sum(
-                    jnp.where(src_rows_3d == src_in, vsrc_vmem[...].astype(jnp.float32), 0.0),
+                    jnp.where(v_src_rows_3d == v_src_in, vsrc_vmem[...].astype(jnp.int32), 0),
+                    axis=1,
+                    keepdims=True,
+                )
+                vt_vmem[...] = jnp.where(
+                    v_dst_rows_3d == v_in_tile, vp_row, vt_vmem[...].astype(jnp.int32)
+                ).astype(vp.dtype)
+            else:
+                vp_row = jnp.sum(
+                    jnp.where(v_src_rows_3d == v_src_in, vsrc_vmem[...].astype(jnp.float32), 0.0),
                     axis=1,
                     keepdims=True,
                 ).astype(vp.dtype)
-                kt_vmem[...] = jnp.where(dst_rows_3d == in_tile, kp_row, kt_vmem[...])
-                vt_vmem[...] = jnp.where(dst_rows_3d == in_tile, vp_row, vt_vmem[...])
+                vt_vmem[...] = jnp.where(v_dst_rows_3d == v_in_tile, vp_row, vt_vmem[...])
 
             src_cols = jax.lax.broadcasted_iota(jnp.int32, (h_kv, TPU_LANES), 1)
             ks_pick = jnp.sum(
@@ -2432,10 +2446,10 @@ def update_global_kv_pages_pallas_v3(
             vst_vmem[...] = jnp.where(sc_hit, vs_pick, vst_vmem[...])
 
             w1 = pltpu.make_async_copy(
-                kt_vmem, kp_out.at[l, pg, :, pl.ds(t_base, tr_dst), :], sem.at[0]
+                kt_vmem, kp_out.at[l, pg, :, pl.ds(k_t_base, k_tr_dst), :], sem.at[0]
             )
             w2 = pltpu.make_async_copy(
-                vt_vmem, vp_out.at[l, pg, :, pl.ds(t_base, tr_dst), :], sem.at[1]
+                vt_vmem, vp_out.at[l, pg, :, pl.ds(v_t_base, v_tr_dst), :], sem.at[1]
             )
             w3 = pltpu.make_async_copy(
                 kst_vmem, ks_out.at[l, pg, :, :, pl.ds(sc_base, sc_lanes)], sem.at[4]
@@ -2456,10 +2470,10 @@ def update_global_kv_pages_pallas_v3(
             in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 8,
             out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 4,
             scratch_shapes=[
-                pltpu.VMEM((h_kv, tr_dst, head_dim), kp.dtype),
-                pltpu.VMEM((h_kv, tr_dst, head_dim), vp.dtype),
-                pltpu.VMEM((h_kv, tr_src, head_dim), kp.dtype),
-                pltpu.VMEM((h_kv, tr_src, head_dim), vp.dtype),
+                pltpu.VMEM((h_kv, k_tr_dst, head_dim), kp.dtype),
+                pltpu.VMEM((h_kv, v_tr_dst, head_dim), vp.dtype),
+                pltpu.VMEM((h_kv, k_tr_src, head_dim), kp.dtype),
+                pltpu.VMEM((h_kv, v_tr_src, head_dim), vp.dtype),
                 pltpu.VMEM((h_kv, sc_rows, sc_lanes), ks.dtype),
                 pltpu.VMEM((h_kv, sc_rows, sc_lanes), vs.dtype),
                 pltpu.VMEM((h_kv, TPU_LANES), ks.dtype),

@@ -707,6 +707,109 @@ def _embed_tokens_with_optional_vision(
     return jnp.where((tok_ids < 0)[:, :, None], vis_bf16, text_cur)
 
 
+def _compute_k8v4_for_segment_means(
+    g_vm_layer: jax.Array,
+    v_h: jax.Array,
+    write_phys_pages: jax.Array,
+    write_page_offs: jax.Array,
+    q_positions: jax.Array,
+    block_tables: jax.Array,
+    tok_mask_2d: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute strictly causal per-page FoR means `(vm_tok, gvm_upd)` for one global layer.
+
+    Each 1024-token segment contains at most one newly opened page (`write_page_offs == 0`),
+    whose reference depends only on its opening token `v0` (and the prior page's stored mean
+    when `pos >= 1024`), never on future tokens in the chunk.
+    """
+    bsz, q_len = write_phys_pages.shape
+    vm_existing = g_vm_layer[write_phys_pages, :, 0, :]  # (B, Q, 2, 128) bf16
+    n_segs = (q_len + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+    b_idx_vm = jnp.arange(bsz, dtype=jnp.int32)
+    t_idx_vm = jnp.arange(q_len, dtype=jnp.int32)[None, :]
+    max_bt_pages = int(block_tables.shape[1])
+    num_vm_pages = int(g_vm_layer.shape[0])
+    vm_tok = vm_existing
+    seg_vm_list: list[jax.Array] = []
+    prev_seg_has_open: jax.Array | None = None
+    prev_seg_phys: jax.Array | None = None
+    prev_seg_vm: jax.Array | None = None
+    for seg_i in range(n_segs):
+        t0 = seg_i * BLOCKSPEC_PAGE_SIZE
+        t1 = min(q_len, t0 + BLOCKSPEC_PAGE_SIZE)
+        seg_off0 = (write_page_offs[:, t0:t1] == 0) & tok_mask_2d[:, t0:t1]
+        seg_has_open = jnp.any(seg_off0, axis=1)  # (B,) bool
+        if t1 - t0 == 1:
+            seg_open_idx = jnp.full((bsz,), t0, dtype=jnp.int32)
+        else:
+            seg_open_idx = t0 + jnp.argmax(seg_off0.astype(jnp.int32), axis=1)
+        seg_phys = write_phys_pages[b_idx_vm, seg_open_idx]  # (B,) int32
+        seg_pos = q_positions[b_idx_vm, seg_open_idx]        # (B,) int32
+        v0_seg = v_h[b_idx_vm, seg_open_idx]                 # (B, 2, 128) bf16
+        v0_rot = fwht_rotate_128(v0_seg, dtype=jnp.float32)  # (B, 2, 128) f32
+        has_prev_pg = seg_pos >= BLOCKSPEC_PAGE_SIZE
+        prev_log = jnp.clip((seg_pos // BLOCKSPEC_PAGE_SIZE) - 1, 0, max_bt_pages - 1)
+        prev_phys = jnp.clip(block_tables[b_idx_vm, prev_log], 0, num_vm_pages - 1)
+        vm_prev = g_vm_layer[prev_phys, :, 0, :]  # (B, 2, 128) bf16
+        if prev_seg_has_open is not None and prev_seg_phys is not None and prev_seg_vm is not None:
+            use_prev_seg = prev_seg_has_open & (prev_phys == prev_seg_phys)
+            vm_prev = jnp.where(use_prev_seg[:, None, None], prev_seg_vm, vm_prev)
+        seg_vm = jnp.where(
+            has_prev_pg[:, None, None],
+            (jnp.float32(0.75) * vm_prev.astype(jnp.float32) + jnp.float32(0.25) * v0_rot).astype(
+                jnp.bfloat16
+            ),
+            (jnp.float32(0.5) * v0_rot).astype(jnp.bfloat16),
+        )
+        seg_vm = jnp.where(seg_has_open[:, None, None], seg_vm, jnp.bfloat16(0.0))
+        in_seg_page = (
+            seg_has_open[:, None]
+            & (write_phys_pages == seg_phys[:, None])
+            & (t_idx_vm >= seg_open_idx[:, None])
+        )
+        vm_tok = jnp.where(in_seg_page[:, :, None, None], seg_vm[:, None, :, :], vm_tok)
+        seg_vm_list.append(seg_vm)
+        prev_seg_has_open = seg_has_open
+        prev_seg_phys = seg_phys
+        prev_seg_vm = seg_vm
+    gvm_upd = jnp.stack(seg_vm_list, axis=1)  # (B, n_segs, 2, 128) bf16
+    return vm_tok, gvm_upd
+
+
+def _scatter_k8v4_for_segment_means(
+    g_vm_ro: jax.Array,
+    all_gvm: jax.Array,
+    write_phys_pages: jax.Array,
+    write_page_offs: jax.Array,
+    global_write_mask: jax.Array,
+) -> jax.Array:
+    """Scatter each newly opened physical page's FoR mean independently (never summing page IDs)."""
+    num_blocks = int(g_vm_ro.shape[0])
+    num_vm_pages = int(g_vm_ro.shape[1])
+    bsz, q_len = write_phys_pages.shape
+    n_segs = (q_len + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+    b_idx_vm = jnp.arange(bsz, dtype=jnp.int32)
+    l_idx_vm = jnp.arange(num_blocks, dtype=jnp.int32)[:, None]
+    g_vm = g_vm_ro
+    for seg_i in range(n_segs):
+        t0 = seg_i * BLOCKSPEC_PAGE_SIZE
+        t1 = min(q_len, t0 + BLOCKSPEC_PAGE_SIZE)
+        seg_off0_w = (write_page_offs[:, t0:t1] == 0) & global_write_mask[:, t0:t1]
+        seg_has_w = jnp.any(seg_off0_w, axis=1)
+        if t1 - t0 == 1:
+            seg_open_w = jnp.full((bsz,), t0, dtype=jnp.int32)
+        else:
+            seg_open_w = t0 + jnp.argmax(seg_off0_w.astype(jnp.int32), axis=1)
+        seg_phys_w = write_phys_pages[b_idx_vm, seg_open_w]
+        safe_phys_w = jnp.where(seg_has_w, seg_phys_w, jnp.int32(num_vm_pages))
+        vm_bcast = jnp.broadcast_to(
+            all_gvm[:, :, seg_i, :, None, :],
+            (num_blocks, bsz, 2, 8, HEAD_DIM),
+        )
+        g_vm = g_vm.at[l_idx_vm, safe_phys_w[None, :]].set(vm_bcast, mode="drop")
+    return g_vm
+
+
 def _target_forward_core(
     # Per-chip (unsqueezed) weights:
     token_embd,
@@ -760,6 +863,7 @@ def _target_forward_core(
     ici_wire_mode: str = "bf16",
     quest_top_k_pages: int | None = None,
     vision_embd: jax.Array | None = None,
+    collect_moe_calib: bool = False,
 ):
     """Per-chip 48-layer forward core used inside `shard_map` (both standalone and fused DSpark)."""
     if logits_mode not in ("all", "last", "none"):
@@ -839,9 +943,6 @@ def _target_forward_core(
     g_kp_ro, g_vp_ro, g_ks_ro, g_vs_ro = gkv.k_pages, gkv.v_pages, gkv.k_scales, gkv.v_scales
     g_vm_ro = gkv.v_means_rot
     is_k8v4_for = g_vm_ro is not None
-    is_k8v4_full_page_pf = bool(
-        is_k8v4_for and is_prefill and (q_len >= BLOCKSPEC_PAGE_SIZE) and (q_len % BLOCKSPEC_PAGE_SIZE == 0)
-    )
     has_hybrid_near = gkv.near_k_ring is not None
     g_nkr_ro = gkv.near_k_ring
     g_nvr_ro = gkv.near_v_ring
@@ -1140,6 +1241,57 @@ def _target_forward_core(
                 prefer_fused_ffn=(n_tok == 1),
             )
 
+        if collect_moe_calib:
+            e_tot_cal = int(router_b_stack.shape[-1])
+            safe_ids_cal = jnp.where(
+                (topk_ids >= 0) & (topk_ids < e_tot_cal),
+                topk_ids,
+                jnp.int32(e_tot_cal),
+            ).reshape(-1)
+            rc_cal = jnp.bincount(safe_ids_cal, length=e_tot_cal + 1)[:e_tot_cal].astype(jnp.int32)
+            # Collect shard-local down-projection intermediate Gram (I_loc, I_loc) per chip (#19).
+            if isinstance(moe_w, W4A8TP4ExpertWeights):
+                from models.inkling2_small.kernels.moe_mixed_w3w4 import _unpack_tp4_gu_cols_ref
+                from models.inkling2_small.kernels.moe_w4a8 import situ_activation
+
+                i_loc_cal = int(moe_w.w_dn_i4.shape[2])
+                n_gu_cal = 2 * i_loc_cal
+                n_g_gu_cal = HIDDEN_SIZE // group_size
+                k_top_cal = int(topk_ids.shape[1])
+                n_sub_cal = min(n_tok, 64)
+                sub_idx = jnp.linspace(0, max(n_tok - 1, 0), n_sub_cal).astype(jnp.int32)
+                x_sub = x_flat[sub_idx].astype(jnp.float32)  # (n_sub, K)
+                ids_sub = topk_ids[sub_idx]                   # (n_sub, k_top)
+
+                def _accum_mid_gram(h_acc, step_i):
+                    ids_t = ids_sub[step_i]
+                    v_t = (ids_t >= 0) & (ids_t < e_tot_cal)
+                    safe_t = jnp.clip(ids_t, 0, e_tot_cal - 1)
+                    w_e = moe_w.w_gu_i4[il, safe_t].astype(jnp.float32).reshape(
+                        k_top_cal, n_g_gu_cal, group_size, n_gu_cal
+                    )
+                    s_e = moe_w.w_gu_sc[il, safe_t, :n_g_gu_cal, :].astype(jnp.float32)
+                    xg_t = x_sub[step_i].reshape(n_g_gu_cal, group_size)
+                    gu_e = jnp.sum(jnp.einsum("gk,egkn->egn", xg_t, w_e) * s_e, axis=1)
+                    g_e, u_e = _unpack_tp4_gu_cols_ref(gu_e, i_loc_cal)
+                    mid_e = situ_activation(
+                        g_e, u_e, beta=situ_beta, linear_beta=situ_linear_beta
+                    ).astype(jnp.float32)
+                    mid_e = jnp.where(v_t[:, None], mid_e, jnp.float32(0.0))
+                    h_acc = h_acc + jnp.einsum("ei,ej->ij", mid_e, mid_e)
+                    return h_acc, None
+
+                h_mid_cal, _ = jax.lax.scan(
+                    _accum_mid_gram,
+                    jnp.zeros((i_loc_cal, i_loc_cal), dtype=jnp.float32),
+                    jnp.arange(n_sub_cal, dtype=jnp.int32),
+                )
+            else:
+                h_mid_cal = jnp.zeros((1, 1), dtype=jnp.float32)
+            calib_pkt = (x_flat.astype(jnp.bfloat16), rc_cal, h_mid_cal)
+        else:
+            calib_pkt = None
+
         if use_fused_post_conv_m1:
             assert cfp_b_8 is not None
             if moe_axis is None:
@@ -1153,7 +1305,7 @@ def _target_forward_core(
                 w_idx=jnp.int32(router_l_idx),
                 add_residual=True,
             )
-            return cur_next, fp_win_8[0:3][None, :, :]
+            return cur_next, fp_win_8[0:3][None, :, :], calib_pkt
 
         if use_fused_post_conv_q8:
             assert cfp_b_8 is not None
@@ -1175,7 +1327,7 @@ def _target_forward_core(
                 add_residual=True,
                 return_past_out=False,
             )
-            return cur_next, moe_out
+            return cur_next, moe_out, calib_pkt
 
         ffn_pconv_w = ffn_pconv_stack[router_l_idx]
         past_fp = cfp_b[il]  # (B, 3, c_post) hoisted before loop!
@@ -1200,7 +1352,7 @@ def _target_forward_core(
             ).astype(jnp.bfloat16)
         else:
             cur_next = (res_ffn.astype(jnp.float32) + ffn_out.astype(jnp.float32)).astype(jnp.bfloat16)
-        return cur_next, _conv_out(fp_win)
+        return cur_next, _conv_out(fp_win), calib_pkt
 
     # ---- SWA layer body (runs 5 times per AttnRes block; tiny carry!) ----
     def _swa_layer(carry, sub_idx):
@@ -1490,14 +1642,14 @@ def _target_forward_core(
                     )
 
         # MoE FFN
-        cur_next, fp_out = _run_moe_ffn(
+        cur_next, fp_out, swa_cal = _run_moe_ffn(
             cur_after_attn, blocks_n, n_blks, il,
             swa_w.ffn_res_query[swa_i], swa_w.ffn_norm[swa_i],
             swa_w.router_w, swa_w.router_bias, swa_i, swa_w.ffn_post_conv,
             router_w_sc_stack=getattr(swa_w, "router_w_sc", None),
         )
 
-        swa_delta = (kq_t, vq_t, ks_t, vs_t, k_conv_delta, v_conv_delta, ap_conv_delta, fp_out)
+        swa_delta = (kq_t, vq_t, ks_t, vs_t, k_conv_delta, v_conv_delta, ap_conv_delta, fp_out, swa_cal)
         return (cur_next, blocks_n, n_blks, blk_idx), swa_delta
 
     unroll_plan = choose_v3_scan_unroll(is_prefill, bsz, q_len, num_blocks)
@@ -1632,47 +1784,15 @@ def _target_forward_core(
         elif is_k8v4_for:
             assert g_vm_ro is not None
             q_for_far = q_h
-            vm_existing = g_vm_ro[blk_idx, write_phys_pages, :, 0, :]  # (B, Q, 2, 128) bf16
-            if is_k8v4_full_page_pf:
-                n_pg_vm = q_len // BLOCKSPEC_PAGE_SIZE
-                v_pg = v_h.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE, 2, HEAD_DIM)
-                m_pg = tok_mask_2d.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)
-                cnt_pg = jnp.maximum(jnp.sum(m_pg.astype(jnp.float32), axis=2, keepdims=True), jnp.float32(1.0))
-                v_sum_pg = jnp.sum(
-                    jnp.where(m_pg[:, :, :, None, None], v_pg.astype(jnp.float32), jnp.float32(0.0)),
-                    axis=2,
-                )
-                vm_fresh = fwht_rotate_128(
-                    (v_sum_pg / cnt_pg[:, :, :, None]).astype(jnp.bfloat16), dtype=jnp.bfloat16
-                )  # (B, n_pg_vm, 2, 128)
-                is_fresh_pg = (write_page_offs.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)[:, :, 0] == 0) & m_pg[:, :, 0]
-                vm_tok = jnp.where(
-                    is_fresh_pg[:, :, None, None, None],
-                    vm_fresh[:, :, None, :, :],
-                    vm_existing.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE, 2, HEAD_DIM),
-                ).reshape(bsz, q_len, 2, HEAD_DIM)
-                gvm_upd = vm_fresh
-            else:
-                is_off0 = (write_page_offs == 0) & tok_mask_2d
-                has_fresh = jnp.any(is_off0, axis=1)
-                fresh_phys = jnp.sum(jnp.where(is_off0, write_phys_pages, jnp.int32(0)), axis=1)
-                in_fresh = has_fresh[:, None] & (write_phys_pages == fresh_phys[:, None])
-                if is_prefill:
-                    in_fresh_valid = in_fresh & tok_mask_2d
-                    cnt_f = jnp.maximum(
-                        jnp.sum(in_fresh_valid.astype(jnp.float32), axis=1, keepdims=True), jnp.float32(1.0)
-                    )
-                    v_sum_f = jnp.sum(
-                        jnp.where(in_fresh_valid[:, :, None, None], v_h.astype(jnp.float32), jnp.float32(0.0)),
-                        axis=1,
-                    )
-                    vm_fresh_b = fwht_rotate_128(
-                        (v_sum_f / cnt_f[:, :, None]).astype(jnp.bfloat16), dtype=jnp.bfloat16
-                    )
-                else:
-                    vm_fresh_b = jnp.zeros((bsz, 2, HEAD_DIM), dtype=jnp.bfloat16)
-                vm_tok = jnp.where(in_fresh[:, :, None, None], vm_fresh_b[:, None, :, :], vm_existing)
-                gvm_upd = vm_fresh_b
+            vm_tok, gvm_upd = _compute_k8v4_for_segment_means(
+                g_vm_ro[blk_idx],
+                v_h,
+                write_phys_pages,
+                write_page_offs,
+                q_positions,
+                block_tables,
+                tok_mask_2d,
+            )
             gkq, gksc, gvq, gvsc, _ = quantize_kv_k8v4_for_v3(
                 k_h.reshape(n_tok, 2, HEAD_DIM),
                 v_h.reshape(n_tok, 2, HEAD_DIM),
@@ -1880,7 +2000,7 @@ def _target_forward_core(
             else:
                 cur_after_attn = (res.astype(jnp.float32) + o_conv.astype(jnp.float32)).astype(jnp.bfloat16)
 
-        cur_next, fp_out = _run_moe_ffn(
+        cur_next, fp_out, glob_cal = _run_moe_ffn(
             cur_after_attn, blocks_n, n_blks, il,
             glob_w.ffn_res_query[blk_idx], glob_w.ffn_norm[blk_idx],
             glob_w.router_w, glob_w.router_bias, blk_idx, glob_w.ffn_post_conv,
@@ -1891,7 +2011,7 @@ def _target_forward_core(
             swa_deltas,
             gkq, gvq, gksc, gvsc, gvm_upd,
             nkq_t, nvq_t, nks_t, nvs_t,
-            _conv_out(k_win), _conv_out(v_win), g_ap_delta, fp_out,
+            _conv_out(k_win), _conv_out(v_win), g_ap_delta, fp_out, glob_cal,
         )
         return (cur_next, blocks_n, n_blks, taps_arr), blk_delta
 
@@ -1916,11 +2036,11 @@ def _target_forward_core(
         all_swa_deltas,
         all_gkq, all_gvq, all_gksc, all_gvsc, all_gvm,
         all_nkq, all_nvq, all_nks, all_nvs,
-        all_g_ck, all_g_cv, all_g_cap, all_g_cfp,
+        all_g_ck, all_g_cv, all_g_cap, all_g_cfp, all_glob_cal,
     ) = all_deltas
     (
         all_swa_kq, all_swa_vq, all_swa_ks, all_swa_vs,
-        all_swa_ck, all_swa_cv, all_swa_cap, all_swa_cfp,
+        all_swa_ck, all_swa_cv, all_swa_cap, all_swa_cfp, all_swa_cal,
     ) = all_swa_deltas
     swa_kq_40 = all_swa_kq.reshape(n_swa_layers, bsz, 2, q_len, HEAD_DIM)
     swa_vq_40 = all_swa_vq.reshape(n_swa_layers, bsz, 2, q_len, HEAD_DIM)
@@ -2152,32 +2272,9 @@ def _target_forward_core(
 
     if is_k8v4_for:
         assert g_vm_ro is not None
-        num_vm_pages = int(g_vm_ro.shape[1])
-        if is_k8v4_full_page_pf:
-            n_pg_vm = q_len // BLOCKSPEC_PAGE_SIZE
-            phys_pg = write_phys_pages.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)[:, :, 0]
-            valid_pg = (
-                (write_page_offs.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)[:, :, 0] == 0)
-                & global_write_mask.reshape(bsz, n_pg_vm, BLOCKSPEC_PAGE_SIZE)[:, :, 0]
-            )
-            safe_phys_pg = jnp.where(valid_pg, phys_pg, jnp.int32(num_vm_pages))
-            l_idx_vm = jnp.arange(num_blocks, dtype=jnp.int32)[:, None, None]
-            vm_bcast = jnp.broadcast_to(
-                all_gvm[:, :, :, :, None, :],
-                (num_blocks, bsz, n_pg_vm, 2, 8, HEAD_DIM),
-            )
-            g_vm: jax.Array | None = g_vm_ro.at[l_idx_vm, safe_phys_pg[None, :, :]].set(vm_bcast, mode="drop")
-        else:
-            is_off0_w = (write_page_offs == 0) & global_write_mask
-            has_fresh_w = jnp.any(is_off0_w, axis=1)
-            fresh_phys_w = jnp.sum(jnp.where(is_off0_w, write_phys_pages, jnp.int32(0)), axis=1)
-            safe_phys_w = jnp.where(has_fresh_w, fresh_phys_w, jnp.int32(num_vm_pages))
-            l_idx_vm = jnp.arange(num_blocks, dtype=jnp.int32)[:, None]
-            vm_bcast = jnp.broadcast_to(
-                all_gvm[:, :, :, None, :],
-                (num_blocks, bsz, 2, 8, HEAD_DIM),
-            )
-            g_vm = g_vm_ro.at[l_idx_vm, safe_phys_w[None, :]].set(vm_bcast, mode="drop")
+        g_vm: jax.Array | None = _scatter_k8v4_for_segment_means(
+            g_vm_ro, all_gvm, write_phys_pages, write_page_offs, global_write_mask
+        )
     else:
         g_vm = None
 
@@ -2201,6 +2298,18 @@ def _target_forward_core(
         conv_k=ck, conv_v=cv, conv_attn_post=cap, conv_ffn_post=cfp,
     )
     taps_ret = taps.transpose(1, 2, 0, 3) if compute_taps else taps
+    if collect_moe_calib:
+        swa_x_c, swa_rc_c, swa_hm_c = all_swa_cal
+        glob_x_c, glob_rc_c, glob_hm_c = all_glob_cal
+        all_x_48 = jnp.concatenate([swa_x_c, glob_x_c[:, None, ...]], axis=1).reshape(num_layers, n_tok, HIDDEN_SIZE)
+        all_rc_48 = jnp.concatenate([swa_rc_c, glob_rc_c[:, None, ...]], axis=1).reshape(num_layers, -1)
+        hm_dim = int(glob_hm_c.shape[-1])
+        all_hm_48 = jnp.concatenate([swa_hm_c, glob_hm_c[:, None, ...]], axis=1).reshape(num_layers, hm_dim, hm_dim)
+        return (
+            new_gkv, new_slots, greedy_ids, top_vals, top_ids,
+            taps_ret, ck_h, cv_h, cap_h, cfp_h, swa_kv_deltas, logits_loc_out,
+            all_x_48, all_rc_48, all_hm_48,
+        )
     return (
         new_gkv, new_slots, greedy_ids, top_vals, top_ids,
         taps_ret, ck_h, cv_h, cap_h, cfp_h, swa_kv_deltas, logits_loc_out,
@@ -4096,6 +4205,7 @@ class LiveTPUv3Engine:
         )
         # Optional Tier-2 Host DDR5 KV pool with configurable auto-offload TTL (e.g. 30 min idle -> Host RAM)
         tier_kv_dtype = "int4" if self.global_kv_mode in ("int4", "hybrid_int4") else "int8"
+        tier_fwht_rotated = self.global_kv_mode in ("int4", "hybrid_int4", "k8v4_for")
         self.kv_disk_cache_dir: str | None = (
             str(kv_disk_cache_dir).strip() if (kv_disk_cache_dir and str(kv_disk_cache_dir).strip()) else None
         )
@@ -4111,6 +4221,8 @@ class LiveTPUv3Engine:
                 num_kv_heads=2,
                 head_dim=HEAD_DIM,
                 kv_dtype=tier_kv_dtype,
+                kv_mode=self.global_kv_mode,
+                fwht_rotated=tier_fwht_rotated,
                 max_hbm_pages=max(1, self.global_kv_pages),
                 max_host_bytes=eff_host_bytes,
                 ttl_hot_s=eff_hot_ttl,
@@ -4734,7 +4846,7 @@ class LiveTPUv3Engine:
             if g.v_means_rot is not None:
                 out = (
                     g.k_pages[:, phys_page],
-                    g.v_pages[:, phys_page].astype(jnp.int8),
+                    g.v_pages[:, phys_page],
                     g.k_scales[:, phys_page, :, 0, :],
                     g.v_scales[:, phys_page, :, 0, :],
                     g.v_means_rot[:, phys_page, :, 0, :],
@@ -4786,7 +4898,9 @@ class LiveTPUv3Engine:
                 k_scales=g.k_scales.at[:, phys_page].set(ks_8x.astype(g.k_scales.dtype)),
                 v_scales=g.v_scales.at[:, phys_page].set(vs_8x.astype(g.v_scales.dtype)),
             )
-            if vm_1x is not None and g.v_means_rot is not None:
+            if g.v_means_rot is not None:
+                if vm_1x is None:
+                    raise ValueError("k8v4_for page restore requires v_means_rot")
                 vm_8x = jnp.broadcast_to(vm_1x[:, :, None, :], g.v_means_rot[:, 0].shape)
                 out = out._replace(
                     v_means_rot=g.v_means_rot.at[:, phys_page].set(vm_8x.astype(g.v_means_rot.dtype))
@@ -4861,28 +4975,47 @@ class LiveTPUv3Engine:
         """Single batched PJRT pytree H2D transfer across `tp` (eliminates 64x serial `device_put` stalls!)."""
         return jax.device_put(tree, self.sharding_tp)
 
-    def _capture_subpage_tail(
-        self,
-        tail_phys_page: int,
-        token_ids: list[int] | tuple[int, ...],
+    @staticmethod
+    def _unpack_tier_page_leaves(
+        extracted: Sequence[Any],
+    ) -> tuple[Any, Any, Any, Any, Any | None, tuple[Any, Any, Any, Any] | None]:
+        """Unpack 4 (plain), 5 (k8v4), 8 (plain+DSpark), or 9 (k8v4+DSpark) tier page leaves."""
+        n = len(extracted)
+        if n == 4:
+            kp, vp, ks, vs = extracted
+            return kp, vp, ks, vs, None, None
+        if n == 5:
+            kp, vp, ks, vs, vm = extracted
+            return kp, vp, ks, vs, vm, None
+        if n == 8:
+            kp, vp, ks, vs, dkp, dvp, dks, dvs = extracted
+            return kp, vp, ks, vs, None, (dkp, dvp, dks, dvs)
+        if n == 9:
+            kp, vp, ks, vs, vm, dkp, dvp, dks, dvs = extracted
+            return kp, vp, ks, vs, vm, (dkp, dvp, dks, dvs)
+        raise ValueError(f"Unexpected extracted tier page leaf count: {n}")
+
+    @classmethod
+    def _build_subpage_tail_from_extracted(
+        cls,
+        extracted: Sequence[Any],
+        token_ids: Sequence[int],
         boundary_snapshot: BoundarySnapshot,
     ) -> SubPageTailSnapshot:
         total = len(token_ids)
         tail_len = total % BLOCKSPEC_PAGE_SIZE
         if tail_len <= 0:
             raise ValueError(f"Expected non-zero tail_len for total={total}")
-        extracted = jax.device_get(self._extract_tier_page_dev(tail_phys_page))
-        kp_d, vp_d, ks_d, vs_d = extracted[:4]
-        if len(extracted) == 8:
-            dkp_d, dvp_d, dks_d, dvs_d = extracted[4:]
-            ds_kw: dict[str, Any] = {
+        kp_d, vp_d, ks_d, vs_d, vm_d, ds_tup = cls._unpack_tier_page_leaves(extracted)
+        ds_kw: dict[str, Any] = {}
+        if ds_tup is not None:
+            dkp_d, dvp_d, dks_d, dvs_d = ds_tup
+            ds_kw = {
                 "dspark_k_tail": dkp_d[..., :tail_len, :],
                 "dspark_v_tail": dvp_d[..., :tail_len, :],
                 "dspark_k_sc_tail": dks_d[..., :tail_len],
                 "dspark_v_sc_tail": dvs_d[..., :tail_len],
             }
-        else:
-            ds_kw = {}
         return SubPageTailSnapshot.from_device(
             k_tail=kp_d[..., :tail_len, :],
             v_tail=vp_d[..., :tail_len, :],
@@ -4891,8 +5024,18 @@ class LiveTPUv3Engine:
             tail_tokens=token_ids[total - tail_len :],
             total_tokens=total,
             boundary_snapshot=boundary_snapshot,
+            v_means_rot=vm_d,
             **ds_kw,
         )
+
+    def _capture_subpage_tail(
+        self,
+        tail_phys_page: int,
+        token_ids: list[int] | tuple[int, ...],
+        boundary_snapshot: BoundarySnapshot,
+    ) -> SubPageTailSnapshot:
+        extracted = jax.device_get(self._extract_tier_page_dev(tail_phys_page))
+        return self._build_subpage_tail_from_extracted(extracted, token_ids, boundary_snapshot)
 
     def _restore_subpage_tail(self, tail_phys_page: int, tail_snapshot: SubPageTailSnapshot) -> None:
         tl = tail_snapshot.tail_len
@@ -4909,17 +5052,29 @@ class LiveTPUv3Engine:
         vp_full[..., :tl, :] = vt
         ks_full[..., :tl] = kst
         vs_full[..., :tl] = vst
-        dev_tup = self._put_sharded_np_tree((kp_full, vp_full, ks_full, vs_full))
+        if self.gkv.v_means_rot is not None:
+            vm_raw = getattr(tail_snapshot, "v_means_rot", None)
+            if vm_raw is None:
+                raise ValueError("k8v4_for sub-page tail restore requires v_means_rot")
+            vm_arr = np.asarray(vm_raw)
+            if vm_arr.ndim == kp_full.ndim and vm_arr.shape[-2] == 8:
+                vm_arr = vm_arr[..., 0, :]
+            dev_tup = self._put_sharded_np_tree((kp_full, vp_full, ks_full, vs_full, vm_arr))
+        else:
+            dev_tup = self._put_sharded_np_tree((kp_full, vp_full, ks_full, vs_full))
         self.gkv = self._restore_gkv_page_fn(self.gkv, jnp.int32(tail_phys_page), dev_tup)
         restore_d = getattr(self, "_restore_dkv_page_fn", None)
-        if (
-            self.dkv is not None
-            and restore_d is not None
-            and tail_snapshot.dspark_k_tail is not None
-            and tail_snapshot.dspark_v_tail is not None
-            and tail_snapshot.dspark_k_sc_tail is not None
-            and tail_snapshot.dspark_v_sc_tail is not None
-        ):
+        if self.dkv is not None and restore_d is not None:
+            has_ds_tail = (
+                tail_snapshot.dspark_k_tail is not None
+                and tail_snapshot.dspark_v_tail is not None
+                and tail_snapshot.dspark_k_sc_tail is not None
+                and tail_snapshot.dspark_v_sc_tail is not None
+            )
+            if not has_ds_tail:
+                if self._uses_paged_dspark_kv():
+                    raise ValueError("Paged DSpark sub-page tail restore requires dspark tail tensors")
+                return
             dkt = np.asarray(tail_snapshot.dspark_k_tail)
             dvt = np.asarray(tail_snapshot.dspark_v_tail)
             dkst = np.asarray(tail_snapshot.dspark_k_sc_tail)
@@ -4964,29 +5119,22 @@ class LiveTPUv3Engine:
             page_hash, snapshot=snapshot, boundary_tokens=boundary_tokens, pinned=pinned
         ) or host_page is None:
             return
-        if len(host_page) == 9:
-            kp, vp, ks, vs, vm, dkp, dvp, dks, dvs = host_page
+        kp, vp, ks, vs, vm, ds_tup = self._unpack_tier_page_leaves(host_page)
+        if ds_tup is not None:
+            dkp, dvp, dks, dvs = ds_tup
             raw_page = KVPage(
                 k=kp, v=vp, k_scales=ks, v_scales=vs, v_means_rot=vm,
                 dspark_k=dkp, dspark_v=dvp, dspark_k_scales=dks, dspark_v_scales=dvs,
             )
-        elif len(host_page) == 8:
-            kp, vp, ks, vs, dkp, dvp, dks, dvs = host_page
-            raw_page = KVPage(
-                k=kp, v=vp, k_scales=ks, v_scales=vs,
-                dspark_k=dkp, dspark_v=dvp, dspark_k_scales=dks, dspark_v_scales=dvs,
-            )
-        elif len(host_page) == 5:
-            kp, vp, ks, vs, vm = host_page
-            raw_page = KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs, v_means_rot=vm)
         else:
-            kp, vp, ks, vs = host_page
-            raw_page = KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs)
+            raw_page = KVPage(k=kp, v=vp, k_scales=ks, v_scales=vs, v_means_rot=vm)
         page = tier.normalize_page(raw_page)
         scrubber = getattr(self, "kv_page_scrubber", None)
         if scrubber is not None:
             try:
-                scrubber.register_page(page_hash, page.k, page.v, page.k_scales, page.v_scales)
+                scrubber.register_page(
+                    page_hash, page.k, page.v, page.k_scales, page.v_scales, page.v_means_rot
+                )
                 if (
                     page.dspark_k is not None
                     and page.dspark_v is not None
@@ -5265,7 +5413,13 @@ class LiveTPUv3Engine:
         snap: BoundarySnapshot | None,
         tail: SubPageTailSnapshot | None = None,
     ) -> bool:
-        """Verify cached boundary/tail snapshots match the active paged DSpark Layer-2 layout."""
+        """Verify cached boundary/tail snapshots match active KV FoR and paged DSpark layouts."""
+        if (
+            tail is not None
+            and getattr(getattr(self, "gkv", None), "v_means_rot", None) is not None
+            and getattr(tail, "v_means_rot", None) is None
+        ):
+            return False
         if not self._uses_paged_dspark_kv():
             return True
         if snap is None or snap.dspark_state is None:
@@ -5319,9 +5473,16 @@ class LiveTPUv3Engine:
                 return None
             if snap is not None and not self._boundary_dspark_compatible(snap):
                 snap = None
+        if getattr(self.gkv, "v_means_rot", None) is not None:
+            if page.v_means_rot is None:
+                return None
+            if not bool(np.all(np.isfinite(np.asarray(page.v_means_rot, dtype=np.float32)))):
+                return None
         scrubber = getattr(self, "kv_page_scrubber", None)
         if scrubber is not None:
-            result = scrubber.verify_page(page_hash, page.k, page.v, page.k_scales, page.v_scales)
+            result = scrubber.verify_page(
+                page_hash, page.k, page.v, page.k_scales, page.v_scales, page.v_means_rot
+            )
             if not result.ok and (getattr(result, "quarantined", False) or result.reason != "unregistered"):
                 return None
             if has_paged_dspark and page.dspark_k is not None:
@@ -5420,6 +5581,8 @@ class LiveTPUv3Engine:
         restored = 0
         pending_batch: list[tuple[bytes | None, bytes, int, KVPage, BoundarySnapshot | None]] = []
         is_int4_mode = self.global_kv_mode in ("int4", "hybrid_int4")
+        is_v_int4 = self.global_kv_mode in ("int4", "hybrid_int4", "k8v4_for")
+        require_vm = getattr(self.gkv, "v_means_rot", None) is not None
 
         allocated: set[int] = set()
         local_pins: list[bytes] = []
@@ -5504,6 +5667,8 @@ class LiveTPUv3Engine:
                     [it[3] for it in chunk],
                     [it[2] for it in chunk],
                     is_int4_mode=is_int4_mode,
+                    is_v_int4=is_v_int4,
+                    require_v_means_rot=require_vm,
                     batch_cap=cap,
                 )
                 self.gkv = self._batch_restore_gkv_pages_fn(
@@ -5574,6 +5739,8 @@ class LiveTPUv3Engine:
         pinned_hashes: list[bytes] = []
         pending_restore: list[tuple[int, bytes, int, KVPage, BoundarySnapshot | None]] = []
         is_int4_mode = self.global_kv_mode in ("int4", "hybrid_int4")
+        is_v_int4 = self.global_kv_mode in ("int4", "hybrid_int4", "k8v4_for")
+        require_vm = getattr(self.gkv, "v_means_rot", None) is not None
 
         def pin(idx, h, phys, snapshot=None):
             parent = hashes[idx - 1] if idx else None
@@ -5633,7 +5800,8 @@ class LiveTPUv3Engine:
                 chunk = pending_restore[b_start : b_start + cap]
                 phys_arr, batch_np = pack_host_pages_for_batch_restore(
                     [it[3] for it in chunk], [it[2] for it in chunk],
-                    is_int4_mode=is_int4_mode, batch_cap=cap,
+                    is_int4_mode=is_int4_mode, is_v_int4=is_v_int4,
+                    require_v_means_rot=require_vm, batch_cap=cap,
                 )
                 self.gkv = self._batch_restore_gkv_pages_fn(
                     self.gkv, jax.device_put(phys_arr, self._sharding_rep),
@@ -6188,28 +6356,7 @@ class LiveTPUv3Engine:
 
         tail_snap: SubPageTailSnapshot | None = None
         if tail_host is not None:
-            kp_d, vp_d, ks_d, vs_d = tail_host[:4]
-            tail_len = total % BLOCKSPEC_PAGE_SIZE
-            if len(tail_host) == 8:
-                dkp_d, dvp_d, dks_d, dvs_d = tail_host[4:]
-                ds_kw: dict[str, Any] = {
-                    "dspark_k_tail": dkp_d[..., :tail_len, :],
-                    "dspark_v_tail": dvp_d[..., :tail_len, :],
-                    "dspark_k_sc_tail": dks_d[..., :tail_len],
-                    "dspark_v_sc_tail": dvs_d[..., :tail_len],
-                }
-            else:
-                ds_kw = {}
-            tail_snap = SubPageTailSnapshot.from_device(
-                k_tail=kp_d[..., :tail_len, :],
-                v_tail=vp_d[..., :tail_len, :],
-                k_sc_tail=ks_d[..., :tail_len],
-                v_sc_tail=vs_d[..., :tail_len],
-                tail_tokens=job.token_ids[total - tail_len :],
-                total_tokens=total,
-                boundary_snapshot=end_snap,
-                **ds_kw,
-            )
+            tail_snap = self._build_subpage_tail_from_extracted(tail_host, job.token_ids, end_snap)
         if self._async_snapshotter is not None:
             self._async_snapshotter.wait_for_hashes(job.cached_page_hashes)
 

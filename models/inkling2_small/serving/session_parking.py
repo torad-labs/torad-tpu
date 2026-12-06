@@ -108,6 +108,7 @@ class SubPageTailSnapshot:
     dspark_v_tail: Any = None
     dspark_k_sc_tail: Any = None
     dspark_v_sc_tail: Any = None
+    v_means_rot: Any = None
 
     def __post_init__(self) -> None:
         tokens = tuple(int(t) for t in self.tail_tokens)
@@ -144,6 +145,7 @@ class SubPageTailSnapshot:
             dspark_v_tail=self.dspark_v_tail,
             dspark_k_sc_tail=self.dspark_k_sc_tail,
             dspark_v_sc_tail=self.dspark_v_sc_tail,
+            v_means_rot=self.v_means_rot,
         )
 
     @property
@@ -162,6 +164,7 @@ class SubPageTailSnapshot:
             + estimate_payload_nbytes(self.dspark_v_tail)
             + estimate_payload_nbytes(self.dspark_k_sc_tail)
             + estimate_payload_nbytes(self.dspark_v_sc_tail)
+            + estimate_payload_nbytes(self.v_means_rot)
             + 8 * self.tail_len
         )
 
@@ -184,6 +187,7 @@ class SubPageTailSnapshot:
         dspark_v_tail: Any = None,
         dspark_k_sc_tail: Any = None,
         dspark_v_sc_tail: Any = None,
+        v_means_rot: Any = None,
     ) -> "SubPageTailSnapshot":
         """Copy (possibly device-resident) arrays into detached host RAM and build the snapshot."""
         return cls(
@@ -198,6 +202,7 @@ class SubPageTailSnapshot:
             dspark_v_tail=None if dspark_v_tail is None else copy_payload_to_host(dspark_v_tail),
             dspark_k_sc_tail=None if dspark_k_sc_tail is None else copy_payload_to_host(dspark_k_sc_tail),
             dspark_v_sc_tail=None if dspark_v_sc_tail is None else copy_payload_to_host(dspark_v_sc_tail),
+            v_means_rot=None if v_means_rot is None else copy_payload_to_host(v_means_rot),
         )
 
 

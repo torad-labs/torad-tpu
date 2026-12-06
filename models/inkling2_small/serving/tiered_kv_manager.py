@@ -73,7 +73,8 @@ DEFAULT_MAX_HOST_BYTES: int = 256 * 1024**3
 KV_MODE_INT8 = "int8"
 KV_MODE_INT4 = "int4"
 KV_MODE_HYBRID_INT4 = "hybrid_int4"
-KV_MODES = (KV_MODE_INT8, KV_MODE_INT4, KV_MODE_HYBRID_INT4)
+KV_MODE_K8V4_FOR = "k8v4_for"
+KV_MODES = (KV_MODE_INT8, KV_MODE_INT4, KV_MODE_HYBRID_INT4, KV_MODE_K8V4_FOR)
 INT4_CODEC_NIBBLE = "nibble"
 SCALE_LAYOUT_1X = "1x"
 
@@ -125,6 +126,7 @@ __all__ = [
     "KV_MODE_HYBRID_INT4",
     "KV_MODE_INT4",
     "KV_MODE_INT8",
+    "KV_MODE_K8V4_FOR",
     "KV_MODES",
     "SCALE_LAYOUT_1X",
     "check_kv_format",
@@ -283,18 +285,23 @@ def page_bytes_per_chip(
     num_kv_heads: int = NUM_KV_HEADS,
     page_size: int = BLOCKSPEC_PAGE_SIZE,
     head_dim: int = HEAD_DIM,
+    v_dtype: str | None = None,
+    include_v_means_rot: bool = False,
     include_dspark_global: bool = False,
 ) -> int:
-    """Bytes one Tier-2 page occupies per chip (K+V plus 1x bf16 scales, plus optional DSpark Layer-2 INT8)."""
-    elem = 1 if kv_dtype == "int8" else 0.5
-    kv = 2 * num_layers * num_kv_heads * page_size * head_dim * elem
+    """Bytes one Tier-2 page occupies per chip (K+V plus 1x bf16 scales, optional FoR means & DSpark)."""
+    k_elem = 1 if kv_dtype == "int8" else 0.5
+    eff_v_dtype = kv_dtype if v_dtype is None else v_dtype
+    v_elem = 1 if eff_v_dtype == "int8" else 0.5
+    kv = num_layers * num_kv_heads * page_size * head_dim * (k_elem + v_elem)
     scales = 2 * num_layers * num_kv_heads * page_size * 2  # bf16
+    vm_bytes = (num_layers * num_kv_heads * head_dim * 2) if include_v_means_rot else 0
     extra = (
         (2 * num_kv_heads * page_size * head_dim + 2 * num_kv_heads * page_size * 2)
         if include_dspark_global
         else 0
     )
-    return int(kv + scales + extra)
+    return int(kv + scales + vm_bytes + extra)
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +327,8 @@ class HostPinnedKVPoolV3:
         num_kv_heads: int = NUM_KV_HEADS,
         head_dim: int = HEAD_DIM,
         kv_dtype: str = "int8",
+        v_dtype: str | None = None,
+        include_v_means_rot: bool = False,
         max_host_pages: int | None = None,
         max_host_bytes: int = DEFAULT_MAX_HOST_BYTES,
         use_pinned_host: bool | None = None,
@@ -328,6 +337,9 @@ class HostPinnedKVPoolV3:
     ) -> None:
         if kv_dtype not in ("int8", "int4"):
             raise ValueError(f"kv_dtype must be 'int8' or 'int4', got {kv_dtype!r}")
+        eff_v_dtype = kv_dtype if v_dtype is None else v_dtype
+        if eff_v_dtype not in ("int8", "int4"):
+            raise ValueError(f"v_dtype must be 'int8' or 'int4', got {v_dtype!r}")
         if not 1 <= num_chips <= 8:
             raise ValueError(f"num_chips must be in [1, 8], got {num_chips}")
         self.num_chips = int(num_chips)
@@ -336,6 +348,9 @@ class HostPinnedKVPoolV3:
         self.num_kv_heads = int(num_kv_heads)
         self.head_dim = int(head_dim)
         self.kv_dtype = kv_dtype
+        self.k_dtype = kv_dtype
+        self.v_dtype = eff_v_dtype
+        self.include_v_means_rot = bool(include_v_means_rot)
         self.include_dspark_global = bool(include_dspark_global)
         self.bytes_per_page_per_chip = page_bytes_per_chip(
             kv_dtype,
@@ -343,6 +358,8 @@ class HostPinnedKVPoolV3:
             num_kv_heads=num_kv_heads,
             page_size=page_size,
             head_dim=head_dim,
+            v_dtype=self.v_dtype,
+            include_v_means_rot=self.include_v_means_rot,
             include_dspark_global=self.include_dspark_global,
         )
         self.bytes_per_page = self.bytes_per_page_per_chip * self.num_chips
@@ -451,13 +468,14 @@ class HostPinnedKVPoolV3:
     # ----------------------------------------------------------------
     # page IO
     # ----------------------------------------------------------------
-    def _prepare_kv(self, arr, name: str):
+    def _prepare_kv(self, arr, name: str, *, target_dtype: str | None = None):
+        tdt = self.kv_dtype if target_dtype is None else target_dtype
         a = np.asarray(np.asarray(arr))  # device -> host buffer
         if _is_int4_dtype(a.dtype):
-            if self.kv_dtype != "int4":
+            if tdt != "int4":
                 raise ValueError(f"{name}: int4 data into an int8 pool")
             a = pack_int4_nibbles(a)
-        elif self.kv_dtype == "int4":
+        elif tdt == "int4":
             if a.dtype == np.uint8 and a.shape[-1] == self.head_dim // 2:
                 return np.ascontiguousarray(a)  # already nibble-packed
             raise ValueError(f"{name}: expected int4 values or packed uint8 for int4 pool, got {a.dtype}")
@@ -466,7 +484,8 @@ class HostPinnedKVPoolV3:
         return np.ascontiguousarray(a)
 
     def write_page(self, slot: int, page: KVPage) -> None:
-        k, v = self._prepare_kv(page.k, "k"), self._prepare_kv(page.v, "v")
+        k = self._prepare_kv(page.k, "k", target_dtype=self.k_dtype)
+        v = self._prepare_kv(page.v, "v", target_dtype=self.v_dtype)
         ks = np.asarray(page.k_scales)
         vs = np.asarray(page.v_scales)
         if ks.ndim != k.ndim - 1 or vs.ndim != v.ndim - 1:
@@ -474,6 +493,14 @@ class HostPinnedKVPoolV3:
                 f"scales must be 1x (shape (..., num_layers, heads, page)); "
                 f"got {ks.shape} for k and {vs.shape} for v (k is {k.shape})"
             )
+        vm: np.ndarray | None = None
+        if page.v_means_rot is not None:
+            vm_raw = np.asarray(page.v_means_rot)
+            if vm_raw.ndim == k.ndim and vm_raw.shape[-2] == 8:
+                vm_raw = pack_kv_scales_1x(vm_raw, verify=False)
+            vm = np.ascontiguousarray(vm_raw)
+        elif self.include_v_means_rot:
+            raise ValueError("k8v4_for host KV pool requires v_means_rot on KVPage")
         has_ds = (
             page.dspark_k is not None
             and page.dspark_v is not None
@@ -506,6 +533,7 @@ class HostPinnedKVPoolV3:
                 dspark_v=None if dv is None else jax.device_put(dv, self._pinned_sharding),
                 dspark_k_scales=None if dks is None else jax.device_put(dks, self._pinned_sharding),
                 dspark_v_scales=None if dvs is None else jax.device_put(dvs, self._pinned_sharding),
+                v_means_rot=None if vm is None else jax.device_put(vm, self._pinned_sharding),
             )
         else:
             stored = _stored(
@@ -517,6 +545,7 @@ class HostPinnedKVPoolV3:
                 dspark_v=None if dv is None else np.array(dv, copy=True),
                 dspark_k_scales=None if dks is None else np.array(dks, copy=True),
                 dspark_v_scales=None if dvs is None else np.array(dvs, copy=True),
+                v_means_rot=None if vm is None else np.array(vm, copy=True),
             )
         with self._lock:
             self._slots[slot] = stored
@@ -534,6 +563,7 @@ class HostPinnedKVPoolV3:
             dspark_v=None if stored.dspark_v is None else np.asarray(stored.dspark_v),
             dspark_k_scales=None if stored.dspark_k_scales is None else np.asarray(stored.dspark_k_scales),
             dspark_v_scales=None if stored.dspark_v_scales is None else np.asarray(stored.dspark_v_scales),
+            v_means_rot=None if stored.v_means_rot is None else np.asarray(stored.v_means_rot),
             kv_mode=desc["kv_mode"],
             fwht_rotated=desc["fwht_rotated"],
             int4_codec=desc["int4_codec"],
@@ -549,6 +579,7 @@ class HostPinnedKVPoolV3:
             v=np.asarray(stored.v)[:, layer_idx],
             k_scales=np.asarray(stored.k_scales)[:, layer_idx],
             v_scales=np.asarray(stored.v_scales)[:, layer_idx],
+            v_means_rot=None if stored.v_means_rot is None else np.asarray(stored.v_means_rot)[:, layer_idx],
             kv_mode=stored.kv_mode,
             fwht_rotated=stored.fwht_rotated,
             int4_codec=stored.int4_codec,
@@ -668,6 +699,10 @@ class TieredKVManagerV3:
         self.kv_descriptor = kv_format_from_kwargs(
             kv_mode, fwht_rotated, int4_codec, scale_layout, kv_dtype_fallback=kv_dtype
         )
+        is_k8v4 = self.kv_descriptor["kv_mode"] == KV_MODE_K8V4_FOR
+        self.k_dtype = "int8" if is_k8v4 else kv_dtype
+        self.v_dtype = "int4" if is_k8v4 else kv_dtype
+        self.include_v_means_rot = is_k8v4
         self.ttl_hot_s = float(ttl_hot_s)
         self.ttl_warm_s = float(ttl_warm_s)
         self._on_hbm_page_demoted = on_hbm_page_demoted
@@ -704,7 +739,9 @@ class TieredKVManagerV3:
             num_layers=num_layers,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
-            kv_dtype=kv_dtype,
+            kv_dtype=self.k_dtype,
+            v_dtype=self.v_dtype,
+            include_v_means_rot=self.include_v_means_rot,
             max_host_pages=max_host_pages,
             max_host_bytes=max_host_bytes,
             use_pinned_host=use_pinned_host,
@@ -832,13 +869,21 @@ class TieredKVManagerV3:
         np_page = page if isinstance(page, KVPage) else KVPage(**page)
         np_page = np_page.as_numpy()
         out: dict[str, np.ndarray] = {}
-        k_arr = self.host_pool._prepare_kv(np_page.k, "k")
-        v_arr = self.host_pool._prepare_kv(np_page.v, "v")
+        k_arr = self.host_pool._prepare_kv(np_page.k, "k", target_dtype=self.k_dtype)
+        v_arr = self.host_pool._prepare_kv(np_page.v, "v", target_dtype=self.v_dtype)
         for fname, other in (("k_scales", k_arr), ("v_scales", v_arr)):
             sc = np.asarray(getattr(np_page, fname))
             if sc.ndim == other.ndim:  # device 8x form (row 0 active) -> pack to 1x
                 sc = pack_kv_scales_1x(sc, verify=False)
             out[fname] = np.ascontiguousarray(sc)
+        vm_arr: np.ndarray | None = None
+        if np_page.v_means_rot is not None:
+            vm_raw = np.asarray(np_page.v_means_rot)
+            if vm_raw.ndim == k_arr.ndim and vm_raw.shape[-2] == 8:
+                vm_raw = pack_kv_scales_1x(vm_raw, verify=False)
+            vm_arr = np.ascontiguousarray(vm_raw)
+        elif self.include_v_means_rot:
+            raise ValueError("k8v4_for KVPage must carry v_means_rot")
         dk = dv = dks = dvs = None
         if (
             np_page.dspark_k is not None
@@ -865,7 +910,7 @@ class TieredKVManagerV3:
             dspark_v=dv,
             dspark_k_scales=dks,
             dspark_v_scales=dvs,
-            v_means_rot=np_page.v_means_rot,
+            v_means_rot=vm_arr,
             kv_mode=np_page.kv_mode,
             fwht_rotated=np_page.fwht_rotated,
             int4_codec=np_page.int4_codec,
@@ -874,18 +919,40 @@ class TieredKVManagerV3:
         return self._stamp_page_format(page)
 
     def _empty_hbm_page(self, phys: int) -> KVPage:
-        zeros_kv = np.zeros(
+        zeros_k = np.zeros(
             (
                 self.num_chips,
                 self.num_layers,
                 self.num_kv_heads,
                 self.page_size,
-                self.head_dim if self.kv_dtype == "int8" else self.head_dim // 2,
+                self.head_dim if self.k_dtype == "int8" else self.head_dim // 2,
             ),
-            dtype=np.int8 if self.kv_dtype == "int8" else np.uint8,
+            dtype=np.int8 if self.k_dtype == "int8" else np.uint8,
+        )
+        zeros_v = np.zeros(
+            (
+                self.num_chips,
+                self.num_layers,
+                self.num_kv_heads,
+                self.page_size,
+                self.head_dim if self.v_dtype == "int8" else self.head_dim // 2,
+            ),
+            dtype=np.int8 if self.v_dtype == "int8" else np.uint8,
         )
         zeros_sc = np.zeros((self.num_chips, self.num_layers, self.num_kv_heads, self.page_size), dtype=BF16)
-        page = KVPage(k=zeros_kv.copy(), v=zeros_kv.copy(), k_scales=zeros_sc.copy(), v_scales=zeros_sc.copy())
+        zeros_vm = (
+            np.zeros((self.num_chips, self.num_layers, self.num_kv_heads, self.head_dim), dtype=BF16)
+            if self.include_v_means_rot
+            else None
+        )
+        page = KVPage(
+            k=zeros_k,
+            v=zeros_v,
+            k_scales=zeros_sc.copy(),
+            v_scales=zeros_sc.copy(),
+            v_means_rot=zeros_vm,
+            **self.kv_descriptor,
+        )
         self._hbm[phys] = page
         return page
 
@@ -1308,6 +1375,8 @@ class TieredKVManagerV3:
                             target.v[:, g] = np.asarray(src.v)
                             target.k_scales[:, g] = np.asarray(src.k_scales)
                             target.v_scales[:, g] = np.asarray(src.v_scales)
+                            if src.v_means_rot is not None and target.v_means_rot is not None:
+                                target.v_means_rot[:, g] = np.asarray(src.v_means_rot)
                 except Exception as exc:
                     print(
                         f"[tiered_kv] layerwise stream failed at layer {g}: {type(exc).__name__}: {exc}",

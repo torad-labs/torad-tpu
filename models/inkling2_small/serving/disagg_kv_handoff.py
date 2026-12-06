@@ -43,7 +43,9 @@ from models.inkling2_small.serving.session_parking import (
 )
 from models.inkling2_small.serving.tiered_kv_manager import (
     KVPage,
+    KV_MODE_K8V4_FOR,
     TieredKVManagerV3,
+    check_kv_format,
     pack_int4_nibbles,
     pack_kv_scales_1x,
     unpack_int4_nibbles,
@@ -83,38 +85,47 @@ def _json_bytes(value: Any) -> bytes:
 
 
 def encode_kv_page_wire(page_hash: bytes, page: KVPage, *, compress_level: int = 0) -> bytes:
-    """Frame one page, packing logical int4 and byte-identical scale sublanes."""
+    """Frame one page, packing logical int4, optional FoR means, and byte-identical scale sublanes."""
     if not isinstance(page_hash, bytes) or not 1 <= len(page_hash) <= 255:
         raise ValueError("page hash must contain 1 to 255 bytes")
     k, v, k_sc, v_sc = (np.asarray(getattr(page, name)) for name in _ARRAY_FIELDS)
     if (
-        k.ndim == 0 or k.shape != v.shape or k.dtype != v.dtype
-        or k.dtype.name not in _KV_DTYPES or not all(k.shape)
+        k.ndim == 0 or v.ndim != k.ndim or k.shape[:-1] != v.shape[:-1]
+        or k.dtype.name not in _KV_DTYPES or v.dtype.name not in _KV_DTYPES
+        or not all(k.shape) or not all(v.shape)
     ):
         raise ValueError("incompatible K/V page tensors")
-    shape = k.shape
+    k_shape, v_shape = k.shape, v.shape
+    scale_prefix = k_shape[:-1]
     flags = 0
     scales = []
     for flag, sc in ((2, k_sc), (4, v_sc)):
         if sc.dtype != _BF16:
             raise ValueError("KV scales must use bfloat16")
-        if sc.shape == shape[:-2] + (8,) + shape[-2:-1] and sc.ndim == k.ndim:
+        if sc.shape == scale_prefix[:-1] + (8,) + scale_prefix[-1:] and sc.ndim == k.ndim:
             # Compare the bits, not bf16 values (NaN payloads and signed zero matter).
             lanes = sc.view(np.uint16)
             if not np.all(lanes == lanes[..., :1, :]):
                 raise ValueError("KV scale sublanes are not byte-identical")
             sc = pack_kv_scales_1x(sc, verify=False)
             flags |= flag
-        if sc.shape != shape[:-1]:
+        if sc.shape != scale_prefix:
             raise ValueError("incompatible KV scale tensor shape")
         scales.append(sc.astype(_BF16.newbyteorder("<"), copy=False))
     if k.dtype == _INT4:
-        if shape[-1] % 2:
-            raise ValueError("int4 page width must be even")
-        k, v = pack_int4_nibbles(k), pack_int4_nibbles(v)
-        dtype_name = "int4"
+        if k_shape[-1] % 2:
+            raise ValueError("int4 K page width must be even")
+        k = pack_int4_nibbles(k)
+        k_dtype_name = "int4"
     else:
-        dtype_name = k.dtype.name
+        k_dtype_name = k.dtype.name
+    if v.dtype == _INT4:
+        if v_shape[-1] % 2:
+            raise ValueError("int4 V page width must be even")
+        v = pack_int4_nibbles(v)
+        v_dtype_name = "int4"
+    else:
+        v_dtype_name = v.dtype.name
 
     tensors: list[np.ndarray] = [k, v, *scales]
     dspark_shape: list[int] | None = None
@@ -139,6 +150,29 @@ def encode_kv_page_wire(page_hash: bytes, page: KVPage, *, compress_level: int =
         tensors.extend([dk, dv, dks, dvs])
         dspark_shape = list(dk.shape)
         flags |= 8
+
+    vm_shape: list[int] | None = None
+    raw_vm = getattr(page, "v_means_rot", None)
+    if raw_vm is not None:
+        vm = np.asarray(raw_vm)
+        if vm.ndim == k.ndim and vm.shape[-2] == 8:
+            vm = pack_kv_scales_1x(vm, verify=False)
+        if vm.dtype != _BF16 or vm.ndim != k.ndim - 1 or not all(vm.shape):
+            raise ValueError("incompatible v_means_rot tensor")
+        vm = vm.astype(_BF16.newbyteorder("<"), copy=False)
+        tensors.append(vm)
+        vm_shape = list(vm.shape)
+    elif getattr(page, "kv_mode", None) == KV_MODE_K8V4_FOR:
+        raise ValueError("k8v4_for KVPage wire encoding requires v_means_rot")
+
+    fmt = page.format_descriptor()
+    has_fmt = any(val is not None for val in fmt.values())
+    use_extended = (
+        k_dtype_name != v_dtype_name
+        or k_shape != v_shape
+        or vm_shape is not None
+        or has_fmt
+    )
     if sum(arr.nbytes for arr in tensors) > _MAX_PAGE_BYTES:
         raise ValueError("KV page exceeds wire size limit")
     body = b"".join(arr.tobytes() for arr in tensors)
@@ -147,7 +181,23 @@ def encode_kv_page_wire(page_hash: bytes, page: KVPage, *, compress_level: int =
         if len(compressed) < len(body):
             body = compressed
             flags |= 1
-    header = _json_bytes([dtype_name, shape, dspark_shape] if dspark_shape is not None else [dtype_name, shape])
+    if use_extended:
+        flags |= 16
+        hdr_obj: dict[str, Any] = {
+            "k_dtype": k_dtype_name,
+            "v_dtype": v_dtype_name,
+            "k_shape": list(k_shape),
+            "v_shape": list(v_shape),
+        }
+        if dspark_shape is not None:
+            hdr_obj["dspark_shape"] = dspark_shape
+        if vm_shape is not None:
+            hdr_obj["v_means_rot_shape"] = vm_shape
+        if has_fmt:
+            hdr_obj["kv_format"] = fmt
+        header = _json_bytes(hdr_obj)
+    else:
+        header = _json_bytes([k_dtype_name, k_shape, dspark_shape] if dspark_shape is not None else [k_dtype_name, k_shape])
     payload = b"".join((_PAGE_HEADER.pack(_MAGIC_PAGE, flags, len(page_hash), len(header)),
                         page_hash, header, body))
     return payload + _U32.pack(zlib.crc32(payload))
@@ -161,63 +211,115 @@ def decode_kv_page_wire(raw: bytes) -> tuple[bytes, KVPage]:
 def _decode_page(
     raw: memoryview, *, expected_shape: tuple[int, ...] | None = None,
     expected_dtype: str | None = None,
+    expected_v_dtype: str | None = None,
     expected_dspark_shape: tuple[int, ...] | None = None,
+    expected_kv_descriptor: dict[str, Any] | None = None,
 ) -> tuple[bytes, KVPage]:
     payload = _crc_payload(raw, minimum=_PAGE_HEADER.size)
     magic, flags, hash_len, header_len = _PAGE_HEADER.unpack_from(payload)
     hash_end = _PAGE_HEADER.size + hash_len
     header_end = hash_end + header_len
-    if magic != _MAGIC_PAGE or flags & ~15 or not hash_len or header_end > len(payload):
+    if magic != _MAGIC_PAGE or flags & ~31 or not hash_len or header_end > len(payload):
         raise ValueError("invalid KV page header")
+
+    def _valid_dims(dims: Any, label: str) -> tuple[int, ...]:
+        if not isinstance(dims, list) or not dims or len(dims) > 8:
+            raise ValueError(f"invalid {label} dimensions")
+        if any(type(n) is not int or n <= 0 for n in dims):
+            raise ValueError(f"invalid {label} dimensions")
+        return tuple(dims)
+
     try:
         parsed = json.loads(bytes(payload[hash_end:header_end]))
         has_dspark = bool(flags & 8)
-        if has_dspark:
-            dtype_name, dims, ds_dims = parsed
+        is_extended = bool(flags & 16)
+        hdr_fmt: dict[str, Any] | None = None
+        vm_shape: tuple[int, ...] | None = None
+        if is_extended:
+            if not isinstance(parsed, dict):
+                raise ValueError("invalid extended KV page header")
+            k_dtype_name = parsed["k_dtype"]
+            v_dtype_name = parsed["v_dtype"]
+            k_shape = _valid_dims(parsed["k_shape"], "K page")
+            v_shape = _valid_dims(parsed["v_shape"], "V page")
+            ds_shape = _valid_dims(parsed["dspark_shape"], "DSpark page") if has_dspark else None
+            if "v_means_rot_shape" in parsed:
+                vm_shape = _valid_dims(parsed["v_means_rot_shape"], "v_means_rot")
+            if "kv_format" in parsed:
+                if not isinstance(parsed["kv_format"], dict):
+                    raise ValueError("invalid kv_format header")
+                hdr_fmt = parsed["kv_format"]
         else:
-            dtype_name, dims = parsed
-            ds_dims = None
-        dtype = _KV_DTYPES[dtype_name]
-        if not isinstance(dims, list) or not dims or len(dims) > 8:
-            raise ValueError("invalid page dimensions")
-        if any(type(n) is not int or n <= 0 for n in dims):
-            raise ValueError("invalid page dimensions")
-        shape = tuple(dims)
-        ds_shape = None
-        if has_dspark:
-            if not isinstance(ds_dims, list) or not ds_dims or len(ds_dims) > 8:
-                raise ValueError("invalid DSpark page dimensions")
-            if any(type(n) is not int or n <= 0 for n in ds_dims):
-                raise ValueError("invalid DSpark page dimensions")
-            ds_shape = tuple(ds_dims)
-        if dtype == _INT4 and shape[-1] % 2:
-            raise ValueError("invalid int4 page width")
-        if flags & 6 and len(shape) < 3:
+            if has_dspark:
+                k_dtype_name, dims, ds_dims = parsed
+            else:
+                k_dtype_name, dims = parsed
+                ds_dims = None
+            v_dtype_name = k_dtype_name
+            k_shape = _valid_dims(dims, "page")
+            v_shape = k_shape
+            ds_shape = _valid_dims(ds_dims, "DSpark page") if has_dspark else None
+        k_dtype = _KV_DTYPES[k_dtype_name]
+        v_dtype = _KV_DTYPES[v_dtype_name]
+        if len(k_shape) != len(v_shape) or k_shape[:-1] != v_shape[:-1]:
+            raise ValueError("incompatible K/V page dimensions")
+        if k_dtype == _INT4 and k_shape[-1] % 2:
+            raise ValueError("invalid int4 K page width")
+        if v_dtype == _INT4 and v_shape[-1] % 2:
+            raise ValueError("invalid int4 V page width")
+        if flags & 6 and len(k_shape) < 3:
             raise ValueError("invalid replicated scale dimensions")
+        if vm_shape is not None and len(vm_shape) != len(k_shape) - 1:
+            raise ValueError("invalid v_means_rot dimensions")
+        eff_expected_v = expected_dtype if expected_v_dtype is None else expected_v_dtype
         if expected_shape is not None:
-            expected_wire_shape = expected_shape
-            if expected_dtype == "int4" and dtype_name == "uint8":
-                expected_wire_shape = expected_shape[:-1] + (expected_shape[-1] // 2,)
+            exp_k_shape = (
+                expected_shape[:-1] + (expected_shape[-1] // 2,)
+                if (expected_dtype == "int4" and k_dtype_name == "uint8")
+                else expected_shape
+            )
+            exp_v_shape = (
+                expected_shape[:-1] + (expected_shape[-1] // 2,)
+                if (eff_expected_v == "int4" and v_dtype_name == "uint8")
+                else expected_shape
+            )
             if (
-                shape != expected_wire_shape
-                or (expected_dtype == "int8" and dtype_name != "int8")
-                or (expected_dtype == "int4" and dtype_name not in ("int4", "uint8"))
+                k_shape != exp_k_shape
+                or v_shape != exp_v_shape
+                or (expected_dtype == "int8" and k_dtype_name != "int8")
+                or (expected_dtype == "int4" and k_dtype_name not in ("int4", "uint8"))
+                or (eff_expected_v == "int8" and v_dtype_name != "int8")
+                or (eff_expected_v == "int4" and v_dtype_name not in ("int4", "uint8"))
             ):
                 raise ValueError("KV page is incompatible with the target tier")
         if has_dspark and expected_dspark_shape is not None and ds_shape != expected_dspark_shape:
             raise ValueError("DSpark KV page geometry is incompatible with the target tier")
+        if expected_kv_descriptor is not None:
+            if hdr_fmt is not None:
+                check_kv_format(hdr_fmt, expected_kv_descriptor, what="KV page wire frame")
+            elif expected_kv_descriptor["kv_mode"] != "int8" or expected_kv_descriptor["fwht_rotated"]:
+                raise ValueError("KV page wire frame missing kv_format descriptor")
+            if expected_kv_descriptor["kv_mode"] == KV_MODE_K8V4_FOR:
+                if vm_shape is None:
+                    raise ValueError("k8v4_for KV page wire frame missing v_means_rot")
+                if expected_shape is not None and vm_shape != expected_shape[:-2] + (expected_shape[-1],):
+                    raise ValueError("k8v4_for v_means_rot geometry is incompatible with the target tier")
     except (TypeError, KeyError, RecursionError) as exc:
         raise ValueError("invalid KV page metadata") from exc
 
-    n = math.prod(shape)
-    kv_bytes = n // 2 if dtype == _INT4 else n
-    scale_shape = shape[:-1]
+    k_n = math.prod(k_shape)
+    v_n = math.prod(v_shape)
+    k_bytes = k_n // 2 if k_dtype == _INT4 else k_n
+    v_bytes = v_n // 2 if v_dtype == _INT4 else v_n
+    scale_shape = k_shape[:-1]
     scale_bytes = math.prod(scale_shape) * _BF16.itemsize
-    base_size = 2 * (kv_bytes + scale_bytes)
+    base_size = k_bytes + v_bytes + 2 * scale_bytes
     ds_kv_bytes = math.prod(ds_shape) if ds_shape is not None else 0
     ds_scale_shape = ds_shape[:-1] if ds_shape is not None else ()
     ds_scale_bytes = (math.prod(ds_scale_shape) * _BF16.itemsize) if ds_shape is not None else 0
-    size = base_size + (2 * (ds_kv_bytes + ds_scale_bytes) if ds_shape is not None else 0)
+    ds_total_bytes = 2 * (ds_kv_bytes + ds_scale_bytes) if ds_shape is not None else 0
+    vm_bytes = (math.prod(vm_shape) * _BF16.itemsize) if vm_shape is not None else 0
+    size = base_size + ds_total_bytes + vm_bytes
     if size > _MAX_PAGE_BYTES:
         raise ValueError("KV page exceeds wire size limit")
     body: bytes | memoryview = payload[header_end:]
@@ -232,12 +334,11 @@ def _decode_page(
     if len(body) != size:
         raise ValueError("invalid KV page length")
 
-    packed_shape = shape[:-1] + (shape[-1] // 2,) if dtype == _INT4 else shape
-
-    def read_kv(offset):
-        arr = np.frombuffer(body[offset:offset + kv_bytes], dtype="u1" if dtype == _INT4 else dtype)
+    def read_kv(offset: int, nbytes: int, shp: tuple[int, ...], dt: np.dtype):
+        packed_shape = shp[:-1] + (shp[-1] // 2,) if dt == _INT4 else shp
+        arr = np.frombuffer(body[offset:offset + nbytes], dtype="u1" if dt == _INT4 else dt)
         arr = arr.reshape(packed_shape)
-        return unpack_int4_nibbles(arr, out_dtype=_INT4) if dtype == _INT4 else arr.copy()
+        return unpack_int4_nibbles(arr, out_dtype=_INT4) if dt == _INT4 else arr.copy()
 
     def read_scale(offset, flag):
         sc = np.frombuffer(body[offset:offset + scale_bytes], dtype=_BF16.newbyteorder("<"))
@@ -260,10 +361,27 @@ def _decode_page(
             body[ds_sc_off + ds_scale_bytes : ds_sc_off + 2 * ds_scale_bytes], dtype=_BF16.newbyteorder("<")
         ).reshape(ds_scale_shape).astype(_BF16, copy=True)
 
+    vm = None
+    if vm_shape is not None:
+        vm_off = base_size + ds_total_bytes
+        vm = np.frombuffer(
+            body[vm_off : vm_off + vm_bytes], dtype=_BF16.newbyteorder("<")
+        ).reshape(vm_shape).astype(_BF16, copy=True)
+
+    fmt_kw = {
+        "kv_mode": hdr_fmt.get("kv_mode") if hdr_fmt else None,
+        "fwht_rotated": hdr_fmt.get("fwht_rotated") if hdr_fmt else None,
+        "int4_codec": hdr_fmt.get("int4_codec") if hdr_fmt else None,
+        "scale_layout": hdr_fmt.get("scale_layout") if hdr_fmt else None,
+    }
     return bytes(payload[_PAGE_HEADER.size:hash_end]), KVPage(
-        read_kv(0), read_kv(kv_bytes),
-        read_scale(2 * kv_bytes, 2), read_scale(2 * kv_bytes + scale_bytes, 4),
+        read_kv(0, k_bytes, k_shape, k_dtype),
+        read_kv(k_bytes, v_bytes, v_shape, v_dtype),
+        read_scale(k_bytes + v_bytes, 2),
+        read_scale(k_bytes + v_bytes + scale_bytes, 4),
         dspark_k=dk, dspark_v=dv, dspark_k_scales=dks, dspark_v_scales=dvs,
+        v_means_rot=vm,
+        **fmt_kw,
     )
 
 
@@ -346,6 +464,7 @@ class _Turn:
     boundary: _Boundary | None
     aligned: _Boundary | None
     tail: SubPageTailSnapshot | None
+    kv_format: dict[str, Any] | None = None
 
 
 def _metadata(turn: _Turn) -> bytes:
@@ -366,7 +485,7 @@ def _metadata(turn: _Turn) -> bytes:
     boundary = add(turn.boundary)
     aligned = add(turn.aligned)
     tail = turn.tail
-    return _json_bytes({
+    payload_meta: dict[str, Any] = {
         "id": d.handoff_id, "session": d.session_id, "source": d.source_replica_id,
         "reason": d.reason, "tokens": d.tokens, "pages": [h.hex() for h in d.page_hashes],
         "first": d.first_token_id, "created": d.created_at,
@@ -379,9 +498,17 @@ def _metadata(turn: _Turn) -> bytes:
                 if tail.dspark_k_tail is not None
                 else {}
             ),
+            **(
+                {"v_means_rot": _encode_value(tail.v_means_rot)}
+                if getattr(tail, "v_means_rot", None) is not None
+                else {}
+            ),
         },
         "snapshots": snapshots,
-    })
+    }
+    if turn.kv_format is not None:
+        payload_meta["kv_format"] = dict(turn.kv_format)
+    return _json_bytes(payload_meta)
 
 
 def _turn_from_metadata(raw: memoryview, page_size: int) -> _Turn:
@@ -420,6 +547,8 @@ def _turn_from_metadata(raw: memoryview, page_size: int) -> _Turn:
             arrays = tuple(_decode_value(a) for a in m["tail"]["arrays"])
             ds_raw = m["tail"].get("dspark_arrays")
             ds_arrays = tuple(_decode_value(a) for a in ds_raw) if ds_raw is not None else (None, None, None, None)
+            vm_raw = m["tail"].get("v_means_rot")
+            vm_tail = _decode_value(vm_raw) if vm_raw is not None else None
             tail = SubPageTailSnapshot(
                 *arrays,
                 tokens[aligned_len:],
@@ -429,8 +558,12 @@ def _turn_from_metadata(raw: memoryview, page_size: int) -> _Turn:
                 dspark_v_tail=ds_arrays[1],
                 dspark_k_sc_tail=ds_arrays[2],
                 dspark_v_sc_tail=ds_arrays[3],
+                v_means_rot=vm_tail,
             )
-        turn = _Turn(d, boundary, aligned, tail)
+        kv_format = m.get("kv_format")
+        if kv_format is not None and not isinstance(kv_format, dict):
+            raise ValueError("invalid kv_format in handoff metadata")
+        turn = _Turn(d, boundary, aligned, tail, kv_format=kv_format)
         _validate_turn(turn, page_size)
         return turn
     except (KeyError, AttributeError, TypeError, OverflowError, RecursionError, IndexError) as exc:
@@ -514,10 +647,17 @@ class DisaggKVHandoffEndpointV3:
             if len(self._sessions) > max(1, self.prefix_cache.max_parked_turns):
                 self._sessions.popitem(last=False)
 
-    def filter_missing_page_hashes(self, candidate_hashes: Sequence[bytes]) -> list[bytes]:
-        """Negotiate only absent payloads; a tier-only page can be promoted locally."""
+    def filter_missing_page_hashes(
+        self,
+        candidate_hashes: Sequence[bytes],
+        *,
+        source_kv_format: dict[str, Any] | None = None,
+    ) -> list[bytes]:
+        """Negotiate only absent payloads; rejects mismatched KV formats when negotiated."""
         with self._lock:
             tier, cache = self.tiered_kv, self.prefix_cache
+            if source_kv_format is not None:
+                check_kv_format(source_kv_format, tier.kv_descriptor, what="KV handoff negotiation")
             missing = []
             for h in dict.fromkeys(candidate_hashes):
                 # In the shared physical namespace a matching live page ID is
@@ -573,7 +713,7 @@ class DisaggKVHandoffEndpointV3:
             boundary = aligned
         d = SessionHandoffDescriptor(uuid.uuid4().hex, session_id, self.replica_id, reason,
                                      prompt, page_hashes, first_token_id, float(self._clock()))
-        turn = _Turn(d, boundary, aligned, tail)
+        turn = _Turn(d, boundary, aligned, tail, kv_format=dict(self.tiered_kv.kv_descriptor))
         _validate_turn(turn, cache.page_size)
         return turn
 
@@ -692,9 +832,21 @@ class DisaggKVHandoffEndpointV3:
         if meta_end > len(payload):
             raise ValueError("truncated handoff metadata")
         turn = _turn_from_metadata(payload[pos:meta_end], self.prefix_cache.page_size)
+        tier = self.tiered_kv
+        if turn.kv_format is not None:
+            check_kv_format(turn.kv_format, tier.kv_descriptor, what="handoff bundle")
+        elif tier.kv_descriptor["kv_mode"] != "int8" or tier.kv_descriptor["fwht_rotated"]:
+            raise ValueError(
+                f"handoff bundle missing kv_format metadata for {tier.kv_descriptor['kv_mode']!r}"
+            )
+        if (
+            tier.kv_descriptor["kv_mode"] == KV_MODE_K8V4_FOR
+            and turn.tail is not None
+            and getattr(turn.tail, "v_means_rot", None) is None
+        ):
+            raise ValueError("k8v4_for sub-page handoff tail requires v_means_rot")
         chain = set(turn.descriptor.page_hashes)
         frames = {}
-        tier = self.tiered_kv
         shape = (tier.num_chips, tier.num_layers, tier.num_kv_heads, tier.page_size, tier.head_dim)
         dspark_shape = (tier.num_chips, 1, tier.num_kv_heads, tier.page_size, tier.head_dim)
         pos = meta_end
@@ -707,8 +859,10 @@ class DisaggKVHandoffEndpointV3:
             h, page = _decode_page(
                 payload[pos + _U32.size:end],
                 expected_shape=shape,
-                expected_dtype=tier.kv_dtype,
+                expected_dtype=getattr(tier, "k_dtype", tier.kv_dtype),
+                expected_v_dtype=getattr(tier, "v_dtype", tier.kv_dtype),
                 expected_dspark_shape=dspark_shape,
+                expected_kv_descriptor=tier.kv_descriptor,
             )
             if h not in chain or h in frames:
                 raise ValueError("unexpected or duplicate KV page in handoff bundle")

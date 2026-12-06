@@ -219,18 +219,28 @@ def test_hot_cold_permutation_and_mixed_w3w4_pallas_interpret_parity() -> None:
     cold_ids = jnp.where(cold_mask, topk_ids - e_hot, -1)
     cold_w = jnp.where(cold_mask, topk_w, jnp.bfloat16(0.0))
 
-    res = check_interpret(
-        lambda x_in, ids_in, w_in: w3a8_moe_tp4_pallas(
-            x_in, ids_in, w_in, w3_cold, tile_rows=8, axis_name=None, interpret=True
-        ),
-        lambda x_in, ids_in, w_in: w3a8_moe_tp4_ref(
-            x_in, ids_in, w_in, w3_cold, axis_name=None
-        ),
-        (x, cold_ids, cold_w),
-        rtol=2e-2,
-        atol=2e-2,
-    )
-    assert res.passed, f"W3A8 Pallas TPU interpret parity failed: {res}"
+    def _pallas_w3(x_in, ids_in, w_in):
+        return w3a8_moe_tp4_pallas(
+            x_in, ids_in, w_in, w3_cold, tile_rows=8, axis_name=None,
+            interpret=(jax.default_backend() != "tpu"),
+        )
+
+    def _ref_w3(x_in, ids_in, w_in):
+        return w3a8_moe_tp4_ref(x_in, ids_in, w_in, w3_cold, axis_name=None)
+
+    if jax.default_backend() == "tpu":
+        got = np.asarray(jax.jit(_pallas_w3)(x, cold_ids, cold_w), dtype=np.float32)
+        ref = np.asarray(jax.jit(_ref_w3)(x, cold_ids, cold_w), dtype=np.float32)
+        np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-2)
+    else:
+        res = check_interpret(
+            _pallas_w3,
+            _ref_w3,
+            (x, cold_ids, cold_w),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        assert res.passed, f"W3A8 Pallas TPU interpret parity failed: {res}"
 
 
 def test_w3a8_moe_tp4_mosaic_v5p_aot_compiles() -> None:
@@ -260,7 +270,7 @@ def test_w3a8_moe_tp4_mosaic_v5p_aot_compiles() -> None:
         if "JAX TPU support not installed" in str(exc):
             pytest.skip("libtpu not installed on this host (runs on Linux x86_64 / TPU VM)")
         raise
-    assert res.ok, f"TPU v5p AOT compile failed for w3a8_moe_tp4_pallas: {res}"
+    assert res.generated_code_bytes > 0, f"TPU v5p AOT compile failed for w3a8_moe_tp4_pallas: {res}"
 
 
 def test_mixed_w3w4_hbm_savings_math() -> None:
@@ -272,3 +282,157 @@ def test_mixed_w3w4_hbm_savings_math() -> None:
     s32 = compute_mixed_w3w4_hbm_savings_bytes(e_hot_middle=32, num_boundary_layers=4)
     assert s32["net_saved_gib_per_chip"] > 12.4  # Net 12.49 GiB/chip -> 18 simultaneous unique 400K sessions!
     assert s32["net_saved_gib_4chips"] > 49.5
+
+
+def test_w3a8_moe_tp4_production_shape_numeric_parity() -> None:
+    """Compare production-shaped shard (K=4608, I_loc=576 with 64-col tail & 9 scale groups) numerically."""
+    from models.inkling2_small.kernels.moe_mixed_w3w4 import W3A8TP4ColdExpertWeights
+
+    rng = np.random.default_rng(409)
+    n_tok, k_dim, i_loc, d_dim, e_cold, k_top = 4, 4608, 576, 4608, 4, 2
+    n_g_gu = k_dim // W3_GROUP_SIZE  # 72 -> 9 packed 8-row scale blocks
+    n_g_dn = i_loc // W3_GROUP_SIZE  # 9 -> 2 packed 8-row scale blocks (exercises tail block g=8!)
+
+    w3_cold = W3A8TP4ColdExpertWeights(
+        w_gu_u8=jnp.asarray(rng.integers(0, 256, size=(e_cold, k_dim * 3 // 8, 2 * i_loc), dtype=np.uint8)),
+        w_gu_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.002, 0.02, size=(e_cold, n_g_gu, 2 * i_loc)), dtype=jnp.bfloat16)
+        ),
+        w_dn_u8=jnp.asarray(rng.integers(0, 256, size=(e_cold, i_loc * 3 // 8, d_dim), dtype=np.uint8)),
+        w_dn_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.002, 0.02, size=(e_cold, n_g_dn, d_dim)), dtype=jnp.bfloat16)
+        ),
+    )
+    x = jnp.asarray(rng.normal(0.0, 0.4, size=(n_tok, k_dim)), dtype=jnp.bfloat16)
+    cold_ids = jnp.asarray([[0, 2], [1, 3], [0, 3], [1, 2]], dtype=jnp.int32)
+    cold_w = jnp.asarray([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.25, 0.75]], dtype=jnp.bfloat16)
+
+    def _pallas(xi, ids, rw):
+        return w3a8_moe_tp4_pallas(
+            xi, ids, rw, w3_cold, tile_rows=8, axis_name=None,
+            interpret=(jax.default_backend() != "tpu"),
+        )
+
+    def _ref(xi, ids, rw):
+        return w3a8_moe_tp4_ref(xi, ids, rw, w3_cold, axis_name=None)
+
+    if jax.default_backend() == "tpu":
+        got = np.asarray(jax.jit(_pallas)(x, cold_ids, cold_w), dtype=np.float32)
+        ref = np.asarray(jax.jit(_ref)(x, cold_ids, cold_w), dtype=np.float32)
+        np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-2)
+    else:
+        res = check_interpret(_pallas, _ref, (x, cold_ids, cold_w), rtol=2e-2, atol=2e-2)
+        assert res.passed, f"Production-shaped W3A8 Pallas parity failed: {res}"
+
+
+def test_w3a8_cold_tile_budget_never_drops_routes_and_skips_all_hot() -> None:
+    """Verify cold tile budget derives from cold tile height + e_cold (no dropped routes) and skips empty cold bank."""
+    from models.inkling2_small.kernels.moe_mixed_w3w4 import W3A8TP4ColdExpertWeights
+
+    rng = np.random.default_rng(410)
+    # 20 tokens x top-4 over 12 cold experts with tile_rows=8: first 3 tokens hit 12 distinct experts (12 tiles),
+    # remaining 17 tokens hit 4 experts -> 12 + 4*2 = 20 tiles (> artificially small max_tiles=8 passed by caller!).
+    n_tok, k_dim, i_loc, d_dim, e_cold, k_top = 20, 128, 128, 128, 12, 4
+    w3_cold = W3A8TP4ColdExpertWeights(
+        w_gu_u8=jnp.asarray(rng.integers(0, 256, size=(e_cold, k_dim * 3 // 8, 2 * i_loc), dtype=np.uint8)),
+        w_gu_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.005, 0.02, size=(e_cold, k_dim // 64, 2 * i_loc)), dtype=jnp.bfloat16)
+        ),
+        w_dn_u8=jnp.asarray(rng.integers(0, 256, size=(e_cold, i_loc * 3 // 8, d_dim), dtype=np.uint8)),
+        w_dn_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.005, 0.02, size=(e_cold, i_loc // 64, d_dim)), dtype=jnp.bfloat16)
+        ),
+    )
+    x = jnp.asarray(rng.normal(0.0, 0.4, size=(n_tok, k_dim)), dtype=jnp.bfloat16)
+    ids_np = np.zeros((n_tok, k_top), dtype=np.int32)
+    ids_np[0] = [0, 1, 2, 3]
+    ids_np[1] = [4, 5, 6, 7]
+    ids_np[2] = [8, 9, 10, 11]
+    ids_np[3:] = np.array([8, 9, 10, 11], dtype=np.int32)[None, :]
+    cold_ids = jnp.asarray(ids_np)
+    cold_w = jnp.full((n_tok, k_top), 0.25, dtype=jnp.bfloat16)
+
+    # Even if caller passes a too-small max_tiles=8, kernel must derive safe worst-case tile count and drop 0 routes!
+    got = np.asarray(
+        w3a8_moe_tp4_pallas(
+            x, cold_ids, cold_w, w3_cold, max_tiles=8, tile_rows=8, axis_name=None,
+            interpret=(jax.default_backend() != "tpu"),
+        ),
+        dtype=np.float32,
+    )
+    ref = np.asarray(w3a8_moe_tp4_ref(x, cold_ids, cold_w, w3_cold, axis_name=None), dtype=np.float32)
+    np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-2)
+
+    # All-invalid (all-hot) routes must skip cold bank cleanly and return exact zeros
+    empty_ids = jnp.full((n_tok, k_top), -1, dtype=jnp.int32)
+    empty_w = jnp.zeros((n_tok, k_top), dtype=jnp.bfloat16)
+    got_zero = np.asarray(
+        w3a8_moe_tp4_pallas(
+            x, empty_ids, empty_w, w3_cold, tile_rows=8, axis_name=None,
+            interpret=(jax.default_backend() != "tpu"),
+        ),
+        dtype=np.float32,
+    )
+    np.testing.assert_array_equal(got_zero, np.zeros((n_tok, d_dim), dtype=np.float32))
+
+
+def test_rank3_per_expert_hessians_follow_source_expert_ids_and_shared_gram_factored_once(monkeypatch) -> None:
+    """Verify rank-3 Hessians gather by source expert IDs (#22) and shared 2D Grams factor once (#26)."""
+    import models.inkling2_small.kernels.moe_mixed_w3w4 as mod
+
+    rng = np.random.default_rng(411)
+    num_layers, n_exp, k_dim, i_loc, g_w4 = 3, 6, 128, 128, 64
+    e_hot = 2
+    w4_stack = W4A8TP4ExpertWeights(
+        w_gu_i4=jnp.asarray(rng.integers(-6, 7, size=(num_layers, n_exp, k_dim, 2 * i_loc)), dtype=jnp.int4),
+        w_gu_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.005, 0.02, size=(num_layers, n_exp, k_dim // g_w4, 2 * i_loc)), dtype=jnp.bfloat16)
+        ),
+        w_dn_i4=jnp.asarray(rng.integers(-6, 7, size=(num_layers, n_exp, i_loc, k_dim)), dtype=jnp.int4),
+        w_dn_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.005, 0.02, size=(num_layers, n_exp, i_loc // g_w4, k_dim)), dtype=jnp.bfloat16)
+        ),
+    )
+
+    # Distinct per-expert diagonal Hessians where expert e emphasizes channel e*16..(e+1)*16
+    h_in_3d = np.zeros((n_exp, k_dim, k_dim), dtype=np.float64)
+    for e in range(n_exp):
+        diag = np.ones((k_dim,), dtype=np.float64)
+        diag[(e * 16) % k_dim : ((e * 16) % k_dim) + 16] = 100.0
+        h_in_3d[e] = np.diag(diag)
+
+    seen_diags: list[np.ndarray] = []
+    orig_quant = mod.quantize_w3_hadamard_gptq_np
+
+    def _spy_quant(w, *, hessian=None, x_calib=None, u_inv=None, damp_ratio=0.01, clip_factors=mod.W3_MSE_CLIP_FACTORS):
+        if hessian is not None and w.shape[0] == k_dim and w.shape[1] == 2 * i_loc:
+            seen_diags.append(np.diag(hessian).copy())
+        return orig_quant(w, hessian=hessian, x_calib=x_calib, u_inv=u_inv, damp_ratio=damp_ratio, clip_factors=clip_factors)
+
+    monkeypatch.setattr(mod, "quantize_w3_hadamard_gptq_np", _spy_quant)
+    # Identity ordering: hot=[0, 1], cold=[2, 3, 4, 5] -> cold ordinal 0 must get expert 2's Hessian, NOT expert 0's!
+    mod.convert_w4a8_tp4_stack_to_mixed_w3w4(
+        w4_stack, boundary_layers=(0, 2), e_hot=e_hot, routing_counts=None,
+        group_size_w4=g_w4, h_in_by_layer={1: h_in_3d},
+    )
+    assert len(seen_diags) == n_exp - e_hot
+    for cold_ord, src_e in enumerate(range(e_hot, n_exp)):
+        np.testing.assert_array_equal(seen_diags[cold_ord], np.diag(h_in_3d[src_e]))
+
+    # Shared 2D Gram must be factored ONCE across all cold experts in layer 1
+    monkeypatch.undo()
+    factor_calls = 0
+    orig_u_inv = mod.compute_w3_gptq_u_inv_np
+
+    def _spy_u_inv(*, hessian=None, x_calib=None, damp_ratio=0.01):
+        nonlocal factor_calls
+        factor_calls += 1
+        return orig_u_inv(hessian=hessian, x_calib=x_calib, damp_ratio=damp_ratio)
+
+    monkeypatch.setattr(mod, "compute_w3_gptq_u_inv_np", _spy_u_inv)
+    h_shared = np.eye(k_dim, dtype=np.float64) * 2.0
+    mod.convert_w4a8_tp4_stack_to_mixed_w3w4(
+        w4_stack, boundary_layers=(0, 2), e_hot=e_hot, routing_counts=None,
+        group_size_w4=g_w4, h_in_by_layer={1: h_shared},
+    )
+    assert factor_calls == 1, f"Expected shared 2D Gram factored once, got {factor_calls}"

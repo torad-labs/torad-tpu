@@ -13,9 +13,15 @@ from zlib import crc32
 import numpy as np
 
 
-_PageArrays = tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
+_PageArrays = (
+    tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
+    | tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]
+)
+_NormPageArrays = tuple[
+    np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None
+]
 _ArraySchema = tuple[tuple[tuple[int, ...], np.dtype] | None, ...]
-_Fingerprint = tuple[int, int, int, int, int, bool]
+_Fingerprint = tuple[int, int, int, int, int, int, bool]
 
 
 @dataclass(frozen=True)
@@ -29,6 +35,7 @@ class PageIntegrityRecord:
     registered_at: float
     last_verified_at: float
     verified_count: int = 0
+    v_means_rot_crc32: int = 0
 
 
 @dataclass(frozen=True)
@@ -47,16 +54,17 @@ class ScrubTickSummaryV3:
     elapsed_ms: float
 
 
-def _page_arrays(k, v, k_scales, v_scales) -> _PageArrays:
+def _page_arrays(k, v, k_scales=None, v_scales=None, v_means_rot=None) -> _NormPageArrays:
     return (
         np.asarray(k),
         np.asarray(v),
         None if k_scales is None else np.asarray(k_scales),
         None if v_scales is None else np.asarray(v_scales),
+        None if v_means_rot is None else np.asarray(v_means_rot),
     )
 
 
-def _schema(arrays: _PageArrays) -> _ArraySchema:
+def _schema(arrays: _NormPageArrays) -> _ArraySchema:
     return tuple(None if a is None else (a.shape, a.dtype) for a in arrays)
 
 
@@ -81,14 +89,14 @@ def _finite_scales(chunk: np.ndarray) -> bool:
     return bool(np.isfinite(chunk).all())
 
 
-def _fingerprint(arrays: _PageArrays) -> _Fingerprint:
+def _fingerprint(arrays: _NormPageArrays) -> _Fingerprint:
     checksums = []
     byte_length = 0
     scales_finite = True
     for slot, array in enumerate(arrays):
         checksum = 0
         if array is not None:
-            if array.dtype.kind not in "biuf" and array.dtype.name != "bfloat16":
+            if array.dtype.kind not in "biuf" and array.dtype.name not in ("bfloat16", "int4"):
                 raise TypeError(f"unsupported KV array dtype: {array.dtype}")
             byte_length += array.nbytes
             for chunk in _array_chunks(array):
@@ -106,9 +114,13 @@ def compute_kv_arrays_fingerprint(
     v: np.ndarray,
     k_scales: np.ndarray | None = None,
     v_scales: np.ndarray | None = None,
-) -> tuple[int, int, int, int, int, bool]:
-    """CRC32 each array's raw bytes in logical C order and check scale finiteness."""
-    return _fingerprint(_page_arrays(k, v, k_scales, v_scales))
+    v_means_rot: np.ndarray | None = None,
+) -> tuple[int, ...]:
+    """CRC32 each array's raw bytes in logical C order and check scale/mean finiteness."""
+    kc, vc, ksc, vsc, vmc, size, finite = _fingerprint(_page_arrays(k, v, k_scales, v_scales, v_means_rot))
+    if v_means_rot is None:
+        return (kc, vc, ksc, vsc, size, finite)
+    return (kc, vc, ksc, vsc, vmc, size, finite)
 
 
 @dataclass
@@ -159,10 +171,11 @@ class KVPageIntegrityScrubberV3:
         v: np.ndarray,
         k_scales: np.ndarray | None = None,
         v_scales: np.ndarray | None = None,
+        v_means_rot: np.ndarray | None = None,
     ) -> PageIntegrityRecord:
         """Set a baseline from a trusted page; a quarantined page cannot be re-enrolled."""
-        arrays = _page_arrays(k, v, k_scales, v_scales)
-        kc, vc, ksc, vsc, size, finite = _fingerprint(arrays)
+        arrays = _page_arrays(k, v, k_scales, v_scales, v_means_rot)
+        kc, vc, ksc, vsc, vmc, size, finite = _fingerprint(arrays)
         if not finite:
             raise ValueError("cannot register a page with non-finite scales")
         schema = _schema(arrays)
@@ -170,7 +183,9 @@ class KVPageIntegrityScrubberV3:
             if page_hash in self._quarantine or page_hash in self._evicting:
                 raise ValueError("cannot register a quarantined page")
             now = self._clock()
-            record = PageIntegrityRecord(page_hash, kc, vc, ksc, vsc, size, now, now)
+            record = PageIntegrityRecord(
+                page_hash, kc, vc, ksc, vsc, size, now, now, v_means_rot_crc32=vmc
+            )
             self._pages[page_hash] = _TrackedPage(record, schema)
             self._pages.move_to_end(page_hash)
             if len(self._pages) > self._max_pages:
@@ -237,13 +252,13 @@ class KVPageIntegrityScrubberV3:
             if _schema(arrays) != entry.schema:
                 reason = "shape_or_dtype_mismatch"
             else:
-                kc, vc, ksc, vsc, size, finite = _fingerprint(arrays)
+                kc, vc, ksc, vsc, vmc, size, finite = _fingerprint(arrays)
                 record = entry.record
                 if not finite:
                     reason = "non_finite_scales"
-                elif (kc, vc, ksc, vsc, size) != (
+                elif (kc, vc, ksc, vsc, vmc, size) != (
                     record.k_crc32, record.v_crc32, record.k_scales_crc32,
-                    record.v_scales_crc32, record.byte_length,
+                    record.v_scales_crc32, record.v_means_rot_crc32, record.byte_length,
                 ):
                     reason = "crc_mismatch"
                 else:
@@ -259,6 +274,7 @@ class KVPageIntegrityScrubberV3:
         v: np.ndarray,
         k_scales: np.ndarray | None = None,
         v_scales: np.ndarray | None = None,
+        v_means_rot: np.ndarray | None = None,
         *,
         on_corrupt_evict_fn: Callable[[bytes], None] | None = None,
     ) -> ScrubVerificationResult:
@@ -267,7 +283,7 @@ class KVPageIntegrityScrubberV3:
             entry = self._pages.get(page_hash)
             if entry is None:
                 return self._unregistered(page_hash)
-        return self._verify(page_hash, entry, (k, v, k_scales, v_scales), on_corrupt_evict_fn)
+        return self._verify(page_hash, entry, (k, v, k_scales, v_scales, v_means_rot), on_corrupt_evict_fn)
 
     def run_idle_scrub_tick(
         self,

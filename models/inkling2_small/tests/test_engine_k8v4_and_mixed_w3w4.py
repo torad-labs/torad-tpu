@@ -369,6 +369,7 @@ def test_live_tpu_v3_engine_k8v4_for_and_mixed_w3w4_e2e():
     assert np.isfinite(metrics["kl_div"]) and np.isfinite(metrics["ppl_delta_pct"])
     del eng_cand_cold, weights_mix
     gc.collect()
+    jax.clear_caches()
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +437,7 @@ def test_sharded_checkpoint_mixed_w3w4_convert_and_reload_roundtrip(tmp_path: Pa
     eng.close_session("ckpt-s1")
     del eng, reloaded_w, reloaded_ds
     gc.collect()
+    jax.clear_caches()
 
 
 # ---------------------------------------------------------------------------
@@ -468,3 +470,415 @@ def test_parity_eval_gate_metrics_and_pass_fail():
     assert "logit_cosine" in joined
     assert "needle_parity" in joined
     assert "dspark_alpha_drop" in joined
+
+
+# ---------------------------------------------------------------------------
+# 6. Targeted Regression Tests for Review Findings (#2-#32)
+# ---------------------------------------------------------------------------
+def test_cli_and_server_share_kv_modes():
+    from models.inkling2_small.serving.cli import KV_MODES
+    from models.inkling2_small.serving.http_app import V3_DIRECT_GGUF_KV_MODES
+
+    assert V3_DIRECT_GGUF_KV_MODES == KV_MODES
+    assert "k8v4_for" in V3_DIRECT_GGUF_KV_MODES
+
+
+def test_k8v4_for_tier2_scrubber_nvme_and_disagg_preserve_means_and_reject_format_mismatch(tmp_path):
+    import ml_dtypes
+    from models.inkling2_small.serving.disagg_kv_handoff import (
+        DisaggKVHandoffEndpointV3,
+        decode_kv_page_wire,
+        encode_kv_page_wire,
+    )
+    from models.inkling2_small.serving.kv_page_checksum_scrubber import KVPageIntegrityScrubberV3
+    from models.inkling2_small.serving.nvme_kv_tier import NVMeKVTierV3
+    from models.inkling2_small.serving.prefix_cache import BoundarySnapshot, compute_page_hashes
+    from models.inkling2_small.serving.quest_and_h2d_bridge import pack_host_pages_for_batch_restore
+    from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
+    from models.inkling2_small.serving.tiered_kv_manager import KVPage, TieredKVManagerV3
+
+    rng = np.random.default_rng(606)
+    ps = 8
+    k = rng.integers(-100, 100, size=(1, 1, 2, ps, 8), dtype=np.int8)
+    v = rng.integers(-7, 8, size=(1, 1, 2, ps, 8)).astype(ml_dtypes.int4)
+    ks = rng.uniform(0.1, 1.0, size=(1, 1, 2, ps)).astype(ml_dtypes.bfloat16)
+    vs = rng.uniform(0.1, 1.0, size=(1, 1, 2, ps)).astype(ml_dtypes.bfloat16)
+    vm = rng.uniform(-2.0, 2.0, size=(1, 1, 2, 8)).astype(ml_dtypes.bfloat16)
+    h = compute_page_hashes(list(range(ps)), page_size=ps)[0]
+
+    # 1) Tier-2 host pool stores and restores v_means_rot bit-exact; scrubber catches mean corruption
+    tier = TieredKVManagerV3(
+        num_chips=1, num_layers=1, num_kv_heads=2, head_dim=8, page_size=ps,
+        kv_dtype="int8", kv_mode="k8v4_for", fwht_rotated=True,
+        max_hbm_pages=4, max_host_pages=4, use_pinned_host=False,
+    )
+    try:
+        raw_page = KVPage(k=k, v=v, k_scales=ks, v_scales=vs, v_means_rot=vm)
+        norm_page = tier.normalize_page(raw_page)
+        assert norm_page.kv_mode == "k8v4_for" and norm_page.fwht_rotated is True
+        assert norm_page.v.dtype == np.uint8 and norm_page.v.shape[-1] == 4
+        assert np.array_equal(norm_page.v_means_rot.view(np.uint16), vm.view(np.uint16))
+
+        tier.insert_page(h, norm_page)
+        tier.demote_to_host(h)
+        restored = tier.get_page(h)
+        assert restored is not None and restored.v_means_rot is not None
+        assert np.array_equal(restored.v_means_rot.view(np.uint16), vm.view(np.uint16))
+
+        scrubber = KVPageIntegrityScrubberV3()
+        scrubber.register_page(h, restored.k, restored.v, restored.k_scales, restored.v_scales, restored.v_means_rot)
+        assert scrubber.verify_page(h, restored.k, restored.v, restored.k_scales, restored.v_scales, restored.v_means_rot).ok
+        bad_vm = (vm.astype(np.float32) + 1.0).astype(ml_dtypes.bfloat16)
+        bad_res = scrubber.verify_page(h, restored.k, restored.v, restored.k_scales, restored.v_scales, bad_vm)
+        assert not bad_res.ok and bad_res.reason == "crc_mismatch"
+
+        # Batch restore packer unpacks V back to int4 and carries v_means_rot; rejects missing mean
+        _, packed_tup = pack_host_pages_for_batch_restore(
+            [restored], [1], is_int4_mode=False, is_v_int4=True, require_v_means_rot=True, batch_cap=2
+        )
+        assert len(packed_tup) == 5
+        assert packed_tup[0].dtype == np.int8 and str(packed_tup[1].dtype) == "int4"
+        with pytest.raises(ValueError, match="v_means_rot"):
+            pack_host_pages_for_batch_restore(
+                [KVPage(k=restored.k, v=restored.v, k_scales=restored.k_scales, v_scales=restored.v_scales)],
+                [1], is_int4_mode=False, is_v_int4=True, require_v_means_rot=True, batch_cap=2,
+            )
+
+        # 2) NVMe tier serializes v_means_rot and refuses cross-mode int8 restore
+        nvme_dir = tmp_path / "nvme_k8v4"
+        with NVMeKVTierV3(nvme_dir, kv_mode="k8v4_for", fwht_rotated=True) as nvme_k8v4:
+            nvme_k8v4.put_page(h, restored)
+            got = nvme_k8v4.get_page(h)
+            assert got is not None and got[0].v_means_rot is not None
+            assert np.array_equal(got[0].v_means_rot.view(np.uint16), vm.view(np.uint16))
+        with NVMeKVTierV3(nvme_dir, kv_mode="int8", fwht_rotated=False) as nvme_int8:
+            assert nvme_int8.get_page(h) is None
+            assert nvme_int8.stats()["format_mismatches"] == 1
+
+        # 3) Disagg wire frame + replica handoff preserves v_means_rot and rejects int8 replica
+        wire = encode_kv_page_wire(h, restored)
+        dec_h, dec_p = decode_kv_page_wire(wire)
+        assert dec_h == h and dec_p.kv_mode == "k8v4_for" and dec_p.v_means_rot is not None
+        assert np.array_equal(dec_p.v_means_rot.view(np.uint16), vm.view(np.uint16))
+
+        src_pc = TurnAwarePrefixCacheV3(page_size=ps)
+        src_ep = DisaggKVHandoffEndpointV3("src-k8v4", tier, src_pc)
+        tokens = list(range(ps))
+        phys = tier.promote_pages_to_hbm([h])[h]
+        src_pc.commit_completed_turn(
+            tokens, [phys],
+            boundary_snapshot=BoundarySnapshot(conv_state=(np.zeros((2, 2), dtype=np.float32),), boundary_tokens=ps),
+            release_caller_pins=True,
+        )
+        bundle = src_ep.export_handoff_bundle("s1", tokens)
+
+        dst_tier_int8 = TieredKVManagerV3(
+            num_chips=1, num_layers=1, num_kv_heads=2, head_dim=8, page_size=ps,
+            kv_dtype="int8", kv_mode="int8", fwht_rotated=False,
+            max_hbm_pages=4, max_host_pages=4, use_pinned_host=False,
+        )
+        dst_tier_k8v4 = TieredKVManagerV3(
+            num_chips=1, num_layers=1, num_kv_heads=2, head_dim=8, page_size=ps,
+            kv_dtype="int8", kv_mode="k8v4_for", fwht_rotated=True,
+            max_hbm_pages=4, max_host_pages=4, use_pinned_host=False,
+        )
+        try:
+            dst_int8 = DisaggKVHandoffEndpointV3("dst-int8", dst_tier_int8, TurnAwarePrefixCacheV3(page_size=ps))
+            with pytest.raises(ValueError, match="format mismatch"):
+                dst_int8.filter_missing_page_hashes([h], source_kv_format=tier.kv_descriptor)
+            with pytest.raises(ValueError, match="format mismatch"):
+                dst_int8.import_handoff_bundle(bundle)
+
+            dst_k8v4 = DisaggKVHandoffEndpointV3("dst-k8v4", dst_tier_k8v4, TurnAwarePrefixCacheV3(page_size=ps))
+            dst_k8v4.import_handoff_bundle(bundle)
+            imp = dst_tier_k8v4.get_page(h)
+            assert imp is not None and imp.v_means_rot is not None
+            assert np.array_equal(imp.v_means_rot.view(np.uint16), vm.view(np.uint16))
+        finally:
+            dst_tier_int8.close()
+            dst_tier_k8v4.close()
+    finally:
+        tier.close()
+
+
+def test_k8v4_for_causal_reference_and_non_page_multiple_descending_pages():
+    """Verify #8 (causal V FoR invariance to suffix) and #17 (descending page IDs never overwrite sum)."""
+    import gc
+
+    if len(jax.devices()) < 4:
+        pytest.skip("Requires 4 JAX host CPU devices (--xla_force_host_platform_device_count=4)")
+
+    weights_w4, dspark_w = build_tiny_4chip_tp4_v3_bundle(
+        seed=707, num_blocks=1, e_total=8, i_loc=64, group_size=64, with_dspark=True
+    )
+    eng = LiveTPUv3Engine(
+        weights_w4,
+        dspark_weights=dspark_w,
+        max_context=4096,
+        max_slots=2,
+        global_kv_pages=6,
+        global_kv_mode="k8v4_for",
+        dspark_ctx_len=64,
+        enable_prefix_cache=True,
+    )
+    try:
+        # #8: Prefilling [a, b, c, d] vs [a, b, c, d, suffix...] must leave page 0's FoR mean & V[0] identical!
+        base_toks = [11, 22, 33, 44]
+        ext_toks = base_toks + [55, 66, 77, 88, 99, 101, 111, 121]
+        eng.prefill("short", base_toks, temperature=0.0)
+        p_short = eng.sessions["short"].page_table[0]
+        vm_short = np.asarray(eng.gkv.v_means_rot[:, :, p_short, :, 0, :], dtype=np.float32).copy()
+        v0_short = np.asarray(eng.gkv.v_pages[:, :, p_short, :, :4, :], dtype=np.int32).copy()
+        eng.close_session("short", commit_turn=False)
+
+        eng.prefill("long", ext_toks, temperature=0.0)
+        p_long = eng.sessions["long"].page_table[0]
+        vm_long = np.asarray(eng.gkv.v_means_rot[:, :, p_long, :, 0, :], dtype=np.float32).copy()
+        v0_long = np.asarray(eng.gkv.v_pages[:, :, p_long, :, :4, :], dtype=np.int32).copy()
+        assert np.array_equal(vm_short, vm_long)
+        assert np.array_equal(v0_short, v0_long)
+
+        # #7: Subpage tail capture & restore carries v_means_rot AND DSpark leaves!
+        sess_l = eng.sessions["long"]
+        end_snap = eng._capture_slot_boundary(sess_l.slot_id, boundary_tokens=len(ext_toks))
+        tail_snap = eng._capture_subpage_tail(p_long, ext_toks, end_snap)
+        assert tail_snap.v_means_rot is not None
+        assert tail_snap.dspark_k_tail is not None
+        assert eng._boundary_dspark_compatible(end_snap, tail_snap) is True
+        # Missing v_means_rot on tail must fail compatibility check and restore
+        bad_tail = type(tail_snap)(
+            k_tail=tail_snap.k_tail, v_tail=tail_snap.v_tail,
+            k_sc_tail=tail_snap.k_sc_tail, v_sc_tail=tail_snap.v_sc_tail,
+            tail_tokens=tail_snap.tail_tokens, total_tokens=tail_snap.total_tokens,
+            boundary_snapshot=end_snap,
+            dspark_k_tail=tail_snap.dspark_k_tail, dspark_v_tail=tail_snap.dspark_v_tail,
+            dspark_k_sc_tail=tail_snap.dspark_k_sc_tail, dspark_v_sc_tail=tail_snap.dspark_v_sc_tail,
+            v_means_rot=None,
+        )
+        assert eng._boundary_dspark_compatible(end_snap, bad_tail) is False
+        with pytest.raises(ValueError, match="v_means_rot"):
+            eng._restore_subpage_tail(p_long, bad_tail)
+        eng.close_session("long", commit_turn=False)
+
+        # #17: Non-page-multiple prefill (1536 tokens) opening descending page IDs [2, 1] must NOT overwrite page 3!
+        from models.inkling2_small.serving.engine import (
+            _compute_k8v4_for_segment_means,
+            _scatter_k8v4_for_segment_means,
+        )
+
+        g_vm_pool = jnp.zeros((1, 6, 2, 8, 128), dtype=jnp.bfloat16).at[:, 3].set(jnp.bfloat16(7.5))
+        rng17 = np.random.default_rng(1717)
+        v_1536 = jnp.asarray(rng17.normal(0.5, 1.0, size=(1, 1536, 2, 128)), dtype=jnp.bfloat16)
+        abs_1536 = np.arange(1536, dtype=np.int32)
+        pages_desc = np.array([2, 1], dtype=np.int32)
+        w_phys_1536 = jnp.asarray(pages_desc[abs_1536 // BLOCKSPEC_PAGE_SIZE][None, :], dtype=jnp.int32)
+        w_off_1536 = jnp.asarray((abs_1536 % BLOCKSPEC_PAGE_SIZE)[None, :], dtype=jnp.int32)
+        qpos_1536 = jnp.asarray(abs_1536[None, :], dtype=jnp.int32)
+        bt_1536 = jnp.asarray([[2, 1, 0, 0]], dtype=jnp.int32)
+        mask_1536 = jnp.ones((1, 1536), dtype=jnp.bool_)
+
+        vm_tok_1536, gvm_upd_1536 = _compute_k8v4_for_segment_means(
+            g_vm_pool[0], v_1536, w_phys_1536, w_off_1536, qpos_1536, bt_1536, mask_1536
+        )
+        g_vm_after = _scatter_k8v4_for_segment_means(
+            g_vm_pool, gvm_upd_1536[None, ...], w_phys_1536, w_off_1536, mask_1536
+        )
+        assert np.all(np.asarray(g_vm_after[:, 3], dtype=np.float32) == 7.5), (
+            "Non-page-multiple 1536-token prefill corrupted page 2+1=3!"
+        )
+        # Page 2 and Page 1 must each receive their own independent causal FoR mean (non-zero, distinct)
+        vm_p2 = np.asarray(g_vm_after[0, 2, :, 0, :], dtype=np.float32)
+        vm_p1 = np.asarray(g_vm_after[0, 1, :, 0, :], dtype=np.float32)
+        assert np.any(vm_p2 != 0.0) and np.any(vm_p1 != 0.0) and not np.array_equal(vm_p2, vm_p1)
+        assert np.array_equal(np.asarray(vm_tok_1536[0, 0], dtype=np.float32), vm_p2)
+        assert np.array_equal(np.asarray(vm_tok_1536[0, 1024], dtype=np.float32), vm_p1)
+    finally:
+        del eng, weights_w4, dspark_w
+        gc.collect()
+        jax.clear_caches()
+
+
+def test_converter_streaming_canonical_digest_calib_schema_and_down_hessian_guards(tmp_path):
+    """Verify #5 (chunked streaming), #19 (shard-local down Hessian + labels), #20 (calib schema), #31 (canonical digest)."""
+    import gc
+    from models.inkling2_small.serving.moe_expert_load_tracker import (
+        IDENTITY_EXPERT_PERMUTATION_SHA256,
+        compute_expert_permutation_sha256,
+    )
+    from scripts.convert_mixed_w3w4_moe import load_calib_archive, load_routing_counts
+
+    if len(jax.devices()) < 4:
+        pytest.skip("Requires 4 JAX host CPU devices (--xla_force_host_platform_device_count=4)")
+
+    # #20: Empty / unrecognized calibration archive raises loudly; benchmark schema is accepted
+    bad_npz = tmp_path / "bad_calib.npz"
+    np.savez(bad_npz, unrelated=np.ones((2, 2)))
+    with pytest.raises(ValueError, match="no recognized layer calibration keys"):
+        load_calib_archive(bad_npz)
+
+    rng = np.random.default_rng(808)
+    bench_npz = tmp_path / "bench_calib.npz"
+    rc_arr = rng.zipf(1.4, size=(6, 8)).astype(np.float64)
+    h_in_small = np.broadcast_to(np.eye(64, dtype=np.float32)[None, :, :], (6, 64, 64)).copy()
+    h_mid_arr = np.broadcast_to(np.eye(64, dtype=np.float32)[None, None, :, :], (6, 4, 64, 64)).copy()
+    np.savez(bench_npz, calib_rc=rc_arr, calib_hess=h_in_small, calib_hess_mid=h_mid_arr)
+
+    loaded_rc = load_routing_counts(bench_npz)
+    assert np.array_equal(loaded_rc, rc_arr)
+    h_in, _, h_mid, _ = load_calib_archive(bench_npz)
+    assert len(h_in) == 6 and len(h_mid) == 6 and h_mid[1].shape == (4, 64, 64)
+
+    # Compact calibration archive for full d_model=4608 conversion (1 middle layer, <1 MiB on disk)
+    conv_calib_npz = tmp_path / "conv_calib.npz"
+    x_cal_4 = rng.normal(0.0, 0.25, size=(8, 4608)).astype(np.float32)
+    np.savez(conv_calib_npz, x_calib_4=x_cal_4, calib_hess_mid=h_mid_arr)
+
+    # #5, #19, #28, #31: Streaming checkpoint conversion with tiny chunk threshold exercises chunked I/O,
+    # shard-local down calibration, canonical identity digest, and tokenizer packaging.
+    weights_w4, _ = build_tiny_4chip_tp4_v3_bundle(
+        seed=809, num_blocks=1, e_total=8, i_loc=64, group_size=64, with_dspark=False
+    )
+    src_dir = tmp_path / "src_w4"
+    dst_dir = tmp_path / "dst_mixed"
+    tok = tmp_path / "tokenizer.json"
+    tok.write_text('{"model": "custom-test"}\n', encoding="utf-8")
+    save_sharded_checkpoint(
+        weights_w4, str(src_dir), tokenizer_path=tok, bundle_threshold_bytes=1024, max_chunk_bytes=2 * 1024 * 1024
+    )
+
+    # Ambiguous single-shard (64, 64) h_mid on 4 chips must be rejected (#19)
+    bad_mid_npz = tmp_path / "ambig_mid.npz"
+    np.savez(bad_mid_npz, h_mid_4=np.eye(64, dtype=np.float32))
+    with pytest.raises(ValueError, match="incompatible/ambiguous"):
+        convert_sharded_checkpoint(
+            str(src_dir),
+            str(tmp_path / "dst_bad"),
+            e_hot=4,
+            boundary_layers=(0, 1, 2, 3, 5),
+            calib_hessians_path=str(bad_mid_npz),
+        )
+
+    # Unpermuted identity order must produce canonical "identity" digest (#31)
+    rep_id = convert_sharded_checkpoint(
+        str(src_dir),
+        str(dst_dir),
+        e_hot=4,
+        boundary_layers=(0, 1, 2, 3, 5),
+        calib_hessians_path=str(conv_calib_npz),
+        bundle_threshold_bytes=1024,
+        max_chunk_bytes=2 * 1024 * 1024,
+    )
+    assert rep_id["expert_permutation_sha256"] == IDENTITY_EXPERT_PERMUTATION_SHA256
+    assert rep_id["gate_up_gptq_calibrated"] is True
+    assert rep_id["down_gptq_calibrated"] is True
+    assert rep_id["calibration_mode"] == "full_gate_up_and_down_gptq"
+    assert (dst_dir / "tokenizer.json").read_text(encoding="utf-8") == '{"model": "custom-test"}\n'
+
+    reloaded_w, _, _, _ = load_sharded_checkpoint(
+        str(dst_dir),
+        load_dspark=False,
+        verify_sha256=True,
+        expected_expert_permutation_sha256=IDENTITY_EXPERT_PERMUTATION_SHA256,
+    )
+    assert isinstance(reloaded_w.moe, MixedW3W4TP4ExpertWeights)
+    # Non-identity permutation matches compute_expert_permutation_sha256
+    _, perms_mem, sha_mem = convert_inkling2_weights_to_mixed_w3w4(
+        weights_w4, e_hot=4, boundary_layers=(0, 5), routing_counts=rc_arr
+    )
+    assert sha_mem == compute_expert_permutation_sha256(perms_mem)
+    del weights_w4, reloaded_w
+    gc.collect()
+
+
+def test_eval_parity_gate_completeness_profile_validation_streaming_and_bench_helpers():
+    """Verify #11, #13, #15, #16, #21, #23."""
+    from scripts.bench_real_world_k8v4_w3w4_tpu import (
+        compare_needle_results,
+        compute_run_cache_fingerprint,
+        score_candidate_arms,
+        score_needle_bindings,
+    )
+    from scripts.eval_k8v4_w3w4_parity import (
+        LogitParityAccumulator,
+        validate_profile_candidate_config,
+    )
+
+    # #15: combined profile rejects missing --cand-ckpt or non-k8v4_for mode
+    with pytest.raises(ValueError, match="explicit Mixed W3/W4"):
+        validate_profile_candidate_config(
+            profile="combined", base_ckpt="gs://b", cand_ckpt=None, cand_kv_mode="k8v4_for"
+        )
+    with pytest.raises(ValueError, match="k8v4_for"):
+        validate_profile_candidate_config(
+            profile="combined", base_ckpt="gs://b", cand_ckpt="gs://c", cand_kv_mode="int8"
+        )
+
+    # #21: Streaming LogitParityAccumulator matches monolithic metrics identically across chunks
+    rng = np.random.default_rng(909)
+    b_lg = rng.normal(0.0, 2.0, size=(80, 128)).astype(np.float32)
+    c_lg = b_lg + rng.normal(0.0, 0.02, size=b_lg.shape).astype(np.float32)
+    tgt = np.argmax(b_lg, axis=-1)
+    m_full = compute_logit_parity_metrics(b_lg, c_lg, target_ids=tgt)
+    acc = LogitParityAccumulator(sub_batch=17)
+    for s0 in range(0, 80, 25):
+        acc.update(b_lg[s0 : s0 + 25], c_lg[s0 : s0 + 25], target_ids=tgt[s0 : s0 + 25])
+    m_stream = acc.finalize()
+    for k in ("kl_div", "top1_match", "top5_overlap", "logit_cosine", "ppl_delta_pct"):
+        assert np.isclose(m_full[k], m_stream[k], rtol=1e-6, atol=1e-8), k
+
+    # #16: Missing needle_parity or dspark_alpha_drop must fail complete verdict
+    v_incomplete = evaluate_parity_gate(m_full, profile="combined")
+    assert v_incomplete["passed"] is False and v_incomplete["complete"] is False
+    assert set(v_incomplete["missing_checks"]) == {"needle_parity", "dspark_alpha_drop"}
+
+    # #13: Exact key/value binding rejects wrong-key swap and bare substrings; zero baseline is uninformative
+    pairs = [("ALPHA_UUID", "val-a"), ("BETA_SHA", "val-b")]
+    swapped = "ALPHA_UUID = val-b\nBETA_SHA = val-a\n"
+    assert score_needle_bindings(swapped, pairs) == {"ALPHA_UUID": False, "BETA_SHA": False}
+    bare = "The secrets are val-a and val-b."
+    assert score_needle_bindings(bare, pairs) == {"ALPHA_UUID": False, "BETA_SHA": False}
+    exact = "ALPHA_UUID = val-a\nBETA_SHA = val-b\n"
+    assert score_needle_bindings(exact, pairs) == {"ALPHA_UUID": True, "BETA_SHA": True}
+
+    zero_cmp = compare_needle_results(
+        {"128000": {"score": 0, "total": 5}},
+        {"128000": {"score": 0, "total": 5}},
+    )
+    assert zero_cmp["status"] == "uninformative_zero_baseline"
+    assert zero_cmp["overall_needle_parity"] is None
+    assert zero_cmp["all_needle_depths_passed"] is False
+
+    # #11 & #23: Cache fingerprint changes on token mutation; score_candidate_arms rejects target mismatch
+    fp1 = compute_run_cache_fingerprint(
+        ckpt_uri="gs://x", ckpt_manifest_bytes=b"{}", expert_permutation_sha256="identity",
+        config={"a": 1}, parity_prompts={4096: [1, 2, 3]}, needle_prompts={}, coding_prompts={},
+    )
+    fp2 = compute_run_cache_fingerprint(
+        ckpt_uri="gs://x", ckpt_manifest_bytes=b"{}", expert_permutation_sha256="identity",
+        config={"a": 1}, parity_prompts={4096: [1, 2, 4]}, needle_prompts={}, coding_prompts={},
+    )
+    assert fp1 != fp2
+
+    arm_base = {
+        "depth_logits": {4096: b_lg, 393216: b_lg},
+        "depth_targets": {4096: tgt, 393216: tgt},
+        "batch_decode_logits": {"shared_prefix_b2": b_lg[:16]},
+        "batch_decode_targets": {"shared_prefix_b2": tgt[:16]},
+        "needles": {"128000": {"score": 5, "total": 5}},
+        "overall_dspark_alpha": 0.7,
+    }
+    arm_bad_tgt = {**arm_base, "depth_targets": {4096: tgt, 393216: (tgt + 1) % 128}}
+    with pytest.raises(ValueError, match="Target token IDs mismatch"):
+        score_candidate_arms(arm_base, arm_bad_tgt, p_depths=[4096, 393216], profile="k8v4_only")
+
+    # Deep depth degradation fails passed_strict even if shallow depth is identical (#23)
+    arm_bad_deep = {
+        **arm_base,
+        "depth_logits": {4096: b_lg, 393216: b_lg + rng.normal(0.0, 2.0, size=b_lg.shape).astype(np.float32)},
+    }
+    res_deep = score_candidate_arms(arm_base, arm_bad_deep, p_depths=[4096, 393216], profile="k8v4_only")
+    assert res_deep["per_depth_verdicts"]["4096"]["passed"] is True
+    assert res_deep["per_depth_verdicts"]["393216"]["passed"] is False
+    assert res_deep["verdict"]["all_depths_passed"] is False
+    assert res_deep["verdict"]["passed_strict"] is False
+

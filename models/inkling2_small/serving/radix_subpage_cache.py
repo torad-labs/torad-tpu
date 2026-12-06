@@ -360,6 +360,7 @@ class RadixSubPagePrefixTreeV3:
             dspark_v_tail=tail_snapshot.dspark_v_tail,
             dspark_k_sc_tail=tail_snapshot.dspark_k_sc_tail,
             dspark_v_sc_tail=tail_snapshot.dspark_v_sc_tail,
+            v_means_rot=tail_snapshot.v_means_rot,
         )
 
     # ------------------------------------------------------------------ #

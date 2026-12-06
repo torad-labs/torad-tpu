@@ -53,6 +53,7 @@ from models.inkling2_small.serving.tiered_kv_manager import (
     KVPage,
     TieredKVManagerV3,
     KV_FORMAT_FIELDS,
+    KV_MODE_K8V4_FOR,
     kv_format_from_kwargs,
     pack_int4_nibbles,
     pack_kv_scales_1x,
@@ -218,6 +219,7 @@ def _reconstruct_dataclass(cls_name: str, fields: dict) -> Any:
             dspark_v_tail=fields.get("dspark_v_tail"),
             dspark_k_sc_tail=fields.get("dspark_k_sc_tail"),
             dspark_v_sc_tail=fields.get("dspark_v_sc_tail"),
+            v_means_rot=fields.get("v_means_rot"),
         )
     # Unknown dataclass: return the field dict (typed consumers will rebuild it).
     return fields
@@ -522,9 +524,12 @@ class NVMeKVTierV3:
         k_sc = store_scales("k_scales", norm.k_scales, k.ndim)
         v_sc = store_scales("v_scales", norm.v_scales, v.ndim)
 
-        header["kv_dtype"] = "int4" if header["k_dtype"] == "int4" else "int8"
+        if self.kv_descriptor["kv_mode"] == KV_MODE_K8V4_FOR:
+            header["kv_dtype"] = KV_MODE_K8V4_FOR
+        else:
+            header["kv_dtype"] = "int4" if header["k_dtype"] == "int4" else "int8"
         header["scales_deduped"] = bool(np.asarray(norm.k_scales).ndim == k.ndim)
-        header["int4_packed"] = header["k_dtype"] == "int4"
+        header["int4_packed"] = (header["k_dtype"] == "int4") or (header["v_dtype"] == "int4")
 
         body = bytearray()
         tensor_meta = []
@@ -535,6 +540,16 @@ class NVMeKVTierV3:
             ("k_scales", k_sc),
             ("v_scales", v_sc),
         ]
+        if norm.v_means_rot is not None:
+            vm = np.asarray(norm.v_means_rot)
+            if vm.ndim == k.ndim and vm.shape[-2] == 8:
+                vm = pack_kv_scales_1x(vm, verify=False)
+            vm = _contiguous(vm)
+            header["v_means_rot_dtype"] = _dtype_name(vm.dtype)
+            header["v_means_rot_shape"] = list(vm.shape)
+            tensor_pairs.append(("v_means_rot", vm))
+        elif self.kv_descriptor["kv_mode"] == KV_MODE_K8V4_FOR:
+            raise ValueError("k8v4_for NVMe KV page requires v_means_rot")
         if (
             norm.dspark_k is not None
             and norm.dspark_v is not None
@@ -808,7 +823,16 @@ class NVMeKVTierV3:
         tensors = {t["name"]: t for t in header.get("tensors", [])}
         base_names = {"k", "v", "k_scales", "v_scales"}
         dspark_names = {"dspark_k", "dspark_v", "dspark_k_scales", "dspark_v_scales"}
-        if set(tensors) not in (base_names, base_names | dspark_names):
+        opt_vm = {"v_means_rot"}
+        valid_sets = (
+            base_names,
+            base_names | opt_vm,
+            base_names | dspark_names,
+            base_names | dspark_names | opt_vm,
+        )
+        if set(tensors) not in valid_sets or (
+            self.kv_descriptor["kv_mode"] == KV_MODE_K8V4_FOR and "v_means_rot" not in tensors
+        ):
             self._quarantine(path, h, observed=index_entry)
             with self._lock:
                 self._misses += 1
@@ -825,9 +849,11 @@ class NVMeKVTierV3:
             v = _restore("v")
             if header.get("k_dtype") == "int4":
                 k = unpack_int4_nibbles(k, out_dtype=_INT4)
+            if header.get("v_dtype") == "int4":
                 v = unpack_int4_nibbles(v, out_dtype=_INT4)
             k_scales = _restore("k_scales")
             v_scales = _restore("v_scales")
+            v_means_rot = _restore("v_means_rot") if "v_means_rot" in tensors else None
             has_ds = "dspark_k" in tensors
             dspark_k = _restore("dspark_k") if has_ds else None
             dspark_v = _restore("dspark_v") if has_ds else None
@@ -853,6 +879,7 @@ class NVMeKVTierV3:
             dspark_v=dspark_v,
             dspark_k_scales=dspark_k_scales,
             dspark_v_scales=dspark_v_scales,
+            v_means_rot=v_means_rot,
             kv_mode=header["kv_mode"],
             fwht_rotated=header["fwht_rotated"],
             int4_codec=header["int4_codec"],

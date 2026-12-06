@@ -181,7 +181,7 @@ from models.inkling2_small.serving.turn_continuity import (
 from models.inkling2_small.serving.utf8_byte_piece_and_surrogate_healer import sanitize_utf8_text_strict
 from models.inkling2_small.serving.w3c_traceparent_and_genai_spans import GenAITracePropagatorAndRecorderV3
 
-V3_DIRECT_GGUF_KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4")
+from models.inkling2_small.serving.cli import KV_MODES as V3_DIRECT_GGUF_KV_MODES
 # Thinking Machines' official recommended sampling for Inkling 2 Small (agentic non-greedy default)
 V3_DEFAULT_TEMPERATURE: float = 1.0
 V3_DEFAULT_TOP_P: float = 1.0
@@ -2935,8 +2935,23 @@ def build_v3_app(
                 status_code=400,
                 content={"error": {"message": f"Invalid hex page hash: {exc}"}},
             )
-        missing = kv_handoff.filter_missing_page_hashes(cand)
-        return {"missing_page_hashes": [h.hex() for h in missing]}
+        raw_kv_format = body.get("kv_format")
+        if raw_kv_format is not None and not isinstance(raw_kv_format, dict):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "kv_format must be a JSON object when provided"}},
+            )
+        try:
+            missing = kv_handoff.filter_missing_page_hashes(cand, source_kv_format=raw_kv_format)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"error": {"message": str(exc)}},
+            )
+        return {
+            "missing_page_hashes": [h.hex() for h in missing],
+            "kv_format": dict(kv_handoff.tiered_kv.kv_descriptor),
+        }
 
     @app.post("/internal/kv-handoff/import")
     async def kv_handoff_import(request: Request):

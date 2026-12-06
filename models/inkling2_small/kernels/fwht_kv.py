@@ -467,7 +467,24 @@ def dequant_v_for_fwht_int4_v3(
     """Reconstruct unrotated `V` from Frame-of-Reference FWHT-INT4 `(v_i4, v_sc, v_mean_rot)`."""
     v_rot = v_i4.astype(jnp.float32) * v_sc.astype(jnp.float32)[..., None]
     if v_mean_rot is not None:
-        v_rot = v_rot + v_mean_rot.astype(jnp.float32)
+        vm = v_mean_rot.astype(jnp.float32)
+        if (
+            v_rot.ndim >= 3
+            and vm.ndim == v_rot.ndim
+            and vm.shape[:-3] == v_rot.shape[:-3]
+            and vm.shape[-2:] == v_rot.shape[-2:]
+            and vm.shape[-3] != v_rot.shape[-3]
+            and vm.shape[-3] > 1
+        ):
+            n_tok = int(v_rot.shape[-3])
+            n_pg = int(vm.shape[-3])
+            if n_tok % n_pg != 0:
+                raise ValueError(
+                    f"Cannot expand v_mean_rot with {n_pg} pages to {n_tok} token rows "
+                    f"(v_i4={v_i4.shape}, v_mean_rot={v_mean_rot.shape})"
+                )
+            vm = jnp.repeat(vm, n_tok // n_pg, axis=-3)
+        v_rot = v_rot + vm
     return fwht_rotate_128(v_rot, dtype=dtype)
 
 

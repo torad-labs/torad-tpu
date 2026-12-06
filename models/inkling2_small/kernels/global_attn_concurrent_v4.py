@@ -379,7 +379,7 @@ def _shared_prefix_far_body(
     acc_out_ref, m_out_ref, l_out_ref, k_vmem, v_vmem, ks_vmem, vs_vmem,
     k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem, *,
     head_stride, n_sub_local, prefetch_slots, scale_log2,
-    vm_hbm=None, vm_vmem=None,
+    vm_hbm=None, vm_vmem=None, vm_f32_scr=None,
 ):
     """Stage 1. Grid (head or MQA row shard, 1). Exact BF16 (amortizes K unpack across all Q tiles)."""
     h = pl.program_id(0) * head_stride  # Scalar. MQA row shards use head zero.
@@ -387,8 +387,8 @@ def _shared_prefix_far_body(
     hbm = k_hbm, v_hbm, ks_hbm, vs_hbm
     ring = k_vmem, v_vmem, ks_vmem, vs_vmem
     stage = (
-        (k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, vm_vmem)
-        if vm_vmem is not None
+        (k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, vm_f32_scr)
+        if vm_f32_scr is not None
         else (k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr)
     )
     refs = acc_out_ref, m_out_ref, l_out_ref
@@ -402,6 +402,8 @@ def _shared_prefix_far_body(
                               vm_hbm=vm_hbm, vm_vmem=vm_vmem)
         _stage_half(ring, stage[:4], slot, 0, scale_log2)
         _stage_half(ring, stage[:4], slot, 512, scale_log2)
+        if vm_vmem is not None and vm_f32_scr is not None:
+            vm_f32_scr[slot, :, :] = vm_vmem[slot, :, :].astype(jnp.float32)
 
     def prefetch(slot, _):
         @pl.when(slot < n_pages)
@@ -466,7 +468,7 @@ def shared_prefix_far_kernel(
 def shared_prefix_far_kernel_for(
     bt_smem, meta_smem, q_ref, k_hbm, v_hbm, ks_hbm, vs_hbm, vm_hbm,
     acc_out_ref, m_out_ref, l_out_ref, k_vmem, v_vmem, ks_vmem, vs_vmem, vm_vmem,
-    k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem, *,
+    k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, vm_f32_scr, dma_sem, *,
     head_stride, n_sub_local, prefetch_slots, scale_log2,
 ):
     _shared_prefix_far_body(
@@ -475,7 +477,7 @@ def shared_prefix_far_kernel_for(
         k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem,
         head_stride=head_stride, n_sub_local=n_sub_local,
         prefetch_slots=prefetch_slots, scale_log2=scale_log2,
-        vm_hbm=vm_hbm, vm_vmem=vm_vmem,
+        vm_hbm=vm_hbm, vm_vmem=vm_vmem, vm_f32_scr=vm_f32_scr,
     )
 
 
@@ -822,6 +824,7 @@ def _launch_shared_prefix_chunk(q_stacked, pools, bt_1, meta_1, *, scale_log2, e
     scratch = (*_ring_scratch((_SH_STAGE_PAGES,), pools),
                pltpu.VMEM(ps, jnp.bfloat16), pltpu.VMEM(ps, jnp.bfloat16),
                pltpu.VMEM(ss, jnp.float32), pltpu.VMEM(ss, jnp.float32),
+               *((pltpu.VMEM((_SH_STAGE_PAGES, 8, d), jnp.float32),) if has_vm else ()),
                pltpu.SemaphoreType.DMA((_SH_STAGE_PAGES,)))
     out = jax.ShapeDtypeStruct(shape, jnp.float32)
     kfn = shared_prefix_far_kernel_for if has_vm else shared_prefix_far_kernel

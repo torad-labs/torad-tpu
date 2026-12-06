@@ -79,7 +79,9 @@ def build_batch_restore_gkv_pages_fn(mesh: Mesh) -> Callable:
             k_scales=g.k_scales.at[l_idx, safe_phys].set(ks_8x.astype(g.k_scales.dtype), mode="drop"),
             v_scales=g.v_scales.at[l_idx, safe_phys].set(vs_8x.astype(g.v_scales.dtype), mode="drop"),
         )
-        if vm_1x is not None and getattr(g, "v_means_rot", None) is not None:
+        if getattr(g, "v_means_rot", None) is not None:
+            if vm_1x is None:
+                raise ValueError("k8v4_for batch restore requires v_means_rot in page_batch")
             vm_8x = jnp.broadcast_to(
                 vm_1x[:, :, :, None, :],
                 (vm_1x.shape[0], vm_1x.shape[1], vm_1x.shape[2], g.v_means_rot.shape[3], vm_1x.shape[3]),
@@ -110,8 +112,10 @@ def pack_host_pages_for_batch_restore(
     phys_pages: Sequence[int],
     *,
     is_int4_mode: bool,
+    is_v_int4: bool | None = None,
+    require_v_means_rot: bool = False,
     batch_cap: int = H2D_RESTORE_BATCH_PAGES,
-) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+) -> tuple[np.ndarray, tuple[np.ndarray, ...]]:
     """Pack `1..batch_cap` `KVPage` objects into fixed-shape `(K,)` + `(tp, L, K, H_kv, ...)` arrays."""
     n = len(kv_pages)
     if n != len(phys_pages):
@@ -123,13 +127,15 @@ def pack_host_pages_for_batch_restore(
     v_list: list[np.ndarray] = []
     ks_list: list[np.ndarray] = []
     vs_list: list[np.ndarray] = []
-    has_vm = any(getattr(kv_p, "v_means_rot", None) is not None for kv_p in kv_pages)
+    eff_v_int4 = is_int4_mode if is_v_int4 is None else bool(is_v_int4)
+    has_vm = bool(require_v_means_rot) or any(getattr(kv_p, "v_means_rot", None) is not None for kv_p in kv_pages)
     vm_list: list[np.ndarray] = []
     for kv_p in kv_pages:
         ka = np.asarray(kv_p.k)
         va = np.asarray(kv_p.v)
         if is_int4_mode and ka.dtype == np.uint8:
             ka = np.asarray(unpack_int4_nibbles(ka, out_dtype=jnp.int4))
+        if (eff_v_int4 or getattr(kv_p, "kv_mode", None) == "k8v4_for") and va.dtype == np.uint8:
             va = np.asarray(unpack_int4_nibbles(va, out_dtype=jnp.int4))
         k_list.append(ka)
         v_list.append(va)
@@ -138,8 +144,11 @@ def pack_host_pages_for_batch_restore(
         if has_vm:
             vm = getattr(kv_p, "v_means_rot", None)
             if vm is None:
-                vm = np.zeros(ka.shape[:3] + (ka.shape[-1],), dtype=np.asarray(kv_p.v_scales).dtype)
-            vm_list.append(np.asarray(vm))
+                raise ValueError("Missing v_means_rot on KVPage during k8v4_for batch restore")
+            vm_arr = np.asarray(vm)
+            if vm_arr.ndim == ka.ndim and vm_arr.shape[-2] == 8:
+                vm_arr = vm_arr[..., 0, :]
+            vm_list.append(vm_arr)
 
     # Each leaf is `(tp, L, H_kv, P, D)` (or `(tp, L, H_kv, P)` for scales); stack along axis=2 (`K`)!
     def _stack_and_pad(arrs: list[np.ndarray]) -> np.ndarray:

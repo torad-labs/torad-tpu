@@ -931,6 +931,12 @@ class LivePreemptionCoordinatorV3:
                     sess.page_table = restored
                     borrowed_pages = len(restored)
 
+                compat = getattr(engine, "_boundary_dspark_compatible", None)
+                if callable(compat) and not compat(pick.boundary_snapshot, pick.tail_snapshot):
+                    raise RuntimeError(
+                        f"preempted snapshot for session {pick.session_id} is incompatible with active engine KV/DSpark layout"
+                    )
+
                 if pick.tail_snapshot is not None:
                     ensure = getattr(engine, "_ensure_pages", None)
                     if callable(ensure):
