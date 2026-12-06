@@ -332,6 +332,8 @@ def test_idempotent_cancel_before_registration_tombstone() -> None:
 
 
 def test_duplicate_active_request_id_rejected_and_midstream_cancel_works() -> None:
+    import httpx
+
     started = threading.Event()
     release_bg = threading.Event()
     observed_cancel: list[bool] = []
@@ -357,50 +359,52 @@ def test_duplicate_active_request_id_rejected_and_midstream_cancel_works() -> No
 
     sched = _FakeScheduler(handler)
     app = build_v3_app(sched, _DummyTokenizer(), model_id="inkling2-small", max_context=4096)
-    client = TestClient(app)
     req_id = "abcdef0123456789"
 
-    first_result: dict[str, Any] = {}
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            first_task = asyncio.create_task(
+                client.post("/v1/qgre/execute", json=_submit_payload(request_id=req_id))
+            )
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started.is_set()
 
-    def _run_first() -> None:
-        resp = client.post("/v1/qgre/execute", json=_submit_payload(request_id=req_id))
-        first_result["status"] = resp.status_code
-        first_result["frames"] = _parse_ndjson(resp.content)
+            # Duplicate live request_id is rejected with 400 invalid_request without disturbing active stream.
+            dup_resp = await client.post("/v1/qgre/execute", json=_submit_payload(request_id=req_id))
+            assert dup_resp.status_code == 400
+            dup_body = dup_resp.json()
+            assert dup_body["outcome"] == "failed"
+            assert dup_body["error"]["kind"] == "invalid_request"
 
-    t = threading.Thread(target=_run_first)
-    t.start()
-    assert started.wait(timeout=5.0)
+            # Explicit cancel signals the live request's threading.Event and terminates cleanly as Cancelled.
+            cancel_resp = await client.post(
+                f"/v1/qgre/cancel/{req_id}",
+                json={
+                    "contract_version": BACKEND_CONTRACT_VERSION,
+                    "command": "cancel",
+                    "request_id": req_id,
+                    "reason": "client_disconnected",
+                },
+            )
+            assert cancel_resp.status_code == 200
+            assert cancel_resp.json()["active_signaled"] is True
+            release_bg.set()
 
-    # Duplicate live request_id is rejected with 400 invalid_request without disturbing active stream.
-    dup_resp = client.post("/v1/qgre/execute", json=_submit_payload(request_id=req_id))
-    assert dup_resp.status_code == 400
-    dup_body = dup_resp.json()
-    assert dup_body["outcome"] == "failed"
-    assert dup_body["error"]["kind"] == "invalid_request"
+            first_resp = await first_task
+            assert first_resp.status_code == 200
+            frames = _parse_ndjson(first_resp.content)
+            assert frames[0]["frame"] == "accepted"
+            assert frames[-1] == {
+                "contract_version": BACKEND_CONTRACT_VERSION,
+                "frame": "terminal",
+                "outcome": "cancelled",
+            }
 
-    # Explicit cancel signals the live request's threading.Event and terminates cleanly as Cancelled.
-    cancel_resp = client.post(
-        f"/v1/qgre/cancel/{req_id}",
-        json={
-            "contract_version": BACKEND_CONTRACT_VERSION,
-            "command": "cancel",
-            "request_id": req_id,
-            "reason": "client_disconnected",
-        },
-    )
-    assert cancel_resp.status_code == 200
-    assert cancel_resp.json()["active_signaled"] is True
-    release_bg.set()
-    t.join(timeout=5.0)
-
-    assert first_result["status"] == 200
-    frames = first_result["frames"]
-    assert frames[0]["frame"] == "accepted"
-    assert frames[-1] == {
-        "contract_version": BACKEND_CONTRACT_VERSION,
-        "frame": "terminal",
-        "outcome": "cancelled",
-    }
+    asyncio.run(_run())
     assert observed_cancel == [True]
     assert app.state.qgre_contract_registry.active_count() == 0
 
