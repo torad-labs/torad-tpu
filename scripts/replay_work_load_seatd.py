@@ -565,6 +565,20 @@ def write_seeded_claude_transcript(
     return int(written_chars / CHARS_PER_TOKEN_EST)
 
 
+_DIRECT_ENDPOINT_ACTIVE = False
+
+
+def _resolve_direct_claude_binary() -> str:
+    """Resolve the newest native Claude Code binary under ~/.local/share/claude/versions/."""
+    ver_dir = Path.home() / ".local" / "share" / "claude" / "versions"
+    if ver_dir.is_dir():
+        cands = [p for p in ver_dir.iterdir() if p.is_file() and os.access(p, os.X_OK)]
+        if cands:
+            cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return str(cands[0])
+    return "claude"
+
+
 def build_seatd_commands(
     spec: LaneSpec,
     *,
@@ -594,16 +608,15 @@ def build_seatd_commands(
     294,912-token window.
     """
     env_ctx = f"CLAUDE_CODE_MAX_CONTEXT_TOKENS={TARGET_CONTEXT_WINDOW_TOKENS}"
+    provider = _resolve_direct_claude_binary() if direct_endpoint else "claude"
     declare_cmd = [
         "seatd",
         "declare",
         spec.seat_name,
         "--provider",
-        "claude",
+        provider,
         "--work-dir",
         str(work_dir),
-        "--model",
-        model_selector,
         "--effort",
         effort,
         "--work",
@@ -612,6 +625,8 @@ def build_seatd_commands(
         env_ctx,
         "--json",
     ]
+    if not direct_endpoint:
+        declare_cmd.extend(["--model", model_selector])
     if direct_endpoint:
         ep = direct_endpoint.rstrip("/")
         declare_cmd.extend([
@@ -624,7 +639,7 @@ def build_seatd_commands(
         declare_cmd.append("--if-absent")
     if seat_group:
         declare_cmd.extend(["--group", seat_group])
-    if resume_seeded:
+    if resume_seeded and not direct_endpoint:
         declare_cmd.extend(["--harness-session", session_id])
     extra_args = [
         "--effort",
@@ -639,17 +654,26 @@ def build_seatd_commands(
         "--mcp-config",
         '{"mcpServers":{}}',
     ]
+    if direct_endpoint:
+        extra_args = ["--model", model_selector, *extra_args]
+        if resume_seeded:
+            extra_args = ["--resume", session_id, *extra_args]
+        elif session_id:
+            extra_args = ["--session-id", session_id, *extra_args]
     if add_dir is not None:
         extra_args.extend(["--add-dir", str(add_dir)])
     declare_cmd.append("--")
     declare_cmd.extend(extra_args)
-    if resume_seeded:
+    if resume_seeded and not direct_endpoint:
         launch_cmd = ["seatd", "resume", spec.seat_name, "--session", session_id, "--json"]
     else:
         launch_cmd = ["seatd", "start", spec.seat_name, "--env", env_ctx]
         if direct_endpoint:
             ep = direct_endpoint.rstrip("/")
-            launch_cmd.extend(["--env", f"ANTHROPIC_BASE_URL={ep}", "--env", "ANTHROPIC_AUTH_TOKEN=local-bench"])
+            launch_cmd.extend([
+                "--env", f"ANTHROPIC_BASE_URL={ep}",
+                "--env", "ANTHROPIC_AUTH_TOKEN=local-bench",
+            ])
         launch_cmd.append("--json")
     return declare_cmd, launch_cmd
 
@@ -1054,6 +1078,8 @@ def _wait_seat_ready(
 
         if state in ("idle", "waiting") and non_empty:
             return True, state
+        if _DIRECT_ENDPOINT_ACTIVE and "❯" in screen and "esc to interrupt" not in screen:
+            return True, "prompt_ready"
         if _sleep_cancelable(0.6, cancel_event):
             return False, "cancelled"
     return False, f"timeout waiting for ready (state={last_state}, screen={last_screen_tail})"
@@ -1211,11 +1237,21 @@ def _send_turn_and_wait(
     marker = marker_override or f"[replay-turn:{seat_name}:{phase}:{turn_idx}:{uuid.uuid4().hex[:8]}]"
     # Slash commands like `/compact` MUST start at byte 0 on a single line for Claude Code to execute them.
     tagged_prompt = f"{prompt_text.strip()} {marker}" if is_compact_cmd else f"{prompt_text}\n{marker}"
-    send = _run_cmd(
-        ["seatd", "send-message", seat_name, "--verbatim", "-"],
-        input_text=tagged_prompt,
-        timeout=30.0,
-    )
+    if _DIRECT_ENDPOINT_ACTIVE:
+        single_line = " ".join(ln.strip() for ln in tagged_prompt.splitlines() if ln.strip())
+        send = _run_cmd(
+            ["seatd", "type", seat_name, single_line],
+            timeout=30.0,
+        )
+        if send.returncode == 0:
+            time.sleep(0.4)
+            send = _run_cmd(["seatd", "send-keys", seat_name, "Enter"], timeout=10.0)
+    else:
+        send = _run_cmd(
+            ["seatd", "send-message", seat_name, "--verbatim", "-"],
+            input_text=tagged_prompt,
+            timeout=30.0,
+        )
     if send.returncode != 0:
         return TurnMetric(
             turn_idx=turn_idx,
@@ -1360,7 +1396,7 @@ def _send_turn_and_wait(
         done_now = _count_compact_boundaries(transcript_path) > pre_compact_count
     else:
         _, done_now = _has_completed_reply_for_marker(transcript_path, marker)
-    if not done_now:
+    if not done_now and not _DIRECT_ENDPOINT_ACTIVE:
         _run_cmd(
             ["seatd", "wait", seat_name, "--until", "working,dead", "--timeout", "4s", "--json"],
             timeout=10.0,
@@ -1398,6 +1434,33 @@ def _send_turn_and_wait(
                     else "turn timed out waiting for terminal assistant reply"
                 ),
             )
+        if _DIRECT_ENDPOINT_ACTIVE:
+            st = _run_cmd(["seatd", "status", seat_name, "--json"], timeout=10.0)
+            state, reply_text = _parse_seatd_activity_state(st.stdout) if st.returncode == 0 else ("unknown", "")
+            if is_compact_cmd:
+                compact_done = _count_compact_boundaries(transcript_path) > pre_compact_count
+                if state == "dead" or compact_done:
+                    if compact_done:
+                        state = "idle"
+                    break
+            else:
+                marker_seen, terminal_done = _has_completed_reply_for_marker(transcript_path, marker)
+                if state == "dead" or (marker_seen and terminal_done):
+                    if marker_seen and terminal_done:
+                        state = "idle"
+                    break
+            if _sleep_cancelable(0.8, cancel_event):
+                return TurnMetric(
+                    turn_idx=turn_idx,
+                    phase=phase,
+                    started_at=started,
+                    ended_at=time.time(),
+                    wall_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    ok=False,
+                    error="cancelled",
+                )
+            continue
+
         slice_s = max(1, min(15, int(rem)))
         wait = _run_cmd(
             ["seatd", "wait", seat_name, "--until", "idle,dead", "--timeout", f"{slice_s}s", "--json"],
@@ -4823,6 +4886,8 @@ def run_soak16_replay(args: argparse.Namespace) -> int:
 
 
 def run_replay(args: argparse.Namespace) -> int:
+    global _DIRECT_ENDPOINT_ACTIVE
+    _DIRECT_ENDPOINT_ACTIVE = bool(getattr(args, "direct_endpoint", False))
     if args.mode == "soak16":
         return run_soak16_replay(args)
     baseline = parse_work_snapshot(Path(args.snapshot) if args.snapshot else None)
