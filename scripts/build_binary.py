@@ -188,6 +188,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/serving/prompt_cache_savings_reporter.py",
         "models/inkling2_small/serving/prompt_lookup_drafter.py",
         "models/inkling2_small/serving/protocol_message_canonicalizer.py",
+        "models/inkling2_small/serving/qgre_backend_contract_v1.py",
         "models/inkling2_small/serving/quest_and_h2d_bridge.py",
         "models/inkling2_small/serving/quest_page_budget_calibrator.py",
         "models/inkling2_small/serving/qos_aging_admission_queue.py",

@@ -7,3 +7,4 @@ vllm-torchtpu/
 *.safetensors
 *.log
 *.xplane.pb
+reports/xprof/

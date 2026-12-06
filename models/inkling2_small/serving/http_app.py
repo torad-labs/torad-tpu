@@ -6291,6 +6291,28 @@ def build_v3_app(
                 logging.getLogger(__name__).exception("Offline batch executor failed; retrying")
                 await asyncio.sleep(batch_poll_interval_s)
 
+    from .qgre_backend_contract_v1 import mount_qgre_backend_contract_v1
+
+    app.state.qgre_contract_registry = mount_qgre_backend_contract_v1(
+        app,
+        scheduler=scheduler,
+        tokenizer=tokenizer,
+        model_id=model_id,
+        max_context=max_context,
+        api_key=api_key,
+        check_api_key=_check_api_key,
+        render_chat_fn=_render_and_encode_guarded,
+        aget_stream_item=aget_stream_item,
+        scheduler_is_alive=_scheduler_is_alive,
+        is_preempting=lambda: bool(preempt_watcher.draining),
+        is_canary_healthy=lambda: numerical_canary is None or bool(numerical_canary.healthy),
+        submit_keywords=frozenset(submit_keywords),
+        submit_accepts_kwargs=submit_accepts_kwargs,
+        heartbeat_s=sse_heartbeat_s,
+        default_temperature=V3_DEFAULT_TEMPERATURE,
+        default_top_p=V3_DEFAULT_TOP_P,
+    )
+
     return app
 
 
