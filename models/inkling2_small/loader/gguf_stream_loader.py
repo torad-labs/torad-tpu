@@ -722,9 +722,10 @@ class StackedSWADenseV3(NamedTuple):
     ffn_post_conv: jax.Array   # (C, 40, D, 4) or (C, 40, 8, D) f32
     ffn_norm: jax.Array        # (C, 40, D) f32
     ffn_res_query: jax.Array   # (C, 40, D) f32
-    router_w: jax.Array        # (C, 40, D, E_total=384) bf16 (replicated -> 0 router ICI!)
+    router_w: jax.Array        # (C, 40, D, E_total=384) bf16 or int8 (replicated -> 0 router ICI!)
     router_bias: jax.Array     # (C, 40, E_total=384) f32
     rel_bias_rev_t: jax.Array | None = None  # (C, 40, 16, 1024) bf16 (reversed-transposed for pltpu.roll -> 8x smaller!)
+    router_w_sc: jax.Array | None = None     # (C, 40, E_total=384) f32 per-column INT8 scales when router_w is int8
 
 
 class StackedGlobalDenseV3(NamedTuple):
@@ -753,8 +754,9 @@ class StackedGlobalDenseV3(NamedTuple):
     ffn_post_conv: jax.Array   # (C, 8, D, 4) or (C, 8, 8, D) f32
     ffn_norm: jax.Array        # (C, 8, D) f32
     ffn_res_query: jax.Array   # (C, 8, D) f32
-    router_w: jax.Array        # (C, 8, D, E_total=384) bf16 (replicated -> 0 router ICI!)
+    router_w: jax.Array        # (C, 8, D, E_total=384) bf16 or int8 (replicated -> 0 router ICI!)
     router_bias: jax.Array     # (C, 8, E_total=384) f32
+    router_w_sc: jax.Array | None = None     # (C, 8, E_total=384) f32 per-column INT8 scales when router_w is int8
 
 
 class Inkling2WeightsV3(NamedTuple):
@@ -1568,6 +1570,9 @@ def stream_load_inkling2_v3(
             return None
         kwargs = {}
         for k, per_chip_lists in field_map.items():
+            if not per_chip_lists[0]:
+                kwargs[k] = None
+                continue
             stacked_chips = [np.stack(lst, axis=0) for lst in per_chip_lists]
             kwargs[k] = _put_sharded(stacked_chips, mesh)
         return cls(**kwargs)

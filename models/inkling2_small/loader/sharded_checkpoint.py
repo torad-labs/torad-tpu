@@ -828,7 +828,7 @@ def _reconstruct_pytrees(
     swa_kwargs = {f: arrays_by_name.get(f"main.swa.{f}") for f in StackedSWADenseV3._fields}
     swa = StackedSWADenseV3(**swa_kwargs)
 
-    glob_kwargs = {f: arrays_by_name[f"main.glob.{f}"] for f in StackedGlobalDenseV3._fields}
+    glob_kwargs = {f: arrays_by_name.get(f"main.glob.{f}") for f in StackedGlobalDenseV3._fields}
     glob_w = StackedGlobalDenseV3(**glob_kwargs)
 
     moe_sharding = str(manifest["moe_sharding"])

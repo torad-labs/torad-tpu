@@ -2774,8 +2774,8 @@ def global_paged_attention_v3(
     if (
         eff_v4_pallas
         and not _is_tpu_interpret_active()
-        and k_pages.dtype == jnp.int8
-        and v_pages.dtype == jnp.int8
+        and k_pages.dtype in (jnp.int8, jnp.int4)
+        and v_pages.dtype == k_pages.dtype
         and near_k_ring is None
         and q_unrotated is None
         and not unrotate_far_acc_fwht

@@ -699,3 +699,70 @@ def test_permanent_winners_default_on_and_short_prefill_fast_path():
     padded_idxs = np.asarray(tok_slot_idx)[~np.asarray(tok_slot_valid)]
     assert padded_idxs.size == 34 * 8
     assert len(set(padded_idxs.tolist())) > 64, "Invalid gather indices must spread across slots, not pile on 0"
+
+
+# ---------------------------------------------------------------------------
+# 10. Native INT8-QK Global Decode & Native INT8 48L Router Invariants
+# ---------------------------------------------------------------------------
+def test_permanent_int8_qk_global_decode_and_native_int8_router():
+    """Lock in zero-flag INT8-QK Stage-2 global decode (`int8` & `int4` KV pools) and native INT8
+    48-layer MoE router (`router_matmul_sigmoid_topk_pallas_v3` + optional `router_w_sc` fields).
+    """
+    from models.inkling2_small.kernels import attention as attn_mod
+    from models.inkling2_small.kernels import global_attn_concurrent_v4 as g4_mod
+    from models.inkling2_small.kernels import inplace_kv_router as router_mod
+    from models.inkling2_small.loader.gguf_stream_loader import (
+        StackedGlobalDenseV3,
+        StackedSWADenseV3,
+    )
+
+    # 1. Global concurrent v4 defaults to INT8-QK Stage-2 far decode, with exact BF16 Stage-1 & Near.
+    g4_sig = inspect.signature(g4_mod.global_paged_attention_concurrent_v4).parameters
+    assert g4_sig["use_int8_qk"].default is True
+    g4_src = inspect.getsource(g4_mod)
+    assert "disable_bounds_checks=(not _is_tpu_interpret_active())" in g4_src
+    assert "_FAR_SUB_PAGE_CHUNK if q_pad <= 32 else 512" in g4_src
+
+    # 2. `global_paged_attention_v3` dispatches both `int8` and `int4` pools to `global_attn_concurrent_v4`.
+    attn_src = inspect.getsource(attn_mod.global_paged_attention_v3)
+    assert "k_pages.dtype in (jnp.int8, jnp.int4)" in attn_src
+
+    # 3. Stacked dense weights support optional `router_w_sc` without breaking existing checkpoints.
+    from models.inkling2_small.loader import sharded_checkpoint as sc_mod
+
+    assert "router_w_sc" in StackedSWADenseV3._fields
+    assert "router_w_sc" in StackedGlobalDenseV3._fields
+    sc_src = inspect.getsource(sc_mod._reconstruct_pytrees)
+    assert 'arrays_by_name.get(f"main.swa.{f}")' in sc_src
+    assert 'arrays_by_name.get(f"main.glob.{f}")' in sc_src
+
+    # 4. Native INT8 router matches BF16 router top-8 experts & weights closely on CPU path.
+    rng = np.random.default_rng(7)
+    t_tok, d_dim, e_dim = 16, 256, 128
+    x_bf = jnp.asarray(rng.normal(0.0, 0.5, (t_tok, d_dim)), dtype=jnp.bfloat16)
+    rw_bf = jnp.asarray(rng.normal(0.0, 0.15, (2, d_dim, e_dim)), dtype=jnp.bfloat16)
+    rb_f32 = jnp.asarray(rng.normal(0.0, 0.05, (2, e_dim)), dtype=jnp.float32)
+
+    rwf = rw_bf.astype(jnp.float32)
+    am = jnp.max(jnp.abs(rwf), axis=-2, keepdims=True)
+    wsc = jnp.where(am > 0.0, am / 127.0, 0.0)
+    winv = jnp.where(wsc > 0.0, 1.0 / jnp.maximum(wsc, 1e-12), 0.0)
+    rw_i8 = jnp.clip(jnp.rint(rwf * winv), -127.0, 127.0).astype(jnp.int8)
+    rw_sc = wsc[:, 0, :]
+
+    ids_bf, w_bf = router_mod.router_matmul_sigmoid_topk_pallas_v3(
+        x_bf, rw_bf, rb_f32, layer_idx=jnp.int32(1), route_scale=1.0
+    )
+    ids_i8, w_i8 = router_mod.router_matmul_sigmoid_topk_pallas_v3(
+        x_bf, rw_i8, rb_f32, router_w_sc=rw_sc, layer_idx=jnp.int32(1), route_scale=1.0
+    )
+    overlap = float(
+        np.mean([
+            len(set(np.asarray(ids_bf)[r].tolist()) & set(np.asarray(ids_i8)[r].tolist())) / 8.0
+            for r in range(t_tok)
+        ])
+    )
+    assert overlap >= 0.95, f"INT8 router top-8 overlap too low: {overlap:.4f}"
+    assert np.all(np.isfinite(np.asarray(w_i8)))
+    assert np.allclose(np.sum(np.asarray(w_i8), axis=-1), 1.0, atol=1e-4)
+

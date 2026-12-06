@@ -1176,6 +1176,7 @@ _SWA_FIELD_DTYPES: dict[str, str] = {
     "router_w": "bfloat16",
     "router_bias": "float32",
     "rel_bias_rev_t": "bfloat16",
+    "router_w_sc": "float32",
 }
 
 _GLOB_FIELD_DTYPES: dict[str, str] = {
@@ -1205,6 +1206,7 @@ _GLOB_FIELD_DTYPES: dict[str, str] = {
     "ffn_res_query": "float32",
     "router_w": "bfloat16",
     "router_bias": "float32",
+    "router_w_sc": "float32",
 }
 
 

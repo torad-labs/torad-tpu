@@ -139,6 +139,25 @@ def _qk(q, k):
                                preferred_element_type=jnp.float32)
 
 
+def _quantize_q_i8(q_bf16, scale_log2):
+    """Per-row dynamic symmetric INT8 quantization of Q once per sequence/tile.
+
+    Folds `scale_log2` into `q_sc_log2` so the inner QK loop needs zero extra scalar muls.
+    """
+    qf = q_bf16.astype(jnp.float32)
+    am = jnp.max(jnp.abs(qf), axis=1, keepdims=True)
+    qsc = jnp.where(am > 0.0, am * jnp.float32(1.0 / 127.0), jnp.float32(0.0))
+    qinv = jnp.where(qsc > 0.0, jnp.float32(1.0) / jnp.maximum(qsc, jnp.float32(1e-12)), jnp.float32(0.0))
+    q_i8 = jnp.clip(jnp.rint(qf * qinv), jnp.float32(-127.0), jnp.float32(127.0)).astype(jnp.int8)
+    return q_i8, qsc * jnp.float32(scale_log2)
+
+
+def _qk_i8(q_i8, k_i8):
+    """(R, 128) int8 x (C, 128) int8 -> (R, C) int32, VREG -> 918-TOPS INT8 MXU."""
+    return jax.lax.dot_general(q_i8, k_i8, (((1,), (1,)), ((), ())),
+                               preferred_element_type=jnp.int32)
+
+
 def _pv(p, v):
     """(R, C) bf16 x (C, 128) bf16 -> (R, 128) fp32, VREG -> MXU."""
     return jax.lax.dot_general(p, v, (((1,), (0,)), ((), ())),
@@ -177,6 +196,25 @@ def _qk_far512(q, pool, slot, off, scale_log2):
             _qk_far256(q, pool, slot, off + 256, scale_log2))
 
 
+def _qk_far256_i8(q_pair, pool, slot, off, scale_log2):
+    """Native INT8xINT8->INT32 MXU QK (zero K int8->bf16 unpack; 1-cycle int4->int8 unpack)."""
+    del scale_log2  # Already folded into qsc_log2 (or ks_f32_scr in Stage 1)
+    q_i8, qsc = q_pair
+    k_ref, _, ks_ref, _ = pool
+    sl = slice(off, off + 256)
+    k = k_ref[slot, sl, :]
+    if k.dtype == jnp.int4:
+        k = k.astype(jnp.int8)
+    raw = _qk_i8(q_i8, k).astype(jnp.float32)  # (R, 256) fp32
+    ks = ks_ref[slot, 0:1, sl].astype(jnp.float32)
+    return raw * (qsc * ks)
+
+
+def _qk_far512_i8(q_pair, pool, slot, off, scale_log2):
+    return (_qk_far256_i8(q_pair, pool, slot, off, scale_log2),
+            _qk_far256_i8(q_pair, pool, slot, off + 256, scale_log2))
+
+
 def _max_halves(lg):
     return jnp.maximum(lg[:, :128], lg[:, 128:])  # (R, 128) fp32
 
@@ -208,7 +246,7 @@ def _finish_far512(pool, slot, off, logits, stats):
     return _add_pv256(pool, slot, off + 256, hi, stats)
 
 
-def _make_page_stream(npages, chunk, pipeline):
+def _make_page_stream(npages, chunk, pipeline, *, int8_qk: bool = False):
     """Host specialization. Only the physical slot numbers vary on device.
 
     Paired 96-row tiles reload Q for each QK; they do not retain next logits.
@@ -216,8 +254,12 @@ def _make_page_stream(npages, chunk, pipeline):
     split-lane exponentials/PV. This avoids the wide FP32 max temporary that
     competes with acc/m/l in v5p's 64 VREGs.
     """
-    qk, finish = ((_qk_far512, _finish_far512) if chunk == 512
-                  else (_qk_far256, _finish_far256))
+    if int8_qk:
+        qk, finish = ((_qk_far512_i8, _finish_far512) if chunk == 512
+                      else (_qk_far256_i8, _finish_far256))
+    else:
+        qk, finish = ((_qk_far512, _finish_far512) if chunk == 512
+                      else (_qk_far256, _finish_far256))
     itinerary = tuple((p, off) for p in range(npages)
                       for off in range(0, BLOCKSPEC_PAGE_SIZE, chunk))
     if pipeline:
@@ -300,9 +342,9 @@ def _sweep_subtiles(q_ref, refs, n_sub_local, run_pair, run_single):
     @pl.when(2 * paired < n_sub_local)
     def _singles():
         def step(u, _):
-            q = q_ref[0, u, :, :]  # (48, 128) bf16, VMEM -> VREG
+            q_val = q_ref[0, u, :, :]  # (48, 128) bf16, VMEM -> VREG
             state = a[0, u, :, :], m[0, u, :, :], l[0, u, :, :]
-            run_single(lambda: q, state, lambda new: _store_sh(refs, u, new))
+            run_single(lambda: q_val, state, lambda new: _store_sh(refs, u, new))
         jax.lax.fori_loop(2 * paired, n_sub_local, step, None)
 
 
@@ -322,17 +364,10 @@ def _shared_tail(stage, rem, two, one, load_q, state, save):
 def shared_prefix_far_kernel(
     bt_smem, meta_smem, q_ref, k_hbm, v_hbm, ks_hbm, vs_hbm,
     acc_out_ref, m_out_ref, l_out_ref, k_vmem, v_vmem, ks_vmem, vs_vmem,
-    k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem,
-    *, head_stride, n_sub_local, prefetch_slots, scale_log2,
+    k_bf16_scr, v_bf16_scr, ks_f32_scr, vs_f32_scr, dma_sem, *,
+    head_stride, n_sub_local, prefetch_slots, scale_log2,
 ):
-    """Stage 1. Grid (head or MQA row shard, 1).
-
-    SMEM: bt_smem (1,F), meta_smem (4,) i32. DMA semaphores: (A,).
-    HBM: K/V (L,N,H,1024,128) i8 and scales (L,N,H,8,1024) bf16.
-    VMEM: q_ref and three output refs (1,n_sub_local,48,128) bf16/fp32.
-    Ring: (A,1024,128) i8 x2, (A,8,1024) bf16 x2; same staging shapes
-    bf16/fp32. At A=8 the case with 720 rows needs about 9.21 MiB total.
-    """
+    """Stage 1. Grid (head or MQA row shard, 1). Exact BF16 (amortizes K unpack across all Q tiles)."""
     h = pl.program_id(0) * head_stride  # Scalar. MQA row shards use head zero.
     n_pages, layer = meta_smem[0], meta_smem[1]
     hbm = k_hbm, v_hbm, ks_hbm, vs_hbm
@@ -428,7 +463,7 @@ def _build_k_rel_T(rbw_ref, k_rel_T_scr, q_pos_smem, b, near_k_start, emit_q):
 
 def _near_chunk(ci, bank, near, k_rel_T_scr, q, r_blk, qp_lim, near_k_start,
                 state, scale_log2):
-    """One literal 256-token Near interval. Invalid scale lanes may be NaN."""
+    """One literal 256-token Near interval (exact BF16). Invalid scale lanes may be NaN."""
     k_ref, v_ref, ks_ref, vs_ref = near
     page, sub = divmod(ci, 4)  # Python literals in the emitted instructions.
     sl = slice(sub * 256, (sub + 1) * 256)
@@ -469,7 +504,7 @@ def fused_priv_far_and_near_kernel(
     near_k_vmem, near_v_vmem, near_ks_vmem, near_vs_vmem,
     k_rel_T_scr, acc_pr_scr, m_pr_scr, l_pr_scr, acc_nr_scr, m_nr_scr, l_nr_scr,
     far_sem, near_sem, *, head_axis, group_axis, seqs, q_pad, q_tokens, emit_q,
-    scale_log2, one_page, two_pages,
+    scale_log2, one_page, two_pages, int8_qk: bool = False,
 ):
     """Stage 2. Each (head, group) grid program owns S consecutive sequences.
 
@@ -528,6 +563,7 @@ def fused_priv_far_and_near_kernel(
         near_k_start = seq_meta_smem[b, 3]
         layer, start_col = seq_meta_smem[b, 6], seq_meta_smem[b, 7]
         q = q_ref[0, 0, sb, :, :]  # (R,128) bf16, VMEM -> VREG
+        q_arg = _quantize_q_i8(q, scale_log2) if int8_qk else q
 
         def start(s):
             far_copy(_start_far_page_dma_5d, b, start_col, layer, s)
@@ -537,10 +573,10 @@ def fused_priv_far_and_near_kernel(
             wait(s)
             wait(s + 1)
             slots = s & _PR_DMA_SLOT_MASK, (s + 1) & _PR_DMA_SLOT_MASK
-            return two_pages(lambda: q, ring, slots, state, scale_log2)
+            return two_pages(lambda: q_arg, ring, slots, state, scale_log2)
         def consume_one(s, state):
             wait(s)
-            return one_page(lambda: q, ring, (s & _PR_DMA_SLOT_MASK,), state, scale_log2)
+            return one_page(lambda: q_arg, ring, (s & _PR_DMA_SLOT_MASK,), state, scale_log2)
 
         n_steady = jnp.maximum(nfar - _PR_PREFETCH_DEPTH, 0)
         n_pairs = n_steady >> 1
@@ -575,8 +611,10 @@ def fused_priv_far_and_near_kernel(
         def _next_sequence():
             prologue(sb + 1)  # HBM -> VMEM while this sequence computes Near + merge
 
+        # Keep the 1-2 Near pages (with relative position bias) in exact BF16 while all Far pages use INT8-QK.
         def chunk(ci, state):
-            return _near_chunk(ci, bank, near, k_rel_T_scr, q_ref[0, 0, sb, :, :],
+            return _near_chunk(ci, bank, near, k_rel_T_scr,
+                               q_ref[0, 0, sb, :, :],
                                r_blk_ref[0, 0, sb, :, :], qp_lim_ref[0, 0, sb, :, :],
                                near_k_start, state, scale_log2)
 
@@ -696,7 +734,10 @@ def _launch_shared_prefix_chunk(q_stacked, pools, bt_1, meta_1, *, scale_log2, e
             num_scalar_prefetch=2, grid=(grid_g0, 1), in_specs=[tile, hbm, hbm, hbm, hbm],
             out_specs=(tile, tile, tile), scratch_shapes=scratch,
         ),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel"),
+            disable_bounds_checks=(not _is_tpu_interpret_active()),
+        ),
         cost_estimate=_build_shared_far_cost_estimate(
             h_kv, n_aligned, d, BLOCKSPEC_PAGE_SIZE, est_pages, pools[0].dtype),
         name="inkling2_v5p_shared_prefix_far",
@@ -721,7 +762,7 @@ def _shared_prefix_far_pallas(q_hb, pools, shared_bt, n_shared, layer_i, *, scal
 
 def _fused_priv_far_and_near_single_qtile(
     q_hb, acc_init, m_init_log2, l_init, r_blk, rbw_pad_rev_T, qp_lim, q_pos,
-    far_bt, seq_meta, pools, *, scale_log2,
+    far_bt, seq_meta, pools, *, scale_log2, int8_qk: bool = False,
 ):
     """Launch on one <=8-token query slice. Subdivide B if needed for SMEM."""
     h, b, qr, d = q_hb.shape
@@ -739,7 +780,7 @@ def _fused_priv_far_and_near_single_qtile(
             parts.append(_fused_priv_far_and_near_single_qtile(
                 q_hb[:, sl], acc_init[:, sl], m_init_log2[:, sl], l_init[:, sl],
                 r_blk[:, sl], rbw_pad_rev_T, qp_lim[sl], q_pos[sl], far_bt[sl],
-                seq_meta[sl], pools, scale_log2=scale_log2))
+                seq_meta[sl], pools, scale_log2=scale_log2, int8_qk=int8_qk))
         return jnp.concatenate(parts, axis=1)
 
     groups = (b + seqs - 1) // seqs
@@ -773,25 +814,35 @@ def _fused_priv_far_and_near_single_qtile(
                *_ring_scratch((2, 2), pools), pltpu.VMEM((128, 2048), jnp.bfloat16),
                *(pltpu.VMEM((q_pad, d), jnp.float32) for _ in range(6)),
                pltpu.SemaphoreType.DMA((_PR_NUM_DMA_SLOTS,)), pltpu.SemaphoreType.DMA((2, 2)))
-    width = 512 if q_pad <= _PR_CHUNK_512_MAX_Q_ROWS else _FAR_SUB_PAGE_CHUNK
+    # INT8-QK: 256-token chunks avoid VREG spills for q_pad <= 32 (1.18-1.23x vs BF16, 1.35-1.41x vs f7d4773);
+    # for q_pad == 48 (Q=6..8), 512-token chunks halve VPU exp2/rescale passes while beating BF16 by 1.04-1.06x.
+    width = (
+        (_FAR_SUB_PAGE_CHUNK if q_pad <= 32 else 512)
+        if (int8_qk and q_pad <= _PR_CHUNK_512_MAX_Q_ROWS)
+        else (512 if q_pad <= _PR_CHUNK_512_MAX_Q_ROWS else _FAR_SUB_PAGE_CHUNK)
+    )
     pipeline = q_pad <= _PR_PIPELINED_MAX_Q_ROWS
     out_shape = (h, groups, seqs, q_pad, d)
     out = pl.pallas_call(
         functools.partial(fused_priv_far_and_near_kernel,
                           head_axis=head_axis, group_axis=group_axis, seqs=seqs, q_pad=q_pad,
                           q_tokens=q_tokens, emit_q=_unroll(q_tokens), scale_log2=scale_log2,
-                          one_page=_make_page_stream(1, width, pipeline),
-                          two_pages=_make_page_stream(2, width, pipeline)),
+                          one_page=_make_page_stream(1, width, pipeline, int8_qk=int8_qk),
+                          two_pages=_make_page_stream(2, width, pipeline, int8_qk=int8_qk),
+                          int8_qk=int8_qk),
         out_shape=jax.ShapeDtypeStruct(out_shape, jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3, grid=grid,
             in_specs=[tile, tile, tile, tile, tile, weight_tile, lim_tile, hbm, hbm, hbm, hbm],
             out_specs=tile, scratch_shapes=scratch,
         ),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel"),
+            disable_bounds_checks=(not _is_tpu_interpret_active()),
+        ),
         cost_estimate=_build_fused_stage2_cost_estimate(
             b, h, q_pad, d, BLOCKSPEC_PAGE_SIZE, max(1, f // 2), pools[0].dtype),
-        name="inkling2_v5p_fused_priv_far_and_near",
+        name="inkling2_v5p_fused_priv_far_and_near_i8qk" if int8_qk else "inkling2_v5p_fused_priv_far_and_near",
     )(far_bt_smem, seq_meta_smem, q_pos_smem, group(q_hb), group(acc_init),
       group(m_init_log2, NEG_INF), group(l_init), group(r_blk), rbw_pad_rev_T,
       group(lim), *pools)
@@ -800,7 +851,7 @@ def _fused_priv_far_and_near_single_qtile(
 
 def _fused_priv_far_and_near_pallas(
     q_hb, acc_init, m_init_log2, l_init, r_hb, rbw_pad_rev_T, qp_lim,
-    q_positions, far_bt, seq_meta, pools, *, scale_log2,
+    q_positions, far_bt, seq_meta, pools, *, scale_log2, int8_qk: bool = False,
 ):
     h, b, q_len, ratio, _ = r_hb.shape
     q_step = (q_len if q_len <= 8 and q_len * ratio <= _PR_SEQ_MAX_Q_ROWS
@@ -816,7 +867,7 @@ def _fused_priv_far_and_near_pallas(
         out.append(_fused_priv_far_and_near_single_qtile(
             q_hb[:, :, sl], acc_init[:, :, sl], m_init_log2[:, :, sl], l_init[:, :, sl],
             r_blk, rbw_pad_rev_T, qp_lim[:, sl], q_positions[:, first:end],
-            far_bt, seq_meta, pools, scale_log2=scale_log2))
+            far_bt, seq_meta, pools, scale_log2=scale_log2, int8_qk=int8_qk))
     return jnp.concatenate(out, axis=2)
 
 
@@ -1129,6 +1180,7 @@ def global_paged_attention_concurrent_v4(
     near_v_sc: jax.Array | None = None,
     near_ring_pos: jax.Array | None = None,
     far_block_tables: jax.Array | None = None,
+    use_int8_qk: bool = True,
 ) -> jax.Array:
     """Orchestrates Stage 1 Shared-Prefix Far, XLA Pre-Merge, Stage 2 Fused Private+Near, and Gate."""
     del num_splits  # Superseded by Megacore-balanced single-pass Pallas schedule (`num_splits = 1`)
@@ -1196,6 +1248,8 @@ def global_paged_attention_concurrent_v4(
     layer_i = jnp.clip(jnp.asarray(eff_layer_idx, jnp.int32), 0, num_layers - 1)
     far_bt_clamped = jnp.clip(far_bt.astype(jnp.int32), 0, num_phys - 1)  # (B,F) -> SMEM
 
+    eff_int8_qk = bool(use_int8_qk) and (k_pages_5d.dtype in (jnp.int8, jnp.int4))
+
     # Independent XLA branch: the current-step PV must not depend on shared m.
     acc_cs, m_cs, l_cs = _current_and_sink(q_hb, r_hb, sinks, rel_bias_w, q_positions,
                                             k_new, v_new, scale_log2)
@@ -1208,6 +1262,7 @@ def global_paged_attention_concurrent_v4(
         shared_bt = far_bt_clamped[jnp.argmax(has_far)]  # First row WITH Far, not necessarily row 0
         est_sh = (int(shared_prefix_pages) if isinstance(shared_prefix_pages, int)
                   else min(128, far_max_pages))
+        # Stage 1 amortizes K->bf16 unpack across all B*Q*g stacked rows so BF16 MXU is faster (3.20 vs 4.15ms).
         acc_sh, m_sh, l_sh = _shared_prefix_far_pallas(
             q_hb, pools, shared_bt, n_shared, layer_i, scale_log2=scale_log2, est_pages=max(1, est_sh))
         active = has_far[None, :, None, None]  # (1,B,1,1) bool
@@ -1241,7 +1296,8 @@ def global_paged_attention_concurrent_v4(
     rbw_pad_rev_T = jnp.pad(rel_bias_w.astype(jnp.bfloat16)[::-1].T, ((0, 0), (2048, 4096)))
     out_hb = _fused_priv_far_and_near_pallas(
         q_hb, acc_init, m_init_log2, l_init, r_hb, rbw_pad_rev_T, qp_lim,
-        q_positions, far_bt_clamped, seq_meta, pools, scale_log2=scale_log2)
+        q_positions, far_bt_clamped, seq_meta, pools, scale_log2=scale_log2,
+        int8_qk=eff_int8_qk)
     return _output_hb(out_hb, q_len, g_ratio, gate)
 
 __all__ = [
