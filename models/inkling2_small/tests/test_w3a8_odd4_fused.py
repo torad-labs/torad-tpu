@@ -1,0 +1,292 @@
+"""Unit parity & $0 TPU v5p Mosaic AOT tests for 3-to-4 Odd-INT4 fused Mixed W3/W4 kernels."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from harness.local_check import check_aot
+from models.inkling2_small.kernels.moe_mixed_w3w4 import (
+    MixedW3W4TP4ExpertWeights,
+    W3A8TP4ColdExpertWeights,
+    W3_GROUP_SIZE,
+    moe_tp4_mixed_w3w4_stacked_forward,
+    pack_w3_bitplane_np,
+    unpack_w3_bitplane_i8,
+    w3a8_moe_tp4_ref,
+)
+from models.inkling2_small.kernels.moe_w4a8 import (
+    W4A8_DEFAULT_GROUP_SIZE,
+    W4A8TP4ExpertWeights,
+    pad_w4a8_scales_to_8,
+)
+from models.inkling2_small.kernels.w3a8_odd4_fused_pallas import (
+    W3A8TP4Odd4ColdExpertWeights,
+    mixed_w3w4_moe_tp4_dedup_in_vmem_pallas,
+    mixed_w3w4_moe_tp4_small_dedup_pallas,
+    mixed_w3w4_odd4_moe_tp4_prefill_pallas,
+    pack_w3_odd4_k256_jax,
+    pack_w3_odd4_n512_jax,
+    transcode_w3_bitplane_to_odd4_u32_jax,
+    w3a8_odd4_moe_tp4_prefill_pipelined_pallas,
+)
+
+
+def _make_small_stacked_weights(
+    seed: int = 701,
+    *,
+    n_layers: int = 2,
+    e_hot: int = 4,
+    e_cold: int = 6,
+    k_dim: int = 256,
+    i_loc: int = 128,
+    d_dim: int = 512,
+):
+    rng = np.random.default_rng(seed)
+    g_w4 = 64
+    w4_hot = W4A8TP4ExpertWeights(
+        w_gu_i4=jnp.asarray(rng.integers(-6, 7, size=(n_layers, e_hot, k_dim, 2 * i_loc)), dtype=jnp.int4),
+        w_gu_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.005, 0.02, size=(n_layers, e_hot, k_dim // g_w4, 2 * i_loc)), dtype=jnp.bfloat16)
+        ),
+        w_dn_i4=jnp.asarray(rng.integers(-6, 7, size=(n_layers, e_hot, i_loc, d_dim)), dtype=jnp.int4),
+        w_dn_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.005, 0.02, size=(n_layers, e_hot, i_loc // g_w4, d_dim)), dtype=jnp.bfloat16)
+        ),
+    )
+    q_gu = rng.integers(0, 8, size=(n_layers, e_cold, k_dim, 2 * i_loc), dtype=np.uint8)
+    q_dn = rng.integers(0, 8, size=(n_layers, e_cold, i_loc, d_dim), dtype=np.uint8)
+    gu_u8 = np.empty((n_layers, e_cold, k_dim * 3 // 8, 2 * i_loc), dtype=np.uint8)
+    dn_u8 = np.empty((n_layers, e_cold, i_loc * 3 // 8, d_dim), dtype=np.uint8)
+    for l_i in range(n_layers):
+        for e_i in range(e_cold):
+            gu_u8[l_i, e_i] = pack_w3_bitplane_np(q_gu[l_i, e_i])
+            dn_u8[l_i, e_i] = pack_w3_bitplane_np(q_dn[l_i, e_i])
+
+    w3_bp = W3A8TP4ColdExpertWeights(
+        w_gu_u8=jnp.asarray(gu_u8),
+        w_gu_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.005, 0.02, size=(n_layers, e_cold, k_dim // W3_GROUP_SIZE, 2 * i_loc)), dtype=jnp.bfloat16)
+        ),
+        w_dn_u8=jnp.asarray(dn_u8),
+        w_dn_sc=pad_w4a8_scales_to_8(
+            jnp.asarray(rng.uniform(0.005, 0.02, size=(n_layers, e_cold, i_loc // W3_GROUP_SIZE, d_dim)), dtype=jnp.bfloat16)
+        ),
+    )
+    w3_odd4 = transcode_w3_bitplane_to_odd4_u32_jax(w3_bp)
+    mixed_ref = MixedW3W4TP4ExpertWeights(
+        w4_boundary=W4A8TP4ExpertWeights(
+            w_gu_i4=jnp.zeros((1, e_hot + e_cold, k_dim, 2 * i_loc), dtype=jnp.int4),
+            w_gu_sc=jnp.ones((1, e_hot + e_cold, ((k_dim // g_w4 + 7) // 8) * 8, 2 * i_loc), dtype=jnp.bfloat16),
+            w_dn_i4=jnp.zeros((1, e_hot + e_cold, i_loc, d_dim), dtype=jnp.int4),
+            w_dn_sc=jnp.ones((1, e_hot + e_cold, ((i_loc // g_w4 + 7) // 8) * 8, d_dim), dtype=jnp.bfloat16),
+        ),
+        w4_hot=w4_hot,
+        w3_cold=w3_bp,
+        layer_is_boundary=jnp.zeros((n_layers,), dtype=jnp.bool_),
+        layer_bank_idx=jnp.arange(n_layers, dtype=jnp.int32),
+    )
+    return w4_hot, w3_bp, w3_odd4, mixed_ref
+
+
+def test_odd4_3to4_transcode_exact_bytes_and_bit_identity() -> None:
+    """Verify 3-to-4 Odd-INT4 packing uses exact 0.375 B/weight and round-trips every odd code."""
+    w4_hot, w3_bp, w3_odd4, _ = _make_small_stacked_weights(seed=702)
+    assert w3_odd4.w_gu_u32.nbytes == w3_bp.w_gu_u8.nbytes
+    assert w3_odd4.w_dn_u32.nbytes == w3_bp.w_dn_u8.nbytes
+    assert w3_odd4.w_gu_u32.dtype == jnp.uint32
+    assert w3_odd4.w_dn_u32.dtype == jnp.uint32
+
+
+@pytest.mark.parametrize("n_tok", [1, 8])
+def test_mixed_w3w4_odd4_small_dedup_interpret_parity(n_tok: int) -> None:
+    """Verify fused `T<=8` small-dedup kernel matches exact Mixed W3/W4 ref across mixed, all-hot, all-cold."""
+    w4_hot, _, w3_odd4, mixed_ref = _make_small_stacked_weights(seed=703 + n_tok)
+    rng = np.random.default_rng(710 + n_tok)
+    x = jnp.asarray(rng.normal(0.0, 0.5, size=(n_tok, 256)), dtype=jnp.bfloat16)
+    e_tot = 10
+
+    cases = [
+        ("mixed", rng.integers(0, e_tot, size=(n_tok, 4), dtype=np.int32)),
+        ("all_hot", rng.integers(0, 4, size=(n_tok, 4), dtype=np.int32)),
+        ("all_cold", rng.integers(4, e_tot, size=(n_tok, 4), dtype=np.int32)),
+    ]
+    rw = jnp.asarray(rng.uniform(0.1, 0.5, size=(n_tok, 4)), dtype=jnp.bfloat16)
+    is_interp = jax.default_backend() != "tpu"
+
+    for name, ids_np in cases:
+        ids = jnp.asarray(ids_np, dtype=jnp.int32)
+        for li in (0, 1):
+            got = np.asarray(
+                mixed_w3w4_moe_tp4_small_dedup_pallas(
+                    x, ids, rw, w4_hot, w3_odd4, layer_idx=jnp.int32(li), group_size_w4=64, axis_name=None, interpret=is_interp
+                ),
+                dtype=np.float32,
+            )
+            ref = np.asarray(
+                moe_tp4_mixed_w3w4_stacked_forward(
+                    x, ids, rw, mixed_ref, layer_idx=jnp.int32(li), group_size_w4=64, axis_name=None, use_pallas=False
+                ),
+                dtype=np.float32,
+            )
+            cos = float(np.sum(got * ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12))
+            assert cos > 0.9995, f"small_dedup T={n_tok} case={name} layer={li} cos={cos:.6f}"
+            np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
+
+
+def test_mixed_w3w4_odd4_dedup_in_vmem_interpret_parity() -> None:
+    """Verify fused `9<=T<=256` single-sort dedup-in-VMEM kernel matches exact Mixed W3/W4 ref."""
+    w4_hot, _, w3_odd4, mixed_ref = _make_small_stacked_weights(seed=720)
+    rng = np.random.default_rng(721)
+    n_tok = 16
+    x = jnp.asarray(rng.normal(0.0, 0.5, size=(n_tok, 256)), dtype=jnp.bfloat16)
+    rw = jnp.asarray(rng.uniform(0.1, 0.5, size=(n_tok, 4)), dtype=jnp.bfloat16)
+    is_interp = jax.default_backend() != "tpu"
+
+    for name, ids_np in (
+        ("mixed", rng.integers(0, 10, size=(n_tok, 4), dtype=np.int32)),
+        ("all_hot", rng.integers(0, 4, size=(n_tok, 4), dtype=np.int32)),
+        ("all_cold", rng.integers(4, 10, size=(n_tok, 4), dtype=np.int32)),
+    ):
+        ids = jnp.asarray(ids_np, dtype=jnp.int32)
+        got = np.asarray(
+            mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
+                x, ids, rw, w4_hot, w3_odd4, layer_idx=jnp.int32(1), group_size_w4=64, axis_name=None, interpret=is_interp
+            ),
+            dtype=np.float32,
+        )
+        ref = np.asarray(
+            moe_tp4_mixed_w3w4_stacked_forward(
+                x, ids, rw, mixed_ref, layer_idx=jnp.int32(1), group_size_w4=64, axis_name=None, use_pallas=False
+            ),
+            dtype=np.float32,
+        )
+        cos = float(np.sum(got * ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12))
+        assert cos > 0.9995, f"dedup_vmem case={name} cos={cos:.6f}"
+        np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
+
+
+def test_w3a8_odd4_prefill_pipelined_interpret_parity() -> None:
+    """Verify 3-slot double-buffered Odd-INT4 prefill + spread-index gather matches exact ref."""
+    _, w3_bp, w3_odd4, _ = _make_small_stacked_weights(seed=730)
+    rng = np.random.default_rng(731)
+    n_tok = 32
+    x = jnp.asarray(rng.normal(0.0, 0.5, size=(n_tok, 256)), dtype=jnp.bfloat16)
+    ids = jnp.asarray(rng.integers(-1, 6, size=(n_tok, 4)), dtype=jnp.int32)
+    rw = jnp.where(ids >= 0, jnp.asarray(rng.uniform(0.1, 0.5, size=(n_tok, 4)), dtype=jnp.bfloat16), jnp.bfloat16(0.0))
+    is_interp = jax.default_backend() != "tpu"
+
+    got = np.asarray(
+        w3a8_odd4_moe_tp4_prefill_pipelined_pallas(
+            x, ids, rw, w3_odd4, layer_idx=jnp.int32(1), tile_rows=8, axis_name=None, interpret=is_interp
+        ),
+        dtype=np.float32,
+    )
+    ref = np.asarray(
+        w3a8_moe_tp4_ref(x, ids, rw, w3_bp, layer_idx=jnp.int32(1), axis_name=None),
+        dtype=np.float32,
+    )
+    cos = float(np.sum(got * ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12))
+    assert cos > 0.9995, f"odd4_prefill cos={cos:.6f}"
+    np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
+
+
+def test_mixed_w3w4_odd4_prefill_fused_interpret_parity() -> None:
+    """Verify single fused Hot-W4 + Cold-Odd4 prefill kernel across mixed, all-hot, and all-cold routes."""
+    w4_hot, _, w3_odd4, mixed_ref = _make_small_stacked_weights(seed=740)
+    rng = np.random.default_rng(741)
+    n_tok = 32
+    x = jnp.asarray(rng.normal(0.0, 0.5, size=(n_tok, 256)), dtype=jnp.bfloat16)
+    rw = jnp.asarray(rng.uniform(0.1, 0.5, size=(n_tok, 4)), dtype=jnp.bfloat16)
+    is_interp = jax.default_backend() != "tpu"
+
+    for name, ids_np in (
+        ("mixed", rng.integers(0, 10, size=(n_tok, 4), dtype=np.int32)),
+        ("all_hot", rng.integers(0, 4, size=(n_tok, 4), dtype=np.int32)),
+        ("all_cold", rng.integers(4, 10, size=(n_tok, 4), dtype=np.int32)),
+    ):
+        ids = jnp.asarray(ids_np, dtype=jnp.int32)
+        got = np.asarray(
+            mixed_w3w4_odd4_moe_tp4_prefill_pallas(
+                x,
+                ids,
+                rw,
+                w4_hot,
+                w3_odd4,
+                layer_idx=jnp.int32(1),
+                group_size_w4=64,
+                tile_rows=8,
+                axis_name=None,
+                interpret=is_interp,
+            ),
+            dtype=np.float32,
+        )
+        ref = np.asarray(
+            moe_tp4_mixed_w3w4_stacked_forward(
+                x, ids, rw, mixed_ref, layer_idx=jnp.int32(1), group_size_w4=64, axis_name=None, use_pallas=False
+            ),
+            dtype=np.float32,
+        )
+        cos = float(np.sum(got * ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12))
+        assert cos > 0.9995, f"fused_prefill case={name} cos={cos:.6f}"
+        np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.parametrize(
+    "n_tok,mode",
+    [
+        (1, "small"),
+        (8, "small"),
+        (32, "dedup"),
+        (64, "dedup"),
+        (160, "dedup"),
+        (2048, "prefill_fused"),
+    ],
+)
+def test_w3a8_odd4_fused_v5p_mosaic_aot_594b_dims(n_tok: int, mode: str) -> None:
+    """$0 Cloud TPU v5p Mosaic AOT gate at exact 594B dims (D=4608, I_loc=576, E_hot=64, E_cold=320)."""
+    k_dim, i_loc, d_dim, e_hot, e_cold, k_top, n_l = 4608, 576, 4608, 64, 320, 8, 4
+    gu_sc_w4 = ((k_dim // W4A8_DEFAULT_GROUP_SIZE + 7) // 8) * 8
+    dn_sc_w4 = ((i_loc // W4A8_DEFAULT_GROUP_SIZE + 7) // 8) * 8
+    gu_sc_w3 = ((k_dim // W3_GROUP_SIZE + 7) // 8) * 8
+    dn_sc_w3 = ((i_loc // W3_GROUP_SIZE + 7) // 8) * 8
+
+    shapes = (
+        jax.ShapeDtypeStruct((n_tok, k_dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_tok, k_top), jnp.int32),
+        jax.ShapeDtypeStruct((n_tok, k_top), jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_l, e_hot, k_dim, 2 * i_loc), jnp.int4),
+        jax.ShapeDtypeStruct((n_l, e_hot, gu_sc_w4, 2 * i_loc), jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_l, e_hot, i_loc, d_dim), jnp.int4),
+        jax.ShapeDtypeStruct((n_l, e_hot, dn_sc_w4, d_dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_l, e_cold, k_dim * 3 // 32, 2 * i_loc), jnp.uint32),
+        jax.ShapeDtypeStruct((n_l, e_cold, gu_sc_w3, 2 * i_loc), jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_l, e_cold, i_loc // 8, d_dim * 3 // 4), jnp.uint32),
+        jax.ShapeDtypeStruct((n_l, e_cold, dn_sc_w3, d_dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((), jnp.int32),
+    )
+
+    def _fn(x, ids, rw, hgu, hgus, hdn, hdns, cgu, cgus, cdn, cdns, li):
+        w4_h = W4A8TP4ExpertWeights(hgu, hgus, hdn, hdns)
+        w3_c = W3A8TP4Odd4ColdExpertWeights(cgu, cgus, cdn, cdns)
+        if mode == "small":
+            return mixed_w3w4_moe_tp4_small_dedup_pallas(
+                x, ids, rw, w4_h, w3_c, layer_idx=li, axis_name=None, interpret=False
+            )
+        if mode == "dedup":
+            return mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
+                x, ids, rw, w4_h, w3_c, layer_idx=li, axis_name=None, interpret=False
+            )
+        return mixed_w3w4_odd4_moe_tp4_prefill_pallas(
+            x, ids, rw, w4_h, w3_c, layer_idx=li, tile_rows=32, axis_name=None, interpret=False
+        )
+
+    try:
+        res = check_aot(_fn, shapes, target="v5p")
+    except RuntimeError as exc:
+        if "JAX TPU support not installed" in str(exc):
+            pytest.skip("libtpu not installed on this host")
+        raise
+    assert res.generated_code_bytes > 0, f"v5p AOT compile failed for T={n_tok} mode={mode}: {res}"

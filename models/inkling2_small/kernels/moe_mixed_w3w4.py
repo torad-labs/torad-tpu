@@ -1512,6 +1512,32 @@ def moe_tp4_mixed_w3w4_stacked_forward(
         )
 
     def _run_middle(_):
+        if eff_pallas and hasattr(weights.w3_cold, "w_gu_u32"):
+            from models.inkling2_small.kernels.w3a8_odd4_fused_pallas import (
+                mixed_w3w4_odd4_tp4_forward,
+            )
+
+            out_loc = mixed_w3w4_odd4_tp4_forward(
+                x,
+                topk_ids,
+                topk_weights,
+                weights.w4_hot,
+                weights.w3_cold,
+                layer_idx=b_idx,
+                group_size_w4=group_size_w4,
+                max_tiles=max_tiles,
+                tile_rows=(32 if tile_rows is None else int(tile_rows)),
+                axis_name=None,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                interpret=interpret,
+            )
+            if return_padded8 and n_tok == 1:
+                out_loc = jnp.pad(out_loc, ((0, 7), (0, 0)))
+            if axis_name is not None:
+                return jax.lax.psum(out_loc, axis_name=axis_name)
+            return out_loc
+
         is_hot = (topk_ids >= 0) & (topk_ids < e_hot)
         is_cold = topk_ids >= e_hot
         hot_ids = jnp.where(is_hot, topk_ids, jnp.int32(-1))
