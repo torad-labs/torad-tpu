@@ -1895,6 +1895,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--concurrent-sessions", type=int, default=17, help="Concurrent distinct 409,600-token sessions for live decode check (#14).")
     ap.add_argument("--out-json", type=str, default="/tmp/real_world_k8v4_w3w4_report.json")
     ap.add_argument("--cache-dir", type=str, default="/tmp/bench_cache_400k")
+    ap.add_argument(
+        "--gcs-cache-uri",
+        type=str,
+        default="",
+        help="Optional gs:// prefix to persist completed arm caches across Spot preemptions.",
+    )
     args = ap.parse_args(argv)
 
     from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
@@ -1902,8 +1908,10 @@ def main(argv: list[str] | None = None) -> int:
 
     from tokenizers import Tokenizer
 
+    from models.inkling2_small.loader.gguf_stream_loader import download_file_parallel
     from models.inkling2_small.loader.sharded_checkpoint import (
         MANIFEST_FILENAME,
+        _gcs_upload_bytes,
         _read_small_object,
         load_sharded_checkpoint,
     )
@@ -2040,18 +2048,22 @@ def main(argv: list[str] | None = None) -> int:
         batch_decode_prompts=batch_decode_prompts,
     )
 
-    def _save_arm_cache(tag: str, arm_d: dict[str, Any], budget_d: dict[str, Any]) -> None:
+    gcs_cache_prefix = str(args.gcs_cache_uri or "").rstrip("/")
+
+    def _save_arm_cache(tag: str, arm_d: dict[str, Any], budget_d: dict[str, Any], *, sig: str = cache_sig) -> None:
         meta = {
             k: v
             for k, v in arm_d.items()
             if k not in ("depth_logits", "depth_targets", "batch_decode_logits", "batch_decode_targets", "calib")
         }
-        meta["cache_sig"] = cache_sig
+        meta["cache_sig"] = sig
         meta["budget"] = {
             k: (int(v) if isinstance(v, (int, np.integer)) else float(v) if isinstance(v, (float, np.floating)) else v)
             for k, v in budget_d.items()
         }
-        (cache_dir / f"{tag}_{cache_sig}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        jf = cache_dir / f"{tag}_{sig}.json"
+        nf = cache_dir / f"{tag}_{sig}.npz"
+        jf.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         arrs: dict[str, Any] = {}
         for d_k, arr in arm_d["depth_logits"].items():
             arrs[f"lg_{d_k}"] = arr
@@ -2065,15 +2077,38 @@ def main(argv: list[str] | None = None) -> int:
             arrs["calib_rc"] = arm_d["calib"][0]
             arrs["calib_hess"] = arm_d["calib"][1]
             arrs["calib_hess_mid"] = arm_d["calib"][2]
-        np.savez(cache_dir / f"{tag}_{cache_sig}.npz", **arrs)
+        np.savez(nf, **arrs)
+        if gcs_cache_prefix.startswith("gs://"):
+            try:
+                t_up = time.perf_counter()
+                _gcs_upload_bytes(f"{gcs_cache_prefix}/{nf.name}", nf.read_bytes())
+                _gcs_upload_bytes(
+                    f"{gcs_cache_prefix}/{jf.name}",
+                    jf.read_bytes(),
+                    content_type="application/json",
+                )
+                print(
+                    f"[bench] Persisted {tag} cache to {gcs_cache_prefix}/ in {time.perf_counter() - t_up:.1f}s",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[bench] WARN: failed to upload {tag} cache to GCS: {exc}", flush=True)
 
-    def _load_arm_cache(tag: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        jf = cache_dir / f"{tag}_{cache_sig}.json"
-        nf = cache_dir / f"{tag}_{cache_sig}.npz"
+    def _load_arm_cache(tag: str, *, sig: str = cache_sig) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        jf = cache_dir / f"{tag}_{sig}.json"
+        nf = cache_dir / f"{tag}_{sig}.npz"
+        if not (jf.is_file() and nf.is_file()) and gcs_cache_prefix.startswith("gs://"):
+            try:
+                raw_j = _read_small_object(gcs_cache_prefix, jf.name, timeout_s=30.0)
+                download_file_parallel(f"{gcs_cache_prefix}/{nf.name}", nf)
+                jf.write_bytes(raw_j)
+                print(f"[bench] Restored {tag} cache from {gcs_cache_prefix}/", flush=True)
+            except Exception:
+                return None
         if not (jf.is_file() and nf.is_file()):
             return None
         meta = json.loads(jf.read_text(encoding="utf-8"))
-        if meta.get("cache_sig") != cache_sig:
+        if meta.get("cache_sig") != sig:
             return None
         budget_d = meta.pop("budget")
         with np.load(nf) as z:
@@ -2217,21 +2252,31 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # ---- ARM 2: Combined (Mixed W3/W4 + k8v4_for KV) ----
-    arm2 = run_arm_eval(
-        "combined_mixed_w3w4_k8v4_for",
-        weights_mixed,
-        dspark_w,
-        tokenizer,
-        kv_mode="k8v4_for",
-        parity_prompts=parity_prompts,
-        needle_prompts=needle_prompts,
-        coding_prompts=coding_prompts,
-        batch_decode_prompts=batch_decode_prompts,
-        eval_tail_tokens=args.eval_tail_tokens,
-        needle_max_tokens=args.needle_max_tokens,
-        dspark_steps=args.dspark_steps,
-        collect_calib=False,
+    arm2_sig = (
+        f"{cache_sig}_{str(conv_meta.get('cand_manifest_sha256', 'inmem'))[:12]}"
+        f"_{str(conv_meta.get('expert_permutation_sha256', 'id'))[:12]}"
     )
+    cached2 = _load_arm_cache("arm2", sig=arm2_sig)
+    if cached2 is not None:
+        arm2, arm2_budget = cached2
+        print("[bench] Loaded cached ARM 2 (combined_mixed_w3w4_k8v4_for) from cache!", flush=True)
+    else:
+        arm2 = run_arm_eval(
+            "combined_mixed_w3w4_k8v4_for",
+            weights_mixed,
+            dspark_w,
+            tokenizer,
+            kv_mode="k8v4_for",
+            parity_prompts=parity_prompts,
+            needle_prompts=needle_prompts,
+            coding_prompts=coding_prompts,
+            batch_decode_prompts=batch_decode_prompts,
+            eval_tail_tokens=args.eval_tail_tokens,
+            needle_max_tokens=args.needle_max_tokens,
+            dspark_steps=args.dspark_steps,
+            collect_calib=False,
+        )
+        _save_arm_cache("arm2", arm2, arm2_budget, sig=arm2_sig)
 
     # ---- Verify REAL concurrent 409,600-token resident admission + cross-page-boundary decode (#14) ----
     from models.inkling2_small.serving.engine import LiveTPUv3Engine
