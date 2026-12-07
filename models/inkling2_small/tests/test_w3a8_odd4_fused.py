@@ -290,3 +290,80 @@ def test_w3a8_odd4_fused_v5p_mosaic_aot_594b_dims(n_tok: int, mode: str) -> None
             pytest.skip("libtpu not installed on this host")
         raise
     assert res.generated_code_bytes > 0, f"v5p AOT compile failed for T={n_tok} mode={mode}: {res}"
+
+
+def test_sharded_checkpoint_odd4_u32_save_reload_roundtrip(tmp_path) -> None:
+    """Verify native `W3A8TP4Odd4ColdExpertWeights` (`uint32`) save/reload round-trip on 4 devices."""
+    import gc
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from models.inkling2_small.loader.sharded_checkpoint import (
+        load_sharded_checkpoint,
+        save_sharded_checkpoint,
+    )
+    from models.inkling2_small.tests.test_engine_k8v4_and_mixed_w3w4 import (
+        build_tiny_4chip_tp4_v3_bundle,
+    )
+
+    if len(jax.devices()) < 4:
+        pytest.skip("Requires 4 JAX host CPU devices (--xla_force_host_platform_device_count=4)")
+
+    weights_w4, dspark_w = build_tiny_4chip_tp4_v3_bundle(
+        seed=750, num_blocks=1, e_total=8, i_loc=64, group_size=64, with_dspark=True
+    )
+    devs = list(jax.devices())[:4]
+    mesh = Mesh(np.array(devs), ("tp",))
+    sh_tp = NamedSharding(mesh, P("tp"))
+
+    # Build a tiny 4-chip MixedW3W4TP4ExpertWeights with native Odd-INT4 (`uint32`) cold bank
+    # K=4608 (div by 256), I_loc=64 (div by 64), D=4608 (div by 512)
+    rng = np.random.default_rng(751)
+    k_dim, i_loc, d_dim = 4608, 64, 4608
+    n_mid, e_hot, e_cold = 4, 4, 4
+    n_bnd, e_tot = 2, 8
+    gu_sc_w4 = ((k_dim // 64 + 7) // 8) * 8
+    dn_sc_w4 = ((i_loc // 64 + 7) // 8) * 8
+
+    def _sh(arr: np.ndarray, dt) -> jax.Array:
+        return jax.device_put(jnp.asarray(arr, dtype=dt), sh_tp)
+
+    c_gu_u32 = _sh(rng.integers(0, 2**31, size=(4, n_mid, e_cold, k_dim * 3 // 32, 2 * i_loc), dtype=np.uint32), jnp.uint32)
+    c_gu_sc = _sh(rng.uniform(0.05, 0.2, size=(4, n_mid, e_cold, gu_sc_w4, 2 * i_loc)).astype(np.float32), jnp.bfloat16)
+    c_dn_u32 = _sh(rng.integers(0, 2**31, size=(4, n_mid, e_cold, i_loc // 8, d_dim * 3 // 4), dtype=np.uint32), jnp.uint32)
+    c_dn_sc = _sh(rng.uniform(0.05, 0.2, size=(4, n_mid, e_cold, dn_sc_w4, d_dim)).astype(np.float32), jnp.bfloat16)
+
+    mixed_moe = MixedW3W4TP4ExpertWeights(
+        w4_boundary=W4A8TP4ExpertWeights(
+            w_gu_i4=_sh(rng.integers(-7, 8, size=(4, n_bnd, e_tot, k_dim, 2 * i_loc), dtype=np.int8), jnp.int4),
+            w_gu_sc=_sh(rng.uniform(0.05, 0.2, size=(4, n_bnd, e_tot, gu_sc_w4, 2 * i_loc)).astype(np.float32), jnp.bfloat16),
+            w_dn_i4=_sh(rng.integers(-7, 8, size=(4, n_bnd, e_tot, i_loc, d_dim), dtype=np.int8), jnp.int4),
+            w_dn_sc=_sh(rng.uniform(0.05, 0.2, size=(4, n_bnd, e_tot, dn_sc_w4, d_dim)).astype(np.float32), jnp.bfloat16),
+        ),
+        w4_hot=W4A8TP4ExpertWeights(
+            w_gu_i4=_sh(rng.integers(-7, 8, size=(4, n_mid, e_hot, k_dim, 2 * i_loc), dtype=np.int8), jnp.int4),
+            w_gu_sc=_sh(rng.uniform(0.05, 0.2, size=(4, n_mid, e_hot, gu_sc_w4, 2 * i_loc)).astype(np.float32), jnp.bfloat16),
+            w_dn_i4=_sh(rng.integers(-7, 8, size=(4, n_mid, e_hot, i_loc, d_dim), dtype=np.int8), jnp.int4),
+            w_dn_sc=_sh(rng.uniform(0.05, 0.2, size=(4, n_mid, e_hot, dn_sc_w4, d_dim)).astype(np.float32), jnp.bfloat16),
+        ),
+        w3_cold=W3A8TP4Odd4ColdExpertWeights(c_gu_u32, c_gu_sc, c_dn_u32, c_dn_sc),
+        layer_is_boundary=_sh(np.tile(np.array([True, False, False, False, False, True]), (4, 1)), jnp.bool_),
+        layer_bank_idx=_sh(np.tile(np.array([0, 0, 1, 2, 3, 1], dtype=np.int32), (4, 1)), jnp.int32),
+    )
+    weights_odd4 = weights_w4._replace(moe=mixed_moe)
+    ckpt_dir = tmp_path / "ckpt_odd4"
+    tok_path = tmp_path / "tokenizer.json"
+    tok_path.write_text('{"version": "1.0"}\n', encoding="utf-8")
+
+    save_sharded_checkpoint(weights_odd4, str(ckpt_dir), dspark_weights=dspark_w, tokenizer_path=tok_path)
+    gu_ref = np.asarray(c_gu_u32)
+    dn_ref = np.asarray(c_dn_u32)
+    del weights_odd4, weights_w4, dspark_w
+    gc.collect()
+
+    reloaded_w, reloaded_ds, _, _ = load_sharded_checkpoint(str(ckpt_dir), load_dspark=True)
+    assert isinstance(reloaded_w.moe, MixedW3W4TP4ExpertWeights)
+    assert isinstance(reloaded_w.moe.w3_cold, W3A8TP4Odd4ColdExpertWeights)
+    assert reloaded_ds is not None
+    assert reloaded_w.moe.w3_cold.w_gu_u32.dtype == jnp.uint32
+    assert reloaded_w.moe.w3_cold.w_dn_u32.dtype == jnp.uint32
+    np.testing.assert_array_equal(np.asarray(reloaded_w.moe.w3_cold.w_gu_u32), gu_ref)
+    np.testing.assert_array_equal(np.asarray(reloaded_w.moe.w3_cold.w_dn_u32), dn_ref)

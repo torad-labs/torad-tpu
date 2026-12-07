@@ -1512,7 +1512,7 @@ def moe_tp4_mixed_w3w4_stacked_forward(
         )
 
     def _run_middle(_):
-        if eff_pallas and hasattr(weights.w3_cold, "w_gu_u32"):
+        if hasattr(weights.w3_cold, "w_gu_u32"):
             from models.inkling2_small.kernels.w3a8_odd4_fused_pallas import (
                 mixed_w3w4_odd4_tp4_forward,
             )
@@ -1530,7 +1530,7 @@ def moe_tp4_mixed_w3w4_stacked_forward(
                 axis_name=None,
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
-                interpret=interpret,
+                interpret=(bool(interpret) or not eff_pallas),
             )
             if return_padded8 and n_tok == 1:
                 out_loc = jnp.pad(out_loc, ((0, 7), (0, 0)))

@@ -426,6 +426,7 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
     cptq_alpha: float = 0.85,
     max_rel_delta: float = 0.15,
     e_batch: int = 64,
+    w3_format: str = "odd4_u32",
     out_calib_archive: str | Path | None = None,
     calib_metadata: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
@@ -455,7 +456,16 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
         MixedW3W4TP4ExpertWeights,
         W3A8TP4ColdExpertWeights,
         plan_hot_cold_expert_permutation,
+        unpack_w3_bitplane_i8,
     )
+    from models.inkling2_small.kernels.w3a8_odd4_fused_pallas import (
+        W3A8TP4Odd4ColdExpertWeights,
+        pack_w3_odd4_k256_jax,
+        pack_w3_odd4_n512_jax,
+    )
+    use_odd4 = str(w3_format).strip().lower() == "odd4_u32"
+    if str(w3_format).strip().lower() not in ("odd4_u32", "bitplane_u8"):
+        raise ValueError(f"Unsupported w3_format={w3_format!r}; expected 'odd4_u32' or 'bitplane_u8'.")
     from models.inkling2_small.kernels.moe_w4a8 import W4A8TP4ExpertWeights
     from scripts.convert_mixed_w3w4_moe import permute_inkling2_routers_v3
 
@@ -637,6 +647,15 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
         return _fn
 
     @jax.jit
+    def _transcode_gu_batch_to_odd4_tp4(gu_u8_d):
+        def _chip(u8b):
+            return pack_w3_odd4_k256_jax(unpack_w3_bitplane_i8(u8b[0]))[None, ...]
+
+        return jax.shard_map(
+            _chip, mesh=mesh, in_specs=P("tp"), out_specs=P("tp"), check_vma=False
+        )(gu_u8_d)
+
+    @jax.jit
     def _quant_dn_batch_cptq_tp4(w_dn_l, s_dn_l, cids, c_mid_sh, schur_mid_sh):
         def _chip(wdl, sdl, ci, cm, sm):
             dn_i4 = wdl[0][ci]
@@ -647,7 +666,8 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
                 * dn_sc[:, :n_g_dn, None, :].astype(jnp.float32)
             ).reshape(eb, i_loc, d_dim)
             dn_u8, dn_sc_out = apply_cptq_and_quantize_w3_bank_jax(w_dn_ref, c_repair=cm[0], schur_mats=sm[0])
-            return dn_u8[None, ...], dn_sc_out[None, ...]
+            dn_packed = pack_w3_odd4_n512_jax(unpack_w3_bitplane_i8(dn_u8)) if use_odd4 else dn_u8
+            return dn_packed[None, ...], dn_sc_out[None, ...]
 
         return jax.shard_map(
             _chip,
@@ -681,11 +701,15 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
     # Compact host staging for finished middle layers
     hot_gu_i4_pk = [np.empty((n_mid, e_hot, k_dim, n_gu // 2), dtype=np.uint8) for _ in range(num_chips)]
     hot_gu_sc_h = [np.empty((n_mid, e_hot, gu_sc_w4_rows, n_gu), dtype=sc_np_dtype) for _ in range(num_chips)]
-    cold_gu_u8_h = [np.empty((n_mid, e_cold, 3 * k_dim // 8, n_gu), dtype=np.uint8) for _ in range(num_chips)]
+    if use_odd4:
+        cold_gu_h = [np.empty((n_mid, e_cold, k_dim * 3 // 32, n_gu), dtype=np.uint32) for _ in range(num_chips)]
+        cold_dn_h = [np.empty((n_mid, e_cold, i_loc // 8, d_dim * 3 // 4), dtype=np.uint32) for _ in range(num_chips)]
+    else:
+        cold_gu_h = [np.empty((n_mid, e_cold, 3 * k_dim // 8, n_gu), dtype=np.uint8) for _ in range(num_chips)]
+        cold_dn_h = [np.empty((n_mid, e_cold, 3 * i_loc // 8, d_dim), dtype=np.uint8) for _ in range(num_chips)]
     cold_gu_sc_h = [np.empty((n_mid, e_cold, gu_sc_w3_rows, n_gu), dtype=sc_np_dtype) for _ in range(num_chips)]
     hot_dn_i4_pk = [np.empty((n_mid, e_hot, i_loc, d_dim // 2), dtype=np.uint8) for _ in range(num_chips)]
     hot_dn_sc_h = [np.empty((n_mid, e_hot, dn_sc_w4_rows, d_dim), dtype=sc_np_dtype) for _ in range(num_chips)]
-    cold_dn_u8_h = [np.empty((n_mid, e_cold, 3 * i_loc // 8, d_dim), dtype=np.uint8) for _ in range(num_chips)]
     cold_dn_sc_h = [np.empty((n_mid, e_cold, dn_sc_w3_rows, d_dim), dtype=sc_np_dtype) for _ in range(num_chips)]
 
     h_in_archive: dict[int, np.ndarray] = {}
@@ -815,9 +839,14 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
                 b_ids_d.delete(); b_w_d.delete()
 
             # Immediately pull quantized `w_gu` to host and free device batch (never retain all 5 batches on TPU!)
-            gu_u8_h, gu_sc_h = _pull_sharded(c_u8_d), _pull_sharded(c_sc_d)
+            if use_odd4:
+                c_u32_d = _transcode_gu_batch_to_odd4_tp4(c_u8_d)
+                c_u8_d.delete()
+                gu_w_h, gu_sc_h = _pull_sharded(c_u32_d), _pull_sharded(c_sc_d)
+            else:
+                gu_w_h, gu_sc_h = _pull_sharded(c_u8_d), _pull_sharded(c_sc_d)
             for c in range(num_chips):
-                cold_gu_u8_h[c][m_i, eb0:eb1] = gu_u8_h[c]
+                cold_gu_h[c][m_i, eb0:eb1] = gu_w_h[c]
                 cold_gu_sc_h[c][m_i, eb0:eb1] = gu_sc_h[c]
             cids_d.delete()
 
@@ -857,10 +886,10 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
         for eb0 in range(0, e_cold, e_batch):
             eb1 = min(e_cold, eb0 + e_batch)
             cids_d = jax.device_put(jnp.asarray(cold_ids[eb0:eb1], dtype=jnp.int32), sh_rep)
-            dn_u8_d, dn_sc_d = _quant_dn_batch_cptq_tp4(w_dn_l, s_dn_l, cids_d, c_mid_sh, schur_mid_sh)
-            dn_u8_h, dn_sc_h = _pull_sharded(dn_u8_d), _pull_sharded(dn_sc_d)
+            dn_w_d, dn_sc_d = _quant_dn_batch_cptq_tp4(w_dn_l, s_dn_l, cids_d, c_mid_sh, schur_mid_sh)
+            dn_w_h, dn_sc_h = _pull_sharded(dn_w_d), _pull_sharded(dn_sc_d)
             for c in range(num_chips):
-                cold_dn_u8_h[c][m_i, eb0:eb1] = dn_u8_h[c]
+                cold_dn_h[c][m_i, eb0:eb1] = dn_w_h[c]
                 cold_dn_sc_h[c][m_i, eb0:eb1] = dn_sc_h[c]
             cids_d.delete()
 
@@ -894,24 +923,29 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
 
     hot_gu_i4_dev = _upload_i4_from_packed(hot_gu_i4_pk); del hot_gu_i4_pk
     b_gu_i4_dev = _upload_i4_from_packed(b_gu_i4_pk); del b_gu_i4_pk
-    cold_gu_u8_dev = _upload_sharded(cold_gu_u8_h, jnp.uint8); del cold_gu_u8_h
+    cold_gu_dev = _upload_sharded(cold_gu_h, jnp.uint32 if use_odd4 else jnp.uint8); del cold_gu_h
     b_gu_sc_dev = _upload_sharded(b_gu_sc_h, jnp.bfloat16); del b_gu_sc_h
     hot_gu_sc_dev = _upload_sharded(hot_gu_sc_h, jnp.bfloat16); del hot_gu_sc_h
     cold_gu_sc_dev = _upload_sharded(cold_gu_sc_h, jnp.bfloat16); del cold_gu_sc_h
 
     hot_dn_i4_dev = _upload_i4_from_packed(hot_dn_i4_pk); del hot_dn_i4_pk
     b_dn_i4_dev = _upload_i4_from_packed(b_dn_i4_pk); del b_dn_i4_pk
-    cold_dn_u8_dev = _upload_sharded(cold_dn_u8_h, jnp.uint8); del cold_dn_u8_h
+    cold_dn_dev = _upload_sharded(cold_dn_h, jnp.uint32 if use_odd4 else jnp.uint8); del cold_dn_h
     b_dn_sc_dev = _upload_sharded(b_dn_sc_h, jnp.bfloat16); del b_dn_sc_h
     hot_dn_sc_dev = _upload_sharded(hot_dn_sc_h, jnp.bfloat16); del hot_dn_sc_h
     cold_dn_sc_dev = _upload_sharded(cold_dn_sc_h, jnp.bfloat16); del cold_dn_sc_h
     gc.collect()
     mem_after_upload = sample_memory_snapshot(devs)
 
+    w3_cold_dev: Any = (
+        W3A8TP4Odd4ColdExpertWeights(cold_gu_dev, cold_gu_sc_dev, cold_dn_dev, cold_dn_sc_dev)
+        if use_odd4
+        else W3A8TP4ColdExpertWeights(cold_gu_dev, cold_gu_sc_dev, cold_dn_dev, cold_dn_sc_dev)
+    )
     mixed_moe = MixedW3W4TP4ExpertWeights(
         w4_boundary=W4A8TP4ExpertWeights(b_gu_i4_dev, b_gu_sc_dev, b_dn_i4_dev, b_dn_sc_dev),
         w4_hot=W4A8TP4ExpertWeights(hot_gu_i4_dev, hot_gu_sc_dev, hot_dn_i4_dev, hot_dn_sc_dev),
-        w3_cold=W3A8TP4ColdExpertWeights(cold_gu_u8_dev, cold_gu_sc_dev, cold_dn_u8_dev, cold_dn_sc_dev),
+        w3_cold=w3_cold_dev,
         layer_is_boundary=_upload_sharded([layer_is_boundary] * num_chips, jnp.bool_),
         layer_bank_idx=_upload_sharded([layer_bank_idx] * num_chips, jnp.int32),
     )
@@ -922,6 +956,7 @@ def run_cptq_quantize_from_measured_pairs_on_tpu(
 
     summary = {
         "pass": pass_tag,
+        "w3_format": "odd4_u32" if use_odd4 else "bitplane_u8",
         "down_gram_mode": "student_routed_fp32_approx",
         "e_hot": int(e_hot),
         "boundary_layers": b_layers,
@@ -966,6 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cptq-alpha", type=float, default=0.85)
     ap.add_argument("--max-rel-delta", type=float, default=0.15)
     ap.add_argument("--skip-replay-pass", action="store_true", help="Run Pass-1 GPTQ + shard-local w_dn only (skip Pass-2 real replay).")
+    ap.add_argument("--w3-format", type=str, default="odd4_u32", choices=("odd4_u32", "bitplane_u8"), help="Cold W3 weight packing format (default: odd4_u32).")
     args = ap.parse_args(argv)
 
     from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
@@ -1044,6 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
         repair_damp_ratio=args.repair_damp_ratio,
         cptq_alpha=args.cptq_alpha,
         max_rel_delta=args.max_rel_delta,
+        w3_format=args.w3_format,
         out_calib_archive=(args.out_calib_archive if args.skip_replay_pass else None),
         calib_metadata={
             "base_ckpt": args.base_ckpt,
@@ -1110,6 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
             repair_damp_ratio=args.repair_damp_ratio,
             cptq_alpha=args.cptq_alpha,
             max_rel_delta=args.max_rel_delta,
+            w3_format=args.w3_format,
             out_calib_archive=args.out_calib_archive,
             calib_metadata={
                 "base_ckpt": args.base_ckpt,

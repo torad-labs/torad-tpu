@@ -121,6 +121,7 @@ _DTYPE_NAME_TO_JNP: dict[str, Any] = {
     "int8": jnp.int8,
     "int4": jnp.int4,
     "uint8": jnp.uint8,
+    "uint32": jnp.uint32,
     "int32": jnp.int32,
     "bool": jnp.bool_,
 }
@@ -413,6 +414,8 @@ def _dtype_to_name(dt: Any) -> str:
         return "int4"
     if dt == jnp.uint8:
         return "uint8"
+    if dt == jnp.uint32:
+        return "uint32"
     if dt == jnp.int32:
         return "int32"
     if dt == jnp.bool_:
@@ -434,6 +437,7 @@ def _packed_byte_shape_and_size(shape: tuple[int, ...], dtype_name: str) -> tupl
         "bfloat16": 2,
         "int8": 1,
         "uint8": 1,
+        "uint32": 4,
         "int32": 4,
         "bool": 1,
     }
@@ -719,6 +723,7 @@ def _device_slice_to_packed_np(
         "float32": np.float32,
         "int8": np.int8,
         "uint8": np.uint8,
+        "uint32": np.uint32,
         "int32": np.int32,
         "bool": np.bool_,
     }
@@ -744,6 +749,7 @@ def _device_chunk_to_packed_np(
             "float32": np.float32,
             "int8": np.int8,
             "uint8": np.uint8,
+            "uint32": np.uint32,
             "int32": np.int32,
             "bool": np.bool_,
         }
@@ -763,6 +769,7 @@ def _raw_bytes_to_host_np(buf: bytes | bytearray | memoryview, shape: tuple[int,
         "float32": np.float32,
         "int8": np.int8,
         "uint8": np.uint8,
+        "uint32": np.uint32,
         "int32": np.int32,
         "bool": np.bool_,
     }
@@ -805,7 +812,7 @@ def _iter_named_leaves(
             leaves.append((f"main.moe.w4_boundary.{f}", getattr(weights.moe.w4_boundary, f)))
         for f in W4A8TP4ExpertWeights._fields:
             leaves.append((f"main.moe.w4_hot.{f}", getattr(weights.moe.w4_hot, f)))
-        for f in W3A8TP4ColdExpertWeights._fields:
+        for f in weights.moe.w3_cold._fields:
             leaves.append((f"main.moe.w3_cold.{f}", getattr(weights.moe.w3_cold, f)))
         leaves.append(("main.moe.layer_is_boundary", weights.moe.layer_is_boundary))
         leaves.append(("main.moe.layer_bank_idx", weights.moe.layer_bank_idx))
@@ -847,6 +854,16 @@ def _reconstruct_pytrees(
 
     moe_sharding = str(manifest["moe_sharding"])
     if moe_sharding == "mixed_w3w4_tp4":
+        if "main.moe.w3_cold.w_gu_u32" in arrays_by_name:
+            from models.inkling2_small.kernels.w3a8_odd4_fused_pallas import W3A8TP4Odd4ColdExpertWeights
+
+            w3_cold_obj: Any = W3A8TP4Odd4ColdExpertWeights(
+                **{f: arrays_by_name[f"main.moe.w3_cold.{f}"] for f in W3A8TP4Odd4ColdExpertWeights._fields}
+            )
+        else:
+            w3_cold_obj = W3A8TP4ColdExpertWeights(
+                **{f: arrays_by_name[f"main.moe.w3_cold.{f}"] for f in W3A8TP4ColdExpertWeights._fields}
+            )
         moe: Any = MixedW3W4TP4ExpertWeights(
             w4_boundary=W4A8TP4ExpertWeights(
                 **{f: arrays_by_name[f"main.moe.w4_boundary.{f}"] for f in W4A8TP4ExpertWeights._fields}
@@ -854,9 +871,7 @@ def _reconstruct_pytrees(
             w4_hot=W4A8TP4ExpertWeights(
                 **{f: arrays_by_name[f"main.moe.w4_hot.{f}"] for f in W4A8TP4ExpertWeights._fields}
             ),
-            w3_cold=W3A8TP4ColdExpertWeights(
-                **{f: arrays_by_name[f"main.moe.w3_cold.{f}"] for f in W3A8TP4ColdExpertWeights._fields}
-            ),
+            w3_cold=w3_cold_obj,
             layer_is_boundary=arrays_by_name["main.moe.layer_is_boundary"],
             layer_bank_idx=arrays_by_name["main.moe.layer_bank_idx"],
         )

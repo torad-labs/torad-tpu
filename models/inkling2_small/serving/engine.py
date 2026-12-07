@@ -4017,6 +4017,60 @@ class LiveTPUv3Engine:
                 swa=weights.swa._replace(router_w=swa_rw_i8, router_w_sc=swa_rw_sc),
                 glob=weights.glob._replace(router_w=glob_rw_i8, router_w_sc=glob_rw_sc),
             )
+        if (
+            isinstance(weights.moe, MixedW3W4TP4ExpertWeights)
+            and hasattr(weights.moe.w3_cold, "w_gu_u8")
+            and os.environ.get("TORAD_W3A8_ODD4", "1").strip().lower() not in ("0", "false", "no", "off")
+            and jax.default_backend() == "tpu"
+        ):
+            from models.inkling2_small.kernels.moe_mixed_w3w4 import unpack_w3_bitplane_i8
+            from models.inkling2_small.kernels.w3a8_odd4_fused_pallas import (
+                W3A8TP4Odd4ColdExpertWeights,
+                pack_w3_odd4_k256_jax,
+                pack_w3_odd4_n512_jax,
+            )
+
+            w3c = weights.moe.w3_cold
+            k_dim_w3 = int(w3c.w_gu_u8.shape[-2]) * 8 // 3
+            i_loc_w3 = int(w3c.w_dn_u8.shape[-2]) * 8 // 3
+            d_dim_w3 = int(w3c.w_dn_u8.shape[-1])
+            if (k_dim_w3 % 256 == 0) and (i_loc_w3 % 64 == 0) and (d_dim_w3 % 512 == 0):
+                @jax.jit
+                def _xform_gu(gu_u8):
+                    return jax.shard_map(
+                        lambda x: pack_w3_odd4_k256_jax(unpack_w3_bitplane_i8(x)),
+                        mesh=self.mesh,
+                        in_specs=P("tp"),
+                        out_specs=P("tp"),
+                        check_vma=False,
+                    )(gu_u8)
+
+                @jax.jit
+                def _xform_dn(dn_u8):
+                    return jax.shard_map(
+                        lambda x: pack_w3_odd4_n512_jax(unpack_w3_bitplane_i8(x)),
+                        mesh=self.mesh,
+                        in_specs=P("tp"),
+                        out_specs=P("tp"),
+                        check_vma=False,
+                    )(dn_u8)
+
+                gu_u32 = _xform_gu(w3c.w_gu_u8)
+                jax.block_until_ready(gu_u32)
+                w3c.w_gu_u8.delete()
+                dn_u32 = _xform_dn(w3c.w_dn_u8)
+                jax.block_until_ready(dn_u32)
+                w3c.w_dn_u8.delete()
+                weights = weights._replace(
+                    moe=weights.moe._replace(
+                        w3_cold=W3A8TP4Odd4ColdExpertWeights(
+                            w_gu_u32=gu_u32,
+                            w_gu_sc=w3c.w_gu_sc,
+                            w_dn_u32=dn_u32,
+                            w_dn_sc=w3c.w_dn_sc,
+                        )
+                    )
+                )
         self.weights = weights
         self.dspark_weights = dspark_weights
         if isinstance(weights.moe, MixedW3W4TP4ExpertWeights):
