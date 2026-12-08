@@ -162,23 +162,36 @@ def clamp_host_kv_gb_to_available_ram(
     return clamped
 
 
+def _is_mixed_w3w4_model_source(model: Optional[str]) -> bool:
+    if not model:
+        return False
+    low = str(model).strip().lower()
+    return any(tok in low for tok in ("mixed-w3w4", "mixed_w3w4", "w3w4", "odd4"))
+
+
 def resolve_kv_mode(
     raw_mode: str,
     *,
     max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
     max_context: int = DEFAULT_MAX_CONTEXT,
+    model: Optional[str] = None,
 ) -> str:
-    """Validate and resolve `--kv-mode` (`int8`, `int4`, `hybrid_int4`, or `auto`).
+    """Validate and resolve `--kv-mode` (`int8`, `int4`, `hybrid_int4`, `k8v4_for`, or `auto`).
 
-    When `'auto'` is passed, selects `'hybrid_int4'` for high-concurrency long-context serving
-    (`max_batch_size >= 12` and `max_context >= 131,072`, saving ~38-45% KV HBM for ~1.6-1.8x
-    more resident pages on `v5p-8`) and `'int8'` otherwise.
+    When `'auto'` is passed:
+      - Selects `'k8v4_for'` for Mixed W3/W4 (`odd4`) long-context serving (`20` hot 400K HBM3
+        seats + `40` warm DDR5 400K seats = `60` total 400K sessions on `v5p-8`).
+      - Selects `'hybrid_int4'` for GGUF / W4 high-concurrency long-context serving
+        (`max_batch_size >= 12` and `max_context >= 131,072`).
+      - Selects `'int8'` otherwise.
     """
     norm = str(raw_mode).strip().lower()
     if norm in KV_MODES:
         return norm
     if norm == "auto":
         if int(max_batch_size) >= _AUTO_HYBRID_MIN_BATCH and int(max_context) >= _AUTO_HYBRID_MIN_CONTEXT:
+            if _is_mixed_w3w4_model_source(model):
+                return "k8v4_for"
             return "hybrid_int4"
         return "int8"
     raise ValueError(
@@ -452,10 +465,21 @@ def parse_server_args(
         raise ValueError(f"--max-batch-size must be positive, got {ns.max_batch_size}")
     if ns.draft_depth < 0 or ns.draft_depth > 15:
         raise ValueError(f"--draft-depth must be in [0, 15], got {ns.draft_depth}")
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    env_map = os.environ if environ is None else environ
+    kv_mode_explicit = bool(env_map.get("TORAD_TPU_KV_MODE")) or any(
+        a == "--kv-mode" or a.startswith("--kv-mode=") for a in raw_argv
+    )
+    eff_kv_arg = (
+        "auto"
+        if (not kv_mode_explicit and _is_mixed_w3w4_model_source(ns.model))
+        else ns.kv_mode
+    )
     resolved_kv_mode = resolve_kv_mode(
-        ns.kv_mode,
+        eff_kv_arg,
         max_batch_size=int(ns.max_batch_size),
         max_context=int(ns.max_context),
+        model=ns.model,
     )
 
     if int(ns.quest_min_context_tokens) < 0:

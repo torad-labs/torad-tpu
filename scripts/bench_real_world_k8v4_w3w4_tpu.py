@@ -235,11 +235,33 @@ def compute_run_cache_fingerprint(
 # ---------------------------------------------------------------------------
 # 1. Real-World Unrepeated Coding / Tool-Use Corpus up to 400K+ Tokens
 # ---------------------------------------------------------------------------
-def build_real_code_chunks() -> list[tuple[str, str]]:
+def build_real_code_chunks(*, git_ref: str | None = None) -> list[tuple[str, str]]:
     """Collect real, unrepeated 64-line code chunks from Python stdlib + torad-tpu repo."""
     from scripts.claude_code_workload import stdlib_chunks
 
     chunks: list[tuple[str, str]] = list(stdlib_chunks())
+    if git_ref:
+        import io
+        import tarfile
+
+        raw_tar = subprocess.check_output(
+            ["git", "archive", "--format=tar", git_ref, "models", "scripts"],
+            cwd=str(REPO_ROOT),
+        )
+        by_rel: dict[str, str] = {}
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
+            for member in tf.getmembers():
+                if member.isfile() and member.name.endswith(".py"):
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        by_rel[member.name] = fobj.read().decode("utf-8", errors="ignore")
+        for root_prefix in ("models/", "scripts/"):
+            for rel in sorted(k for k in by_rel if k.startswith(root_prefix)):
+                lines = by_rel[rel].splitlines(keepends=True)
+                for first in range(0, len(lines), 64):
+                    chunks.append((f"repo/{rel}:{first + 1}", "".join(lines[first : first + 64])))
+        return chunks
+
     # Supplement with torad-tpu repository source files so we comfortably exceed 450K unique tokens
     for root_dir in (REPO_ROOT / "models", REPO_ROOT / "scripts"):
         if not root_dir.is_dir():
@@ -1892,7 +1914,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--needle-max-tokens", type=int, default=512, help="Uniform EOS-aware token budget per needle prompt across arms (#12).")
     ap.add_argument("--batch-decode-tokens", type=int, default=12, help="Teacher-forced B>=2 batch decode steps crossing a page boundary (#10).")
     ap.add_argument("--dspark-steps", type=int, default=32)
-    ap.add_argument("--concurrent-sessions", type=int, default=17, help="Concurrent distinct 409,600-token sessions for live decode check (#14).")
+    ap.add_argument("--concurrent-sessions", type=int, default=20, help="Concurrent distinct 409,600-token sessions for live decode check (#14).")
     ap.add_argument("--out-json", type=str, default="/tmp/real_world_k8v4_w3w4_report.json")
     ap.add_argument("--cache-dir", type=str, default="/tmp/bench_cache_400k")
     ap.add_argument(
@@ -1900,6 +1922,18 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default="",
         help="Optional gs:// prefix to persist completed arm caches across Spot preemptions.",
+    )
+    ap.add_argument(
+        "--corpus-git-ref",
+        type=str,
+        default="",
+        help="Optional git ref (e.g. ab16261) to freeze repository prompt chunks across kernel optimizations.",
+    )
+    ap.add_argument(
+        "--baseline-cache-sig",
+        type=str,
+        default="",
+        help="Optional explicit cache_sig to reuse cached arm0/arm1 teacher logits (verified against exact prompt targets).",
     )
     args = ap.parse_args(argv)
 
@@ -1926,21 +1960,31 @@ def main(argv: list[str] | None = None) -> int:
     run_tmp_dir = Path(tempfile.mkdtemp(prefix="torad_bench_tok_"))
     tok_local = run_tmp_dir / "base_tokenizer.json"
     base_manifest_bytes = _read_small_object(args.ckpt, MANIFEST_FILENAME)
-    weights_w4, dspark_w, tok_path, load_rep = load_sharded_checkpoint(
-        args.ckpt, load_dspark=True, tokenizer_dst=tok_local
-    )
-    if not isinstance(weights_w4.moe, W4A8TP4ExpertWeights):
-        raise ValueError(
-            f"Baseline --ckpt {args.ckpt!r} loaded {type(weights_w4.moe).__name__}, expected W4A8TP4ExpertWeights."
-        )
-    if dspark_w is None:
-        raise ValueError(f"Baseline --ckpt {args.ckpt!r} is missing bundled Tuned DSpark weights.")
-    assert tok_path is not None and tok_path.is_file(), "tokenizer.json missing from checkpoint!"
-    tokenizer = Tokenizer.from_file(str(tok_path))
-    print(f"[bench] Loaded checkpoint in {load_rep.elapsed_seconds:.1f}s ({load_rep.throughput_mb_s:.0f} MB/s)", flush=True)
+    base_manifest_doc = json.loads(base_manifest_bytes.decode("utf-8"))
+    base_perm_sha = str(base_manifest_doc.get("expert_permutation_sha256") or "identity")
+    tok_local.write_bytes(_read_small_object(args.ckpt, "tokenizer.json"))
+    tokenizer = Tokenizer.from_file(str(tok_local))
+    weights_w4: Any = None
+    dspark_w: Any = None
+
+    def _ensure_w4_loaded() -> tuple[Any, Any]:
+        nonlocal weights_w4, dspark_w
+        if weights_w4 is None:
+            weights_w4, dspark_w, tok_path, load_rep = load_sharded_checkpoint(
+                args.ckpt, load_dspark=True, tokenizer_dst=tok_local
+            )
+            if not isinstance(weights_w4.moe, W4A8TP4ExpertWeights):
+                raise ValueError(
+                    f"Baseline --ckpt {args.ckpt!r} loaded {type(weights_w4.moe).__name__}, expected W4A8TP4ExpertWeights."
+                )
+            if dspark_w is None:
+                raise ValueError(f"Baseline --ckpt {args.ckpt!r} is missing bundled Tuned DSpark weights.")
+            assert tok_path is not None and tok_path.is_file(), "tokenizer.json missing from checkpoint!"
+            print(f"[bench] Loaded baseline W4 checkpoint in {load_rep.elapsed_seconds:.1f}s ({load_rep.throughput_mb_s:.0f} MB/s)", flush=True)
+        return weights_w4, dspark_w
 
     # Build real unrepeated coding/tool-use benchmarks up to ~400K!
-    chunks = build_real_code_chunks()
+    chunks = build_real_code_chunks(git_ref=(args.corpus_git_ref.strip() or None))
     print(f"[bench] Loaded {len(chunks):,} real code chunks (stdlib + torad-tpu repo)", flush=True)
 
     p_depths = [int(x) for x in args.parity_depths.split(",") if x.strip()]
@@ -2032,7 +2076,7 @@ def main(argv: list[str] | None = None) -> int:
     cache_sig = compute_run_cache_fingerprint(
         ckpt_uri=args.ckpt,
         ckpt_manifest_bytes=base_manifest_bytes,
-        expert_permutation_sha256=getattr(weights_w4, "expert_permutation_sha256", "identity"),
+        expert_permutation_sha256=base_perm_sha,
         config={
             "eval_tail_tokens": int(args.eval_tail_tokens),
             "needle_max_tokens": int(args.needle_max_tokens),
@@ -2122,19 +2166,27 @@ def main(argv: list[str] | None = None) -> int:
                 meta["calib"] = None
         if set(meta["depth_logits"].keys()) != set(p_depths) or set(meta["batch_decode_logits"].keys()) != set(batch_decode_prompts.keys()):
             return None
+        for d_chk in p_depths:
+            expected_tgt = np.asarray(parity_prompts[d_chk][-int(args.eval_tail_tokens):], dtype=np.int32)
+            if not np.array_equal(np.asarray(meta["depth_targets"][d_chk], dtype=np.int32), expected_tgt):
+                print(f"[bench] WARN: cached {tag} target tokens mismatch at depth {d_chk}; ignoring cache.", flush=True)
+                return None
         return meta, budget_d
+
+    base_sig = args.baseline_cache_sig.strip() or cache_sig
 
     # ---- ARM 0: Baseline (W4A8 + int8 KV) ----
     need_calib = not bool(args.cptq_ckpt)
-    cached0 = _load_arm_cache("arm0")
+    cached0 = _load_arm_cache("arm0", sig=base_sig)
     if cached0 is not None and (not need_calib or cached0[0].get("calib") is not None):
         arm0, arm0_budget = cached0
-        print("[bench] Loaded cached ARM 0 (baseline_w4_int8) from disk!", flush=True)
+        print(f"[bench] Loaded cached ARM 0 (baseline_w4_int8, sig={base_sig}) with verified prompt targets!", flush=True)
     else:
+        w4_loaded, ds_loaded = _ensure_w4_loaded()
         arm0 = run_arm_eval(
             "baseline_w4_int8",
-            weights_w4,
-            dspark_w,
+            w4_loaded,
+            ds_loaded,
             tokenizer,
             kv_mode="int8",
             parity_prompts=parity_prompts,
@@ -2153,15 +2205,17 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # ---- ARM 1: k8v4_for ONLY (W4A8 + K=INT8, V=FoR+FWHT-INT4) ----
-    cached1 = _load_arm_cache("arm1")
+    # Always bind Arm 1 to current working-tree `cache_sig` (never `base_sig`) so kernel changes in `k8v4_for` are never masked by stale cache.
+    cached1 = _load_arm_cache("arm1", sig=cache_sig)
     if cached1 is not None:
         arm1, arm1_budget = cached1
-        print("[bench] Loaded cached ARM 1 (k8v4_for_only) from disk!", flush=True)
+        print(f"[bench] Loaded cached ARM 1 (k8v4_for_only, sig={base_sig}) with verified prompt targets!", flush=True)
     else:
+        w4_loaded, ds_loaded = _ensure_w4_loaded()
         arm1 = run_arm_eval(
             "k8v4_for_only",
-            weights_w4,
-            dspark_w,
+            w4_loaded,
+            ds_loaded,
             tokenizer,
             kv_mode="k8v4_for",
             parity_prompts=parity_prompts,
@@ -2187,7 +2241,8 @@ def main(argv: list[str] | None = None) -> int:
         from models.inkling2_small.kernels.moe_mixed_w3w4 import MixedW3W4TP4ExpertWeights
 
         # Explicitly free all baseline W4 device buffers BEFORE loading the candidate checkpoint!
-        jax.tree.map(lambda a: a.delete() if hasattr(a, "delete") else None, weights_w4)
+        if weights_w4 is not None:
+            jax.tree.map(lambda a: a.delete() if hasattr(a, "delete") else None, weights_w4)
         del weights_w4, hessians_in, hessians_mid
         gc.collect()
         t_ld_c = time.perf_counter()
@@ -2227,16 +2282,17 @@ def main(argv: list[str] | None = None) -> int:
             "calibration_summary": cand_manifest_doc.get("calibration_summary"),
         }
     else:
+        w4_loaded, _ = _ensure_w4_loaded()
         b_layers = tuple(int(x) for x in args.boundary_layers.split(",") if x.strip())
         weights_mixed, conv_meta = convert_w4_to_mixed_w3w4_on_tpu_fast(
-            weights_w4,
+            w4_loaded,
             routing_counts,
             hessians_in,
             hessians_mid=hessians_mid,
             e_hot=args.e_hot,
             boundary_layers=b_layers,
         )
-        del weights_w4, hessians_in, hessians_mid
+        del w4_loaded, weights_w4, hessians_in, hessians_mid
         gc.collect()
 
     arm2_budget = compute_v3_hbm_kv_budget(

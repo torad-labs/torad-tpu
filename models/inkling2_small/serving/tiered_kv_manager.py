@@ -376,9 +376,13 @@ class HostPinnedKVPoolV3:
             if self._pinned
             else None
         )
-        # On-demand per-slot storage (`0` boot RAM; each populated slot lives in `pinned_host` DDR5 via PJRT DMA
-        # on TPU, avoiding XLA `.at[].set()` on `pinned_host` slabs, or contiguous NumPy arrays on CPU).
+        # 1 contiguous DDR5 `uint8` buffer per populated slot (`0` boot RAM, exactly 1 Linux `mmap` VMA per
+        # 15 MB page -> 16,043 pages / 224 GiB uses ~16K VMAs << Ubuntu 22.04 `vm.max_map_count = 65530`,
+        # releases exact per-page RSS immediately on `free_slot`, and avoids PJRT `Delinearize` VMA crashes).
         self._slots: dict[int, KVPage] = {}
+        self._slot_bufs: dict[int, np.ndarray] = {}
+        self._slot_layouts: dict[int, tuple[dict[str, Any], tuple[tuple[str, tuple[int, ...], np.dtype, int, int], ...]]] = {}
+        self._allocated_slots: set[int] = set()
 
         self._lock = threading.Lock()
         self._free: list[int] = list(range(self.max_host_pages - 1, -1, -1))
@@ -390,13 +394,10 @@ class HostPinnedKVPoolV3:
     def _resolve_pinned(self, use_pinned_host: bool | None, mesh: Any) -> bool:
         if not _HAVE_JAX:
             return False
-        if use_pinned_host is False:
-            return False
-        try:
-            backend = jax.default_backend()
-        except Exception:
-            backend = "cpu"
-        if backend == "cpu" and use_pinned_host is None:
+        # Default (`None`) uses 256-page contiguous NumPy DDR5 byte slabs (`<= 64` VMAs for 224 GiB)
+        # because `read_page` unpacks to NumPy for 64-page `H2D_RESTORE_BATCH_PAGES` transfers anyway,
+        # whereas per-page `pinned_host` PJRT buffers consume ~36 Linux VMAs/page and hit `vm.max_map_count`.
+        if not use_pinned_host:
             return False
         try:
             cand_mesh = mesh if mesh is not None else Mesh(np.array(jax.devices()), axis_names=("tp",))
@@ -454,6 +455,7 @@ class HostPinnedKVPoolV3:
             if not self._free:
                 raise RuntimeError("HostPinnedKVPoolV3 exhausted (no free host slots)")
             slot = self._free.pop()
+            self._allocated_slots.add(slot)
             self._used += 1
             return slot
 
@@ -461,7 +463,12 @@ class HostPinnedKVPoolV3:
         with self._lock:
             if slot < 0 or slot >= self.max_host_pages:
                 raise ValueError(f"host slot {slot} out of range")
+            if slot not in self._allocated_slots:
+                return
+            self._allocated_slots.remove(slot)
             self._slots.pop(slot, None)
+            self._slot_bufs.pop(slot, None)
+            self._slot_layouts.pop(slot, None)
             self._free.append(slot)
             self._used -= 1
 
@@ -535,23 +542,88 @@ class HostPinnedKVPoolV3:
                 dspark_v_scales=None if dvs is None else jax.device_put(dvs, self._pinned_sharding),
                 v_means_rot=None if vm is None else jax.device_put(vm, self._pinned_sharding),
             )
-        else:
-            stored = _stored(
-                k=np.array(k, copy=True),
-                v=np.array(v, copy=True),
-                k_scales=np.array(ks, copy=True),
-                v_scales=np.array(vs, copy=True),
-                dspark_k=None if dk is None else np.array(dk, copy=True),
-                dspark_v=None if dv is None else np.array(dv, copy=True),
-                dspark_k_scales=None if dks is None else np.array(dks, copy=True),
-                dspark_v_scales=None if dvs is None else np.array(dvs, copy=True),
-                v_means_rot=None if vm is None else np.array(vm, copy=True),
-            )
+            with self._lock:
+                if slot not in self._allocated_slots:
+                    return
+                self._slots[slot] = stored
+            return
+
+        ks_c = np.ascontiguousarray(ks)
+        vs_c = np.ascontiguousarray(vs)
+        named_arrays: tuple[tuple[str, np.ndarray | None], ...] = (
+            ("k", k),
+            ("v", v),
+            ("k_scales", ks_c),
+            ("v_scales", vs_c),
+            ("dspark_k", dk),
+            ("dspark_v", dv),
+            ("dspark_k_scales", dks),
+            ("dspark_v_scales", dvs),
+            ("v_means_rot", vm),
+        )
+        entries_meta: list[tuple[str, tuple[int, ...], np.dtype, int, int]] = []
+        byte_views: list[tuple[int, int, np.ndarray]] = []
+        off = 0
+        for fname, arr in named_arrays:
+            if arr is None:
+                continue
+            nb = int(arr.nbytes)
+            entries_meta.append((fname, tuple(int(s) for s in arr.shape), arr.dtype, off, nb))
+            if nb > 0:
+                byte_views.append((off, nb, arr.view(np.uint8).ravel()))
+            off += nb
+
+        flat_buf = np.empty((off,), dtype=np.uint8)
+        for b_off, b_len, b_arr in byte_views:
+            flat_buf[b_off : b_off + b_len] = b_arr
+        layout = (desc, tuple(entries_meta))
         with self._lock:
-            self._slots[slot] = stored
+            if slot not in self._allocated_slots:
+                return
+            self._slot_bufs[slot] = flat_buf
+            self._slot_layouts[slot] = layout
+
+    def _unpack_slab_slot_locked(
+        self, slot: int, *, only_fields: frozenset[str] | None = None
+    ) -> tuple[dict[str, Any], dict[str, np.ndarray | None]]:
+        desc, entries_meta = self._slot_layouts[slot]
+        buf = self._slot_bufs[slot]
+        fields_out: dict[str, np.ndarray | None] = {
+            "k": None,
+            "v": None,
+            "k_scales": None,
+            "v_scales": None,
+            "dspark_k": None,
+            "dspark_v": None,
+            "dspark_k_scales": None,
+            "dspark_v_scales": None,
+            "v_means_rot": None,
+        }
+        for fname, sh, dt, b_off, b_len in entries_meta:
+            if only_fields is not None and fname not in only_fields:
+                continue
+            fields_out[fname] = buf[b_off : b_off + b_len].view(dt).reshape(sh)
+        return desc, fields_out
 
     def read_page(self, slot: int) -> KVPage:
         with self._lock:
+            if slot in self._slot_layouts:
+                desc, f_out = self._unpack_slab_slot_locked(slot)
+                return KVPage(
+                    k=f_out["k"],
+                    v=f_out["v"],
+                    k_scales=f_out["k_scales"],
+                    v_scales=f_out["v_scales"],
+                    dspark_k=f_out["dspark_k"],
+                    dspark_v=f_out["dspark_v"],
+                    dspark_k_scales=f_out["dspark_k_scales"],
+                    dspark_v_scales=f_out["dspark_v_scales"],
+                    v_means_rot=f_out["v_means_rot"],
+                    kv_mode=desc["kv_mode"],
+                    fwht_rotated=desc["fwht_rotated"],
+                    int4_codec=desc["int4_codec"],
+                    scale_layout=desc["scale_layout"],
+                )
             stored = self._slots[slot]
         desc = stored.format_descriptor()
         return KVPage(
@@ -573,6 +645,22 @@ class HostPinnedKVPoolV3:
     def read_layer(self, slot: int, layer_idx: int) -> KVPage:
         """Read one global layer (``0..7``) of a host page — used by layer-wise restore."""
         with self._lock:
+            if slot in self._slot_layouts:
+                desc, f_out = self._unpack_slab_slot_locked(
+                    slot,
+                    only_fields=frozenset({"k", "v", "k_scales", "v_scales", "v_means_rot"}),
+                )
+                return KVPage(
+                    k=f_out["k"][:, layer_idx],
+                    v=f_out["v"][:, layer_idx],
+                    k_scales=f_out["k_scales"][:, layer_idx],
+                    v_scales=f_out["v_scales"][:, layer_idx],
+                    v_means_rot=None if f_out["v_means_rot"] is None else f_out["v_means_rot"][:, layer_idx],
+                    kv_mode=desc["kv_mode"],
+                    fwht_rotated=desc["fwht_rotated"],
+                    int4_codec=desc["int4_codec"],
+                    scale_layout=desc["scale_layout"],
+                )
             stored = self._slots[slot]
         return KVPage(
             k=np.asarray(stored.k)[:, layer_idx],
@@ -873,8 +961,11 @@ class TieredKVManagerV3:
         v_arr = self.host_pool._prepare_kv(np_page.v, "v", target_dtype=self.v_dtype)
         for fname, other in (("k_scales", k_arr), ("v_scales", v_arr)):
             sc = np.asarray(getattr(np_page, fname))
-            if sc.ndim == other.ndim:  # device 8x form (row 0 active) -> pack to 1x
-                sc = pack_kv_scales_1x(sc, verify=False)
+            if sc.ndim == other.ndim:
+                if sc.shape[-2] * sc.shape[-1] == other.shape[-2]:  # compact (..., 8, 128) 1x tile -> (..., 1024)
+                    sc = sc.reshape(*sc.shape[:-2], other.shape[-2])
+                else:  # device 8x form (row 0 active) -> pack to 1x
+                    sc = pack_kv_scales_1x(sc, verify=False)
             out[fname] = np.ascontiguousarray(sc)
         vm_arr: np.ndarray | None = None
         if np_page.v_means_rot is not None:
@@ -896,9 +987,15 @@ class TieredKVManagerV3:
             dks_raw = np.asarray(np_page.dspark_k_scales)
             dvs_raw = np.asarray(np_page.dspark_v_scales)
             if dks_raw.ndim == dk.ndim:
-                dks_raw = pack_kv_scales_1x(dks_raw, verify=False)
+                if dks_raw.shape[-2] * dks_raw.shape[-1] == dk.shape[-2]:
+                    dks_raw = dks_raw.reshape(*dks_raw.shape[:-2], dk.shape[-2])
+                else:
+                    dks_raw = pack_kv_scales_1x(dks_raw, verify=False)
             if dvs_raw.ndim == dv.ndim:
-                dvs_raw = pack_kv_scales_1x(dvs_raw, verify=False)
+                if dvs_raw.shape[-2] * dvs_raw.shape[-1] == dv.shape[-2]:
+                    dvs_raw = dvs_raw.reshape(*dvs_raw.shape[:-2], dv.shape[-2])
+                else:
+                    dvs_raw = pack_kv_scales_1x(dvs_raw, verify=False)
             dks = np.ascontiguousarray(dks_raw)
             dvs = np.ascontiguousarray(dvs_raw)
         page = KVPage(

@@ -137,18 +137,24 @@ def test_mixed_w3w4_odd4_small_dedup_interpret_parity(n_tok: int) -> None:
 
 
 def test_mixed_w3w4_odd4_dedup_in_vmem_interpret_parity() -> None:
-    """Verify fused `9<=T<=256` single-sort dedup-in-VMEM kernel matches exact Mixed W3/W4 ref."""
-    w4_hot, _, w3_odd4, mixed_ref = _make_small_stacked_weights(seed=720)
+    """Verify fused `9<=T<=256` single-sort dedup-in-VMEM kernel (incl. 3-slot ring wrap >=16 experts)."""
+    e_h, e_c = 16, 16
+    w4_hot, _, w3_odd4, mixed_ref = _make_small_stacked_weights(seed=720, e_hot=e_h, e_cold=e_c)
     rng = np.random.default_rng(721)
-    n_tok = 16
+    n_tok = 24
     x = jnp.asarray(rng.normal(0.0, 0.5, size=(n_tok, 256)), dtype=jnp.bfloat16)
     rw = jnp.asarray(rng.uniform(0.1, 0.5, size=(n_tok, 4)), dtype=jnp.bfloat16)
     is_interp = jax.default_backend() != "tpu"
 
+    # Explicit deterministic coverage across all 16 hot + 16 cold experts so 3-slot ring wraps (0->1->2->0) on both TCs:
+    wrap_hot = (np.arange(n_tok * 4, dtype=np.int32) % e_h).reshape(n_tok, 4)
+    wrap_cold = (e_h + (np.arange(n_tok * 4, dtype=np.int32) % e_c)).reshape(n_tok, 4)
+    wrap_mixed = np.where((np.arange(n_tok * 4).reshape(n_tok, 4) % 2) == 0, wrap_hot, wrap_cold)
+
     for name, ids_np in (
-        ("mixed", rng.integers(0, 10, size=(n_tok, 4), dtype=np.int32)),
-        ("all_hot", rng.integers(0, 4, size=(n_tok, 4), dtype=np.int32)),
-        ("all_cold", rng.integers(4, 10, size=(n_tok, 4), dtype=np.int32)),
+        ("mixed_ring_wrap", wrap_mixed),
+        ("all_hot_ring_wrap", wrap_hot),
+        ("all_cold_ring_wrap", wrap_cold),
     ):
         ids = jnp.asarray(ids_np, dtype=jnp.int32)
         got = np.asarray(
@@ -241,7 +247,9 @@ def test_mixed_w3w4_odd4_prefill_fused_interpret_parity() -> None:
         (8, "small"),
         (32, "dedup"),
         (64, "dedup"),
+        (128, "dedup"),
         (160, "dedup"),
+        (256, "dedup"),
         (2048, "prefill_fused"),
     ],
 )
@@ -290,6 +298,47 @@ def test_w3a8_odd4_fused_v5p_mosaic_aot_594b_dims(n_tok: int, mode: str) -> None
             pytest.skip("libtpu not installed on this host")
         raise
     assert res.generated_code_bytes > 0, f"v5p AOT compile failed for T={n_tok} mode={mode}: {res}"
+    # Guard against weight-bank XLA copies (argument_bytes ~5.3 GB; temp_bytes must stay O(T * D), ~9.2 MiB at T=256):
+    max_hbm_temp = 512 * 1024**2 if mode == "prefill_fused" else 16 * 1024**2
+    assert res.temp_bytes < max_hbm_temp, (
+        f"v5p AOT unexpected HBM temp_bytes={res.temp_bytes} (limit {max_hbm_temp}) for T={n_tok} mode={mode}: {res}"
+    )
+
+
+def test_mixed_w3w4_odd4_g128_gu_scale_support() -> None:
+    """Verify dual g=64 / g=128 GU scale group auto-detection in Odd-INT4 small & dedup-in-VMEM kernels."""
+    w4_hot, _, w3_odd4, _ = _make_small_stacked_weights(seed=760, k_dim=768, i_loc=128, d_dim=512)
+    rng = np.random.default_rng(761)
+    # At k_dim=768: g=128 has 6 groups -> 8 padded rows, while g=64 has 12 groups -> 16 padded rows!
+    sc_g128_raw = jnp.asarray(rng.uniform(0.005, 0.02, size=(2, 6, 768 // 128, 256)), dtype=jnp.bfloat16)
+    sc_g64_equiv = jnp.repeat(sc_g128_raw, repeats=2, axis=2)
+    w3_odd4_g128 = W3A8TP4Odd4ColdExpertWeights(
+        w_gu_u32=w3_odd4.w_gu_u32,
+        w_gu_sc=pad_w4a8_scales_to_8(sc_g128_raw),
+        w_dn_u32=w3_odd4.w_dn_u32,
+        w_dn_sc=w3_odd4.w_dn_sc,
+    )
+    w3_odd4_g64 = W3A8TP4Odd4ColdExpertWeights(
+        w_gu_u32=w3_odd4.w_gu_u32,
+        w_gu_sc=pad_w4a8_scales_to_8(sc_g64_equiv),
+        w_dn_u32=w3_odd4.w_dn_u32,
+        w_dn_sc=w3_odd4.w_dn_sc,
+    )
+    assert w3_odd4_g128.w_gu_sc.shape[-2] == 8 and w3_odd4_g64.w_gu_sc.shape[-2] == 16
+    is_interp = jax.default_backend() != "tpu"
+    for n_tok, fn in ((4, mixed_w3w4_moe_tp4_small_dedup_pallas), (16, mixed_w3w4_moe_tp4_dedup_in_vmem_pallas)):
+        x = jnp.asarray(rng.normal(0.0, 0.5, size=(n_tok, 768)), dtype=jnp.bfloat16)
+        ids = jnp.asarray(rng.integers(0, 10, size=(n_tok, 4)), dtype=jnp.int32)
+        rw = jnp.asarray(rng.uniform(0.1, 0.5, size=(n_tok, 4)), dtype=jnp.bfloat16)
+        out_128 = np.asarray(
+            fn(x, ids, rw, w4_hot, w3_odd4_g128, layer_idx=jnp.int32(1), group_size_w4=64, axis_name=None, interpret=is_interp),
+            dtype=np.float32,
+        )
+        out_64 = np.asarray(
+            fn(x, ids, rw, w4_hot, w3_odd4_g64, layer_idx=jnp.int32(1), group_size_w4=64, axis_name=None, interpret=is_interp),
+            dtype=np.float32,
+        )
+        np.testing.assert_allclose(out_128, out_64, rtol=1e-3, atol=1e-3)
 
 
 def test_sharded_checkpoint_odd4_u32_save_reload_roundtrip(tmp_path) -> None:

@@ -169,6 +169,13 @@ def global_num_far_pages_v3(q_pos_min: jax.Array, *, page_size: int = BLOCKSPEC_
 # ---------------------------------------------------------------------------
 # Far-Page Split-K Pallas Kernel (Per-Split DMA + Shared Prefix)
 # ---------------------------------------------------------------------------
+def _extract_page_scales_3d(sc_4d: jax.Array, page_size: int) -> jax.Array:
+    """Normalize `(num_pages, H_kv, 8, 128)` or `(num_pages, H_kv, 8, P)` into `(num_pages, H_kv, P)`."""
+    if sc_4d.shape[-2] * sc_4d.shape[-1] == page_size:
+        return sc_4d.reshape(*sc_4d.shape[:-2], page_size)
+    return sc_4d[..., 0, :]
+
+
 def _far_splitk_ref(
     q_padded: jax.Array,
     k_pages: jax.Array,
@@ -183,11 +190,14 @@ def _far_splitk_ref(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Exact pure-JAX reference matching Pallas BF16->FP32 MXU strided full-page far Split-K attention."""
     bsz, h_kv, q_pad, head_dim = q_padded.shape
+    page_size = int(k_pages.shape[-2])
     max_pages = block_tables.shape[1]
     nfar_i32 = jnp.clip(num_far_pages.astype(jnp.int32), 0, max_pages)
     active_pps = jnp.maximum(jnp.int32(1), (jnp.max(nfar_i32) + num_splits - 1) // num_splits)
     scale_log2 = float(scale * LOG2E)
     q_bf16 = q_padded.astype(jnp.bfloat16)
+    ks_3d = _extract_page_scales_3d(k_scales, page_size)
+    vs_3d = _extract_page_scales_3d(v_scales, page_size)
 
     def _one_batch(q_b, bt_b, nfar_b):
         # q_b: (H_kv, q_pad, D) bf16, bt_b: (max_pages,) i32
@@ -203,7 +213,7 @@ def _far_splitk_ref(
                     phys_p = bt_b[safe_p]
 
                     kp_bf16 = k_pages[phys_p].astype(jnp.bfloat16)
-                    ks_f32 = k_scales[phys_p, :, 0, :].astype(jnp.float32)
+                    ks_f32 = ks_3d[phys_p].astype(jnp.float32)
                     logits2 = (
                         jnp.einsum("hqd,hpd->hqp", q_b, kp_bf16, preferred_element_type=jnp.float32)
                         * (ks_f32[:, None, :] * scale_log2)
@@ -213,7 +223,7 @@ def _far_splitk_ref(
                     alpha = jnp.exp2(m_prev - m_cand)
                     probs = jnp.exp2(logits2 - m_cand[:, :, None])
 
-                    vs_f32 = v_scales[phys_p, :, 0, :].astype(jnp.float32)
+                    vs_f32 = vs_3d[phys_p].astype(jnp.float32)
                     probs_vs = (probs * vs_f32[:, None, :]).astype(jnp.bfloat16)
                     vp_bf16 = v_pages[phys_p].astype(jnp.bfloat16)
                     pv = jnp.einsum("hqp,hpd->hqd", probs_vs, vp_bf16, preferred_element_type=jnp.float32)
@@ -274,11 +284,12 @@ def _max_far_batch_per_smem_launch(max_pages: int) -> int:
 
 
 def _can_use_far_pallas(head_dim: int, page_size: int, k_scales: jax.Array) -> bool:
+    sc_w = int(k_scales.shape[-1])
     return (
         (head_dim % 128 == 0)
         and (page_size % 8 == 0)
         and (int(k_scales.shape[-2]) == 8)
-        and (int(k_scales.shape[-1]) == page_size)
+        and (sc_w == page_size or (page_size == 1024 and sc_w == 128))
     )
 
 
@@ -362,6 +373,17 @@ def _wait_far_page_dma(
     pltpu.make_async_copy(vs_hbm.at[hbm_idx], vs_vmem.at[slot], dma_sem.at[slot]).wait()
 
 
+def _vmem_sc_256(sc_vmem, slot: jax.Array, chunk_idx: int) -> jax.Array:
+    """Load `(1, 256)` fp32 scales for `chunk_idx` (`256` tokens) from `(slots, 8, 128|P)` VMEM."""
+    if sc_vmem.shape[-1] == 128:
+        full = sc_vmem[slot, :, :].astype(jnp.float32)  # (8, 128) -> 1 VREG
+        r0 = chunk_idx * 2
+        return jnp.concatenate((full[r0 : r0 + 1, :], full[r0 + 1 : r0 + 2, :]), axis=1)
+    start = chunk_idx * _FAR_SUB_PAGE_CHUNK
+    stop = (chunk_idx + 1) * _FAR_SUB_PAGE_CHUNK
+    return sc_vmem[slot, 0:1, start:stop].astype(jnp.float32)
+
+
 def _qk_chunk_logits_256(
     q_tile: jax.Array,
     k_vmem,
@@ -380,7 +402,7 @@ def _qk_chunk_logits_256(
         dimension_numbers=(((1,), (1,)), ((), ())),
         preferred_element_type=jnp.float32,
     )
-    ks_c = ks_vmem[slot, 0:1, start:stop].astype(jnp.float32) * scale_log2
+    ks_c = _vmem_sc_256(ks_vmem, slot, chunk_idx) * scale_log2
     return raw_logits * ks_c
 
 
@@ -430,7 +452,7 @@ def _advance_pipelined_chunk_256(
     l_lanes = l_lanes * alpha + (probs_c[:, :128] + probs_c[:, 128:])
     m = m_new
 
-    vs_c = vs_vmem[cur_slot, 0:1, cur_start:cur_stop].astype(jnp.float32)
+    vs_c = _vmem_sc_256(vs_vmem, cur_slot, cur_c)
     p_bf16 = (probs_c * vs_c).astype(jnp.bfloat16)
     v_c = v_vmem[cur_slot, cur_start:cur_stop, :].astype(jnp.bfloat16)
     pv_c = jax.lax.dot_general(
@@ -440,7 +462,7 @@ def _advance_pipelined_chunk_256(
         preferred_element_type=jnp.float32,
     )
 
-    ks_next = ks_vmem[nxt_slot, 0:1, nxt_start:nxt_stop].astype(jnp.float32) * scale_log2
+    ks_next = _vmem_sc_256(ks_vmem, nxt_slot, nxt_c) * scale_log2
     logits_next = raw_logits_next * ks_next
     acc = acc + pv_c
     return logits_next, acc, m, l_lanes
@@ -476,7 +498,7 @@ def _finish_pipelined_chunk_256(
     l_lanes = l_lanes * alpha + (probs_c[:, :128] + probs_c[:, 128:])
     m = m_new
 
-    vs_c = vs_vmem[cur_slot, 0:1, cur_start:cur_stop].astype(jnp.float32)
+    vs_c = _vmem_sc_256(vs_vmem, cur_slot, cur_c)
     p_bf16 = (probs_c * vs_c).astype(jnp.bfloat16)
     v_c = v_vmem[cur_slot, cur_start:cur_stop, :].astype(jnp.bfloat16)
     pv_c = jax.lax.dot_general(
@@ -527,11 +549,16 @@ def _compute_fallback_page_subtile(
     page_size: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """General fallback when `page_size < 256` or `page_size % 256 != 0`."""
-    del page_size
     k_tile = k_vmem[slot].astype(jnp.bfloat16)
     v_tile = v_vmem[slot].astype(jnp.bfloat16)
-    ks_tile = ks_vmem[slot, 0:1, :].astype(jnp.float32) * scale_log2
-    vs_tile = vs_vmem[slot, 0:1, :].astype(jnp.float32)
+    if ks_vmem.shape[-1] == 128 and page_size == 1024:
+        ks_full = ks_vmem[slot, :, :].astype(jnp.float32)
+        vs_full = vs_vmem[slot, :, :].astype(jnp.float32)
+        ks_tile = jnp.concatenate([ks_full[r : r + 1, :] for r in range(8)], axis=1) * scale_log2
+        vs_tile = jnp.concatenate([vs_full[r : r + 1, :] for r in range(8)], axis=1)
+    else:
+        ks_tile = ks_vmem[slot, 0:1, :].astype(jnp.float32) * scale_log2
+        vs_tile = vs_vmem[slot, 0:1, :].astype(jnp.float32)
     logits = (
         jax.lax.dot_general(
             q_tile,
@@ -1481,11 +1508,12 @@ def _far_nosplit_pallas(
     grid_2d = (h_kv, bsz) if head_major else (bsz, h_kv)
     tile_idx = (lambda h, b, *_: (b, h, 0, 0)) if head_major else (lambda b, h, *_: (b, h, 0, 0))
 
+    sc_w = int(k_scales.shape[-1])
     scratch_list = [
         pltpu.VMEM((_FAR_NUM_DMA_SLOTS, page_size, head_dim), k_pages.dtype),
         pltpu.VMEM((_FAR_NUM_DMA_SLOTS, page_size, head_dim), v_pages.dtype),
-        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, page_size), k_scales.dtype),
-        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, page_size), v_scales.dtype),
+        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, sc_w), k_scales.dtype),
+        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, sc_w), v_scales.dtype),
         pltpu.SemaphoreType.DMA((_FAR_NUM_DMA_SLOTS,)),
     ]
     if n_sub > 1:
@@ -1628,11 +1656,12 @@ def _far_fused_2split_pallas(
     grid_2d = (h_kv, bsz) if head_major else (bsz, h_kv)
     tile_idx = (lambda h, b, *_: (b, h, 0, 0)) if head_major else (lambda b, h, *_: (b, h, 0, 0))
 
+    sc_w = int(k_scales.shape[-1])
     scratch_list = [
         pltpu.VMEM((_FAR_NUM_DMA_SLOTS, page_size, head_dim), k_pages.dtype),
         pltpu.VMEM((_FAR_NUM_DMA_SLOTS, page_size, head_dim), v_pages.dtype),
-        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, page_size), k_scales.dtype),
-        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, page_size), v_scales.dtype),
+        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, sc_w), k_scales.dtype),
+        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, sc_w), v_scales.dtype),
         pltpu.SemaphoreType.DMA((_FAR_NUM_DMA_SLOTS,)),
         pltpu.VMEM((q_pad, head_dim), jnp.float32),
         pltpu.VMEM((q_pad, 128), jnp.float32),
@@ -1905,11 +1934,12 @@ def blockspec_far_splitk_pallas(
         )
         return b, s, h, 0, 0
 
+    sc_w = int(k_scales.shape[-1])
     scratch_list = [
         pltpu.VMEM((_FAR_NUM_DMA_SLOTS, page_size, head_dim), k_pages.dtype),
         pltpu.VMEM((_FAR_NUM_DMA_SLOTS, page_size, head_dim), v_pages.dtype),
-        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, page_size), k_scales.dtype),
-        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, page_size), v_scales.dtype),
+        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, sc_w), k_scales.dtype),
+        pltpu.VMEM((_FAR_NUM_DMA_SLOTS, 8, sc_w), v_scales.dtype),
         pltpu.SemaphoreType.DMA((_FAR_NUM_DMA_SLOTS,)),
     ]
     if n_sub > 1:
@@ -2185,8 +2215,13 @@ def _long_ctx_far_prefill_impl(
                 for c0 in range(k0, k1, conv_chunk):
                     c1 = c0 + conv_chunk
                     k_bf16_scr[c0:c1, :] = k_ref[c0:c1, :].astype(jnp.bfloat16)
-                ks_tile_f32 = ks_ref[:, k0:k1].astype(jnp.float32)
-                ks_cache[k_idx] = ks_tile_f32[0:1, :] * jnp.float32(scale_log2)
+                if ks_ref.shape[-1] == 128 and page_size == 1024:
+                    ks_full = ks_ref[:, :].astype(jnp.float32)  # (8, 128) -> 1 VREG
+                    ks_1d = jnp.concatenate([ks_full[r : r + 1, :] for r in range(k0 // 128, k1 // 128)], axis=1)
+                    ks_cache[k_idx] = ks_1d * jnp.float32(scale_log2)
+                else:
+                    ks_tile_f32 = ks_ref[:, k0:k1].astype(jnp.float32)
+                    ks_cache[k_idx] = ks_tile_f32[0:1, :] * jnp.float32(scale_log2)
 
         def _ensure_v(k_idx: int) -> None:
             if k_idx not in v_converted:
@@ -2196,8 +2231,14 @@ def _long_ctx_far_prefill_impl(
                 for c0 in range(k0, k1, conv_chunk):
                     c1 = c0 + conv_chunk
                     v_bf16_scr[c0:c1, :] = v_ref[c0:c1, :].astype(jnp.bfloat16)
-                vs_tile_f32 = vs_ref[:, k0:k1].astype(jnp.float32)
-                vs_cache[k_idx] = vs_tile_f32[0:1, :]
+                if vs_ref.shape[-1] == 128 and page_size == 1024:
+                    vs_full = vs_ref[:, :].astype(jnp.float32)  # (8, 128) -> 1 VREG
+                    vs_cache[k_idx] = jnp.concatenate(
+                        [vs_full[r : r + 1, :] for r in range(k0 // 128, k1 // 128)], axis=1
+                    )
+                else:
+                    vs_tile_f32 = vs_ref[:, k0:k1].astype(jnp.float32)
+                    vs_cache[k_idx] = vs_tile_f32[0:1, :]
 
         def _dot_qk(u_idx: int, k_idx: int) -> jax.Array:
             u0 = u_idx * bq_sub
@@ -2462,8 +2503,9 @@ def long_ctx_far_prefill_pallas(
         del p, bt_s, nfar_qb_s, ap_s, l_s
         return (h, 0, qb)
 
+    sc_w = int(k_scales.shape[-1])
     kv_blk = (None, None, None, page_size, head_dim) if is_5d else (None, None, page_size, head_dim)
-    sc_blk = (None, None, None, 8, page_size) if is_5d else (None, None, 8, page_size)
+    sc_blk = (None, None, None, 8, sc_w) if is_5d else (None, None, 8, sc_w)
     vm_blk = (None, None, None, 8, head_dim) if is_5d else (None, None, 8, head_dim)
 
     kv_bits = (
@@ -2479,7 +2521,7 @@ def long_ctx_far_prefill_pallas(
     )
     est_bytes = int(
         h_kv * q_pad * head_dim * 2
-        + 2 * h_kv * n_q_blocks * max_pages * (kv_page_bytes + 8 * page_size * 2)
+        + 2 * h_kv * n_q_blocks * max_pages * (kv_page_bytes + 8 * sc_w * 2)
         + h_kv * q_pad * head_dim * 4
         + h_kv * 8 * q_pad * 4
         + (max_pages + n_q_blocks + 2) * 4
@@ -2811,6 +2853,7 @@ def global_paged_attention_v3(
     far_block_tables: jax.Array | None = None,
     v_means_rot: jax.Array | None = None,
     v_is_fwht_rotated: bool = False,
+    v_new_is_fwht_rotated: bool = False,
 ) -> jax.Array:
     """Exact Inkling 2 global paged attention supporting `qg=1`, `qg=8` (DSpark verify-8), & 291K+.
 
@@ -2851,8 +2894,8 @@ def global_paged_attention_v3(
         and not unrotate_far_acc_fwht
         and page_size == BLOCKSPEC_PAGE_SIZE
         and head_dim == HEAD_DIM
-        and k_scales.shape[-2:] == (8, page_size)
-        and v_scales.shape[-2:] == (8, page_size)
+        and k_scales.shape[-2:] in ((8, page_size), (8, 128))
+        and v_scales.shape[-2:] == k_scales.shape[-2:]
         and rel_bias_w.shape == (REL_EXTENT, D_REL)
         and r.shape[-1] == D_REL
         and block_tables.ndim == 2
@@ -2871,6 +2914,7 @@ def global_paged_attention_v3(
             far_block_tables=far_block_tables,
             v_means_rot=v_means_rot,
             v_is_fwht_rotated=bool(v_is_fwht_rotated),
+            v_new_is_fwht_rotated=bool(v_new_is_fwht_rotated),
         )
 
     q_h = q.reshape(bsz, q_len, h_kv, g_ratio, head_dim).transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, q_grp, head_dim)
@@ -3197,6 +3241,8 @@ def global_near_subpage_pallas_v3(
     n_chunks_arr = (valid_len + chunk_k - 1) // chunk_k  # (B,) in 0..16
     l_arr = jnp.asarray([layer_idx], dtype=jnp.int32)
 
+    is_compact_128 = int(k_scales.shape[-1]) == 128
+
     def _kfn(
         p0_s, p1_s, nks_s, qp_s, plim_s, nch_s, ly_s,
         q_ref, r_ref, rbw_ref,
@@ -3238,11 +3284,12 @@ def global_near_subpage_pallas_v3(
             is_p1 = ci >= chunks_per_page
             phys = jax.lax.select(is_p1, p1, p0)
             off = (ci & (chunks_per_page - 1)) * chunk_k
+            sc_off = jnp.int32(0) if is_compact_128 else off
             return (
                 kp_hbm.at[l_i, phys, h, pl.ds(off, chunk_k), :],
                 vp_hbm.at[l_i, phys, h, pl.ds(off, chunk_k), :],
-                ks_hbm.at[l_i, phys, h, :, pl.ds(off, chunk_k)],
-                vs_hbm.at[l_i, phys, h, :, pl.ds(off, chunk_k)],
+                ks_hbm.at[l_i, phys, h, :, pl.ds(sc_off, chunk_k)],
+                vs_hbm.at[l_i, phys, h, :, pl.ds(sc_off, chunk_k)],
             )
 
         def _start_c(slot, ci):
@@ -3275,8 +3322,18 @@ def global_near_subpage_pallas_v3(
                 _wait_c(sl, ci)
                 k_t = k_vmem.at[sl][...].astype(jnp.bfloat16)          # (128, 128)
                 v_t = v_vmem.at[sl][...].astype(jnp.bfloat16)          # (128, 128)
-                ks_t = ks_vmem.at[sl][0:1, :].astype(jnp.float32) * scale_log2  # (1, 128)
-                vs_t = vs_vmem.at[sl][0:1, :].astype(jnp.float32)      # (1, 128)
+                if is_compact_128:
+                    r_ci = ci & (chunks_per_page - 1)
+                    rmask = jax.lax.broadcasted_iota(jnp.int32, (8, chunk_k), 0) == r_ci
+                    ks_t = jnp.sum(
+                        jnp.where(rmask, ks_vmem.at[sl][...].astype(jnp.float32), 0.0), axis=0, keepdims=True
+                    ) * scale_log2
+                    vs_t = jnp.sum(
+                        jnp.where(rmask, vs_vmem.at[sl][...].astype(jnp.float32), 0.0), axis=0, keepdims=True
+                    )
+                else:
+                    ks_t = ks_vmem.at[sl][0:1, :].astype(jnp.float32) * scale_log2  # (1, 128)
+                    vs_t = vs_vmem.at[sl][0:1, :].astype(jnp.float32)      # (1, 128)
 
                 # Extract exact 128-wide rel_bias window via 128-aligned read + hardware pltpu.roll!
                 k_base = nks + ci * chunk_k

@@ -102,7 +102,9 @@ def encode_kv_page_wire(page_hash: bytes, page: KVPage, *, compress_level: int =
     for flag, sc in ((2, k_sc), (4, v_sc)):
         if sc.dtype != _BF16:
             raise ValueError("KV scales must use bfloat16")
-        if sc.shape == scale_prefix[:-1] + (8,) + scale_prefix[-1:] and sc.ndim == k.ndim:
+        if sc.ndim == k.ndim and sc.shape[:-2] == scale_prefix[:-1] and sc.shape[-2] * sc.shape[-1] == scale_prefix[-1]:
+            sc = sc.reshape(*scale_prefix)
+        elif sc.shape == scale_prefix[:-1] + (8,) + scale_prefix[-1:] and sc.ndim == k.ndim:
             # Compare the bits, not bf16 values (NaN payloads and signed zero matter).
             lanes = sc.view(np.uint16)
             if not np.all(lanes == lanes[..., :1, :]):
@@ -140,9 +142,15 @@ def encode_kv_page_wire(page_hash: bytes, page: KVPage, *, compress_level: int =
         dks = np.asarray(page.dspark_k_scales)
         dvs = np.asarray(page.dspark_v_scales)
         if dks.ndim == dk.ndim:
-            dks = pack_kv_scales_1x(dks, verify=False)
+            if dks.shape[-2] * dks.shape[-1] == dk.shape[-2]:
+                dks = dks.reshape(*dks.shape[:-2], dk.shape[-2])
+            else:
+                dks = pack_kv_scales_1x(dks, verify=False)
         if dvs.ndim == dv.ndim:
-            dvs = pack_kv_scales_1x(dvs, verify=False)
+            if dvs.shape[-2] * dvs.shape[-1] == dv.shape[-2]:
+                dvs = dvs.reshape(*dvs.shape[:-2], dv.shape[-2])
+            else:
+                dvs = pack_kv_scales_1x(dvs, verify=False)
         if dk.shape != dv.shape or dks.shape != dk.shape[:-1] or dvs.shape != dv.shape[:-1]:
             raise ValueError("incompatible DSpark KV page tensors")
         dks = dks.astype(_BF16.newbyteorder("<"), copy=False)

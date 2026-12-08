@@ -620,24 +620,25 @@ def test_recommend_global_kv_pages_exact_hbm3_byte_accounting():
     assert budget_i8["slot_state_bytes"] == 795_463_680
     # Exact per-slot DSpark SWA-only state at max_slots=32 (Layer 2 is paged!): 138,851,328 bytes (~0.129 GiB)
     assert budget_i8["dspark_state_bytes"] == 138_851_328
-    # Exact paged KV per-page bytes: main 8L INT8 (4,718,592) + DSpark Layer-2 INT8 (589,824) = 5,308,416 bytes
-    assert budget_i8["bytes_per_page"] == 5_308_416
+    # Exact paged KV per-page bytes with compact 1x (8, 128) scale tiles:
+    # main 8L INT8 (4,259,840) + DSpark Layer-2 INT8 (532,480) = 4,792,320 bytes
+    assert budget_i8["bytes_per_page"] == 4_792_320
 
     pages_i8 = recommend_global_kv_pages([dev_v5p], kv_dtype_bytes=1.0)
     assert pages_i8 % 64 == 0
-    assert 3200 <= pages_i8 <= 3584, f"Unexpected INT8 page recommendation: {pages_i8}"
+    assert 3840 <= pages_i8 <= 4160, f"Unexpected INT8 page recommendation: {pages_i8}"
 
     pages_i4 = recommend_global_kv_pages([dev_v5p], kv_dtype_bytes=0.5)
     assert pages_i4 % 64 == 0
     assert pages_i4 >= 5504, f"Unexpected INT4 page recommendation: {pages_i4}"
     assert pages_i4 > pages_i8
 
-    # Also check with main + DSpark weights (~75.50 GiB in use -> ~2,944 INT8 / ~4,928 INT4)
+    # Also check with main + DSpark weights (~75.50 GiB in use -> 3,520 INT8 / 6,272 INT4 with compact 1x(8,128) scales)
     dev_with_dspark_w = _MockDevice(
         {"bytes_limit": limit_bytes, "bytes_in_use": int(round(75.50 * gib))}
     )
-    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=1.0) == 2944
-    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=0.5) == 4928
+    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=1.0) == 3520
+    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=0.5) == 6272
 
     # Measured capacity is authoritative; tight telemetry never forces the fallback allocation.
     dev_tight = _MockDevice({"bytes_limit": limit_bytes, "bytes_in_use": int(round(92.0 * gib))})

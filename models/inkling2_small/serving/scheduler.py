@@ -49,10 +49,18 @@ import weakref
 
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.chat_format import (
+    CONTENT_TEXT,
+    CONTENT_THINKING,
+    CONTENT_TOOL_JSON,
+    END_MESSAGE,
     END_SAMPLING,
     ENDOFTEXT,
     Inkling2StreamParser,
+    MSG_MODEL,
     ParsedDelta,
+)
+from models.inkling2_small.serving.token_budget_reasoning_governor import (
+    detect_trailing_token_loop,
 )
 from models.inkling2_small.serving.fair_batch_prefill import (
     BatchAwareDraftControllerV3,
@@ -117,26 +125,56 @@ def _default_request_deadline_s() -> float:
 # 1. Per-Tokenizer Stop-ID Cache & O(1) Incremental UTF-8 Tokenizer Decoder
 # ---------------------------------------------------------------------------
 _STOP_ID_CACHE_LOCK = threading.Lock()
-# Weak-refable Python tokenizers: id(tok) -> (weakref.ref(tok), frozenset[int])
-_STOP_ID_WEAK_CACHE: dict[int, Tuple[weakref.ReferenceType[Any], frozenset[int]]] = {}
+# Weak-refable Python tokenizers: id(tok) -> (weakref.ref(tok), (stop_ids, thinking_tid, end_msg_tid))
+_STOP_ID_WEAK_CACHE: dict[
+    int, Tuple[weakref.ReferenceType[Any], Tuple[frozenset[int], Optional[int], Optional[int]]]
+] = {}
 # Non-weakrefable C/Rust PyO3 tokenizers (e.g. HuggingFace `tokenizers.Tokenizer`):
 # bounded strong-ref LRU so `id(tok)` stays unique while alive and `get_vocab()` runs once.
-_STOP_ID_STRONG_CACHE: "OrderedDict[int, Tuple[Any, frozenset[int]]]" = OrderedDict()
+_STOP_ID_STRONG_CACHE: "OrderedDict[int, Tuple[Any, Tuple[frozenset[int], Optional[int], Optional[int]]]]" = (
+    OrderedDict()
+)
 _MAX_STRONG_TOKENIZER_CACHE = 16
 
 
-def _compute_stop_token_ids(tokenizer: Any) -> frozenset[int]:
-    vocab = tokenizer.get_vocab()
+def _compute_special_token_bundle(
+    tokenizer: Any,
+) -> Tuple[frozenset[int], Optional[int], Optional[int], frozenset[int]]:
+    vocab = tokenizer.get_vocab() if callable(getattr(tokenizer, "get_vocab", None)) else {}
+    if not isinstance(vocab, dict):
+        vocab = {}
     ids: set[int] = set()
     for tok_str in STOP_TOKEN_STRINGS:
         tid = vocab.get(tok_str)
         if tid is not None:
             ids.add(int(tid))
-    return frozenset(ids)
+
+    def _pick(marker: str) -> Optional[int]:
+        val = vocab.get(marker)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return int(val)
+        t2i = getattr(tokenizer, "token_to_id", None)
+        if callable(t2i):
+            try:
+                tid_m = t2i(marker)
+                if isinstance(tid_m, int) and not isinstance(tid_m, bool) and tid_m >= 0:
+                    return int(tid_m)
+            except Exception:
+                pass
+        return None
+
+    ctrl_ids: set[int] = set(ids)
+    for m_str in (MSG_MODEL, CONTENT_THINKING, CONTENT_TEXT, CONTENT_TOOL_JSON, END_MESSAGE):
+        m_tid = _pick(m_str)
+        if m_tid is not None:
+            ctrl_ids.add(m_tid)
+    return frozenset(ids), _pick(CONTENT_THINKING), _pick(END_MESSAGE), frozenset(ctrl_ids)
 
 
-def resolve_stop_token_ids(tokenizer: Any) -> frozenset[int]:
-    """Return cached `frozenset[int]` stop token IDs for `tokenizer`, calling `get_vocab()` at most once."""
+def resolve_tokenizer_special_ids(
+    tokenizer: Any,
+) -> Tuple[frozenset[int], Optional[int], Optional[int], frozenset[int]]:
+    """Return cached `(stop_ids, thinking_tid, end_msg_tid, control_ids)`, calling `get_vocab()` at most once."""
     tok_key = id(tokenizer)
     with _STOP_ID_CACHE_LOCK:
         weak_hit = _STOP_ID_WEAK_CACHE.get(tok_key)
@@ -147,10 +185,9 @@ def resolve_stop_token_ids(tokenizer: Any) -> frozenset[int]:
             _STOP_ID_STRONG_CACHE.move_to_end(tok_key, last=True)
             return strong_hit[1]
 
-    stop_ids = _compute_stop_token_ids(tokenizer)
+    bundle = _compute_special_token_bundle(tokenizer)
 
     with _STOP_ID_CACHE_LOCK:
-        # Re-check under lock in case another thread populated concurrently
         weak_hit = _STOP_ID_WEAK_CACHE.get(tok_key)
         if weak_hit is not None and weak_hit[0]() is tokenizer:
             return weak_hit[1]
@@ -167,13 +204,18 @@ def resolve_stop_token_ids(tokenizer: Any) -> frozenset[int]:
                         _STOP_ID_WEAK_CACHE.pop(key, None)
 
             wref = weakref.ref(tokenizer, _evict_dead)
-            _STOP_ID_WEAK_CACHE[tok_key] = (wref, stop_ids)
+            _STOP_ID_WEAK_CACHE[tok_key] = (wref, bundle)
         except TypeError:
-            _STOP_ID_STRONG_CACHE[tok_key] = (tokenizer, stop_ids)
+            _STOP_ID_STRONG_CACHE[tok_key] = (tokenizer, bundle)
             while len(_STOP_ID_STRONG_CACHE) > _MAX_STRONG_TOKENIZER_CACHE:
                 _STOP_ID_STRONG_CACHE.popitem(last=False)
 
-    return stop_ids
+    return bundle
+
+
+def resolve_stop_token_ids(tokenizer: Any) -> frozenset[int]:
+    """Return cached `frozenset[int]` stop token IDs for `tokenizer`, calling `get_vocab()` at most once."""
+    return resolve_tokenizer_special_ids(tokenizer)[0]
 
 
 class IncrementalTokenizerDecoder:
@@ -631,6 +673,12 @@ class _ActiveDecode:
     cached_tokens: int = 0
     # Tracked in O(1) on the TPU scheduler thread:
     tpu_emitted_tokens: int = 0
+    in_thinking_block: bool = False
+    thinking_tokens_used: int = 0
+    thinking_forced_closed: bool = False
+    pending_force_end_thinking: bool = False
+    force_plain_step_once: bool = False
+    thinking_tail_tokens: deque[int] = field(default_factory=lambda: deque(maxlen=400))
     consecutive_page_deferrals: int = 0
     preempt_count: int = 0
     active_since: Optional[float] = None
@@ -774,8 +822,14 @@ class AsyncLiveTPUv3Scheduler:
                 self._begin_prefill_accepts_vision_spans = False
         self._deferred_heavy_req_ids: set[str] = set()
 
-        # Precompute stop token IDs ONCE at scheduler init (0 `get_vocab()` calls per request!)
-        self._stop_token_ids: frozenset[int] = resolve_stop_token_ids(tokenizer)
+        # Precompute stop & thinking boundary token IDs ONCE at scheduler init (0 `get_vocab()` calls per request!)
+        (
+            self._stop_token_ids,
+            self._thinking_token_id,
+            self._end_message_token_id,
+            self._control_token_ids,
+        ) = resolve_tokenizer_special_ids(tokenizer)
+        self.forced_thinking_closes: dict[str, int] = {"loop": 0, "cliff": 0}
 
         self._inbox: "queue.SimpleQueue[Optional[_PendingRequest]]" = queue.SimpleQueue()
         self._detok_queue: "queue.SimpleQueue[Optional[PackedDetokBatch]]" = queue.SimpleQueue()
@@ -1145,6 +1199,7 @@ class AsyncLiveTPUv3Scheduler:
         if callable(bstats_fn):
             snap["dspark_bucket_stats"] = bstats_fn()
         snap["dspark_split_totals"] = self.dspark_split_totals()
+        snap["forced_thinking_closes"] = dict(self.forced_thinking_closes)
         return snap
 
     def _drain_autopin_queue(self) -> None:
@@ -1283,7 +1338,12 @@ class AsyncLiveTPUv3Scheduler:
             act.async_stopped = True
             return
         if piece:
-            delta = act.parser.feed(piece)
+            is_spec: Optional[bool] = (
+                True
+                if (self._control_token_ids and int(tok_id) in self._control_token_ids)
+                else None
+            )
+            delta = act.parser.feed(piece, is_special_token=is_spec)
             self._emit_parsed_delta(act, delta)
 
     def _process_detok_entry(self, entry: PackedDetokEntry) -> None:
@@ -2727,10 +2787,13 @@ class AsyncLiveTPUv3Scheduler:
             session_id=job.session_id,
             next_input_token=ti,
             decoder=IncrementalTokenizerDecoder(self.tokenizer, stop_ids=req_stop_ids),
-            parser=Inkling2StreamParser(),
+            parser=Inkling2StreamParser(stop_on_control_strings=not bool(req_stop_ids)),
             is_stochastic=(job.req.temperature > 1e-5),
             cached_tokens=job.cached_tokens,
             tpu_emitted_tokens=1,
+            in_thinking_block=(
+                self._thinking_token_id is not None and ti == self._thinking_token_id
+            ),
             active_since=time.monotonic(),
         )
         if ti in req_stop_ids:
@@ -3423,8 +3486,12 @@ class AsyncLiveTPUv3Scheduler:
                 continue
 
             live_acts.append(act)
+            use_plain_once = act.force_plain_step_once
+            if use_plain_once:
+                act.force_plain_step_once = False
             if (
                 self.use_dspark
+                and not use_plain_once
                 and (supports_stoch or not act.is_stochastic)
                 and (seq_len + 8 <= max_ctx)
             ):
@@ -3463,6 +3530,25 @@ class AsyncLiveTPUv3Scheduler:
         )
         return dspark_meta, plain_meta
 
+    @staticmethod
+    def _thinking_answer_cliff_reserve(max_toks: int) -> int:
+        if max_toks < 2048:
+            return 0
+        return min(2048, max_toks // 8)
+
+    def _holds_lookahead_for_thinking_guard(self, acts: Sequence[_ActiveDecode]) -> bool:
+        if self._end_message_token_id is None:
+            return False
+        for act in acts:
+            if not act.in_thinking_block or act.thinking_forced_closed:
+                continue
+            if act.pending_force_end_thinking or act.force_plain_step_once:
+                return True
+            reserve = self._thinking_answer_cliff_reserve(act.req.max_tokens)
+            if reserve > 0 and (act.req.max_tokens - act.tpu_emitted_tokens) <= reserve + 16:
+                return True
+        return False
+
     def _scan_emitted_tokens_o1(
         self,
         act: _ActiveDecode,
@@ -3494,14 +3580,27 @@ class AsyncLiveTPUv3Scheduler:
             return False
 
         stop_ids = frozenset() if act.req.ignore_eos else self._stop_token_ids
+        th_tid = self._thinking_token_id
+        end_msg_tid = self._end_message_token_id
         max_toks = act.req.max_tokens
         act.req.transition_state("decoding", progressed=True)
         kept: list[int] = []
         hit_stop_tid: Optional[int] = None
+        prev_think_count = act.thinking_tokens_used
         for t in raw_tokens:
             ti = int(t)
             kept.append(ti)
             act.tpu_emitted_tokens += 1
+            if th_tid is not None and ti == th_tid:
+                act.in_thinking_block = True
+                act.thinking_tail_tokens.clear()
+            elif end_msg_tid is not None and ti == end_msg_tid:
+                act.in_thinking_block = False
+                act.pending_force_end_thinking = False
+                act.thinking_tail_tokens.clear()
+            elif act.in_thinking_block:
+                act.thinking_tokens_used += 1
+                act.thinking_tail_tokens.append(ti)
             if ti in stop_ids:
                 act.finished = True
                 act.finish_reason = "stop"
@@ -3514,6 +3613,45 @@ class AsyncLiveTPUv3Scheduler:
 
         act.req.decoded_tokens = act.tpu_emitted_tokens
         act.next_input_token = int(raw_tokens[-1])
+
+        if (
+            not act.finished
+            and kept
+            and end_msg_tid is not None
+            and act.in_thinking_block
+            and not act.thinking_forced_closed
+        ):
+            cliff_reserve = self._thinking_answer_cliff_reserve(max_toks)
+            cliff_hit = cliff_reserve > 0 and (max_toks - act.tpu_emitted_tokens) <= cliff_reserve
+            loop_hit = False
+            if (
+                not cliff_hit
+                and not act.pending_force_end_thinking
+                and act.thinking_tokens_used >= 96
+                and (prev_think_count // 32) != (act.thinking_tokens_used // 32)
+            ):
+                loop_hit = detect_trailing_token_loop(
+                    tuple(act.thinking_tail_tokens),
+                    max_period=64,
+                    min_repeats=8,
+                    min_total_tokens=64,
+                ).is_looping
+            if act.pending_force_end_thinking or cliff_hit or loop_hit:
+                if defer_close_if_inflight and self._pipeline.has_in_flight:
+                    act.pending_force_end_thinking = True
+                else:
+                    # Substitute `<|end_message|>` before `kept[-1]` is emitted to detokenizer OR
+                    # committed to TPU KV cache, and route next step via `plain` (`anchor_only=True`)
+                    # so DSpark refreshes its 7 drafts cleanly from `<|end_message|>`.
+                    reason_key = "cliff" if cliff_hit else "loop"
+                    self.forced_thinking_closes[reason_key] = self.forced_thinking_closes.get(reason_key, 0) + 1
+                    kept[-1] = end_msg_tid
+                    act.next_input_token = end_msg_tid
+                    act.in_thinking_block = False
+                    act.thinking_forced_closed = True
+                    act.pending_force_end_thinking = False
+                    act.force_plain_step_once = True
+                    act.thinking_tail_tokens.clear()
         if kept:
             self._vtc.charge_tokens(act.req.vtc_key, decode=len(kept))
 
@@ -3894,6 +4032,7 @@ class AsyncLiveTPUv3Scheduler:
                         can_chain = (
                             batch_unchanged
                             and (not draft_switched_off)
+                            and (not self._holds_lookahead_for_thinking_guard(acts))
                             and self._pipeline.can_pipeline_step(
                                 mode=sig.mode,
                                 session_ids=sig.session_ids,
@@ -4042,7 +4181,9 @@ class AsyncLiveTPUv3Scheduler:
                                         )
                                         self._drain_inbox()
                                         prefill_due = self._is_prefill_interleave_due()
-                                        if self._pipeline.can_pipeline_step(
+                                        if (
+                                            not self._holds_lookahead_for_thinking_guard(grp_acts_t)
+                                            and self._pipeline.can_pipeline_step(
                                             mode=sig.mode,
                                             session_ids=sig.session_ids,
                                             sessions=sessions_map,
@@ -4057,7 +4198,7 @@ class AsyncLiveTPUv3Scheduler:
                                             active_decodes=grp_acts_t,
                                             stochastic_mode=sig.stochastic_mode,
                                             use_adaptive=sig.use_adaptive,
-                                        ):
+                                        )):
                                             h0, _ = self._pipeline.enqueue_lookahead(
                                                 lambda nm, _s=sig: self.engine.submit_dspark_step_from_meta(_s, nm),
                                                 user_context=grp_acts_t,
@@ -4102,7 +4243,9 @@ class AsyncLiveTPUv3Scheduler:
                                         )
                                         self._drain_inbox()
                                         prefill_due = self._is_prefill_interleave_due()
-                                        if self._pipeline.can_pipeline_step(
+                                        if (
+                                            not self._holds_lookahead_for_thinking_guard(pl_acts_t)
+                                            and self._pipeline.can_pipeline_step(
                                             mode=sig.mode,
                                             session_ids=sig.session_ids,
                                             sessions=sessions_map,
@@ -4117,7 +4260,7 @@ class AsyncLiveTPUv3Scheduler:
                                             active_decodes=pl_acts_t,
                                             stochastic_mode=sig.stochastic_mode,
                                             use_adaptive=False,
-                                        ):
+                                        )):
                                             h0, _ = self._pipeline.enqueue_lookahead(
                                                 lambda nm, _s=sig: self.engine.submit_plain_step_from_meta(_s, nm),
                                                 user_context=pl_acts_t,
@@ -4431,7 +4574,7 @@ def compute_v3_hbm_kv_budget(
     has_dspark: bool = True,
     dspark_ctx_len: int = 4096,
     kv_dtype_bytes: float = 1.0,
-    reserve_xla_gib: float = 4.5,
+    reserve_xla_gib: float = 3.5,
     fallback_pages: int = 1280,
     page_size: int = BLOCKSPEC_PAGE_SIZE,
     h_kv: int = 2,
@@ -4503,22 +4646,23 @@ def compute_v3_hbm_kv_budget(
 
     # 3. Exact per-page paged KV bytes per chip (GlobalKVPoolV3 + optional DSpark Layer-2 INT8):
     #    - main k_pages  + v_pages:  num_global_layers * h_kv * page_size * head_dim * (k_bytes + v_bytes)
-    #    - main k_scales + v_scales: 2 * num_global_layers * h_kv * 8 * page_size * 2 (bf16)
-    #    - optional FoR v_means_rot: num_global_layers * h_kv * 8 * head_dim * 2 (bf16 = 64 KiB/page)
-    #    - dspark L2 k/v + scales:   2 * h_kv * page_size * head_dim * 1 + 2 * h_kv * 8 * page_size * 2
+    #    - main k_scales + v_scales: compact 1x (8, 128) bf16 tile when page_size==1024 (64 KiB vs 512 KiB!)
+    #    - optional FoR v_means_rot: num_global_layers * h_kv * 8 * head_dim * 2 (bf16 = 32 KiB/page @ h_kv=2)
+    #    - dspark L2 k/v + scales:   2 * h_kv * page_size * head_dim * 1 + 2 * h_kv * sc_elems * 2
     eff_k_b = float(kv_dtype_bytes) if k_dtype_bytes is None else float(k_dtype_bytes)
     eff_v_b = float(kv_dtype_bytes) if v_dtype_bytes is None else float(v_dtype_bytes)
+    sc_elems_per_page = int(page_size) if int(page_size) == 1024 else 8 * int(page_size)
     kv_data_per_page = int(
         round(int(num_global_layers) * int(h_kv) * int(page_size) * int(head_dim) * (eff_k_b + eff_v_b))
     )
-    kv_scales_per_page = 2 * int(num_global_layers) * int(h_kv) * 8 * int(page_size) * 2
+    kv_scales_per_page = 2 * int(num_global_layers) * int(h_kv) * sc_elems_per_page * 2
     v_means_per_page = (
         int(num_global_layers) * int(h_kv) * 8 * int(head_dim) * 2
         if include_v_means_rot
         else 0
     )
     dspark_kv_per_page = (
-        (2 * int(h_kv) * int(page_size) * int(head_dim) + 2 * int(h_kv) * 8 * int(page_size) * 2)
+        (2 * int(h_kv) * int(page_size) * int(head_dim) + 2 * int(h_kv) * sc_elems_per_page * 2)
         if has_dspark
         else 0
     )
@@ -4595,7 +4739,7 @@ def recommend_global_kv_pages(
     has_dspark: bool = True,
     dspark_ctx_len: int = 4096,
     kv_dtype_bytes: float = 1.0,
-    reserve_xla_gib: float = 4.5,
+    reserve_xla_gib: float = 3.5,
     fallback_pages: int = 1280,
     page_size: int = BLOCKSPEC_PAGE_SIZE,
     h_kv: int = 2,

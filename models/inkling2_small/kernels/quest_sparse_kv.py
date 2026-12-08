@@ -125,6 +125,12 @@ def _page_token_scales(scales: jax.Array, values_shape: tuple[int, ...]) -> jax.
     lead, p_len = tuple(values_shape[:-2]), values_shape[-2]
     if tuple(scales.shape) == tuple(values_shape[:-1]):
         return scales.astype(jnp.float32)
+    if (
+        scales.ndim == len(values_shape)
+        and tuple(scales.shape[:-2]) == lead
+        and scales.shape[-2] * scales.shape[-1] == p_len
+    ):
+        return scales.reshape(*lead, p_len).astype(jnp.float32)
     if scales.ndim == len(values_shape) and tuple(scales.shape[:-2]) == lead and scales.shape[-1] == p_len:
         return scales[..., 0, :].astype(jnp.float32)
     raise ValueError(

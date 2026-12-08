@@ -715,6 +715,9 @@ def _compute_k8v4_for_segment_means(
     q_positions: jax.Array,
     block_tables: jax.Array,
     tok_mask_2d: jax.Array,
+    *,
+    v_rot_precomputed: jax.Array | None = None,
+    fast_decode_cond: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Compute strictly causal per-page FoR means `(vm_tok, gvm_upd)` for one global layer.
 
@@ -725,55 +728,69 @@ def _compute_k8v4_for_segment_means(
     bsz, q_len = write_phys_pages.shape
     vm_existing = g_vm_layer[write_phys_pages, :, 0, :]  # (B, Q, 2, 128) bf16
     n_segs = (q_len + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
-    b_idx_vm = jnp.arange(bsz, dtype=jnp.int32)
-    t_idx_vm = jnp.arange(q_len, dtype=jnp.int32)[None, :]
-    max_bt_pages = int(block_tables.shape[1])
-    num_vm_pages = int(g_vm_layer.shape[0])
-    vm_tok = vm_existing
-    seg_vm_list: list[jax.Array] = []
-    prev_seg_has_open: jax.Array | None = None
-    prev_seg_phys: jax.Array | None = None
-    prev_seg_vm: jax.Array | None = None
-    for seg_i in range(n_segs):
-        t0 = seg_i * BLOCKSPEC_PAGE_SIZE
-        t1 = min(q_len, t0 + BLOCKSPEC_PAGE_SIZE)
-        seg_off0 = (write_page_offs[:, t0:t1] == 0) & tok_mask_2d[:, t0:t1]
-        seg_has_open = jnp.any(seg_off0, axis=1)  # (B,) bool
-        if t1 - t0 == 1:
-            seg_open_idx = jnp.full((bsz,), t0, dtype=jnp.int32)
-        else:
-            seg_open_idx = t0 + jnp.argmax(seg_off0.astype(jnp.int32), axis=1)
-        seg_phys = write_phys_pages[b_idx_vm, seg_open_idx]  # (B,) int32
-        seg_pos = q_positions[b_idx_vm, seg_open_idx]        # (B,) int32
-        v0_seg = v_h[b_idx_vm, seg_open_idx]                 # (B, 2, 128) bf16
-        v0_rot = fwht_rotate_128(v0_seg, dtype=jnp.float32)  # (B, 2, 128) f32
-        has_prev_pg = seg_pos >= BLOCKSPEC_PAGE_SIZE
-        prev_log = jnp.clip((seg_pos // BLOCKSPEC_PAGE_SIZE) - 1, 0, max_bt_pages - 1)
-        prev_phys = jnp.clip(block_tables[b_idx_vm, prev_log], 0, num_vm_pages - 1)
-        vm_prev = g_vm_layer[prev_phys, :, 0, :]  # (B, 2, 128) bf16
-        if prev_seg_has_open is not None and prev_seg_phys is not None and prev_seg_vm is not None:
-            use_prev_seg = prev_seg_has_open & (prev_phys == prev_seg_phys)
-            vm_prev = jnp.where(use_prev_seg[:, None, None], prev_seg_vm, vm_prev)
-        seg_vm = jnp.where(
-            has_prev_pg[:, None, None],
-            (jnp.float32(0.75) * vm_prev.astype(jnp.float32) + jnp.float32(0.25) * v0_rot).astype(
-                jnp.bfloat16
-            ),
-            (jnp.float32(0.5) * v0_rot).astype(jnp.bfloat16),
+
+    def _compute_all_segs(_):
+        b_idx_vm = jnp.arange(bsz, dtype=jnp.int32)
+        t_idx_vm = jnp.arange(q_len, dtype=jnp.int32)[None, :]
+        max_bt_pages = int(block_tables.shape[1])
+        num_vm_pages = int(g_vm_layer.shape[0])
+        vm_tok_cur = vm_existing
+        seg_vm_list: list[jax.Array] = []
+        prev_seg_has_open: jax.Array | None = None
+        prev_seg_phys: jax.Array | None = None
+        prev_seg_vm: jax.Array | None = None
+        for seg_i in range(n_segs):
+            t0 = seg_i * BLOCKSPEC_PAGE_SIZE
+            t1 = min(q_len, t0 + BLOCKSPEC_PAGE_SIZE)
+            seg_off0 = (write_page_offs[:, t0:t1] == 0) & tok_mask_2d[:, t0:t1]
+            seg_has_open = jnp.any(seg_off0, axis=1)  # (B,) bool
+            if t1 - t0 == 1:
+                seg_open_idx = jnp.full((bsz,), t0, dtype=jnp.int32)
+            else:
+                seg_open_idx = t0 + jnp.argmax(seg_off0.astype(jnp.int32), axis=1)
+            seg_phys = write_phys_pages[b_idx_vm, seg_open_idx]  # (B,) int32
+            seg_pos = q_positions[b_idx_vm, seg_open_idx]        # (B,) int32
+            if v_rot_precomputed is not None:
+                v0_rot = v_rot_precomputed[b_idx_vm, seg_open_idx].astype(jnp.float32)
+            else:
+                v0_seg = v_h[b_idx_vm, seg_open_idx]                 # (B, 2, 128) bf16
+                v0_rot = fwht_rotate_128(v0_seg, dtype=jnp.float32)  # (B, 2, 128) f32
+            has_prev_pg = seg_pos >= BLOCKSPEC_PAGE_SIZE
+            prev_log = jnp.clip((seg_pos // BLOCKSPEC_PAGE_SIZE) - 1, 0, max_bt_pages - 1)
+            prev_phys = jnp.clip(block_tables[b_idx_vm, prev_log], 0, num_vm_pages - 1)
+            vm_prev = g_vm_layer[prev_phys, :, 0, :]  # (B, 2, 128) bf16
+            if prev_seg_has_open is not None and prev_seg_phys is not None and prev_seg_vm is not None:
+                use_prev_seg = prev_seg_has_open & (prev_phys == prev_seg_phys)
+                vm_prev = jnp.where(use_prev_seg[:, None, None], prev_seg_vm, vm_prev)
+            seg_vm = jnp.where(
+                has_prev_pg[:, None, None],
+                (jnp.float32(0.75) * vm_prev.astype(jnp.float32) + jnp.float32(0.25) * v0_rot).astype(
+                    jnp.bfloat16
+                ),
+                (jnp.float32(0.5) * v0_rot).astype(jnp.bfloat16),
+            )
+            seg_vm = jnp.where(seg_has_open[:, None, None], seg_vm, jnp.bfloat16(0.0))
+            in_seg_page = (
+                seg_has_open[:, None]
+                & (write_phys_pages == seg_phys[:, None])
+                & (t_idx_vm >= seg_open_idx[:, None])
+            )
+            vm_tok_cur = jnp.where(in_seg_page[:, :, None, None], seg_vm[:, None, :, :], vm_tok_cur)
+            seg_vm_list.append(seg_vm)
+            prev_seg_has_open = seg_has_open
+            prev_seg_phys = seg_phys
+            prev_seg_vm = seg_vm
+        return vm_tok_cur, jnp.stack(seg_vm_list, axis=1)  # (B, n_segs, 2, 128) bf16
+
+    if fast_decode_cond and n_segs == 1:
+        any_open = jnp.any((write_page_offs == 0) & tok_mask_2d)
+        return jax.lax.cond(
+            any_open,
+            _compute_all_segs,
+            lambda _: (vm_existing, jnp.zeros((bsz, 1, 2, HEAD_DIM), dtype=jnp.bfloat16)),
+            None,
         )
-        seg_vm = jnp.where(seg_has_open[:, None, None], seg_vm, jnp.bfloat16(0.0))
-        in_seg_page = (
-            seg_has_open[:, None]
-            & (write_phys_pages == seg_phys[:, None])
-            & (t_idx_vm >= seg_open_idx[:, None])
-        )
-        vm_tok = jnp.where(in_seg_page[:, :, None, None], seg_vm[:, None, :, :], vm_tok)
-        seg_vm_list.append(seg_vm)
-        prev_seg_has_open = seg_has_open
-        prev_seg_phys = seg_phys
-        prev_seg_vm = seg_vm
-    gvm_upd = jnp.stack(seg_vm_list, axis=1)  # (B, n_segs, 2, 128) bf16
-    return vm_tok, gvm_upd
+    return _compute_all_segs(None)
 
 
 def _scatter_k8v4_for_segment_means(
@@ -782,32 +799,41 @@ def _scatter_k8v4_for_segment_means(
     write_phys_pages: jax.Array,
     write_page_offs: jax.Array,
     global_write_mask: jax.Array,
+    *,
+    fast_decode_cond: bool = False,
 ) -> jax.Array:
     """Scatter each newly opened physical page's FoR mean independently (never summing page IDs)."""
     num_blocks = int(g_vm_ro.shape[0])
     num_vm_pages = int(g_vm_ro.shape[1])
     bsz, q_len = write_phys_pages.shape
     n_segs = (q_len + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
-    b_idx_vm = jnp.arange(bsz, dtype=jnp.int32)
-    l_idx_vm = jnp.arange(num_blocks, dtype=jnp.int32)[:, None]
-    g_vm = g_vm_ro
-    for seg_i in range(n_segs):
-        t0 = seg_i * BLOCKSPEC_PAGE_SIZE
-        t1 = min(q_len, t0 + BLOCKSPEC_PAGE_SIZE)
-        seg_off0_w = (write_page_offs[:, t0:t1] == 0) & global_write_mask[:, t0:t1]
-        seg_has_w = jnp.any(seg_off0_w, axis=1)
-        if t1 - t0 == 1:
-            seg_open_w = jnp.full((bsz,), t0, dtype=jnp.int32)
-        else:
-            seg_open_w = t0 + jnp.argmax(seg_off0_w.astype(jnp.int32), axis=1)
-        seg_phys_w = write_phys_pages[b_idx_vm, seg_open_w]
-        safe_phys_w = jnp.where(seg_has_w, seg_phys_w, jnp.int32(num_vm_pages))
-        vm_bcast = jnp.broadcast_to(
-            all_gvm[:, :, seg_i, :, None, :],
-            (num_blocks, bsz, 2, 8, HEAD_DIM),
-        )
-        g_vm = g_vm.at[l_idx_vm, safe_phys_w[None, :]].set(vm_bcast, mode="drop")
-    return g_vm
+
+    def _do_scatter(g_vm_in: jax.Array) -> jax.Array:
+        b_idx_vm = jnp.arange(bsz, dtype=jnp.int32)
+        l_idx_vm = jnp.arange(num_blocks, dtype=jnp.int32)[:, None]
+        g_vm = g_vm_in
+        for seg_i in range(n_segs):
+            t0 = seg_i * BLOCKSPEC_PAGE_SIZE
+            t1 = min(q_len, t0 + BLOCKSPEC_PAGE_SIZE)
+            seg_off0_w = (write_page_offs[:, t0:t1] == 0) & global_write_mask[:, t0:t1]
+            seg_has_w = jnp.any(seg_off0_w, axis=1)
+            if t1 - t0 == 1:
+                seg_open_w = jnp.full((bsz,), t0, dtype=jnp.int32)
+            else:
+                seg_open_w = t0 + jnp.argmax(seg_off0_w.astype(jnp.int32), axis=1)
+            seg_phys_w = write_phys_pages[b_idx_vm, seg_open_w]
+            safe_phys_w = jnp.where(seg_has_w, seg_phys_w, jnp.int32(num_vm_pages))
+            vm_bcast = jnp.broadcast_to(
+                all_gvm[:, :, seg_i, :, None, :],
+                (num_blocks, bsz, 2, 8, HEAD_DIM),
+            )
+            g_vm = g_vm.at[l_idx_vm, safe_phys_w[None, :]].set(vm_bcast, mode="drop")
+        return g_vm
+
+    if fast_decode_cond and n_segs == 1:
+        any_open_w = jnp.any((write_page_offs == 0) & global_write_mask)
+        return jax.lax.cond(any_open_w, _do_scatter, lambda g: g, g_vm_ro)
+    return _do_scatter(g_vm_ro)
 
 
 def _target_forward_core(
@@ -1784,6 +1810,7 @@ def _target_forward_core(
         elif is_k8v4_for:
             assert g_vm_ro is not None
             q_for_far = q_h
+            v_rot_f32 = fwht_rotate_128(v_h, dtype=jnp.float32)
             vm_tok, gvm_upd = _compute_k8v4_for_segment_means(
                 g_vm_ro[blk_idx],
                 v_h,
@@ -1792,6 +1819,8 @@ def _target_forward_core(
                 q_positions,
                 block_tables,
                 tok_mask_2d,
+                v_rot_precomputed=v_rot_f32,
+                fast_decode_cond=(not is_prefill),
             )
             gkq, gksc, gvq, gvsc, _ = quantize_kv_k8v4_for_v3(
                 k_h.reshape(n_tok, 2, HEAD_DIM),
@@ -1799,13 +1828,20 @@ def _target_forward_core(
                 v_mean_rot=vm_tok.reshape(n_tok, 2, HEAD_DIM),
                 compute_page_mean=False,
                 mse_clip_search=True,
+                v_rot_precomputed=v_rot_f32.reshape(n_tok, 2, HEAD_DIM),
             )
             k_new_q = (gkq.astype(jnp.bfloat16) * gksc.astype(jnp.bfloat16)[..., None]).reshape(
                 bsz, q_len, 2, HEAD_DIM
             )
-            v_new_q = dequant_v_for_fwht_int4_v3(
-                gvq, gvsc, vm_tok.reshape(n_tok, 2, HEAD_DIM)
-            ).reshape(bsz, q_len, 2, HEAD_DIM)
+            if is_prefill:
+                v_new_q = dequant_v_for_fwht_int4_v3(
+                    gvq, gvsc, vm_tok.reshape(n_tok, 2, HEAD_DIM)
+                ).reshape(bsz, q_len, 2, HEAD_DIM)
+            else:
+                v_new_q = (
+                    gvq.astype(jnp.float32) * gvsc.astype(jnp.float32)[..., None]
+                    + vm_tok.reshape(n_tok, 2, HEAD_DIM).astype(jnp.float32)
+                ).astype(jnp.bfloat16).reshape(bsz, q_len, 2, HEAD_DIM)
             nkq_t = nvq_t = jnp.zeros((1,), dtype=jnp.int8)
             nks_t = nvs_t = jnp.zeros((1,), dtype=jnp.bfloat16)
         else:
@@ -1935,6 +1971,7 @@ def _target_forward_core(
                 unrotate_far_acc_fwht=has_hybrid_near,
                 v_means_rot=(g_vm_ro if is_k8v4_for else None),
                 v_is_fwht_rotated=is_k8v4_for,
+                v_new_is_fwht_rotated=is_k8v4_for,
                 near_k_ring=(g_nkr_ro[blk_idx, slot_ids] if has_hybrid_near else None),
                 near_v_ring=(g_nvr_ro[blk_idx, slot_ids] if has_hybrid_near else None),
                 near_k_sc=(g_nks_ro[blk_idx, slot_ids] if has_hybrid_near else None),
@@ -2273,7 +2310,8 @@ def _target_forward_core(
     if is_k8v4_for:
         assert g_vm_ro is not None
         g_vm: jax.Array | None = _scatter_k8v4_for_segment_means(
-            g_vm_ro, all_gvm, write_phys_pages, write_page_offs, global_write_mask
+            g_vm_ro, all_gvm, write_phys_pages, write_page_offs, global_write_mask,
+            fast_decode_cond=(not is_prefill),
         )
     else:
         g_vm = None
@@ -4137,13 +4175,15 @@ class LiveTPUv3Engine:
             )
 
         # Allocate resident Global Paged KV pool (+ optional 2048-slot Near INT8 ring or FoR v_means_rot)
+        # Compact 1x `(8, 128)` native TPU tiles eliminate 8x sublane padding (saving 504 KiB/page/chip!).
         is_hyb = self.global_kv_mode == "hybrid_int4"
         is_k8v4 = self.global_kv_mode == "k8v4_for"
+        sc_tile_2d = (8, 128) if BLOCKSPEC_PAGE_SIZE == 1024 else (8, BLOCKSPEC_PAGE_SIZE)
         self.gkv = GlobalKVPoolV3(
             k_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), eff_k_dtype),
             v_pages=_alloc((self.num_global_layers, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), eff_v_dtype),
-            k_scales=_alloc((self.num_global_layers, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
-            v_scales=_alloc((self.num_global_layers, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
+            k_scales=_alloc((self.num_global_layers, self.page_pool_size, 2, *sc_tile_2d), jnp.bfloat16),
+            v_scales=_alloc((self.num_global_layers, self.page_pool_size, 2, *sc_tile_2d), jnp.bfloat16),
             near_k_ring=(
                 _alloc((self.num_global_layers, self.slot_table_size, 2, GLOBAL_NEAR_RING_SIZE, HEAD_DIM), jnp.int8)
                 if is_hyb
@@ -4214,8 +4254,8 @@ class LiveTPUv3Engine:
                 ctx_pos_swa=_alloc((self.slot_table_size, self.dspark_swa_len), jnp.int32, fill_val=-1),
                 k_pages_glob=_alloc((1, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), jnp.int8),
                 v_pages_glob=_alloc((1, self.page_pool_size, 2, BLOCKSPEC_PAGE_SIZE, HEAD_DIM), jnp.int8),
-                k_scales_glob=_alloc((1, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
-                v_scales_glob=_alloc((1, self.page_pool_size, 2, 8, BLOCKSPEC_PAGE_SIZE), jnp.bfloat16),
+                k_scales_glob=_alloc((1, self.page_pool_size, 2, *sc_tile_2d), jnp.bfloat16),
+                v_scales_glob=_alloc((1, self.page_pool_size, 2, *sc_tile_2d), jnp.bfloat16),
                 last_f_rnn=_alloc((self.slot_table_size, HIDDEN_SIZE), jnp.bfloat16),
             )
 
@@ -4897,20 +4937,27 @@ class LiveTPUv3Engine:
     def _build_extract_gkv_page_fn(self):
         def _body(gkv, phys_page):
             g = jax.tree.map(lambda a: a[0], gkv)
+            p_len = int(g.k_pages.shape[-2])
+            if g.k_scales.shape[-2] * g.k_scales.shape[-1] == p_len:
+                ks_1x = g.k_scales[:, phys_page].reshape(g.k_pages.shape[0], g.k_pages.shape[2], p_len)
+                vs_1x = g.v_scales[:, phys_page].reshape(g.v_pages.shape[0], g.v_pages.shape[2], p_len)
+            else:
+                ks_1x = g.k_scales[:, phys_page, :, 0, :]
+                vs_1x = g.v_scales[:, phys_page, :, 0, :]
             if g.v_means_rot is not None:
                 out = (
                     g.k_pages[:, phys_page],
                     g.v_pages[:, phys_page],
-                    g.k_scales[:, phys_page, :, 0, :],
-                    g.v_scales[:, phys_page, :, 0, :],
+                    ks_1x,
+                    vs_1x,
                     g.v_means_rot[:, phys_page, :, 0, :],
                 )
             else:
                 out = (
                     g.k_pages[:, phys_page],
                     g.v_pages[:, phys_page],
-                    g.k_scales[:, phys_page, :, 0, :],
-                    g.v_scales[:, phys_page, :, 0, :],
+                    ks_1x,
+                    vs_1x,
                 )
             return jax.tree.map(lambda a: a[None, ...], out)
 
@@ -4944,13 +4991,18 @@ class LiveTPUv3Engine:
             else:
                 kp, vp, ks_1x, vs_1x = pt
                 vm_1x = None
-            ks_8x = jnp.broadcast_to(ks_1x[:, :, None, :], g.k_scales[:, 0].shape)
-            vs_8x = jnp.broadcast_to(vs_1x[:, :, None, :], g.v_scales[:, 0].shape)
+            sc_2d = g.k_scales.shape[-2:]
+            if sc_2d[0] * sc_2d[1] == ks_1x.shape[-1]:
+                ks_dev = ks_1x.reshape(*ks_1x.shape[:-1], *sc_2d)
+                vs_dev = vs_1x.reshape(*vs_1x.shape[:-1], *sc_2d)
+            else:
+                ks_dev = jnp.broadcast_to(ks_1x[:, :, None, :], g.k_scales[:, 0].shape)
+                vs_dev = jnp.broadcast_to(vs_1x[:, :, None, :], g.v_scales[:, 0].shape)
             out = g._replace(
                 k_pages=g.k_pages.at[:, phys_page].set(kp.astype(g.k_pages.dtype)),
                 v_pages=g.v_pages.at[:, phys_page].set(vp.astype(g.v_pages.dtype)),
-                k_scales=g.k_scales.at[:, phys_page].set(ks_8x.astype(g.k_scales.dtype)),
-                v_scales=g.v_scales.at[:, phys_page].set(vs_8x.astype(g.v_scales.dtype)),
+                k_scales=g.k_scales.at[:, phys_page].set(ks_dev.astype(g.k_scales.dtype)),
+                v_scales=g.v_scales.at[:, phys_page].set(vs_dev.astype(g.v_scales.dtype)),
             )
             if g.v_means_rot is not None:
                 if vm_1x is None:
@@ -4979,11 +5031,22 @@ class LiveTPUv3Engine:
     def _build_extract_dkv_page_fn(self):
         def _body(dkv, phys_page):
             d = jax.tree.map(lambda a: a[0], dkv)
+            p_len = int(d.k_pages_glob.shape[-2])
+            if d.k_scales_glob.shape[-2] * d.k_scales_glob.shape[-1] == p_len:
+                dks_1x = d.k_scales_glob[:, phys_page].reshape(
+                    d.k_pages_glob.shape[0], d.k_pages_glob.shape[2], p_len
+                )
+                dvs_1x = d.v_scales_glob[:, phys_page].reshape(
+                    d.v_pages_glob.shape[0], d.v_pages_glob.shape[2], p_len
+                )
+            else:
+                dks_1x = d.k_scales_glob[:, phys_page, :, 0, :]
+                dvs_1x = d.v_scales_glob[:, phys_page, :, 0, :]
             out = (
                 d.k_pages_glob[:, phys_page],
                 d.v_pages_glob[:, phys_page],
-                d.k_scales_glob[:, phys_page, :, 0, :],
-                d.v_scales_glob[:, phys_page, :, 0, :],
+                dks_1x,
+                dvs_1x,
             )
             return jax.tree.map(lambda a: a[None, ...], out)
 
@@ -4995,13 +5058,18 @@ class LiveTPUv3Engine:
         def _body(dkv, phys_page, page_tup):
             d = jax.tree.map(lambda a: a[0], dkv)
             kp, vp, ks_1x, vs_1x = jax.tree.map(lambda a: a[0], page_tup)
-            ks_8x = jnp.broadcast_to(ks_1x[:, :, None, :], d.k_scales_glob[:, 0].shape)
-            vs_8x = jnp.broadcast_to(vs_1x[:, :, None, :], d.v_scales_glob[:, 0].shape)
+            dsc_2d = d.k_scales_glob.shape[-2:]
+            if dsc_2d[0] * dsc_2d[1] == ks_1x.shape[-1]:
+                ks_dev = ks_1x.reshape(*ks_1x.shape[:-1], *dsc_2d)
+                vs_dev = vs_1x.reshape(*vs_1x.shape[:-1], *dsc_2d)
+            else:
+                ks_dev = jnp.broadcast_to(ks_1x[:, :, None, :], d.k_scales_glob[:, 0].shape)
+                vs_dev = jnp.broadcast_to(vs_1x[:, :, None, :], d.v_scales_glob[:, 0].shape)
             out = d._replace(
                 k_pages_glob=d.k_pages_glob.at[:, phys_page].set(kp.astype(d.k_pages_glob.dtype)),
                 v_pages_glob=d.v_pages_glob.at[:, phys_page].set(vp.astype(d.v_pages_glob.dtype)),
-                k_scales_glob=d.k_scales_glob.at[:, phys_page].set(ks_8x.astype(d.k_scales_glob.dtype)),
-                v_scales_glob=d.v_scales_glob.at[:, phys_page].set(vs_8x.astype(d.v_scales_glob.dtype)),
+                k_scales_glob=d.k_scales_glob.at[:, phys_page].set(ks_dev.astype(d.k_scales_glob.dtype)),
+                v_scales_glob=d.v_scales_glob.at[:, phys_page].set(vs_dev.astype(d.v_scales_glob.dtype)),
             )
             return jax.tree.map(lambda a: a[None, ...], out)
 
@@ -8661,10 +8729,16 @@ class LiveTPUv3Engine:
         t_comp0 = time.perf_counter()
         with ThreadPoolExecutor(max_workers=max_compile_workers, thread_name_prefix="xla-warmup") as executor:
             if on_wave_done is not None and not run_dummy_exec:
-                # Pair each `_submit_prefill(s)` with its `_submit_commit(s.batch_size, s.q_len)` in the SAME wave
-                # so live `prefill_one_chunk` / `prefill_batched_chunks` never sees prefill warm without its commit!
+                # Compile live multi-session `full_vocab` decode buckets (`B=4, 12, 2, 8, ...`) FIRST so
+                # concurrent traffic never pads to `B=32` (`K=4`) while secondary warmup is running;
+                # then pair each secondary prefill shape with its DSpark commit in the SAME wave,
+                # followed by `top_p` decode shapes.
                 seen_commits: set[tuple[int, int]] = set()
                 paired_groups: list[tuple[Callable[[], Any], ...]] = []
+                full_vocab_decode = [s for s in decode_shapes if s.stochastic_mode == "full_vocab"]
+                other_decode = [s for s in decode_shapes if s.stochastic_mode != "full_vocab"]
+                for s in full_vocab_decode:
+                    paired_groups.append((lambda s=s: _submit_decode(s, executor),))
                 for s in plan.prefill:
                     bq = (s.batch_size, s.q_len)
                     if bq in commit_set and bq not in seen_commits:
@@ -8677,7 +8751,7 @@ class LiveTPUv3Engine:
                         )
                     else:
                         paired_groups.append((lambda s=s: _submit_prefill(s, executor),))
-                for s in decode_shapes:
+                for s in other_decode:
                     paired_groups.append((lambda s=s: _submit_decode(s, executor),))
 
                 wave_target = max(4, int(max_compile_workers))

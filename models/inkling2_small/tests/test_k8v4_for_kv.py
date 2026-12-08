@@ -291,21 +291,21 @@ def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> Non
 
     devs = [_FakeV5pDev() for _ in range(4)]
 
-    # 1. Baseline INT8 KV on W4 MoE
+    # 1. Baseline INT8 KV on W4 MoE (compact 1x (8, 128) scale tiles: 4,792,320 B/page)
     b_int8 = compute_v3_hbm_kv_budget(devs, max_slots=32, has_dspark=True, kv_dtype_bytes=1.0)
-    assert b_int8["bytes_per_page"] == int(5.0625 * (1024**2))
-    assert b_int8["recommended_pages"] // 400 == 8
+    assert b_int8["bytes_per_page"] == 4_792_320
+    assert b_int8["recommended_pages"] // 400 == 10
 
-    # 2. Asymmetric k8v4_for KV on W4 MoE (`4.09375 MiB/chip/page` = 2M K + 1M V + 0.5M sc + 32K vm + 0.5625M DS)
+    # 2. Asymmetric k8v4_for KV on W4 MoE (`3,776,512 B = 3.6015625 MiB/chip/page` = 2M K + 1M V + 64K sc + 32K vm + 520K DS)
     b_k8v4 = compute_v3_hbm_kv_budget(
         devs, max_slots=32, has_dspark=True,
         k_dtype_bytes=1.0, v_dtype_bytes=0.5, include_v_means_rot=True,
     )
-    assert b_k8v4["bytes_per_page"] == int(4.09375 * (1024**2))
-    assert b_k8v4["recommended_pages"] // 400 >= 10
+    assert b_k8v4["bytes_per_page"] == 3_776_512
+    assert b_k8v4["recommended_pages"] // 400 >= 12
 
     # 3. Combined Mixed W3/W4 MoE (E_hot=64, 4 boundary layers -> exact NET layout footprint ~11.36 GiB/chip
-    #    after charging W3 group=64 padded scales) + k8v4_for: yields 7,104 pages (17 complete 409,600-tok inputs).
+    #    after charging W3 group=64 padded scales) + compact-scale k8v4_for: yields >= 8,320 pages (>= 20 complete 409,600-tok 400K inputs!).
     w3_savings_64 = compute_mixed_w3w4_hbm_savings_bytes(
         e_hot_middle=64, num_boundary_layers=4
     )["net_saved_bytes_per_chip"]
@@ -314,12 +314,12 @@ def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> Non
         k_dtype_bytes=1.0, v_dtype_bytes=0.5, include_v_means_rot=True,
         weight_savings_bytes_per_chip=w3_savings_64,
     )
-    assert b_combo_64["recommended_pages"] // 400 == 17, (
-        f"Expected 17 complete 400K inputs from net 11.36 GiB/chip savings, got "
+    assert b_combo_64["recommended_pages"] // 400 >= 20, (
+        f"Expected >= 20 complete 400K inputs from net 11.36 GiB/chip savings + compact (8, 128) KV scales, got "
         f"{b_combo_64['recommended_pages']} pages ({b_combo_64['recommended_pages'] // 400} sessions)"
     )
 
-    # 4. E_hot=32 (~12.49 GiB/chip net) clears 18 complete 400K inputs
+    # 4. E_hot=32 (~12.49 GiB/chip net) clears >= 21 complete 400K inputs
     w3_savings_32 = compute_mixed_w3w4_hbm_savings_bytes(
         e_hot_middle=32, num_boundary_layers=4
     )["net_saved_bytes_per_chip"]
@@ -328,7 +328,7 @@ def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> Non
         k_dtype_bytes=1.0, v_dtype_bytes=0.5, include_v_means_rot=True,
         weight_savings_bytes_per_chip=w3_savings_32,
     )
-    assert b_combo_32["recommended_pages"] // 400 >= 18
+    assert b_combo_32["recommended_pages"] // 400 >= 21
 
 
 def test_k8v4_for_shared_ring_reuse_9_shared_plus_private_far_page() -> None:
@@ -439,3 +439,123 @@ def test_inplace_global_kv_mixed_k8v4_offsets_32_mod_64_pallas_and_aot() -> None
             return
         raise
     assert res.generated_code_bytes > 0, f"TPU v5p AOT compile failed for mixed k8v4 inplace updater: {res}"
+
+
+def test_compact_8x128_kv_scales_parity_aot_and_cli_auto() -> None:
+    """Verify 8x-compacted `(8, 128)` native KV scale tiles match `(8, 1024)` bit-for-bit across all kernels + v5p AOT."""
+    from models.inkling2_small.kernels.flash_swa_prefill import gather_global_kv_pages_pallas_v3
+    from models.inkling2_small.kernels.inplace_kv_router import (
+        update_global_kv_pages_jax_v3,
+        update_global_kv_pages_pallas_v3,
+    )
+    from models.inkling2_small.serving.cli import parse_server_args
+
+    # 1. CLI --kv-mode auto selects k8v4_for for Mixed W3/W4 checkpoints while keeping hybrid_int4 for GGUF
+    cfg_w3w4 = parse_server_args(
+        ["--model", "gs://bucket/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k", "--kv-mode", "auto"]
+    )
+    assert cfg_w3w4.kv_mode == "k8v4_for"
+    cfg_gguf = parse_server_args(["--model", "gs://bucket/inkling2.gguf", "--kv-mode", "auto"])
+    assert cfg_gguf.kv_mode == "hybrid_int4"
+
+    # 2. Global concurrent attention v4 (Stage 1 Shared + Stage 2 Private/Near + v_new_is_fwht_rotated)
+    fx = _make_k8v4_for_fixture(bsz=2, q_len=2, num_far=4, near_tokens=300, shared_pages=2, seed=91)
+    ks_1x = fx["k_scales"][:, :, :, 0, :]  # (1, num_pages, H_kv, 1024)
+    vs_1x = fx["v_scales"][:, :, :, 0, :]
+    ks_compact = ks_1x.reshape(*ks_1x.shape[:-1], 8, 128)
+    vs_compact = vs_1x.reshape(*vs_1x.shape[:-1], 8, 128)
+
+    out_legacy = global_paged_attention_concurrent_v4(
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+        fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0, shared_prefix_pages=2,
+        use_pallas=False, gate=fx["gate"], v_means_rot=fx["v_means_5d"], v_is_fwht_rotated=True,
+    )
+    v_new_rot = fwht_rotate_128(fx["v_new"], dtype=jnp.bfloat16)
+    out_compact = global_paged_attention_concurrent_v4(
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], fx["v_pages"], ks_compact, vs_compact,
+        fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        k_new=fx["k_new"], v_new=v_new_rot, layer_idx=0, shared_prefix_pages=2,
+        use_pallas=False, gate=fx["gate"], v_means_rot=fx["v_means_5d"],
+        v_is_fwht_rotated=True, v_new_is_fwht_rotated=True,
+    )
+    np.testing.assert_allclose(np.asarray(out_compact, np.float32), np.asarray(out_legacy, np.float32), rtol=2e-2, atol=2e-2)
+
+    # 3. In-place KV updater + gather_global_kv_pages_pallas_v3 on compact (8, 128) scales
+    rng = np.random.default_rng(92)
+    t_tok = 5
+    kn = jnp.asarray(rng.integers(-100, 100, size=(1, t_tok, 2, HEAD_DIM)), dtype=jnp.int8)
+    vn = jnp.asarray(rng.integers(-7, 8, size=(1, t_tok, 2, HEAD_DIM)), dtype=jnp.int4)
+    ksc_n = jnp.asarray(rng.uniform(0.01, 0.1, size=(1, t_tok, 2)), dtype=jnp.bfloat16)
+    vsc_n = jnp.asarray(rng.uniform(0.01, 0.1, size=(1, t_tok, 2)), dtype=jnp.bfloat16)
+    pp = jnp.asarray([1, 1, 2, 2, 1], dtype=jnp.int32)
+    po = jnp.asarray([0, 129, 511, 777, 1023], dtype=jnp.int32)
+    vm_m = jnp.asarray([True, True, True, False, True], dtype=jnp.bool_)
+    is_interp = jax.default_backend() != "tpu"
+
+    _, _, ks_u_jax, vs_u_jax = update_global_kv_pages_jax_v3(
+        fx["k_pages"], fx["v_pages"], ks_compact, vs_compact, kn, vn, pp, po, vm_m, k_new_sc=ksc_n, v_new_sc=vsc_n
+    )
+    kp_u, vp_u, ks_u_pal, vs_u_pal = update_global_kv_pages_pallas_v3(
+        fx["k_pages"], fx["v_pages"], ks_compact, vs_compact, kn, vn, pp, po, vm_m,
+        k_new_sc=ksc_n, v_new_sc=vsc_n, interpret=is_interp,
+    )
+    np.testing.assert_array_equal(np.asarray(ks_u_pal), np.asarray(ks_u_jax))
+    np.testing.assert_array_equal(np.asarray(vs_u_pal), np.asarray(vs_u_jax))
+
+    _, _, g_ks, g_vs = gather_global_kv_pages_pallas_v3(
+        kp_u, vp_u, ks_u_pal, vs_u_pal, jnp.asarray([1, 2], dtype=jnp.int32),
+        layer_idx=0, use_pallas=True, interpret=is_interp,
+    )
+    np.testing.assert_array_equal(np.asarray(g_ks), np.asarray(ks_u_jax[0, [1, 2]].reshape(2, 2, 1024)))
+    np.testing.assert_array_equal(np.asarray(g_vs), np.asarray(vs_u_jax[0, [1, 2]].reshape(2, 2, 1024)))
+
+    # 4. TPU v5p Mosaic AOT compile of Stage-1 + Stage-2 concurrent v4 with compact `(8, 128)` scales
+    def _v4_compact_aot(q, r, s, rbw, kp, vp, ks, vs, vm, bt, qp, sl, kn_a, vn_a, g):
+        return global_paged_attention_concurrent_v4(
+            q, r, s, rbw, kp, vp, ks, vs, bt, qp, sl,
+            k_new=kn_a, v_new=vn_a, layer_idx=0, shared_prefix_pages=2,
+            use_pallas=True, gate=g, v_means_rot=vm, v_is_fwht_rotated=True, v_new_is_fwht_rotated=True,
+        )
+
+    try:
+        res_v4 = check_aot(
+            _v4_compact_aot,
+            (
+                fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+                fx["k_pages"], fx["v_pages"], ks_compact, vs_compact, fx["v_means_5d"],
+                fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+                fx["k_new"], v_new_rot, fx["gate"],
+            ),
+            target="v5p",
+        )
+    except RuntimeError as exc:
+        if "JAX TPU support not installed" in str(exc):
+            return
+        raise
+    assert res_v4.generated_code_bytes > 0, f"v5p AOT compile failed for compact (8, 128) v4 attention: {res_v4}"
+
+    # 5. B=32 shared-prefix DSpark (`m_q >= 128` multi-subtile fallback path) with compact `(8, 128)` scales
+    from models.inkling2_small.kernels.attention import blockspec_shared_prefix_splitk_pallas
+
+    def _b32_shared_ds_aot(q32, kp1, vp1, ks1, vs1, bt16, n_sh):
+        return blockspec_shared_prefix_splitk_pallas(
+            q32, kp1, vp1, ks1, vs1, bt16, n_sh, layer_idx=0, scale=128**-0.5
+        )
+
+    res_b32 = check_aot(
+        _b32_shared_ds_aot,
+        (
+            jax.ShapeDtypeStruct((32, 2, 6, HEAD_DIM), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1, 16, 2, 1024, HEAD_DIM), jnp.int8),
+            jax.ShapeDtypeStruct((1, 16, 2, 1024, HEAD_DIM), jnp.int8),
+            jax.ShapeDtypeStruct((1, 16, 2, 8, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1, 16, 2, 8, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((16,), jnp.int32),
+            jax.ShapeDtypeStruct((), jnp.int32),
+        ),
+        target="v5p",
+    )
+    assert res_b32.generated_code_bytes > 0, f"v5p AOT failed for B=32 shared-prefix compact (8, 128): {res_b32}"

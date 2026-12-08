@@ -611,9 +611,15 @@ def _scatter_block_global_kv(
     new_vp = v_pages.at[b_2d, p_2d, h_2d, o_2d].set(gvq_f, mode="drop")
 
     if k_scales.ndim == 5:
-        z_2d = jnp.zeros((1, 1), dtype=jnp.int32)
-        new_ks = k_scales.at[b_2d, p_2d, h_2d, z_2d, o_2d].set(gksc_f, mode="drop")
-        new_vs = v_scales.at[b_2d, p_2d, h_2d, z_2d, o_2d].set(gvsc_f, mode="drop")
+        if int(k_scales.shape[-2]) * int(k_scales.shape[-1]) == int(k_pages.shape[-2]):
+            r_2d = o_2d >> jnp.int32(7)
+            c_2d = o_2d & jnp.int32(127)
+            new_ks = k_scales.at[b_2d, p_2d, h_2d, r_2d, c_2d].set(gksc_f, mode="drop")
+            new_vs = v_scales.at[b_2d, p_2d, h_2d, r_2d, c_2d].set(gvsc_f, mode="drop")
+        else:
+            z_2d = jnp.zeros((1, 1), dtype=jnp.int32)
+            new_ks = k_scales.at[b_2d, p_2d, h_2d, z_2d, o_2d].set(gksc_f, mode="drop")
+            new_vs = v_scales.at[b_2d, p_2d, h_2d, z_2d, o_2d].set(gvsc_f, mode="drop")
     else:
         new_ks = k_scales.at[b_2d, p_2d, h_2d, o_2d].set(gksc_f, mode="drop")
         new_vs = v_scales.at[b_2d, p_2d, h_2d, o_2d].set(gvsc_f, mode="drop")

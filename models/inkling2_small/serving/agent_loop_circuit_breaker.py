@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import blake2b
@@ -20,6 +21,43 @@ _WARNING = (
     "The same tool-call pattern has repeated. Review the latest results and change your next action, "
     "or stop and explain the blocker. Do not repeat the pattern unchanged."
 )
+_NOOP_WAIT_WARNING = (
+    "You repeated a no-op or sleep wait command in Bash. Never poll with sleep or Bash('true') — "
+    "to wait for background tasks or monitor events, end your turn now with zero tool calls."
+)
+_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+_NOOP_BASH_WAIT_RE = re.compile(
+    r"^(?:true|:|sleep(?:\s+\d+(?:\.\d+)?[smhd]?)?)\s*$"
+)
+
+
+def _is_system_reminder_only_text(text: Any) -> bool:
+    if not isinstance(text, str) or "<system-reminder>" not in text:
+        return False
+    return _SYSTEM_REMINDER_RE.sub("", text).strip() == ""
+
+
+def _is_system_reminder_block(block: Any) -> bool:
+    return (
+        isinstance(block, Mapping)
+        and block.get("type") in ("text", "input_text")
+        and _is_system_reminder_only_text(block.get("text"))
+    )
+
+
+def _is_noop_wait_call(name: Any, raw_args: Any) -> bool:
+    if not isinstance(name, str) or name.strip().lower() != "bash":
+        return False
+    args_obj: Any = raw_args
+    if isinstance(raw_args, str):
+        try:
+            args_obj = json.loads(raw_args)
+        except (ValueError, RecursionError):
+            return False
+    if not isinstance(args_obj, Mapping):
+        return False
+    cmd = args_obj.get("command")
+    return isinstance(cmd, str) and bool(_NOOP_BASH_WAIT_RE.match(cmd.strip()))
 
 
 @dataclass(frozen=True)
@@ -84,6 +122,7 @@ class _PendingTurn:
     call_signature_hex: str
     indices_by_id: dict[str, int]
     results: list[tuple[bytes, bool] | None]
+    is_noop_wait: bool = False
 
     def record_result(self, call_id: Any, message: Mapping[str, Any], key: bytes) -> None:
         if not isinstance(call_id, str):
@@ -123,6 +162,7 @@ def _new_turn(message: Mapping[str, Any], key: bytes) -> _PendingTurn | None:
         digest = blake2b(key=key, digest_size=8, person=b"tool-loop-call")
         indices = {}
         count = 0
+        all_noop_wait = True
         for call_id, name, value in calls:
             if not isinstance(name, str) or not name:
                 continue
@@ -130,13 +170,15 @@ def _new_turn(message: Mapping[str, Any], key: bytes) -> _PendingTurn | None:
                 data = _canonical_args(value)
             except (TypeError, ValueError, RecursionError):
                 continue
+            if not _is_noop_wait_call(name, value):
+                all_noop_wait = False
             _update_frame(digest, name.encode("utf-8", errors="surrogatepass"))
             _update_frame(digest, data)
             if isinstance(call_id, str) and call_id:
                 indices[call_id] = count
             count += 1
         if count:
-            return _PendingTurn(digest.hexdigest(), indices, [None] * count)
+            return _PendingTurn(digest.hexdigest(), indices, [None] * count, all_noop_wait)
     return None
 
 
@@ -144,19 +186,29 @@ def _is_tool_result(block: Any) -> bool:
     return isinstance(block, Mapping) and block.get("type") == "tool_result"
 
 
-def _tool_turns(
+def _is_non_human_user_turn(message: Mapping[str, Any]) -> bool:
+    """True when a `user` message contains only `tool_result` and/or harness `<system-reminder>` blocks."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return _is_system_reminder_only_text(content)
+    blocks = _blocks(content)
+    if not blocks:
+        return False
+    return all(_is_tool_result(block) or _is_system_reminder_block(block) for block in blocks)
+
+
+def _tool_turns_with_flags(
     messages: Sequence[Mapping[str, Any]], key: bytes,
-) -> Iterator[tuple[ToolTurnFingerprint, bool]]:
+) -> Iterator[tuple[ToolTurnFingerprint, bool, bool]]:
     # Do not canonicalize anything before the last human intervention. Mixed
-    # user/tool content counts as intervention, as do non-text user inputs.
+    # real user/tool content counts as intervention, whereas harness-injected
+    # `<system-reminder>` blocks attached to tool_result turns do not.
     start = 0
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if message.get("role") == "user":
-            blocks = _blocks(message.get("content"))
-            if not blocks or not all(_is_tool_result(block) for block in blocks):
-                start = index + 1
-                break
+        if message.get("role") == "user" and not _is_non_human_user_turn(message):
+            start = index + 1
+            break
 
     pending = None
     for index in range(start, len(messages)):
@@ -166,16 +218,26 @@ def _tool_turns(
             turn = _new_turn(message, key)
             if turn is not None:
                 if pending is not None:
-                    yield pending.summarize(key)
+                    fp, failed = pending.summarize(key)
+                    yield fp, failed, pending.is_noop_wait
                 pending = turn
         elif pending is not None:
             if role == "tool":
                 pending.record_result(message.get("tool_call_id"), message, key)
             elif role == "user":
                 for block in _blocks(message.get("content")):
-                    pending.record_result(block.get("tool_use_id"), block, key)
+                    if _is_tool_result(block):
+                        pending.record_result(block.get("tool_use_id"), block, key)
     if pending is not None:
-        yield pending.summarize(key)
+        fp, failed = pending.summarize(key)
+        yield fp, failed, pending.is_noop_wait
+
+
+def _tool_turns(
+    messages: Sequence[Mapping[str, Any]], key: bytes,
+) -> Iterator[tuple[ToolTurnFingerprint, bool]]:
+    for fp, failed, _ in _tool_turns_with_flags(messages, key):
+        yield fp, failed
 
 
 def extract_tool_turn_fingerprints(
@@ -239,23 +301,27 @@ class AgentToolLoopBreakerV3:
         self._period_histogram: dict[int, int] = {}
 
     def evaluate_messages(self, messages: Sequence[Mapping[str, Any]]) -> ToolLoopVerdictV3:
-        calls, results = [], []
+        calls, results, noop_flags = [], [], []
         failed = False
-        for fingerprint, failed in _tool_turns(messages, self._key):
+        for fingerprint, failed, is_noop in _tool_turns_with_flags(messages, self._key):
             calls.append(fingerprint.call_signature_hex)
             results.append(fingerprint.result_signature_hex)
+            noop_flags.append(is_noop)
         period, repeats = _trailing_cycle(calls, self._max_period)
         result_streak = _result_streak(results)
         error_streak = result_streak if failed else 0
         evidence = max(repeats, error_streak)
+        trailing_noop_wait = bool(period == 1 and repeats >= 2 and noop_flags and noop_flags[-1])
         if evidence >= self._reject_at:
             action = "reject_runaway_loop"
-        elif evidence >= self._warn_at:
+        elif evidence >= self._warn_at or trailing_noop_wait:
             action = "inject_loop_warning"
         else:
             action = "allow"
 
-        if error_streak >= self._warn_at and error_streak >= repeats:
+        if trailing_noop_wait and evidence < self._warn_at:
+            reason = "noop_wait_poll_loop"
+        elif error_streak >= self._warn_at and error_streak >= repeats:
             reason = "identical_tool_error"
         elif period:
             unchanged = all(
@@ -265,6 +331,11 @@ class AgentToolLoopBreakerV3:
             reason = "repeating_calls_and_results" if unchanged else "repeating_tool_calls"
         else:
             reason = "no_tool_loop"
+        nudge = (
+            (_NOOP_WAIT_WARNING if trailing_noop_wait else _WARNING)
+            if action == "inject_loop_warning"
+            else ""
+        )
         with self._lock:
             self._evaluated_total += 1
             if period:
@@ -272,7 +343,7 @@ class AgentToolLoopBreakerV3:
             if action == "reject_runaway_loop":
                 self._loops_rejected += 1
         return ToolLoopVerdictV3(
-            action, period, repeats, result_streak, _WARNING if action == "inject_loop_warning" else "", reason,
+            action, period, repeats, result_streak, nudge, reason,
         )
 
     def apply_warning_if_needed(

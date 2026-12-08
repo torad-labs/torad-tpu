@@ -1530,10 +1530,10 @@ def moe_tp4_mixed_w3w4_stacked_forward(
                 axis_name=None,
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
+                x_padded8=x_padded8,
+                return_padded8=(bool(return_padded8) and n_tok == 1),
                 interpret=(bool(interpret) or not eff_pallas),
             )
-            if return_padded8 and n_tok == 1:
-                out_loc = jnp.pad(out_loc, ((0, 7), (0, 0)))
             if axis_name is not None:
                 return jax.lax.psum(out_loc, axis_name=axis_name)
             return out_loc

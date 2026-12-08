@@ -363,6 +363,7 @@ def quantize_kv_k8v4_for_v3(
     compute_page_mean: bool = False,
     page_size: int = V3_PAGE_SIZE,
     mse_clip_search: bool = True,
+    v_rot_precomputed: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Asymmetric Global KV quantization: exact unrotated INT8 K + Frame-of-Reference FWHT-INT4 V.
 
@@ -408,7 +409,11 @@ def quantize_kv_k8v4_for_v3(
 
     # 2. V: rotate into Hadamard space and subtract Frame-of-Reference `mu_V_rot = mu_V @ H_128`
     #    (linearity: `(v - mu_V) @ H_128 == (v @ H_128) - (mu_V @ H_128)` identically!).
-    v_rot = fwht_rotate_128(v_h, dtype=jnp.float32)
+    v_rot = (
+        fwht_rotate_128(v_h, dtype=jnp.float32)
+        if v_rot_precomputed is None
+        else v_rot_precomputed.astype(jnp.float32)
+    )
     if v_mean_rot is not None:
         vm_rot_bf16 = v_mean_rot.astype(jnp.bfloat16)
         v_res_rot = v_rot - vm_rot_bf16.astype(jnp.float32)
@@ -592,22 +597,28 @@ def scatter_global_kv_fwht_int4_pages_v3(
         k_new, v_new, rotate_k=rotate_k, rotate_v=rotate_v
     )
     has_8_row = k_scales.ndim == 4
+    page_size = int(k_pages.shape[-2])
+    is_compact_128 = has_8_row and (int(k_scales.shape[-2]) * int(k_scales.shape[-1]) == page_size)
     k_sc_cast = k_sc.astype(k_scales.dtype)
     v_sc_cast = v_sc.astype(v_scales.dtype)
 
     if valid_mask is not None:
         old_k = k_pages[phys_pages, :, page_offsets, :]
         old_v = v_pages[phys_pages, :, page_offsets, :]
-        old_ks = (
-            k_scales[phys_pages, :, 0, page_offsets]
-            if has_8_row
-            else k_scales[phys_pages, :, page_offsets]
-        )
-        old_vs = (
-            v_scales[phys_pages, :, 0, page_offsets]
-            if has_8_row
-            else v_scales[phys_pages, :, page_offsets]
-        )
+        if is_compact_128:
+            old_ks = k_scales[phys_pages, :, page_offsets >> 7, page_offsets & 127]
+            old_vs = v_scales[phys_pages, :, page_offsets >> 7, page_offsets & 127]
+        else:
+            old_ks = (
+                k_scales[phys_pages, :, 0, page_offsets]
+                if has_8_row
+                else k_scales[phys_pages, :, page_offsets]
+            )
+            old_vs = (
+                v_scales[phys_pages, :, 0, page_offsets]
+                if has_8_row
+                else v_scales[phys_pages, :, page_offsets]
+            )
         m3 = valid_mask[:, None, None]
         m2 = valid_mask[:, None]
         k_u8 = jnp.where(m3, k_u8, old_k)
@@ -617,7 +628,10 @@ def scatter_global_kv_fwht_int4_pages_v3(
 
     k_pages = k_pages.at[phys_pages, :, page_offsets, :].set(k_u8)
     v_pages = v_pages.at[phys_pages, :, page_offsets, :].set(v_u8)
-    if has_8_row:
+    if is_compact_128:
+        k_scales = k_scales.at[phys_pages, :, page_offsets >> 7, page_offsets & 127].set(k_sc_cast)
+        v_scales = v_scales.at[phys_pages, :, page_offsets >> 7, page_offsets & 127].set(v_sc_cast)
+    elif has_8_row:
         k_scales = k_scales.at[phys_pages, :, 0, page_offsets].set(k_sc_cast)
         v_scales = v_scales.at[phys_pages, :, 0, page_offsets].set(v_sc_cast)
     else:
@@ -636,16 +650,19 @@ def evict_v3_int8_page_to_fwht_int4(
     rotate_v: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Promote completed v3 INT8 near page(s) `(..., 2, 1024, 128)` to FWHT-INT4 far page(s)."""
-    ks = (
-        k_page_scale[..., 0, :]
-        if k_page_scale.shape == k_page_i8.shape[:-2] + (8, k_page_i8.shape[-2])
-        else k_page_scale
-    )
-    vs = (
-        v_page_scale[..., 0, :]
-        if v_page_scale.shape == v_page_i8.shape[:-2] + (8, v_page_i8.shape[-2])
-        else v_page_scale
-    )
+    p_len = int(k_page_i8.shape[-2])
+    if k_page_scale.ndim == k_page_i8.ndim and int(k_page_scale.shape[-2]) * int(k_page_scale.shape[-1]) == p_len:
+        ks = k_page_scale.reshape(*k_page_i8.shape[:-2], p_len)
+    elif k_page_scale.shape == k_page_i8.shape[:-2] + (8, p_len):
+        ks = k_page_scale[..., 0, :]
+    else:
+        ks = k_page_scale
+    if v_page_scale.ndim == v_page_i8.ndim and int(v_page_scale.shape[-2]) * int(v_page_scale.shape[-1]) == p_len:
+        vs = v_page_scale.reshape(*v_page_i8.shape[:-2], p_len)
+    elif v_page_scale.shape == v_page_i8.shape[:-2] + (8, p_len):
+        vs = v_page_scale[..., 0, :]
+    else:
+        vs = v_page_scale
     k_f32 = k_page_i8.astype(jnp.float32) * ks.astype(jnp.float32)[..., None]
     v_f32 = v_page_i8.astype(jnp.float32) * vs.astype(jnp.float32)[..., None]
     return quantize_kv_fwht_int4_v3(k_f32, v_f32, rotate_k=rotate_k, rotate_v=rotate_v)
@@ -655,9 +672,11 @@ def evict_v3_int8_page_to_fwht_int4(
 # 2. Pallas TPU v5p Paged Split-K FWHT-INT4 Global Attention Kernel
 # ===========================================================================
 def _extract_scale_3d(scales: jax.Array, num_pages: int, h_kv: int, page_size: int) -> jax.Array:
-    """Normalize `(num_pages, H_kv, page_size)` or `(num_pages, H_kv, 8, page_size)` scales for JAX ref."""
+    """Normalize `(num_pages, H_kv, page_size)` or `(num_pages, H_kv, 8, 128|page_size)` scales for JAX ref."""
     if scales.shape == (num_pages, h_kv, page_size):
         return scales
+    if scales.ndim == 4 and scales.shape[:2] == (num_pages, h_kv) and scales.shape[2] * scales.shape[3] == page_size:
+        return scales.reshape(num_pages, h_kv, page_size)
     if scales.shape == (num_pages, h_kv, 8, page_size):
         return scales[:, :, 0, :]
     raise ValueError(

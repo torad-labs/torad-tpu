@@ -105,6 +105,7 @@ def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
         "models/inkling2_small/kernels/quest_sparse_kv.py",
         "models/inkling2_small/kernels/sparsecore_moe.py",
         "models/inkling2_small/kernels/w3a8_moe_fast_pallas.py",
+        "models/inkling2_small/kernels/w3a8_odd4_fused_pallas.py",
         # Zero-disk streaming GGUF, mmproj & pre-quantized sharded checkpoint loaders
         "models/inkling2_small/loader/ggml_dequant.py",
         "models/inkling2_small/loader/gguf_stream_loader.py",

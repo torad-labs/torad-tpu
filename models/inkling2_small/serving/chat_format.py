@@ -23,6 +23,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import socket
 import ssl
@@ -74,11 +75,85 @@ def _tojson_compact(obj: Any, *, sort_keys: bool = True) -> str:
     return json.dumps(obj, sort_keys=sort_keys, separators=(",", ":"), ensure_ascii=False)
 
 
+def coerce_effort_value(val: Any, *, strict_named: bool = False) -> Any:
+    """Normalize named (`none..max`, `ultracode -> max`) or numeric (`[0.0, 1.0]`) effort values."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError("effort must be a string or number, not boolean")
+    if isinstance(val, (int, float)):
+        num = float(val)
+        if not math.isfinite(num) or num < 0.0 or num > 1.0:
+            raise ValueError("numeric effort must be finite in [0.0, 1.0]")
+        return max(0.0, min(0.99, num))
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            if strict_named:
+                raise ValueError("reasoning effort cannot be empty")
+            return None
+        if s == "ultracode":
+            return "max"
+        if s in INKLING2_EFFORT_MAP:
+            return s
+        try:
+            num = float(s)
+        except ValueError:
+            num = math.nan
+        if math.isfinite(num) and 0.0 <= num <= 1.0:
+            return max(0.0, min(0.99, num))
+        if strict_named:
+            raise ValueError("unsupported reasoning effort")
+        return s
+    raise ValueError("effort must be a string or number")
+
+
+def extract_current_turn_output_config_effort(
+    messages: Any,
+    *,
+    strict_named: bool = False,
+) -> Any:
+    """Extract per-message `output_config.effort` from the current trailing user turn only.
+
+    Stops scanning backwards once an `assistant` message is reached so a historical earlier turn's
+    `output_config.effort` never overrides the current request's top-level `output_config.effort`
+    or invalidates a 400K prefix/parked-turn cache.
+    """
+    if not isinstance(messages, (list, tuple)):
+        return None
+    for m_raw in reversed(messages):
+        if not isinstance(m_raw, dict):
+            continue
+        role = m_raw.get("role")
+        if isinstance(role, str) and role.strip().lower() == "assistant":
+            break
+        oc = m_raw.get("output_config")
+        if oc is None:
+            continue
+        if not isinstance(oc, dict):
+            raise ValueError("output_config must be an object")
+        raw_e = oc.get("effort")
+        if raw_e is not None:
+            coerced = coerce_effort_value(raw_e, strict_named=strict_named)
+            if coerced is not None:
+                return coerced
+    return None
+
+
 def _format_thinking_effort(reasoning_effort: Any) -> str:
     eff = 0.9 if reasoning_effort is None else reasoning_effort
     if isinstance(eff, str):
         key = eff.strip().lower()
-        num = INKLING2_EFFORT_MAP.get(key, 0.9)
+        if key == "ultracode":
+            key = "max"
+        if key in INKLING2_EFFORT_MAP:
+            num = INKLING2_EFFORT_MAP[key]
+        else:
+            try:
+                cand = float(key)
+                num = cand if math.isfinite(cand) else 0.9
+            except ValueError:
+                num = 0.9
     else:
         num = float(eff)
     num = max(0.0, min(0.99, num))
@@ -663,6 +738,48 @@ def render_inkling_multimodal_tokens(
     return prompt_tokens, tuple(vision_spans)
 
 
+_RAW_JSON_CTRL_ESCAPES: dict[str, str] = {
+    "\n": r"\n",
+    "\r": r"\r",
+    "\t": r"\t",
+    "\b": r"\b",
+    "\f": r"\f",
+}
+
+
+def _escape_raw_json_string_controls(text: str) -> str:
+    """Losslessly escape raw < 0x20 control characters occurring inside JSON string literals."""
+    out: list[str] = []
+    in_str = False
+    esc = False
+    changed = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+                out.append(ch)
+                continue
+            if ch == "\\":
+                esc = True
+                out.append(ch)
+                continue
+            if ch == '"':
+                in_str = False
+                out.append(ch)
+                continue
+            code = ord(ch)
+            if code < 0x20:
+                out.append(_RAW_JSON_CTRL_ESCAPES.get(ch, f"\\u{code:04x}"))
+                changed = True
+                continue
+            out.append(ch)
+            continue
+        if ch == '"':
+            in_str = True
+        out.append(ch)
+    return "".join(out) if changed else text
+
+
 @dataclass
 class ParsedDelta:
     reasoning_delta: str = ""
@@ -675,9 +792,10 @@ class ParsedDelta:
 class Inkling2StreamParser:
     """Incremental parser turning Inkling 2 raw decoded pieces into OpenAI reasoning/content/tool deltas."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, stop_on_control_strings: bool = True) -> None:
         self._buf: str = ""
         self._mode: str = "idle"  # "idle" | "header" | "thinking" | "text" | "tool"
+        self._stop_on_control_strings: bool = bool(stop_on_control_strings)
         self._tool_name_hint: str = ""
         self._tool_buf: str = ""
         self._tool_index: int = 0
@@ -689,6 +807,8 @@ class Inkling2StreamParser:
         self._cur_tool_args_in_str: bool = False
         self._cur_tool_args_esc: bool = False
         self._cur_tool_args_done: bool = False
+        self._tool_scan_in_str: bool = False
+        self._tool_scan_esc: bool = False
         self.stopped: bool = False
         self.had_invalid_tool_json: bool = False
         self.full_reasoning: list[str] = []
@@ -704,6 +824,8 @@ class Inkling2StreamParser:
         self._cur_tool_args_in_str = False
         self._cur_tool_args_esc = False
         self._cur_tool_args_done = False
+        self._tool_scan_in_str = False
+        self._tool_scan_esc = False
 
     def _extract_tool_name_so_far(self) -> str:
         name = self._tool_name_hint.strip()
@@ -846,6 +968,7 @@ class Inkling2StreamParser:
         start = self._cur_tool_args_pos
         i = start
         n = len(buf)
+        escaped_piece: Optional[list[str]] = None
         while i < n:
             ch = buf[i]
             if self._cur_tool_args_in_str:
@@ -855,27 +978,44 @@ class Inkling2StreamParser:
                     self._cur_tool_args_esc = True
                 elif ch == '"':
                     self._cur_tool_args_in_str = False
+                elif ord(ch) < 0x20:
+                    if escaped_piece is None:
+                        escaped_piece = [buf[start:i]]
+                    code = ord(ch)
+                    escaped_piece.append(_RAW_JSON_CTRL_ESCAPES.get(ch, f"\\u{code:04x}"))
+                    i += 1
+                    continue
+                if escaped_piece is not None:
+                    escaped_piece.append(ch)
                 i += 1
                 continue
             if ch == '"':
                 self._cur_tool_args_in_str = True
+                if escaped_piece is not None:
+                    escaped_piece.append(ch)
                 i += 1
                 continue
             if ch == "{":
                 self._cur_tool_args_depth += 1
+                if escaped_piece is not None:
+                    escaped_piece.append(ch)
                 i += 1
                 continue
             if ch == "}":
                 self._cur_tool_args_depth -= 1
+                if escaped_piece is not None:
+                    escaped_piece.append(ch)
                 i += 1
                 if self._cur_tool_args_depth == 0:
                     self._cur_tool_args_done = True
                     break
                 continue
+            if escaped_piece is not None:
+                escaped_piece.append(ch)
             i += 1
 
         if i > start:
-            piece = buf[start:i]
+            piece = "".join(escaped_piece) if escaped_piece is not None else buf[start:i]
             self._cur_tool_args_pos = i
             delta.tool_call_deltas.append(
                 {
@@ -893,6 +1033,16 @@ class Inkling2StreamParser:
         parse_ok = False
         try:
             obj = json.loads(raw_s)
+        except json.JSONDecodeError:
+            repaired_s = _escape_raw_json_string_controls(raw_s)
+            if repaired_s != raw_s:
+                try:
+                    obj = json.loads(repaired_s)
+                except json.JSONDecodeError:
+                    obj = None
+            else:
+                obj = None
+        if obj is not None:
             if isinstance(obj, dict) and not unterminated:
                 parse_ok = True
                 if obj.get("name"):
@@ -923,7 +1073,7 @@ class Inkling2StreamParser:
                     args = obj["arguments"]
                 elif "input" in obj:
                     args = obj["input"]
-        except json.JSONDecodeError:
+        else:
             args = {"raw": raw_s}
             parse_ok = False
         if not parse_ok:
@@ -947,25 +1097,81 @@ class Inkling2StreamParser:
         if not was_streamed:
             delta.tool_call_deltas.append(public_tc)
 
-    def feed(self, piece: str) -> ParsedDelta:
+    def _append_literal_piece(self, piece: str, delta: ParsedDelta) -> None:
+        """Append known-non-special token text directly without misinterpreting literal `<|...|>` strings."""
+        if not piece:
+            return
+        if self._mode == "thinking":
+            delta.reasoning_delta += piece
+            self.full_reasoning.append(piece)
+        elif self._mode == "text":
+            delta.content_delta += piece
+            self.full_content.append(piece)
+        elif self._mode == "tool":
+            self._tool_buf += piece
+            self._stream_tool_progress(delta)
+        elif self._mode == "header":
+            self._tool_name_hint += piece
+        elif piece.strip():
+            self._mode = "text"
+            delta.content_delta += piece
+            self.full_content.append(piece)
+
+    def _find_unquoted_stop_marker(self, text: str) -> int:
+        if not self._stop_on_control_strings:
+            return -1
+        stop_pos = -1
+        for sm in STOP_CONTROL_STRINGS:
+            start = 0
+            while True:
+                idx = text.find(sm, start)
+                if idx == -1:
+                    break
+                # Ignore literal `<|endoftext|>` inside a JSON tool payload when non-tag JSON text follows it.
+                in_or_entering_tool = (self._mode == "tool") or (CONTENT_TOOL_JSON in text[:idx])
+                if in_or_entering_tool:
+                    after = text[idx + len(sm) :]
+                    if after and not after.startswith("<|"):
+                        start = idx + len(sm)
+                        continue
+                if stop_pos == -1 or idx < stop_pos:
+                    stop_pos = idx
+                break
+        return stop_pos
+
+    def feed(self, piece: str, *, is_special_token: Optional[bool] = None) -> ParsedDelta:
         delta = ParsedDelta()
         if self.stopped or not piece:
             delta.stopped = self.stopped
             return delta
+
+        # Exact token-ID path from TPU scheduler: zero ambiguity between real special tokens and literal strings.
+        if is_special_token is False and not self._buf:
+            self._append_literal_piece(piece, delta)
+            return delta
+        if is_special_token is True:
+            if self._buf:
+                rem = self._buf
+                self._buf = ""
+                sub = self._consume_text(rem, at_eof=False)
+                delta.reasoning_delta += sub.reasoning_delta
+                delta.content_delta += sub.content_delta
+                delta.tool_calls.extend(sub.tool_calls)
+                delta.tool_call_deltas.extend(sub.tool_call_deltas)
+            # A true special control token closes any unclosed quote state from malformed JSON immediately.
+            self._tool_scan_in_str = False
+            self._tool_scan_esc = False
+
         self._buf += piece
 
         while self._buf and not self.stopped:
             # Check for stop markers first
-            stop_pos = -1
-            for sm in STOP_CONTROL_STRINGS:
-                idx = self._buf.find(sm)
-                if idx != -1 and (stop_pos == -1 or idx < stop_pos):
-                    stop_pos = idx
+            stop_pos = self._find_unquoted_stop_marker(self._buf)
             if stop_pos != -1:
                 before = self._buf[:stop_pos]
                 self._buf = ""
                 if before:
-                    sub = self._consume_text(before)
+                    sub = self._consume_text(before, at_eof=True)
                     delta.reasoning_delta += sub.reasoning_delta
                     delta.content_delta += sub.content_delta
                     delta.tool_calls.extend(sub.tool_calls)
@@ -978,11 +1184,31 @@ class Inkling2StreamParser:
                 delta.stopped = True
                 return delta
 
+            # In tool mode (`is_special_token is None`), hold back a trailing `<|end_message|>` (plus any partial
+            # `<|...` follow-up tag) so we can distinguish literal `"<|end_message|>..."` from `<|end_message|><|...` or EOF.
+            em_hold = -1
+            if is_special_token is None and self._mode == "tool":
+                em_idx = self._buf.rfind(END_MESSAGE)
+                if em_idx != -1:
+                    after_em = self._buf[em_idx + len(END_MESSAGE) :]
+                    if not after_em or (
+                        after_em.startswith("<")
+                        and "|>" not in after_em
+                        and len(after_em) < MAX_CONTROL_TAG_LEN
+                        and not any(ch.isspace() for ch in after_em)
+                    ):
+                        em_hold = em_idx
+
             # Hold back any trailing partial `<|...` control tag (or single trailing `<`) until complete,
             # bounded by MAX_CONTROL_TAG_LEN and no whitespace so literal `<|` in prose/code never stalls!
             lt = self._buf.rfind("<|")
             tail = self._buf[lt:] if lt != -1 else ""
-            if (
+            if em_hold != -1:
+                ready = self._buf[:em_hold]
+                self._buf = self._buf[em_hold:]
+                if not ready:
+                    break
+            elif (
                 lt != -1
                 and "|>" not in tail
                 and len(tail) < MAX_CONTROL_TAG_LEN
@@ -1001,7 +1227,7 @@ class Inkling2StreamParser:
                 ready = self._buf
                 self._buf = ""
 
-            sub = self._consume_text(ready)
+            sub = self._consume_text(ready, at_eof=False)
             delta.reasoning_delta += sub.reasoning_delta
             delta.content_delta += sub.content_delta
             delta.tool_calls.extend(sub.tool_calls)
@@ -1011,7 +1237,73 @@ class Inkling2StreamParser:
 
         return delta
 
-    def _consume_text(self, text: str) -> ParsedDelta:
+    @staticmethod
+    def _is_control_followup(text: str, after_idx: int, *, at_eof: bool) -> bool:
+        if after_idx >= len(text):
+            return at_eof
+        return (
+            text.startswith(MSG_MODEL, after_idx)
+            or text.startswith(CONTENT_TOOL_JSON, after_idx)
+            or text.startswith(CONTENT_TEXT, after_idx)
+            or text.startswith(CONTENT_THINKING, after_idx)
+            or text.startswith(END_SAMPLING, after_idx)
+            or text.startswith(ENDOFTEXT, after_idx)
+        )
+
+    def _find_tool_end_boundary(self, text: str, pos: int, *, at_eof: bool = False) -> Tuple[int, int]:
+        """Find the end of a tool JSON block while ignoring literal tags inside valid JSON strings.
+
+        Even if malformed JSON left an unbalanced `"`, still recovers cleanly whenever `<|end_message|>`
+        is immediately followed by another Inkling control tag (`<|message_model|>`, `<|content_*|>`, stop tag)
+        or EOF (`flush()`), preventing one bad quote from swallowing parallel tool calls or final text.
+        """
+        idx = pos
+        n = len(text)
+        in_str = self._tool_scan_in_str
+        esc = self._tool_scan_esc
+        while idx < n:
+            ch = text[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                elif (
+                    ch == "<"
+                    and text.startswith(END_MESSAGE, idx)
+                    and self._is_control_followup(text, idx + len(END_MESSAGE), at_eof=at_eof)
+                ):
+                    self._tool_scan_in_str = False
+                    self._tool_scan_esc = False
+                    return idx, len(END_MESSAGE)
+                idx += 1
+                continue
+            if ch == '"':
+                in_str = True
+                idx += 1
+                continue
+            if ch == "<" and idx + 1 < n and text[idx + 1] == "|":
+                if text.startswith(END_MESSAGE, idx):
+                    self._tool_scan_in_str = False
+                    self._tool_scan_esc = False
+                    return idx, len(END_MESSAGE)
+                if (
+                    text.startswith(MSG_MODEL, idx)
+                    or text.startswith(CONTENT_TOOL_JSON, idx)
+                    or text.startswith(CONTENT_TEXT, idx)
+                    or text.startswith(CONTENT_THINKING, idx)
+                ):
+                    self._tool_scan_in_str = False
+                    self._tool_scan_esc = False
+                    return idx, 0
+            idx += 1
+        self._tool_scan_in_str = in_str
+        self._tool_scan_esc = esc
+        return -1, 0
+
+    def _consume_text(self, text: str, *, at_eof: bool = False) -> ParsedDelta:
         delta = ParsedDelta()
         pos = 0
         n = len(text)
@@ -1052,7 +1344,11 @@ class Inkling2StreamParser:
                     self._reset_cur_tool()
                 pos = idx + tag_len
             else:
-                end_i = text.find(END_MESSAGE, pos)
+                if self._mode == "tool":
+                    end_i, end_tag_len = self._find_tool_end_boundary(text, pos, at_eof=at_eof)
+                else:
+                    end_i = text.find(END_MESSAGE, pos)
+                    end_tag_len = len(END_MESSAGE) if end_i != -1 else 0
                 chunk = text[pos:end_i] if end_i != -1 else text[pos:]
                 if self._mode == "thinking":
                     if chunk:
@@ -1072,7 +1368,7 @@ class Inkling2StreamParser:
                         self._tool_buf = ""
                     self._tool_name_hint = ""
                     self._mode = "idle"
-                    pos = end_i + len(END_MESSAGE)
+                    pos = end_i + end_tag_len
                 else:
                     break
         return delta
@@ -1082,7 +1378,7 @@ class Inkling2StreamParser:
         if self._buf:
             rem = self._buf
             self._buf = ""
-            sub = self._consume_text(rem)
+            sub = self._consume_text(rem, at_eof=True)
             delta.reasoning_delta += sub.reasoning_delta
             delta.content_delta += sub.content_delta
             delta.tool_calls.extend(sub.tool_calls)

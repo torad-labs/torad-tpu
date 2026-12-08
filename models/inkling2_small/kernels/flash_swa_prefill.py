@@ -1232,8 +1232,12 @@ def gather_global_kv_pages_pallas_v3(
             kp = k_pages[li, pids].astype(jnp.bfloat16)
             vp = v_pages[li, pids].astype(jnp.bfloat16)
             if k_scales.ndim == 5:
-                ks = k_scales[li, pids, :, 0, :].astype(jnp.bfloat16)
-                vs = v_scales[li, pids, :, 0, :].astype(jnp.bfloat16)
+                if int(k_scales.shape[-2]) * int(k_scales.shape[-1]) == page_size:
+                    ks = k_scales[li, pids].reshape(n_pages, h_kv, page_size).astype(jnp.bfloat16)
+                    vs = v_scales[li, pids].reshape(n_pages, h_kv, page_size).astype(jnp.bfloat16)
+                else:
+                    ks = k_scales[li, pids, :, 0, :].astype(jnp.bfloat16)
+                    vs = v_scales[li, pids, :, 0, :].astype(jnp.bfloat16)
             else:
                 ks = k_scales[li, pids].astype(jnp.bfloat16)
                 vs = v_scales[li, pids].astype(jnp.bfloat16)
@@ -1241,14 +1245,19 @@ def gather_global_kv_pages_pallas_v3(
             kp = k_pages[pids].astype(jnp.bfloat16)
             vp = v_pages[pids].astype(jnp.bfloat16)
             if k_scales.ndim == 4:
-                ks = k_scales[pids, :, 0, :].astype(jnp.bfloat16)
-                vs = v_scales[pids, :, 0, :].astype(jnp.bfloat16)
+                if int(k_scales.shape[-2]) * int(k_scales.shape[-1]) == page_size:
+                    ks = k_scales[pids].reshape(n_pages, h_kv, page_size).astype(jnp.bfloat16)
+                    vs = v_scales[pids].reshape(n_pages, h_kv, page_size).astype(jnp.bfloat16)
+                else:
+                    ks = k_scales[pids, :, 0, :].astype(jnp.bfloat16)
+                    vs = v_scales[pids, :, 0, :].astype(jnp.bfloat16)
             else:
                 ks = k_scales[pids].astype(jnp.bfloat16)
                 vs = v_scales[pids].astype(jnp.bfloat16)
         return kp, vp, ks, vs
 
     layer_smem = jnp.asarray([0 if layer_idx is None else layer_idx], dtype=jnp.int32)
+    sc_w = int(k_scales.shape[-1])
 
     def _gather_kernel(l_s, p_s, kp_ref, vp_ref, ks_ref, vs_ref, kp_out, vp_out, ks_out, vs_out):
         del l_s, p_s
@@ -1262,7 +1271,7 @@ def gather_global_kv_pages_pallas_v3(
         return (l_s[0], phys, h, 0, 0) if is_5d else (phys, h, 0, 0)
 
     kv_blk = (1, 1, 1, page_size, head_dim) if is_5d else (1, 1, page_size, head_dim)
-    sc_blk = (1, 1, 1, 8, page_size) if is_5d else (1, 1, 8, page_size)
+    sc_blk = (1, 1, 1, 8, sc_w) if is_5d else (1, 1, 8, sc_w)
 
     pallas_interp: Any = (
         pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")
@@ -1274,8 +1283,8 @@ def gather_global_kv_pages_pallas_v3(
         out_shape=[
             jax.ShapeDtypeStruct((n_pages, h_kv, page_size, head_dim), jnp.bfloat16),
             jax.ShapeDtypeStruct((n_pages, h_kv, page_size, head_dim), jnp.bfloat16),
-            jax.ShapeDtypeStruct((n_pages, h_kv, 8, page_size), jnp.bfloat16),
-            jax.ShapeDtypeStruct((n_pages, h_kv, 8, page_size), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n_pages, h_kv, 8, sc_w), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n_pages, h_kv, 8, sc_w), jnp.bfloat16),
         ],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
@@ -1289,14 +1298,16 @@ def gather_global_kv_pages_pallas_v3(
             out_specs=[
                 pl.BlockSpec((1, 1, page_size, head_dim), lambda p_i, h, *_: (p_i, h, 0, 0)),
                 pl.BlockSpec((1, 1, page_size, head_dim), lambda p_i, h, *_: (p_i, h, 0, 0)),
-                pl.BlockSpec((1, 1, 8, page_size), lambda p_i, h, *_: (p_i, h, 0, 0)),
-                pl.BlockSpec((1, 1, 8, page_size), lambda p_i, h, *_: (p_i, h, 0, 0)),
+                pl.BlockSpec((1, 1, 8, sc_w), lambda p_i, h, *_: (p_i, h, 0, 0)),
+                pl.BlockSpec((1, 1, 8, sc_w), lambda p_i, h, *_: (p_i, h, 0, 0)),
             ],
         ),
         compiler_params=_mosaic_cparams(("parallel", "parallel"), interpret=interpret),
         interpret=pallas_interp,
         name="v3_gather_global_kv_pages",
     )(layer_smem, pids, k_pages, v_pages, k_scales, v_scales)
+    if 8 * sc_w == page_size:
+        return kp_out, vp_out, ks_8.reshape(n_pages, h_kv, page_size), vs_8.reshape(n_pages, h_kv, page_size)
     return kp_out, vp_out, ks_8[:, :, 0, :], vs_8[:, :, 0, :]
 
 

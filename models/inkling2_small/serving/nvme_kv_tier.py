@@ -513,16 +513,19 @@ class NVMeKVTierV3:
         k = store_kv("k", k)
         v = store_kv("v", v)
 
-        def store_scales(name: str, arr: np.ndarray, kv_ndim: int):
+        def store_scales(name: str, arr: np.ndarray, kv_ndim: int, page_len: int):
             a = np.asarray(arr)
-            if a.ndim == kv_ndim:  # replicated 8x scales -> 1x
-                a = pack_kv_scales_1x(a, verify=False)
+            if a.ndim == kv_ndim:
+                if a.shape[-2] * a.shape[-1] == page_len:
+                    a = a.reshape(*a.shape[:-2], page_len)
+                else:  # replicated 8x scales -> 1x
+                    a = pack_kv_scales_1x(a, verify=False)
             a = _contiguous(a)
             header[f"{name}_dtype"] = _dtype_name(a.dtype)
             return a
 
-        k_sc = store_scales("k_scales", norm.k_scales, k.ndim)
-        v_sc = store_scales("v_scales", norm.v_scales, v.ndim)
+        k_sc = store_scales("k_scales", norm.k_scales, k.ndim, int(k.shape[-2]))
+        v_sc = store_scales("v_scales", norm.v_scales, v.ndim, int(v.shape[-2]))
 
         if self.kv_descriptor["kv_mode"] == KV_MODE_K8V4_FOR:
             header["kv_dtype"] = KV_MODE_K8V4_FOR
@@ -558,8 +561,8 @@ class NVMeKVTierV3:
         ):
             dk = _contiguous(np.asarray(norm.dspark_k, dtype=np.int8))
             dv = _contiguous(np.asarray(norm.dspark_v, dtype=np.int8))
-            dks = store_scales("dspark_k_scales", norm.dspark_k_scales, dk.ndim)
-            dvs = store_scales("dspark_v_scales", norm.dspark_v_scales, dv.ndim)
+            dks = store_scales("dspark_k_scales", norm.dspark_k_scales, dk.ndim, int(dk.shape[-2]))
+            dvs = store_scales("dspark_v_scales", norm.dspark_v_scales, dv.ndim, int(dv.shape[-2]))
             tensor_pairs.extend(
                 [
                     ("dspark_k", dk),

@@ -133,17 +133,58 @@ def _tools(value: Any) -> list[dict[str, Any]]:
     return tools
 
 
-def _reasoning_effort(params: Mapping[str, Any]) -> str | None:
+def _coerce_batch_effort(val: Any) -> str | float:
+    from models.inkling2_small.serving.chat_format import coerce_effort_value
+
+    res = coerce_effort_value(val, strict_named=True)
+    if res is None:
+        raise ValueError("effort cannot be empty")
+    return res
+
+
+def _extract_batch_output_config_effort(container: Any) -> str | float | None:
+    if not isinstance(container, Mapping):
+        return None
+    oc = container.get("output_config")
+    if oc is None:
+        return None
+    if not isinstance(oc, Mapping):
+        raise ValueError("output_config must be an object")
+    if oc.get("effort") is None:
+        return None
+    return _coerce_batch_effort(oc["effort"])
+
+
+def _reasoning_effort(params: Mapping[str, Any]) -> str | float | None:
+    from models.inkling2_small.serving.chat_format import extract_current_turn_output_config_effort
+
+    raw_msgs = params.get("messages")
+    msg_eff = extract_current_turn_output_config_effort(raw_msgs, strict_named=True)
+    top_oc_eff = _extract_batch_output_config_effort(params)
     thinking = params.get("thinking")
     if thinking is None:
-        return None
+        if msg_eff is not None:
+            return msg_eff
+        if params.get("reasoning_effort") is not None:
+            return _coerce_batch_effort(params["reasoning_effort"])
+        return top_oc_eff
     if not isinstance(thinking, Mapping):
         raise ValueError("thinking must be an object")
     kind = thinking.get("type")
     if kind == "disabled":
+        if msg_eff is not None:
+            return msg_eff
+        if params.get("reasoning_effort") is not None:
+            return _coerce_batch_effort(params["reasoning_effort"])
         return "none"
+    if msg_eff is not None:
+        return msg_eff
+    if params.get("reasoning_effort") is not None:
+        return _coerce_batch_effort(params["reasoning_effort"])
+    if top_oc_eff is not None:
+        return top_oc_eff
     if thinking.get("effort") is not None:
-        return _string(thinking["effort"], "thinking effort", nonempty=True)
+        return _coerce_batch_effort(thinking["effort"])
     if kind not in ("enabled", "adaptive"):
         raise ValueError("unsupported thinking type")
     budget = thinking.get("budget_tokens", 0)

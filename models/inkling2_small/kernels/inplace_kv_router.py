@@ -2107,10 +2107,15 @@ def _normalize_global_kv_inputs(
 
     n_layers, num_pages, h_kv, page_size, head_dim = kp.shape
     sc_rows = int(ks.shape[-2])
-    if ks.shape != (n_layers, num_pages, h_kv, sc_rows, page_size) or vs.shape != ks.shape:
+    sc_w = int(ks.shape[-1])
+    valid_sc_shape = (
+        ks.shape == (n_layers, num_pages, h_kv, sc_rows, page_size)
+        or (page_size == 1024 and sc_rows == 8 and sc_w == 128 and ks.shape == (n_layers, num_pages, h_kv, 8, 128))
+    )
+    if not valid_sc_shape or vs.shape != ks.shape:
         raise ValueError(
-            f"Expected k_scales/v_scales shape {(n_layers, num_pages, h_kv, sc_rows, page_size)}, "
-            f"got {ks.shape} / {vs.shape}"
+            f"Expected k_scales/v_scales shape {(n_layers, num_pages, h_kv, sc_rows, page_size)} "
+            f"(or compact (..., 8, 128) for page_size=1024), got {ks.shape} / {vs.shape}"
         )
 
     pp_flat = phys_pages.reshape(-1).astype(jnp.int32)
@@ -2220,8 +2225,14 @@ def update_global_kv_pages_jax_v3(
 
     new_kp = kp.at[l_idx, p_idx, h_idx, o_idx, :].set(kq, mode="drop")
     new_vp = vp.at[l_idx, p_idx, h_idx, o_idx, :].set(vq, mode="drop")
-    new_ks = ks.at[l_idx, p_idx, h_idx, z_idx, o_idx].set(ksc, mode="drop")
-    new_vs = vs.at[l_idx, p_idx, h_idx, z_idx, o_idx].set(vsc, mode="drop")
+    if int(ks.shape[-2]) * int(ks.shape[-1]) == page_size:
+        r_idx = o_idx >> jnp.int32(7)
+        c_idx = o_idx & jnp.int32(127)
+        new_ks = ks.at[l_idx, p_idx, h_idx, r_idx, c_idx].set(ksc, mode="drop")
+        new_vs = vs.at[l_idx, p_idx, h_idx, r_idx, c_idx].set(vsc, mode="drop")
+    else:
+        new_ks = ks.at[l_idx, p_idx, h_idx, z_idx, o_idx].set(ksc, mode="drop")
+        new_vs = vs.at[l_idx, p_idx, h_idx, z_idx, o_idx].set(vsc, mode="drop")
 
     if is_4d:
         return new_kp[0], new_vp[0], new_ks[0], new_vs[0]
@@ -2278,7 +2289,8 @@ def update_global_kv_pages_pallas_v3(
 
     k_tr_dst, k_tr_src = _tpu_kv_row_tile(kp.dtype, page_size)
     v_tr_dst, v_tr_src = _tpu_kv_row_tile(vp.dtype, page_size)
-    sc_lanes = page_size if page_size < TPU_LANES else TPU_LANES
+    is_compact_128 = (page_size == 1024) and (sc_rows == 8) and (int(ks.shape[-1]) == 128)
+    sc_lanes = 128 if is_compact_128 else (page_size if page_size < TPU_LANES else TPU_LANES)
     if page_size >= TPU_LANES and page_size % TPU_LANES != 0:
         raise ValueError(f"page_size={page_size} must be < 128 or divisible by 128 for TPU DMA")
 
@@ -2355,8 +2367,14 @@ def update_global_kv_pages_pallas_v3(
             v_src_base = (t // v_tr_src) * v_tr_src
             v_src_in = t - v_src_base
 
-            sc_base = 0 if page_size < TPU_LANES else (off // sc_lanes) * sc_lanes
-            sc_in = off - sc_base
+            if is_compact_128:
+                sc_base = jnp.int32(0)
+                sc_target_r = off >> jnp.int32(7)
+                sc_in = off & jnp.int32(127)
+            else:
+                sc_base = 0 if page_size < TPU_LANES else (off // sc_lanes) * sc_lanes
+                sc_target_r = jnp.int32(0)
+                sc_in = off - sc_base
             sc_src_base = (t // TPU_LANES) * TPU_LANES
             sc_src_in = t - sc_src_base
 
@@ -2441,7 +2459,7 @@ def update_global_kv_pages_pallas_v3(
 
             sc_r = jax.lax.broadcasted_iota(jnp.int32, (h_kv, sc_rows, sc_lanes), 1)
             sc_c = jax.lax.broadcasted_iota(jnp.int32, (h_kv, sc_rows, sc_lanes), 2)
-            sc_hit = (sc_r == 0) & (sc_c == sc_in)
+            sc_hit = (sc_r == sc_target_r) & (sc_c == sc_in)
             kst_vmem[...] = jnp.where(sc_hit, ks_pick, kst_vmem[...])
             vst_vmem[...] = jnp.where(sc_hit, vs_pick, vst_vmem[...])
 

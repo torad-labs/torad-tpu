@@ -201,97 +201,259 @@ def _decode_odd4_3_to_4_i8(
 def _tp4_accum_gu_odd4_colsplit_streamed(
     x_i8_vmem: Any,        # (bm, K) int8 in VMEM (or register array when is_x_reg=True)
     w_gu_u32_ref: Any,     # (K*3//32, two_i) uint32 in VMEM
-    w_gus_ref: Any,        # (pad8(K//64), two_i) bf16 in VMEM
+    w_gus_ref: Any,        # (pad8(K//g_gu), two_i) bf16 in VMEM (g_gu in {64, 128})
     *,
     bm: int,
     k_dim: int,
     gu_col_chunks: tuple[tuple[int, int], ...],
     is_x_reg: bool = False,
+    cold_gu_group_size: int | None = None,
 ) -> jax.Array:
-    """Spill-free 1-at-a-time streamed 3-to-4 Odd-INT4 Gate+Up dot (256-row K-superblocks, 512/640 split)."""
+    """Spill-free 1-at-a-time streamed 3-to-4 Odd-INT4 Gate+Up dot (`sb` outer loop loads `x_sb` once)."""
     n_sb = k_dim // 256
+    sc_rows = int(w_gus_ref.shape[-2])
+    if cold_gu_group_size is not None:
+        if int(cold_gu_group_size) not in (64, 128):
+            raise ValueError(f"Expected cold_gu_group_size in {{64, 128}}, got {cold_gu_group_size}")
+        use_g128 = (int(cold_gu_group_size) == 128)
+    else:
+        use_g128 = (k_dim % 128 == 0) and (sc_rows <= ((k_dim // 128 + 7) // 8) * 8) and (
+            ((k_dim // 64 + 7) // 8) * 8 > sc_rows
+        )
     m = jnp.uint32(_ODD4_LSB_MASK_U32)
-    parts = []
-    for c_start, c_width in gu_col_chunks:
-        acc = jnp.zeros((bm, c_width), dtype=jnp.float32)
-        for sb in range(n_sb):
-            x_sb = (
-                x_i8_vmem[:, sb * 256 : (sb + 1) * 256]
-                if is_x_reg
-                else x_i8_vmem[:, pl.ds(sb * 256, 256)]
-            )
-            r0 = sb * 24
+    acc_cols: list[jax.Array] = [
+        jnp.zeros((bm, c_width), dtype=jnp.float32) for _, c_width in gu_col_chunks
+    ]
+    for sb in range(n_sb):
+        x_sb = (
+            x_i8_vmem[:, sb * 256 : (sb + 1) * 256]
+            if is_x_reg
+            else x_i8_vmem[:, pl.ds(sb * 256, 256)]
+        )
+        r0 = sb * 24
+        if use_g128:
+            g_base = sb * 2
+            x01 = x_sb[:, 0:128]
+            x23 = x_sb[:, 128:256]
+            for idx, (c_start, c_width) in enumerate(gu_col_chunks):
+                acc = acc_cols[idx]
+                ab_u32 = w_gu_u32_ref[pl.ds(r0, 16), pl.ds(c_start, c_width)]
+                c_u32 = w_gu_u32_ref[pl.ds(r0 + 16, 8), pl.ds(c_start, c_width)]
+                w01 = pltpu.bitcast(ab_u32 | m, jnp.int4).astype(jnp.int8)
+                acc = acc + jax.lax.dot(
+                    x01, w01, preferred_element_type=jnp.int32
+                ).astype(jnp.float32) * w_gus_ref[g_base : g_base + 1, pl.ds(c_start, c_width)].astype(jnp.float32)
+                z_u32 = (
+                    m
+                    | ((ab_u32[0:8, :] & m) << jnp.uint32(1))
+                    | ((ab_u32[8:16, :] & m) << jnp.uint32(2))
+                    | ((c_u32 & m) << jnp.uint32(3))
+                )
+                cz_u32 = jnp.concatenate([c_u32 | m, z_u32], axis=0)
+                w23 = pltpu.bitcast(cz_u32, jnp.int4).astype(jnp.int8)
+                acc = acc + jax.lax.dot(
+                    x23, w23, preferred_element_type=jnp.int32
+                ).astype(jnp.float32) * w_gus_ref[g_base + 1 : g_base + 2, pl.ds(c_start, c_width)].astype(jnp.float32)
+                acc_cols[idx] = acc
+        else:
             g_base = sb * 4
+            x0 = x_sb[:, 0:64]
+            x1 = x_sb[:, 64:128]
+            x2 = x_sb[:, 128:192]
+            x3 = x_sb[:, 192:256]
+            for idx, (c_start, c_width) in enumerate(gu_col_chunks):
+                acc = acc_cols[idx]
+                a_u32 = w_gu_u32_ref[pl.ds(r0, 8), pl.ds(c_start, c_width)]
+                z_u32 = m | ((a_u32 & m) << jnp.uint32(1))
+                w0 = pltpu.bitcast(a_u32 | m, jnp.int4).astype(jnp.int8)
+                acc = acc + jax.lax.dot(
+                    x0, w0, preferred_element_type=jnp.int32
+                ).astype(jnp.float32) * w_gus_ref[g_base : g_base + 1, pl.ds(c_start, c_width)].astype(jnp.float32)
 
-            a_u32 = w_gu_u32_ref[pl.ds(r0, 8), pl.ds(c_start, c_width)]
-            z_u32 = m | ((a_u32 & m) << jnp.uint32(1))
-            w0 = pltpu.bitcast(a_u32 | m, jnp.int4).astype(jnp.int8)
-            acc = acc + jax.lax.dot(
-                x_sb[:, 0:64], w0, preferred_element_type=jnp.int32
-            ).astype(jnp.float32) * w_gus_ref[g_base : g_base + 1, pl.ds(c_start, c_width)].astype(jnp.float32)
+                b_u32 = w_gu_u32_ref[pl.ds(r0 + 8, 8), pl.ds(c_start, c_width)]
+                z_u32 = z_u32 | ((b_u32 & m) << jnp.uint32(2))
+                w1 = pltpu.bitcast(b_u32 | m, jnp.int4).astype(jnp.int8)
+                acc = acc + jax.lax.dot(
+                    x1, w1, preferred_element_type=jnp.int32
+                ).astype(jnp.float32) * w_gus_ref[g_base + 1 : g_base + 2, pl.ds(c_start, c_width)].astype(jnp.float32)
 
-            b_u32 = w_gu_u32_ref[pl.ds(r0 + 8, 8), pl.ds(c_start, c_width)]
-            z_u32 = z_u32 | ((b_u32 & m) << jnp.uint32(2))
-            w1 = pltpu.bitcast(b_u32 | m, jnp.int4).astype(jnp.int8)
-            acc = acc + jax.lax.dot(
-                x_sb[:, 64:128], w1, preferred_element_type=jnp.int32
-            ).astype(jnp.float32) * w_gus_ref[g_base + 1 : g_base + 2, pl.ds(c_start, c_width)].astype(jnp.float32)
+                c_u32 = w_gu_u32_ref[pl.ds(r0 + 16, 8), pl.ds(c_start, c_width)]
+                z_u32 = z_u32 | ((c_u32 & m) << jnp.uint32(3))
+                w2 = pltpu.bitcast(c_u32 | m, jnp.int4).astype(jnp.int8)
+                acc = acc + jax.lax.dot(
+                    x2, w2, preferred_element_type=jnp.int32
+                ).astype(jnp.float32) * w_gus_ref[g_base + 2 : g_base + 3, pl.ds(c_start, c_width)].astype(jnp.float32)
 
-            c_u32 = w_gu_u32_ref[pl.ds(r0 + 16, 8), pl.ds(c_start, c_width)]
-            z_u32 = z_u32 | ((c_u32 & m) << jnp.uint32(3))
-            w2 = pltpu.bitcast(c_u32 | m, jnp.int4).astype(jnp.int8)
-            acc = acc + jax.lax.dot(
-                x_sb[:, 128:192], w2, preferred_element_type=jnp.int32
-            ).astype(jnp.float32) * w_gus_ref[g_base + 2 : g_base + 3, pl.ds(c_start, c_width)].astype(jnp.float32)
-
-            w3 = pltpu.bitcast(z_u32, jnp.int4).astype(jnp.int8)
-            acc = acc + jax.lax.dot(
-                x_sb[:, 192:256], w3, preferred_element_type=jnp.int32
-            ).astype(jnp.float32) * w_gus_ref[g_base + 3 : g_base + 4, pl.ds(c_start, c_width)].astype(jnp.float32)
-        parts.append(acc)
-    return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
+                w3 = pltpu.bitcast(z_u32, jnp.int4).astype(jnp.int8)
+                acc = acc + jax.lax.dot(
+                    x3, w3, preferred_element_type=jnp.int32
+                ).astype(jnp.float32) * w_gus_ref[g_base + 3 : g_base + 4, pl.ds(c_start, c_width)].astype(jnp.float32)
+                acc_cols[idx] = acc
+    return acc_cols[0] if len(acc_cols) == 1 else jnp.concatenate(acc_cols, axis=1)
 
 
-def _tp4_accum_dn_odd4_chunk512(
+def _decode_odd4_dn_block512_i8(abc_u32: jax.Array) -> jax.Array:
+    """Decode one `(8, 384) uint32` Odd-INT4 tile into `(64, 512) int8` in 2 bitcasts."""
+    m = jnp.uint32(_ODD4_LSB_MASK_U32)
+    w012 = pltpu.bitcast(abc_u32 | m, jnp.int4).astype(jnp.int8)
+    z_u32 = (
+        m
+        | ((abc_u32[:, 0:128] & m) << jnp.uint32(1))
+        | ((abc_u32[:, 128:256] & m) << jnp.uint32(2))
+        | ((abc_u32[:, 256:384] & m) << jnp.uint32(3))
+    )
+    w3 = pltpu.bitcast(z_u32, jnp.int4).astype(jnp.int8)
+    return jnp.concatenate([w012, w3], axis=1)
+
+
+def _tp4_accum_dn_odd4_chunks(
     hi8: jax.Array,        # (bm, I_loc) int8 in VREG
     w_dn_u32_ref: Any,     # (I_loc // 8, D * 3 // 4) uint32 in VMEM
     w_dns_ref: Any,        # (pad8(I_loc // 64), D) bf16 in VMEM
     *,
     bm: int,
-    block512_start: int,   # 512-col block index (output cols = [block512_start*512 : +512])
+    block512_start: int,
+    n_blocks512: int,      # 1 -> 512 cols (8 VREG w), 2 -> 1024 cols (16 VREG w at bm=8)
     n_groups_i: int,
 ) -> jax.Array:
-    """Straight-line 1-at-a-time streamed 3-to-4 Odd-INT4 Down projection for one 512-col output chunk."""
+    """Wide single-dot 3-to-4 Odd-INT4 Down projection (`512` or `1024` cols/dot; cuts 324 -> 45 dots)."""
     c_out = block512_start * 512
+    c_width = n_blocks512 * 512
     c_u32 = block512_start * 384
-    m = jnp.uint32(_ODD4_LSB_MASK_U32)
-    acc0 = jnp.zeros((bm, 128), dtype=jnp.float32)
-    acc1 = jnp.zeros((bm, 128), dtype=jnp.float32)
-    acc2 = jnp.zeros((bm, 128), dtype=jnp.float32)
-    acc3 = jnp.zeros((bm, 128), dtype=jnp.float32)
+    u32_width = n_blocks512 * 384
+    acc = jnp.zeros((bm, c_width), dtype=jnp.float32)
     for g in range(n_groups_i):
         m_g = hi8[:, g * 64 : (g + 1) * 64]
         r0 = g * 8
-        ws = w_dns_ref[g : g + 1, pl.ds(c_out, 512)].astype(jnp.float32)
+        ws = w_dns_ref[g : g + 1, pl.ds(c_out, c_width)].astype(jnp.float32)
+        raw_u32 = w_dn_u32_ref[pl.ds(r0, 8), pl.ds(c_u32, u32_width)]
+        if n_blocks512 == 1:
+            w_chunk = _decode_odd4_dn_block512_i8(raw_u32)
+        else:
+            parts = [
+                _decode_odd4_dn_block512_i8(raw_u32[:, b_i * 384 : (b_i + 1) * 384])
+                for b_i in range(n_blocks512)
+            ]
+            w_chunk = jnp.concatenate(parts, axis=1)
+        acc = acc + jax.lax.dot(m_g, w_chunk, preferred_element_type=jnp.int32).astype(jnp.float32) * ws
+    return acc
 
-        a_u32 = w_dn_u32_ref[pl.ds(r0, 8), pl.ds(c_u32, 128)]
-        z_u32 = m | ((a_u32 & m) << jnp.uint32(1))
-        w0 = pltpu.bitcast(a_u32 | m, jnp.int4).astype(jnp.int8)
-        acc0 = acc0 + jax.lax.dot(m_g, w0, preferred_element_type=jnp.int32).astype(jnp.float32) * ws[:, 0:128]
 
-        b_u32 = w_dn_u32_ref[pl.ds(r0, 8), pl.ds(c_u32 + 128, 128)]
-        z_u32 = z_u32 | ((b_u32 & m) << jnp.uint32(2))
-        w1 = pltpu.bitcast(b_u32 | m, jnp.int4).astype(jnp.int8)
-        acc1 = acc1 + jax.lax.dot(m_g, w1, preferred_element_type=jnp.int32).astype(jnp.float32) * ws[:, 128:256]
+def _tp4_accum_dn_odd4_chunk512(
+    hi8: jax.Array,
+    w_dn_u32_ref: Any,
+    w_dns_ref: Any,
+    *,
+    bm: int,
+    block512_start: int,
+    n_groups_i: int,
+) -> jax.Array:
+    """512-col wrapper around `_tp4_accum_dn_odd4_chunks`."""
+    return _tp4_accum_dn_odd4_chunks(
+        hi8,
+        w_dn_u32_ref,
+        w_dns_ref,
+        bm=bm,
+        block512_start=block512_start,
+        n_blocks512=1,
+        n_groups_i=n_groups_i,
+    )
 
-        c_u32_t = w_dn_u32_ref[pl.ds(r0, 8), pl.ds(c_u32 + 256, 128)]
-        z_u32 = z_u32 | ((c_u32_t & m) << jnp.uint32(3))
-        w2 = pltpu.bitcast(c_u32_t | m, jnp.int4).astype(jnp.int8)
-        acc2 = acc2 + jax.lax.dot(m_g, w2, preferred_element_type=jnp.int32).astype(jnp.float32) * ws[:, 256:384]
 
-        w3 = pltpu.bitcast(z_u32, jnp.int4).astype(jnp.int8)
-        acc3 = acc3 + jax.lax.dot(m_g, w3, preferred_element_type=jnp.int32).astype(jnp.float32) * ws[:, 384:512]
-    return jnp.concatenate([acc0, acc1, acc2, acc3], axis=1)
+def _build_dn_odd4_plan(d_dim: int, bm: int) -> tuple[tuple[int, int], ...]:
+    """Select `(block512_start, n_blocks512)` schedule (`1024`-wide at `bm=8`, `512`-wide at `bm>=16`)."""
+    n_blk512 = d_dim // 512
+    if bm <= 8 and n_blk512 >= 2:
+        plan: list[tuple[int, int]] = []
+        b = 0
+        while b + 2 <= n_blk512:
+            plan.append((b, 2))
+            b += 2
+        if b < n_blk512:
+            plan.append((b, 1))
+        return tuple(plan)
+    return tuple((b, 1) for b in range(n_blk512))
+
+
+def _vmem_quantize_prologue_hot_cold(
+    xr_bf16: Any,            # (g_blk, k_dim) bf16 in VMEM
+    h64_v: jax.Array,        # (64, 64) bf16 in VREG
+    xr_hot_i8_vmem: Any,     # (g_blk, k_dim) int8 in VMEM
+    x_hot_sc_row_vmem: Any,  # (bm, 128) f32 in VMEM
+    xr_cold_i8_vmem: Any,    # (g_blk, k_dim) int8 in VMEM
+    x_cold_sc_row_vmem: Any, # (bm, 128) f32 in VMEM
+    n_cold_v: jax.Array,
+    *,
+    bm: int,
+    g_blk: int,
+    k_dim: int,
+    q_bn: int,
+) -> None:
+    """Quantize unrotated `xr_bf16` (and H64-rotated `xr_bf16` when `n_cold_v > 0`) in VMEM under DMAs."""
+    n_q_chunks = k_dim // q_bn
+    hot_strips: list[jax.Array] = []
+    for s_idx in range(g_blk // 32):
+        r0 = s_idx * 32
+        blk0 = xr_bf16[pl.ds(r0, 32), pl.ds(0, q_bn)].astype(jnp.float32)
+        amax_h = jnp.max(jnp.abs(blk0), axis=-1, keepdims=True)
+        for qc in range(1, n_q_chunks):
+            blk = xr_bf16[pl.ds(r0, 32), pl.ds(qc * q_bn, q_bn)].astype(jnp.float32)
+            amax_h = jnp.maximum(amax_h, jnp.max(jnp.abs(blk), axis=-1, keepdims=True))
+        sc_h = jnp.where(amax_h > jnp.float32(0.0), amax_h * jnp.float32(1.0 / 127.0), jnp.float32(0.0))
+        inv_h = jnp.where(
+            sc_h > jnp.float32(0.0), jnp.float32(1.0) / jnp.maximum(sc_h, jnp.float32(1e-12)), jnp.float32(0.0)
+        )
+        for qc in range(n_q_chunks):
+            c0 = qc * q_bn
+            blk = xr_bf16[pl.ds(r0, 32), pl.ds(c0, q_bn)].astype(jnp.float32)
+            xr_hot_i8_vmem[pl.ds(r0, 32), pl.ds(c0, q_bn)] = jnp.clip(
+                jnp.rint(blk * inv_h), jnp.float32(-127.0), jnp.float32(127.0)
+            ).astype(jnp.int8)
+        hot_strips.append(jnp.broadcast_to(sc_h, (32, 128)))
+    if g_blk < 128:
+        hot_strips.append(jnp.zeros((128 - g_blk, 128), dtype=jnp.float32))
+    sc_hot_128 = hot_strips[0] if len(hot_strips) == 1 else jnp.concatenate(hot_strips, axis=0)
+    x_hot_sc_row_vmem[...] = jnp.transpose(sc_hot_128, (1, 0))[:bm, :]
+
+    @pl.when(n_cold_v > jnp.int32(0))
+    def _do_cold_prologue():
+        n_g64_per_q = q_bn // 64
+        cold_strips: list[jax.Array] = []
+        for s_idx in range(g_blk // 32):
+            r0 = s_idx * 32
+            rot_chunks: list[jax.Array] = []
+            amax_c = jnp.zeros((32, 1), dtype=jnp.float32)
+            for qc in range(n_q_chunks):
+                c0 = qc * q_bn
+                raw_q = xr_bf16[pl.ds(r0, 32), pl.ds(c0, q_bn)]
+                sub_r = [
+                    (
+                        jax.lax.dot(
+                            raw_q[:, g_i * 64 : (g_i + 1) * 64],
+                            h64_v,
+                            preferred_element_type=jnp.float32,
+                        )
+                        * jnp.float32(W3_INV_SQRT_64)
+                    ).astype(jnp.bfloat16).astype(jnp.float32)
+                    for g_i in range(n_g64_per_q)
+                ]
+                rot_q = sub_r[0] if len(sub_r) == 1 else jnp.concatenate(sub_r, axis=1)
+                amax_c = jnp.maximum(amax_c, jnp.max(jnp.abs(rot_q), axis=-1, keepdims=True))
+                rot_chunks.append(rot_q)
+            sc_c = jnp.where(amax_c > jnp.float32(0.0), amax_c * jnp.float32(1.0 / 127.0), jnp.float32(0.0))
+            inv_c = jnp.where(
+                sc_c > jnp.float32(0.0), jnp.float32(1.0) / jnp.maximum(sc_c, jnp.float32(1e-12)), jnp.float32(0.0)
+            )
+            for qc in range(n_q_chunks):
+                c0 = qc * q_bn
+                xr_cold_i8_vmem[pl.ds(r0, 32), pl.ds(c0, q_bn)] = jnp.clip(
+                    jnp.rint(rot_chunks[qc] * inv_c), jnp.float32(-127.0), jnp.float32(127.0)
+                ).astype(jnp.int8)
+            cold_strips.append(jnp.broadcast_to(sc_c, (32, 128)))
+        if g_blk < 128:
+            cold_strips.append(jnp.zeros((128 - g_blk, 128), dtype=jnp.float32))
+        sc_cold_128 = cold_strips[0] if len(cold_strips) == 1 else jnp.concatenate(cold_strips, axis=0)
+        x_cold_sc_row_vmem[...] = jnp.transpose(sc_cold_128, (1, 0))[:bm, :]
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +471,8 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
     axis_name: str | None = "tp",
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
+    x_padded8: jax.Array | None = None,
+    return_padded8: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
     """Single Dual-TC fused Hot-W4 + Cold-Odd4 SMEM-dedup kernel for `1 <= T <= 8` (`T=1` & `T=8` verify!).
@@ -350,17 +514,26 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
         raise ValueError(f"mixed_w3w4_moe_tp4_small_dedup_pallas expects 1 <= n_tok <= 8, got {n_tok}")
     n_routes = n_tok * k_top
     if n_routes == 0:
-        return jnp.zeros((n_tok, d_dim), dtype=jnp.bfloat16)
+        out_z = jnp.zeros((8 if return_padded8 else n_tok, d_dim), dtype=jnp.bfloat16)
+        return jax.lax.psum(out_z, axis_name=axis_name) if axis_name is not None else out_z
 
     pad_t = 8 - n_tok
-    x_bf = x_bf16.astype(jnp.bfloat16)
-    x8_hot = jnp.pad(x_bf, ((0, pad_t), (0, 0))) if pad_t > 0 else x_bf
+    if x_padded8 is not None and int(x_padded8.shape[0]) == 8:
+        x8_hot = x_padded8.astype(jnp.bfloat16)
+    else:
+        x_bf = x_bf16.astype(jnp.bfloat16)
+        x8_hot = jnp.pad(x_bf, ((0, pad_t), (0, 0))) if pad_t > 0 else x_bf
     n_groups_k_w3 = k_dim // W3_GROUP_SIZE
 
     dn_sub_w4 = 1152 if (d_dim % 1152 == 0) else (512 if (d_dim % 512 == 0) else d_dim)
     n_dn_sub_w4 = d_dim // dn_sub_w4
-    n_dn_blk512 = d_dim // 512
+    dn_odd4_plan = _build_dn_odd4_plan(d_dim, 8)
     gu_col_chunks = ((0, 512), (512, 640)) if two_i == 1152 else ((0, two_i),)
+    x_gu_slice_w4 = (
+        384
+        if (k_dim % 384 == 0 and 384 % group_size_w4 == 0)
+        else (256 if (k_dim % 256 == 0 and 256 % group_size_w4 == 0) else k_dim)
+    )
 
     m_hot = max(2, ((min(n_routes, e_hot) + 1) // 2) * 2)
     m_cold = max(2, ((min(n_routes, e_cold) + 1) // 2) * 2)
@@ -537,14 +710,30 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
 
         @pl.when(has_any)
         def _run_active():
-            # Kick off very first weight DMA BEFORE quantizing inputs or zeroing output!
+            # Saturation prologue: queue GU+DN for slots 0 & 1 BEFORE input quantization / zeroing!
             @pl.when(my_hot > jnp.int32(0))
             def _kick_h0():
-                _start_h_gu(0, u_hot_exp_s[tc])
+                eh0 = u_hot_exp_s[tc]
+                _start_h_gu(0, eh0)
+                _start_h_dn(0, eh0)
+
+                @pl.when(my_hot > jnp.int32(1))
+                def _kick_h1():
+                    eh1 = u_hot_exp_s[jnp.int32(2) + tc]
+                    _start_h_gu(1, eh1)
+                    _start_h_dn(1, eh1)
 
             @pl.when((my_hot == jnp.int32(0)) & (my_cold > jnp.int32(0)))
             def _kick_c0():
-                _start_c_gu(0, u_cold_exp_s[tc])
+                ec0 = u_cold_exp_s[tc]
+                _start_c_gu(0, ec0)
+                _start_c_dn(0, ec0)
+
+                @pl.when(my_cold > jnp.int32(1))
+                def _kick_c1():
+                    ec1 = u_cold_exp_s[jnp.int32(2) + tc]
+                    _start_c_gu(1, ec1)
+                    _start_c_dn(1, ec1)
 
             @pl.when(my_hot > jnp.int32(0))
             def _q_hot():
@@ -563,38 +752,46 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
 
             acc_out_vmem[...] = jnp.zeros((8, d_dim), dtype=jnp.float32)
 
-            # Phase A: Hot W4 experts (exact W4 small_dedup pipeline + prefetch cold[0] on last hot step!)
+            # Phase A: Hot W4 experts (spill-free VMEM streaming + 2-slot GU/DN ring + early cold[0..1] prefetch)
             @pl.when(my_hot > jnp.int32(0))
             def _run_hot_loop():
                 def _hot_step(st, _):
                     u_idx = st * jnp.int32(2) + tc
                     eid = u_hot_exp_s[u_idx]
                     sl = st & jnp.int32(1)
-                    nsl = (st + jnp.int32(1)) & jnp.int32(1)
-                    x_i8_reg = x_i8_hot_vmem[...]
+                    has_next2 = (st + jnp.int32(2)) < my_hot
+                    next2_u = jnp.minimum((st + jnp.int32(2)) * jnp.int32(2) + tc, jnp.int32(m_hot - 1))
                     x_sc_reg = x_sc_hot_vmem[...]
 
-                    _start_h_dn(sl, eid)
-
-                    @pl.when(st + jnp.int32(1) < my_hot)
-                    def _pref_h_nxt():
-                        _start_h_gu(nsl, u_hot_exp_s[(st + jnp.int32(1)) * jnp.int32(2) + tc])
-
-                    # Zero-bubble handoff: prefetch cold[0] GU while computing the last hot expert!
+                    # Zero-bubble handoff: queue cold[0..1] GU+DN before last hot expert's compute!
                     @pl.when((st + jnp.int32(1) == my_hot) & (my_cold > jnp.int32(0)))
                     def _pref_c0_early():
-                        _start_c_gu(0, u_cold_exp_s[tc])
+                        ec0 = u_cold_exp_s[tc]
+                        _start_c_gu(0, ec0)
+                        _start_c_dn(0, ec0)
+
+                        @pl.when(my_cold > jnp.int32(1))
+                        def _pref_c1_early():
+                            ec1 = u_cold_exp_s[jnp.int32(2) + tc]
+                            _start_c_gu(1, ec1)
+                            _start_c_dn(1, ec1)
 
                     _wait_h_gu(sl, eid)
-                    acc_gu = _tp4_accum_gu_w4a8_spillfree(
-                        jnp.zeros((8, two_i), dtype=jnp.float32),
-                        x_i8_reg,
+                    acc_gu = _tp4_accum_gu_w4a8_colsplit_streamed(
+                        x_i8_hot_vmem,
                         h_gu_vmem.at[sl],
                         h_gus_vmem.at[sl],
-                        n_groups=n_groups_k_w4,
+                        bm=8,
+                        k_dim=k_dim,
                         group_size=group_size_w4,
-                        k_offset=0,
+                        x_gu_slice=x_gu_slice_w4,
+                        gu_col_chunks=gu_col_chunks,
                     )
+
+                    @pl.when(has_next2)
+                    def _pref_h_gu():
+                        _start_h_gu(sl, u_hot_exp_s[next2_u])
+
                     hf = _tp4_situ_from_packed_gu(
                         acc_gu * x_sc_reg,
                         bm=8,
@@ -623,37 +820,41 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
                         acc_out_vmem[:, pl.ds(c0, dn_sub_w4)] = (
                             acc_out_vmem[:, pl.ds(c0, dn_sub_w4)] + dc * srw
                         )
+
+                    @pl.when(has_next2)
+                    def _pref_h_dn():
+                        _start_h_dn(sl, u_hot_exp_s[next2_u])
+
                     return None
 
                 jax.lax.fori_loop(jnp.int32(0), my_hot, _hot_step, None)
 
-            # Phase B: Cold Odd-INT4 W3 experts directly into the SAME `acc_out_vmem`!
+            # Phase B: Cold Odd-INT4 W3 experts (spill-free VMEM streaming + wide 1024-col DN dots!)
             @pl.when(my_cold > jnp.int32(0))
             def _run_cold_loop():
                 def _cold_step(st, _):
                     u_idx = st * jnp.int32(2) + tc
                     eid = u_cold_exp_s[u_idx]
                     sl = st & jnp.int32(1)
-                    nsl = (st + jnp.int32(1)) & jnp.int32(1)
-                    x_i8_reg = x_i8_cold_vmem[...]
+                    has_next2 = (st + jnp.int32(2)) < my_cold
+                    next2_u = jnp.minimum((st + jnp.int32(2)) * jnp.int32(2) + tc, jnp.int32(m_cold - 1))
                     x_sc_reg = x_sc_cold_vmem[...]
-
-                    _start_c_dn(sl, eid)
-
-                    @pl.when(st + jnp.int32(1) < my_cold)
-                    def _pref_c_nxt():
-                        _start_c_gu(nsl, u_cold_exp_s[(st + jnp.int32(1)) * jnp.int32(2) + tc])
 
                     _wait_c_gu(sl, eid)
                     acc_gu = _tp4_accum_gu_odd4_colsplit_streamed(
-                        x_i8_reg,
+                        x_i8_cold_vmem,
                         c_gu_vmem.at[sl],
                         c_gus_vmem.at[sl],
                         bm=8,
                         k_dim=k_dim,
                         gu_col_chunks=gu_col_chunks,
-                        is_x_reg=True,
+                        is_x_reg=False,
                     )
+
+                    @pl.when(has_next2)
+                    def _pref_c_gu():
+                        _start_c_gu(sl, u_cold_exp_s[next2_u])
+
                     hf = _tp4_situ_from_packed_gu(
                         acc_gu * x_sc_reg,
                         bm=8,
@@ -668,17 +869,24 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
                     srw = hsc * row_rw
 
                     _wait_c_dn(sl, eid)
-                    for b512 in range(n_dn_blk512):
-                        c0 = b512 * 512
-                        dc = _tp4_accum_dn_odd4_chunk512(
+                    for b_start, n_b512 in dn_odd4_plan:
+                        c0 = b_start * 512
+                        cw = n_b512 * 512
+                        dc = _tp4_accum_dn_odd4_chunks(
                             hi8,
                             c_dn_vmem.at[sl],
                             c_dns_vmem.at[sl],
                             bm=8,
-                            block512_start=b512,
+                            block512_start=b_start,
+                            n_blocks512=n_b512,
                             n_groups_i=n_groups_i_w3,
                         )
-                        acc_out_vmem[:, pl.ds(c0, 512)] = acc_out_vmem[:, pl.ds(c0, 512)] + dc * srw
+                        acc_out_vmem[:, pl.ds(c0, cw)] = acc_out_vmem[:, pl.ds(c0, cw)] + dc * srw
+
+                    @pl.when(has_next2)
+                    def _pref_c_dn():
+                        _start_c_dn(sl, u_cold_exp_s[next2_u])
+
                     return None
 
                 jax.lax.fori_loop(jnp.int32(0), my_cold, _cold_step, None)
@@ -695,6 +903,20 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
     }
     if not is_interp:
         cparams_kw["vmem_limit_bytes"] = 48 * 1024 * 1024
+
+    est_uniq_s = max(
+        1,
+        min(e_tot, n_routes, int(round(e_tot * (1.0 - ((e_tot - 1.0) / max(1, e_tot)) ** n_routes)))),
+    )
+    avg_exp_bytes_s = int(
+        0.6 * ((k_dim * two_i // 2) + (h_gu_sc_rows * two_i * 2) + (i_loc * d_dim // 2) + (h_dn_sc_rows * d_dim * 2))
+        + 0.4 * ((k_gu_u32_rows * two_i * 4) + (c_gu_sc_rows * two_i * 2) + (k_dn_u32_rows * d_dn_u32_cols * 4) + (c_dn_sc_rows * d_dim * 2))
+    )
+    cost_est_small = pl.CostEstimate(
+        flops=int(16 * est_uniq_s * (k_dim * two_i + i_loc * d_dim)),
+        transcendentals=int(24 * est_uniq_s * i_loc),
+        bytes_accessed=int(est_uniq_s * avg_exp_bytes_s + 8 * k_dim * 2 + 16 * d_dim * 4),
+    )
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     with _fused_interpret_mesh_ctx():
@@ -748,6 +970,7 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
                 ],
             ),
             compiler_params=pltpu.CompilerParams(**cparams_kw),
+            cost_estimate=cost_est_small,
             interpret=is_interp,
             name="inkling2_v5p_mixed_w3w4_odd4_small_dedup_tp4",
         )(
@@ -766,7 +989,8 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
             c_dn_sc,
         )
 
-    out_loc = (y2[0] + y2[1])[:n_tok].astype(jnp.bfloat16)
+    out_8 = (y2[0] + y2[1]).astype(jnp.bfloat16)
+    out_loc = out_8 if (return_padded8 or pad_t == 0) else out_8[:n_tok]
     if axis_name is not None:
         return jax.lax.psum(out_loc, axis_name=axis_name)
     return out_loc
@@ -787,6 +1011,8 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
     axis_name: str | None = "tp",
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
+    x_padded8: jax.Array | None = None,
+    return_padded8: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
     """Single Dual-TC fused Hot-W4 + Cold-Odd4 dedup-in-VMEM kernel for `9 <= T <= 256` (`T=32, 64, 160`!).
@@ -846,18 +1072,22 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
         g_pad = 128 + g_blk1
         n_g_blks = 2
 
-    # 1. Quantize both unrotated (hot) and H64-rotated (cold) activations once per token
+    use_prologue_quant = n_tok <= 128
     x_bf = x_bf16.astype(jnp.bfloat16)
-    x_hot_i8, x_hot_sc = dynamic_quantize_activations_i8(x_bf)
-    x_rot_bf = block_fwht_64_last(x_bf, dtype=jnp.bfloat16)
-    x_cold_i8, x_cold_sc = dynamic_quantize_activations_i8(x_rot_bf)
-
-    x_hot_i8_pad = jnp.pad(x_hot_i8, ((0, g_pad - n_tok), (0, 0))) if g_pad > n_tok else x_hot_i8
-    x_cold_i8_pad = jnp.pad(x_cold_i8, ((0, g_pad - n_tok), (0, 0))) if g_pad > n_tok else x_cold_i8
-    x_hot_sc_f32 = x_hot_sc.astype(jnp.float32)
-    x_cold_sc_f32 = x_cold_sc.astype(jnp.float32)
-    x_hot_sc_pad = jnp.pad(x_hot_sc_f32, (0, g_pad - n_tok)) if g_pad > n_tok else x_hot_sc_f32
-    x_cold_sc_pad = jnp.pad(x_cold_sc_f32, (0, g_pad - n_tok)) if g_pad > n_tok else x_cold_sc_f32
+    if use_prologue_quant:
+        x_bf_pad = jnp.pad(x_bf, ((0, g_pad - n_tok), (0, 0))) if g_pad > n_tok else x_bf
+        x_hot_i8_pad = x_cold_i8_pad = x_hot_sc_pad = x_cold_sc_pad = None
+    else:
+        x_bf_pad = None
+        x_hot_i8, x_hot_sc = dynamic_quantize_activations_i8(x_bf)
+        x_rot_bf = block_fwht_64_last(x_bf, dtype=jnp.bfloat16)
+        x_cold_i8, x_cold_sc = dynamic_quantize_activations_i8(x_rot_bf)
+        x_hot_i8_pad = jnp.pad(x_hot_i8, ((0, g_pad - n_tok), (0, 0))) if g_pad > n_tok else x_hot_i8
+        x_cold_i8_pad = jnp.pad(x_cold_i8, ((0, g_pad - n_tok), (0, 0))) if g_pad > n_tok else x_cold_i8
+        x_hot_sc_f32 = x_hot_sc.astype(jnp.float32)
+        x_cold_sc_f32 = x_cold_sc.astype(jnp.float32)
+        x_hot_sc_pad = jnp.pad(x_hot_sc_f32, (0, g_pad - n_tok)) if g_pad > n_tok else x_hot_sc_f32
+        x_cold_sc_pad = jnp.pad(x_cold_sc_f32, (0, g_pad - n_tok)) if g_pad > n_tok else x_cold_sc_f32
 
     # 2. ONE single-key XLA CSR sort over ALL routes (`[0..e_hot-1]` naturally precede `[e_hot..e_tot-1]`!)
     raw_ids_flat = topk_ids.astype(jnp.int32).reshape(-1)
@@ -907,15 +1137,39 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
         dn_w4_cands = [768, 1152, 512, 384, 256, 128]
     x_bn = next((c for c in x_bn_cands if k_dim % c == 0), k_dim)
     n_x_chunks = k_dim // x_bn
+    q_bn = next((c for c in (768, 512, 384, 256, 128, 64) if k_dim % c == 0 and c % 64 == 0), k_dim)
     dn_sub_w4 = next((c for c in dn_w4_cands if d_dim % c == 0), d_dim)
     n_dn_sub_w4 = d_dim // dn_sub_w4
-    n_dn_blk512 = d_dim // 512
+    dn_odd4_plan = _build_dn_odd4_plan(d_dim, bm)
     gu_col_chunks = ((0, 512), (512, 640)) if two_i == 1152 else ((0, two_i),)
-    x_gu_slice_w4 = 384 if (k_dim % 384 == 0 and 384 % group_size_w4 == 0) else (256 if k_dim % 256 == 0 else k_dim)
+    x_gu_slice_w4 = (
+        384
+        if (k_dim % 384 == 0 and 384 % group_size_w4 == 0)
+        else (256 if (k_dim % 256 == 0 and 256 % group_size_w4 == 0) else k_dim)
+    )
+    n_w_slots = 3
+
+    est_uniq_d = max(
+        1,
+        min(e_tot, m_routes, int(round(e_tot * (1.0 - ((e_tot - 1.0) / max(1, e_tot)) ** m_routes)))),
+    )
+    est_rows_d = max(est_uniq_d, (m_routes + bm - 1) // bm) * bm
+    avg_exp_bytes_d = int(
+        0.6 * ((k_dim * two_i // 2) + (h_gu_sc_rows * two_i * 2) + (i_loc * d_dim // 2) + (h_dn_sc_rows * d_dim * 2))
+        + 0.4 * ((k_gu_u32_rows * two_i * 4) + (c_gu_sc_rows * two_i * 2) + (k_dn_u32_rows * d_dn_u32_cols * 4) + (c_dn_sc_rows * d_dim * 2))
+    )
+    cost_est_dedup = pl.CostEstimate(
+        flops=int(
+            6 * g_pad * k_dim
+            + 2 * est_rows_d * (g_pad * k_dim + k_dim * two_i + i_loc * d_dim + 2 * b_t * d_dim)
+        ),
+        transcendentals=int(3 * est_rows_d * i_loc),
+        bytes_accessed=int(est_uniq_d * avg_exp_bytes_d + g_pad * k_dim * 2 + 2 * t_pad * d_dim * 4),
+    )
 
     is_interp = bool(interpret) or _is_tpu_interpret_mode(False)
 
-    def _kfn_fused_dedup_vmem(
+    def _run_dedup_body(
         u_exp_s,
         u_start_s,
         u_cnt_s,
@@ -924,8 +1178,9 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
         x_hot_sc_s,
         x_cold_sc_s,
         meta_s,
-        xr_hot_i8,
-        xr_cold_i8,
+        xr_bf16_in,
+        xr_hot_i8_in,
+        xr_cold_i8_in,
         h64_ref,
         h_gu_hbm,
         h_gus_hbm,
@@ -936,7 +1191,6 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
         c_dn_hbm,
         c_dns_hbm,
         orf,
-        # Scratch VMEM
         h_gu_vmem,
         h_gus_vmem,
         h_dn_vmem,
@@ -945,11 +1199,15 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
         c_gus_vmem,
         c_dn_vmem,
         c_dns_vmem,
+        xr_hot_i8_scr,
+        x_hot_sc_row_scr,
+        xr_cold_i8_scr,
+        x_cold_sc_row_scr,
         sub_x_i8_vmem,
-        y_hilo_vmem,
+        y_hi_vmem,
+        y_lo_vmem,
         acc_out_vmem,
         act_tb_s,
-        # Semaphores
         sem_h_gu_w,
         sem_h_gu_s,
         sem_h_dn_w,
@@ -1021,7 +1279,7 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
             pltpu.make_async_copy(ws, c_dn_vmem.at[sl], sem_c_dn_w.at[sl]).wait()
             pltpu.make_async_copy(ss, c_dns_vmem.at[sl], sem_c_dn_s.at[sl]).wait()
 
-        def _gather_subtile(base, rem_cnt, xr_i8_src, x_sc_src):
+        def _gather_subtile(base, rem_cnt, xr_i8_src, x_sc_smem, x_sc_row_vmem):
             tok_list = []
             rw_list = []
             xsc_list = []
@@ -1035,7 +1293,6 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
                 tok_r = jnp.where(tok_valid, tok_raw, jnp.int32(-1))
                 tok_safe = jnp.where(tok_valid, tok_raw, jnp.int32(0))
                 rw_r = jnp.where(tok_valid, sorted_rw_s[r_idx], jnp.float32(0.0))
-                xsc_r = jnp.where(tok_valid, x_sc_src[tok_safe], jnp.float32(0.0))
 
                 tb_r = tok_safe >> jnp.int32(bt_shift)
                 bit = jnp.where(tok_valid, jnp.int32(1) << tb_r, jnp.int32(0))
@@ -1047,13 +1304,19 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
 
                 tok_list.append(tok_r)
                 rw_list.append(rw_r)
-                xsc_list.append(xsc_r)
+                if not use_prologue_quant:
+                    xsc_list.append(jnp.where(tok_valid, x_sc_smem[tok_safe], jnp.float32(0.0)))
 
             tok_vec_1d = jnp.stack(tok_list, axis=0)
             tok_col_2d = tok_vec_1d[:, None]
-            tok_vec_2x = jnp.stack(tok_list + tok_list, axis=0)
-            tok_row_2x = jnp.broadcast_to(tok_vec_2x[None, :], (b_t, 2 * bm))
-            row_xsc = jnp.stack(xsc_list, axis=0)[:, None]
+            tok_row_2d = jnp.broadcast_to(tok_vec_1d[None, :], (b_t, bm))
+            if use_prologue_quant:
+                lane_mask = tok_col_2d == jax.lax.broadcasted_iota(jnp.int32, (bm, 128), 1)
+                row_xsc = jnp.sum(
+                    jnp.where(lane_mask, x_sc_row_vmem[...], jnp.float32(0.0)), axis=1, keepdims=True
+                )
+            else:
+                row_xsc = jnp.stack(xsc_list, axis=0)[:, None]
             row_rw = jnp.stack(rw_list, axis=0)[:, None]
 
             g_blk_0 = jnp.where(
@@ -1079,23 +1342,23 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
                         g_blk_1, xr_i8_src[pl.ds(128, g_blk1), pl.ds(xc0, x_bn)], preferred_element_type=jnp.int32
                     )
                 sub_x_i8_vmem[:, pl.ds(xc0, x_bn)] = acc_x.astype(jnp.int8)
-            return tok_row_2x, row_xsc, row_rw, n_act_tb
+            return tok_row_2d, row_xsc, row_rw, n_act_tb
 
-        def _scatter_y_hilo(tok_row_2x, n_act_tb):
+        def _scatter_y_hilo(tok_row_2d, n_act_tb):
             def _sc_body(act_i, _):
                 tb = act_tb_s[act_i]
                 t0 = tb << jnp.int32(bt_shift)
-                s_bf16_2x = jnp.where(
-                    (t0 + jax.lax.broadcasted_iota(jnp.int32, (b_t, 2 * bm), 0)) == tok_row_2x,
-                    jnp.float32(1.0),
-                    jnp.float32(0.0),
-                ).astype(jnp.bfloat16)
+                s_bf16 = jnp.where(
+                    (t0 + jax.lax.broadcasted_iota(jnp.int32, (b_t, bm), 0)) == tok_row_2d,
+                    jnp.bfloat16(1.0),
+                    jnp.bfloat16(0.0),
+                )
                 for sub in range(n_dn_sub_w4):
                     c0 = sub * dn_sub_w4
-                    delta = jax.lax.dot(
-                        s_bf16_2x,
-                        y_hilo_vmem[:, pl.ds(c0, dn_sub_w4)],
-                        preferred_element_type=jnp.float32,
+                    yh = y_hi_vmem[:, pl.ds(c0, dn_sub_w4)]
+                    yl = y_lo_vmem[:, pl.ds(c0, dn_sub_w4)]
+                    delta = jax.lax.dot(s_bf16, yh, preferred_element_type=jnp.float32) + jax.lax.dot(
+                        s_bf16, yl, preferred_element_type=jnp.float32
                     )
                     acc_out_vmem[tb, :, pl.ds(c0, dn_sub_w4)] = (
                         acc_out_vmem[tb, :, pl.ds(c0, dn_sub_w4)] + delta
@@ -1106,30 +1369,41 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
 
         @pl.when(has_any)
         def _run_active():
-            # Kick off first hot or cold DMAs BEFORE zeroing `acc_out_vmem`!
+            # Queue first 3 hot (or 3 cold) expert DMAs BEFORE prologue quantization & output zeroing!
             @pl.when(my_hot > jnp.int32(0))
             def _kick_h():
-                eh0 = u_exp_s[tc]
-                _start_h_gu(0, eh0)
-                _start_h_dn(0, eh0)
+                for p_i in range(n_w_slots):
 
-                @pl.when(my_hot > jnp.int32(1))
-                def _kick_h1():
-                    eh1 = u_exp_s[jnp.int32(2) + tc]
-                    _start_h_gu(1, eh1)
-                    _start_h_dn(1, eh1)
+                    @pl.when(jnp.int32(p_i) < my_hot)
+                    def _kh(p_i=p_i):
+                        eh = u_exp_s[jnp.int32(2 * p_i) + tc]
+                        _start_h_gu(jnp.int32(p_i), eh)
+                        _start_h_dn(jnp.int32(p_i), eh)
 
             @pl.when((my_hot == jnp.int32(0)) & (my_cold > jnp.int32(0)))
             def _kick_c():
-                ec0 = u_exp_s[n_hot_v + tc] - jnp.int32(e_hot)
-                _start_c_gu(0, ec0)
-                _start_c_dn(0, ec0)
+                for p_i in range(n_w_slots):
 
-                @pl.when(my_cold > jnp.int32(1))
-                def _kick_c1():
-                    ec1 = u_exp_s[n_hot_v + jnp.int32(2) + tc] - jnp.int32(e_hot)
-                    _start_c_gu(1, ec1)
-                    _start_c_dn(1, ec1)
+                    @pl.when(jnp.int32(p_i) < my_cold)
+                    def _kc(p_i=p_i):
+                        ec = u_exp_s[n_hot_v + jnp.int32(2 * p_i) + tc] - jnp.int32(e_hot)
+                        _start_c_gu(jnp.int32(p_i), ec)
+                        _start_c_dn(jnp.int32(p_i), ec)
+
+            if use_prologue_quant:
+                _vmem_quantize_prologue_hot_cold(
+                    xr_bf16_in,
+                    h64_v,
+                    xr_hot_i8_scr,
+                    x_hot_sc_row_scr,
+                    xr_cold_i8_scr,
+                    x_cold_sc_row_scr,
+                    n_cold_v,
+                    bm=bm,
+                    g_blk=g_pad,
+                    k_dim=k_dim,
+                    q_bn=q_bn,
+                )
 
             def _zero_tb(tb, _):
                 z_out = jnp.zeros((b_t, dn_sub_w4), dtype=jnp.float32)
@@ -1139,26 +1413,28 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
 
             jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_t_blks), _zero_tb, None)
 
-            # Phase A: Hot W4 experts
+            xr_hot_use = xr_hot_i8_scr if use_prologue_quant else xr_hot_i8_in
+            xr_cold_use = xr_cold_i8_scr if use_prologue_quant else xr_cold_i8_in
+
+            # Phase A: Hot W4 experts (3-slot ring + early cold[0..2] prefetch)
             @pl.when(my_hot > jnp.int32(0))
             def _hot_phase():
-                def _hot_step(st, _):
+                def _hot_step(st, sl):
                     u_idx = st * jnp.int32(2) + tc
                     eid = u_exp_s[u_idx]
                     e_start = u_start_s[u_idx]
                     e_cnt = u_cnt_s[u_idx]
                     n_sub = jnp.maximum((e_cnt + jnp.int32(bm - 1)) >> jnp.int32(bm_shift), jnp.int32(1))
-                    sl = st & jnp.int32(1)
-                    has_next2 = (st + jnp.int32(2)) < my_hot
-                    next2_u = jnp.minimum((st + jnp.int32(2)) * jnp.int32(2) + tc, jnp.int32(max_uniq - 1))
+                    has_next_w = (st + jnp.int32(n_w_slots)) < my_hot
+                    next_u = jnp.minimum((st + jnp.int32(n_w_slots)) * jnp.int32(2) + tc, jnp.int32(max_uniq - 1))
 
                     _wait_h_gu(sl, eid)
 
                     def _sub_h(sub_idx, _):
                         row_off = sub_idx << jnp.int32(bm_shift)
                         is_last = sub_idx == (n_sub - jnp.int32(1))
-                        tok_row_2x, row_xsc, row_rw, n_act_tb = _gather_subtile(
-                            e_start + row_off, e_cnt - row_off, xr_hot_i8, x_hot_sc_s
+                        tok_row_2d, row_xsc, row_rw, n_act_tb = _gather_subtile(
+                            e_start + row_off, e_cnt - row_off, xr_hot_use, x_hot_sc_s, x_hot_sc_row_scr
                         )
                         acc_gu = _tp4_accum_gu_w4a8_colsplit_streamed(
                             sub_x_i8_vmem,
@@ -1179,22 +1455,20 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
                             situ_linear_beta=situ_linear_beta,
                         )
 
-                        @pl.when(is_last & has_next2)
+                        @pl.when(is_last & has_next_w)
                         def _ph_gu():
-                            _start_h_gu(sl, u_exp_s[next2_u])
+                            _start_h_gu(sl, u_exp_s[next_u])
 
-                        # Overlap cold[0] (and cold[1]) prefetch with last 1-2 hot experts!
+                        # Overlap cold[0..2] prefetch during the last hot expert!
                         @pl.when(is_last & (st + jnp.int32(1) == my_hot) & (my_cold > jnp.int32(0)))
-                        def _pc0_early():
-                            ec0 = u_exp_s[n_hot_v + tc] - jnp.int32(e_hot)
-                            _start_c_gu(0, ec0)
-                            _start_c_dn(0, ec0)
+                        def _pc_early():
+                            for p_i in range(n_w_slots):
 
-                            @pl.when(my_cold > jnp.int32(1))
-                            def _pc1_early():
-                                ec1 = u_exp_s[n_hot_v + jnp.int32(2) + tc] - jnp.int32(e_hot)
-                                _start_c_gu(1, ec1)
-                                _start_c_dn(1, ec1)
+                                @pl.when(jnp.int32(p_i) < my_cold)
+                                def _pc_k(p_i=p_i):
+                                    ec = u_exp_s[n_hot_v + jnp.int32(2 * p_i) + tc] - jnp.int32(e_hot)
+                                    _start_c_gu(jnp.int32(p_i), ec)
+                                    _start_c_dn(jnp.int32(p_i), ec)
 
                         hi8, hsc = _tp4_quantize_vmem_i8(hf)
                         srw = hsc * row_rw
@@ -1220,40 +1494,42 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
                             )
                             y_hi = y_sub.astype(jnp.bfloat16)
                             y_lo = (y_sub - y_hi.astype(jnp.float32)).astype(jnp.bfloat16)
-                            y_hilo_vmem[:, pl.ds(c0, dn_sub_w4)] = jnp.concatenate([y_hi, y_lo], axis=0)
+                            y_hi_vmem[:, pl.ds(c0, dn_sub_w4)] = y_hi
+                            y_lo_vmem[:, pl.ds(c0, dn_sub_w4)] = y_lo
 
-                        @pl.when(is_last & has_next2)
+                        @pl.when(is_last & has_next_w)
                         def _ph_dn():
-                            _start_h_dn(sl, u_exp_s[next2_u])
+                            _start_h_dn(sl, u_exp_s[next_u])
 
-                        _scatter_y_hilo(tok_row_2x, n_act_tb)
+                        _scatter_y_hilo(tok_row_2d, n_act_tb)
                         return None
 
                     jax.lax.fori_loop(jnp.int32(0), n_sub, _sub_h, None)
-                    return None
+                    return jnp.where(sl == jnp.int32(n_w_slots - 1), jnp.int32(0), sl + jnp.int32(1))
 
-                jax.lax.fori_loop(jnp.int32(0), my_hot, _hot_step, None)
+                jax.lax.fori_loop(jnp.int32(0), my_hot, _hot_step, jnp.int32(0))
 
-            # Phase B: Cold Odd-INT4 W3 experts into the SAME `acc_out_vmem`!
+            # Phase B: Cold Odd-INT4 W3 experts (3-slot ring + wide 1024/512 DN dots!)
             @pl.when(my_cold > jnp.int32(0))
             def _cold_phase():
-                def _cold_step(st, _):
+                def _cold_step(st, sl):
                     u_idx = n_hot_v + st * jnp.int32(2) + tc
                     eid = u_exp_s[u_idx] - jnp.int32(e_hot)
                     e_start = u_start_s[u_idx]
                     e_cnt = u_cnt_s[u_idx]
                     n_sub = jnp.maximum((e_cnt + jnp.int32(bm - 1)) >> jnp.int32(bm_shift), jnp.int32(1))
-                    sl = st & jnp.int32(1)
-                    has_next2 = (st + jnp.int32(2)) < my_cold
-                    next2_u = jnp.minimum(n_hot_v + (st + jnp.int32(2)) * jnp.int32(2) + tc, jnp.int32(max_uniq - 1))
+                    has_next_w = (st + jnp.int32(n_w_slots)) < my_cold
+                    next_u = jnp.minimum(
+                        n_hot_v + (st + jnp.int32(n_w_slots)) * jnp.int32(2) + tc, jnp.int32(max_uniq - 1)
+                    )
 
                     _wait_c_gu(sl, eid)
 
                     def _sub_c(sub_idx, _):
                         row_off = sub_idx << jnp.int32(bm_shift)
                         is_last = sub_idx == (n_sub - jnp.int32(1))
-                        tok_row_2x, row_xsc, row_rw, n_act_tb = _gather_subtile(
-                            e_start + row_off, e_cnt - row_off, xr_cold_i8, x_cold_sc_s
+                        tok_row_2d, row_xsc, row_rw, n_act_tb = _gather_subtile(
+                            e_start + row_off, e_cnt - row_off, xr_cold_use, x_cold_sc_s, x_cold_sc_row_scr
                         )
                         acc_gu = _tp4_accum_gu_odd4_colsplit_streamed(
                             sub_x_i8_vmem,
@@ -1273,9 +1549,9 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
                             situ_linear_beta=situ_linear_beta,
                         )
 
-                        @pl.when(is_last & has_next2)
+                        @pl.when(is_last & has_next_w)
                         def _pc_gu():
-                            _start_c_gu(sl, u_exp_s[next2_u] - jnp.int32(e_hot))
+                            _start_c_gu(sl, u_exp_s[next_u] - jnp.int32(e_hot))
 
                         hf_rot = _vmem_block_fwht_64_bf16(hf, h64_v, n_groups_i=n_groups_i_w3)
                         hi8, hsc = _tp4_quantize_vmem_i8(hf_rot)
@@ -1285,34 +1561,37 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
                         def _wc_dn():
                             _wait_c_dn(sl, eid)
 
-                        for b512 in range(n_dn_blk512):
-                            c0 = b512 * 512
+                        for b_start, n_b512 in dn_odd4_plan:
+                            c0 = b_start * 512
+                            cw = n_b512 * 512
                             y_sub = (
-                                _tp4_accum_dn_odd4_chunk512(
+                                _tp4_accum_dn_odd4_chunks(
                                     hi8,
                                     c_dn_vmem.at[sl],
                                     c_dns_vmem.at[sl],
                                     bm=bm,
-                                    block512_start=b512,
+                                    block512_start=b_start,
+                                    n_blocks512=n_b512,
                                     n_groups_i=n_groups_i_w3,
                                 )
                                 * srw
                             )
                             y_hi = y_sub.astype(jnp.bfloat16)
                             y_lo = (y_sub - y_hi.astype(jnp.float32)).astype(jnp.bfloat16)
-                            y_hilo_vmem[:, pl.ds(c0, 512)] = jnp.concatenate([y_hi, y_lo], axis=0)
+                            y_hi_vmem[:, pl.ds(c0, cw)] = y_hi
+                            y_lo_vmem[:, pl.ds(c0, cw)] = y_lo
 
-                        @pl.when(is_last & has_next2)
+                        @pl.when(is_last & has_next_w)
                         def _pc_dn():
-                            _start_c_dn(sl, u_exp_s[next2_u] - jnp.int32(e_hot))
+                            _start_c_dn(sl, u_exp_s[next_u] - jnp.int32(e_hot))
 
-                        _scatter_y_hilo(tok_row_2x, n_act_tb)
+                        _scatter_y_hilo(tok_row_2d, n_act_tb)
                         return None
 
                     jax.lax.fori_loop(jnp.int32(0), n_sub, _sub_c, None)
-                    return None
+                    return jnp.where(sl == jnp.int32(n_w_slots - 1), jnp.int32(0), sl + jnp.int32(1))
 
-                jax.lax.fori_loop(jnp.int32(0), my_cold, _cold_step, None)
+                jax.lax.fori_loop(jnp.int32(0), my_cold, _cold_step, jnp.int32(0))
 
             def _flush_tb(tb, _):
                 for sub in range(n_dn_sub_w4):
@@ -1340,74 +1619,147 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
         cparams_kw["vmem_limit_bytes"] = 48 * 1024 * 1024
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    with _fused_interpret_mesh_ctx():
-        y2_4d = pl.pallas_call(
-            _kfn_fused_dedup_vmem,
-            out_shape=jax.ShapeDtypeStruct((2, n_t_blks, b_t, d_dim), jnp.float32),
-            grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=8,
-                grid=(2,),
-                in_specs=[
-                    pl.BlockSpec((g_pad, k_dim), lambda tc, *_: (0, 0)),
-                    pl.BlockSpec((g_pad, k_dim), lambda tc, *_: (0, 0)),
-                    pl.BlockSpec((64, 64), lambda tc, *_: (0, 0)),
-                    hbm,
-                    hbm,
-                    hbm,
-                    hbm,
-                    hbm,
-                    hbm,
-                    hbm,
-                    hbm,
-                ],
-                out_specs=pl.BlockSpec((1, n_t_blks, b_t, d_dim), lambda tc, *_: (tc, 0, 0, 0)),
-                scratch_shapes=[
-                    pltpu.VMEM((2, k_dim, two_i), jnp.int4),
-                    pltpu.VMEM((2, h_gu_sc_rows, two_i), h_gu_sc.dtype),
-                    pltpu.VMEM((2, i_loc, d_dim), jnp.int4),
-                    pltpu.VMEM((2, h_dn_sc_rows, d_dim), h_dn_sc.dtype),
-                    pltpu.VMEM((2, k_gu_u32_rows, two_i), jnp.uint32),
-                    pltpu.VMEM((2, c_gu_sc_rows, two_i), c_gu_sc.dtype),
-                    pltpu.VMEM((2, k_dn_u32_rows, d_dn_u32_cols), jnp.uint32),
-                    pltpu.VMEM((2, c_dn_sc_rows, d_dim), c_dn_sc.dtype),
-                    pltpu.VMEM((bm, k_dim), jnp.int8),
-                    pltpu.VMEM((2 * bm, d_dim), jnp.bfloat16),
-                    pltpu.VMEM((n_t_blks, b_t, d_dim), jnp.float32),
-                    pltpu.SMEM((bm + 1,), jnp.int32),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                ],
-            ),
-            compiler_params=pltpu.CompilerParams(**cparams_kw),
-            interpret=is_interp,
-            name="inkling2_v5p_mixed_w3w4_odd4_dedup_vmem_tp4",
-        )(
-            u_exp,
-            u_start,
-            u_cnt,
-            sorted_tok,
-            sorted_rw,
-            x_hot_sc_pad,
-            x_cold_sc_pad,
-            meta,
-            x_hot_i8_pad,
-            x_cold_i8_pad,
-            h64_bf16,
-            h_gu_i4,
-            h_gu_sc,
-            h_dn_i4,
-            h_dn_sc,
-            c_gu_u32,
-            c_gu_sc,
-            c_dn_u32,
-            c_dn_sc,
-        )
+    common_ring_scratch = [
+        pltpu.VMEM((n_w_slots, k_dim, two_i), jnp.int4),
+        pltpu.VMEM((n_w_slots, h_gu_sc_rows, two_i), h_gu_sc.dtype),
+        pltpu.VMEM((n_w_slots, i_loc, d_dim), jnp.int4),
+        pltpu.VMEM((n_w_slots, h_dn_sc_rows, d_dim), h_dn_sc.dtype),
+        pltpu.VMEM((n_w_slots, k_gu_u32_rows, two_i), jnp.uint32),
+        pltpu.VMEM((n_w_slots, c_gu_sc_rows, two_i), c_gu_sc.dtype),
+        pltpu.VMEM((n_w_slots, k_dn_u32_rows, d_dn_u32_cols), jnp.uint32),
+        pltpu.VMEM((n_w_slots, c_dn_sc_rows, d_dim), c_dn_sc.dtype),
+    ]
+    common_tail_scratch = [
+        pltpu.VMEM((bm, k_dim), jnp.int8),
+        pltpu.VMEM((bm, d_dim), jnp.bfloat16),
+        pltpu.VMEM((bm, d_dim), jnp.bfloat16),
+        pltpu.VMEM((n_t_blks, b_t, d_dim), jnp.float32),
+        pltpu.SMEM((bm + 1,), jnp.int32),
+        pltpu.SemaphoreType.DMA((n_w_slots,)),
+        pltpu.SemaphoreType.DMA((n_w_slots,)),
+        pltpu.SemaphoreType.DMA((n_w_slots,)),
+        pltpu.SemaphoreType.DMA((n_w_slots,)),
+        pltpu.SemaphoreType.DMA((n_w_slots,)),
+        pltpu.SemaphoreType.DMA((n_w_slots,)),
+        pltpu.SemaphoreType.DMA((n_w_slots,)),
+        pltpu.SemaphoreType.DMA((n_w_slots,)),
+    ]
+
+    if use_prologue_quant:
+        def _kfn_pq(
+            u_exp_s, u_start_s, u_cnt_s, sorted_tok_s, sorted_rw_s, meta_s,
+            xr_bf16, h64_ref,
+            h_gu_hbm, h_gus_hbm, h_dn_hbm, h_dns_hbm,
+            c_gu_hbm, c_gus_hbm, c_dn_hbm, c_dns_hbm,
+            orf,
+            h_gu_vmem, h_gus_vmem, h_dn_vmem, h_dns_vmem,
+            c_gu_vmem, c_gus_vmem, c_dn_vmem, c_dns_vmem,
+            xr_hot_i8_scr, x_hot_sc_row_scr, xr_cold_i8_scr, x_cold_sc_row_scr,
+            sub_x_i8_vmem, y_hi_vmem, y_lo_vmem, acc_out_vmem, act_tb_s,
+            sem_h_gu_w, sem_h_gu_s, sem_h_dn_w, sem_h_dn_s,
+            sem_c_gu_w, sem_c_gu_s, sem_c_dn_w, sem_c_dn_s,
+        ):
+            _run_dedup_body(
+                u_exp_s, u_start_s, u_cnt_s, sorted_tok_s, sorted_rw_s, None, None, meta_s,
+                xr_bf16, None, None, h64_ref,
+                h_gu_hbm, h_gus_hbm, h_dn_hbm, h_dns_hbm,
+                c_gu_hbm, c_gus_hbm, c_dn_hbm, c_dns_hbm,
+                orf,
+                h_gu_vmem, h_gus_vmem, h_dn_vmem, h_dns_vmem,
+                c_gu_vmem, c_gus_vmem, c_dn_vmem, c_dns_vmem,
+                xr_hot_i8_scr, x_hot_sc_row_scr, xr_cold_i8_scr, x_cold_sc_row_scr,
+                sub_x_i8_vmem, y_hi_vmem, y_lo_vmem, acc_out_vmem, act_tb_s,
+                sem_h_gu_w, sem_h_gu_s, sem_h_dn_w, sem_h_dn_s,
+                sem_c_gu_w, sem_c_gu_s, sem_c_dn_w, sem_c_dn_s,
+            )
+
+        with _fused_interpret_mesh_ctx():
+            y2_4d = pl.pallas_call(
+                _kfn_pq,
+                out_shape=jax.ShapeDtypeStruct((2, n_t_blks, b_t, d_dim), jnp.float32),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=6,
+                    grid=(2,),
+                    in_specs=[
+                        pl.BlockSpec((g_pad, k_dim), lambda tc, *_: (0, 0)),
+                        pl.BlockSpec((64, 64), lambda tc, *_: (0, 0)),
+                        hbm, hbm, hbm, hbm, hbm, hbm, hbm, hbm,
+                    ],
+                    out_specs=pl.BlockSpec((1, n_t_blks, b_t, d_dim), lambda tc, *_: (tc, 0, 0, 0)),
+                    scratch_shapes=(
+                        common_ring_scratch
+                        + [
+                            pltpu.VMEM((g_pad, k_dim), jnp.int8),
+                            pltpu.VMEM((bm, 128), jnp.float32),
+                            pltpu.VMEM((g_pad, k_dim), jnp.int8),
+                            pltpu.VMEM((bm, 128), jnp.float32),
+                        ]
+                        + common_tail_scratch
+                    ),
+                ),
+                compiler_params=pltpu.CompilerParams(**cparams_kw),
+                cost_estimate=cost_est_dedup,
+                interpret=is_interp,
+                name="inkling2_v5p_mixed_w3w4_odd4_dedup_vmem_pq_tp4",
+            )(
+                u_exp, u_start, u_cnt, sorted_tok, sorted_rw, meta,
+                x_bf_pad, h64_bf16,
+                h_gu_i4, h_gu_sc, h_dn_i4, h_dn_sc,
+                c_gu_u32, c_gu_sc, c_dn_u32, c_dn_sc,
+            )
+    else:
+        def _kfn_xlaq(
+            u_exp_s, u_start_s, u_cnt_s, sorted_tok_s, sorted_rw_s, x_hot_sc_s, x_cold_sc_s, meta_s,
+            xr_hot_i8, xr_cold_i8, h64_ref,
+            h_gu_hbm, h_gus_hbm, h_dn_hbm, h_dns_hbm,
+            c_gu_hbm, c_gus_hbm, c_dn_hbm, c_dns_hbm,
+            orf,
+            h_gu_vmem, h_gus_vmem, h_dn_vmem, h_dns_vmem,
+            c_gu_vmem, c_gus_vmem, c_dn_vmem, c_dns_vmem,
+            sub_x_i8_vmem, y_hi_vmem, y_lo_vmem, acc_out_vmem, act_tb_s,
+            sem_h_gu_w, sem_h_gu_s, sem_h_dn_w, sem_h_dn_s,
+            sem_c_gu_w, sem_c_gu_s, sem_c_dn_w, sem_c_dn_s,
+        ):
+            _run_dedup_body(
+                u_exp_s, u_start_s, u_cnt_s, sorted_tok_s, sorted_rw_s, x_hot_sc_s, x_cold_sc_s, meta_s,
+                None, xr_hot_i8, xr_cold_i8, h64_ref,
+                h_gu_hbm, h_gus_hbm, h_dn_hbm, h_dns_hbm,
+                c_gu_hbm, c_gus_hbm, c_dn_hbm, c_dns_hbm,
+                orf,
+                h_gu_vmem, h_gus_vmem, h_dn_vmem, h_dns_vmem,
+                c_gu_vmem, c_gus_vmem, c_dn_vmem, c_dns_vmem,
+                None, None, None, None,
+                sub_x_i8_vmem, y_hi_vmem, y_lo_vmem, acc_out_vmem, act_tb_s,
+                sem_h_gu_w, sem_h_gu_s, sem_h_dn_w, sem_h_dn_s,
+                sem_c_gu_w, sem_c_gu_s, sem_c_dn_w, sem_c_dn_s,
+            )
+
+        with _fused_interpret_mesh_ctx():
+            y2_4d = pl.pallas_call(
+                _kfn_xlaq,
+                out_shape=jax.ShapeDtypeStruct((2, n_t_blks, b_t, d_dim), jnp.float32),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=8,
+                    grid=(2,),
+                    in_specs=[
+                        pl.BlockSpec((g_pad, k_dim), lambda tc, *_: (0, 0)),
+                        pl.BlockSpec((g_pad, k_dim), lambda tc, *_: (0, 0)),
+                        pl.BlockSpec((64, 64), lambda tc, *_: (0, 0)),
+                        hbm, hbm, hbm, hbm, hbm, hbm, hbm, hbm,
+                    ],
+                    out_specs=pl.BlockSpec((1, n_t_blks, b_t, d_dim), lambda tc, *_: (tc, 0, 0, 0)),
+                    scratch_shapes=common_ring_scratch + common_tail_scratch,
+                ),
+                compiler_params=pltpu.CompilerParams(**cparams_kw),
+                cost_estimate=cost_est_dedup,
+                interpret=is_interp,
+                name="inkling2_v5p_mixed_w3w4_odd4_dedup_vmem_tp4",
+            )(
+                u_exp, u_start, u_cnt, sorted_tok, sorted_rw, x_hot_sc_pad, x_cold_sc_pad, meta,
+                x_hot_i8_pad, x_cold_i8_pad, h64_bf16,
+                h_gu_i4, h_gu_sc, h_dn_i4, h_dn_sc,
+                c_gu_u32, c_gu_sc, c_dn_u32, c_dn_sc,
+            )
 
     y2 = y2_4d.reshape(2, t_pad, d_dim)
     out_loc = (y2[0] + y2[1])[:n_tok].astype(jnp.bfloat16)
@@ -1902,6 +2254,8 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
     axis_name: str | None = "tp",
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
+    x_padded8: jax.Array | None = None,
+    return_padded8: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
     """Single Dual-TC fused Hot-W4 + Cold-Odd4 prefill kernel (`T > 256`, `T=2048`!).
@@ -1985,6 +2339,7 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
     h64_bf16 = get_h64_sign_bf16()
     xsc_hbm = tile_x_sc.astype(jnp.float32)[:, :, None] + jnp.zeros((1, 1, 128), dtype=jnp.float32)
     rw_hbm = tile_rw_f32.astype(jnp.float32)[:, :, None] + jnp.zeros((1, 1, 128), dtype=jnp.float32)
+    n_h_slots = 3
     n_c_slots = 3
     is_interp = bool(interpret) or _is_tpu_interpret_mode(False)
 
@@ -2114,10 +2469,10 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
         def _wait_yt(buf, ti):
             pltpu.make_async_copy(y_buf.at[buf], y_hbm.at[ti], yt_sem.at[buf]).wait()
 
-        # Pre-kick first 2 hot experts (or first 3 cold experts if no hot experts)
+        # Pre-kick first 3 hot experts (or first 3 cold experts if no hot experts)
         @pl.when(my_hot > jnp.int32(0))
         def _pref_h_init():
-            for p_i in range(2):
+            for p_i in range(n_h_slots):
 
                 @pl.when(jnp.int32(p_i) < my_hot)
                 def _ph(p_i=p_i):
@@ -2138,12 +2493,11 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
         y_state_s[0] = jnp.int32(-1)
         y_state_s[1] = jnp.int32(0)
 
-        # Phase A: Hot W4 experts
+        # Phase A: Hot W4 experts (3-slot weight ring!)
         @pl.when(my_hot > jnp.int32(0))
         def _run_hot_phase():
             def _h_step(st, carry):
-                y_prev_ti, y_prev_buf = carry
-                sl = st & jnp.int32(1)
+                sl, y_prev_ti, y_prev_buf = carry
                 eid = _h_eid(st)
                 t0 = _h_t0(st)
                 cnt = _h_cnt(st)
@@ -2225,16 +2579,17 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
                     jnp.int32(0), cnt, _h_tile, (jnp.int32(0), y_prev_ti, y_prev_buf, jnp.int32(0))
                 )
 
-                @pl.when(st + jnp.int32(2) < my_hot)
+                @pl.when(st + jnp.int32(n_h_slots) < my_hot)
                 def _pref_h_nxt():
-                    e_nxt = _h_eid(st + jnp.int32(2))
+                    e_nxt = _h_eid(st + jnp.int32(n_h_slots))
                     _start_h_gu(sl, e_nxt)
                     _start_h_dn(sl, e_nxt)
 
-                return (y_prev_ti, y_prev_buf)
+                next_sl = jnp.where(sl == jnp.int32(n_h_slots - 1), jnp.int32(0), sl + jnp.int32(1))
+                return (next_sl, y_prev_ti, y_prev_buf)
 
-            out_ti, out_buf = jax.lax.fori_loop(
-                jnp.int32(0), my_hot, _h_step, (y_state_s[0], y_state_s[1])
+            _, out_ti, out_buf = jax.lax.fori_loop(
+                jnp.int32(0), my_hot, _h_step, (jnp.int32(0), y_state_s[0], y_state_s[1])
             )
             y_state_s[0] = out_ti
             y_state_s[1] = out_buf
@@ -2341,6 +2696,17 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
     if not is_interp:
         cparams_kw["vmem_limit_bytes"] = 48 * 1024 * 1024
 
+    est_rows_pf = n_tok * k_top
+    avg_exp_bytes_pf = int(
+        0.6 * ((k_dim * two_i // 2) + (h_gu_sc_rows * two_i * 2) + (i_loc * d_dim // 2) + (h_dn_sc_rows * d_dim * 2))
+        + 0.4 * ((k_gu_u32_rows * two_i * 4) + (c_gu_sc_rows * two_i * 2) + (k_dn_u32_rows * d_dn_u32_cols * 4) + (c_dn_sc_rows * d_dim * 2))
+    )
+    cost_est_pf = pl.CostEstimate(
+        flops=int(2 * est_rows_pf * (k_dim * two_i + i_loc * d_dim)),
+        transcendentals=int(3 * est_rows_pf * i_loc),
+        bytes_accessed=int(e_tot * avg_exp_bytes_pf + est_rows_pf * (k_dim + d_dim * 2)),
+    )
+
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     with _fused_interpret_mesh_ctx():
         tile_out = pl.pallas_call(
@@ -2365,10 +2731,10 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
                 ],
                 out_specs=hbm,
                 scratch_shapes=[
-                    pltpu.VMEM((2, k_dim, two_i), jnp.int4),
-                    pltpu.VMEM((2, h_gu_sc_rows, two_i), h_gu_sc.dtype),
-                    pltpu.VMEM((2, i_loc, d_dim), jnp.int4),
-                    pltpu.VMEM((2, h_dn_sc_rows, d_dim), h_dn_sc.dtype),
+                    pltpu.VMEM((n_h_slots, k_dim, two_i), jnp.int4),
+                    pltpu.VMEM((n_h_slots, h_gu_sc_rows, two_i), h_gu_sc.dtype),
+                    pltpu.VMEM((n_h_slots, i_loc, d_dim), jnp.int4),
+                    pltpu.VMEM((n_h_slots, h_dn_sc_rows, d_dim), h_dn_sc.dtype),
                     pltpu.VMEM((n_c_slots, k_gu_u32_rows, two_i), jnp.uint32),
                     pltpu.VMEM((n_c_slots, c_gu_sc_rows, two_i), c_gu_sc.dtype),
                     pltpu.VMEM((n_c_slots, k_dn_u32_rows, d_dn_u32_cols), jnp.uint32),
@@ -2378,10 +2744,10 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
                     pltpu.VMEM((2, bm, 128), jnp.float32),
                     pltpu.VMEM((2, bm, d_dim), jnp.bfloat16),
                     pltpu.SMEM((2,), jnp.int32),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((n_h_slots,)),
+                    pltpu.SemaphoreType.DMA((n_h_slots,)),
+                    pltpu.SemaphoreType.DMA((n_h_slots,)),
+                    pltpu.SemaphoreType.DMA((n_h_slots,)),
                     pltpu.SemaphoreType.DMA((n_c_slots,)),
                     pltpu.SemaphoreType.DMA((n_c_slots,)),
                     pltpu.SemaphoreType.DMA((n_c_slots,)),
@@ -2393,6 +2759,7 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
                 ],
             ),
             compiler_params=pltpu.CompilerParams(**cparams_kw),
+            cost_estimate=cost_est_pf,
             interpret=is_interp,
             name="inkling2_v5p_mixed_w3w4_odd4_prefill_fused_tp4",
         )(
@@ -2436,6 +2803,8 @@ def mixed_w3w4_odd4_tp4_forward(
     axis_name: str | None = "tp",
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
+    x_padded8: jax.Array | None = None,
+    return_padded8: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
     """Unified high-speed Mixed W3/W4 Odd-INT4 dispatcher across `T=1..8`, `9..256`, and `>256`."""
@@ -2452,6 +2821,8 @@ def mixed_w3w4_odd4_tp4_forward(
             axis_name=axis_name,
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
+            x_padded8=x_padded8,
+            return_padded8=return_padded8,
             interpret=interpret,
         )
     if n_tok <= 256:

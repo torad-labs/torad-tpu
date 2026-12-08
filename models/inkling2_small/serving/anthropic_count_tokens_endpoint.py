@@ -312,11 +312,26 @@ def _normalize_tools(value: Any) -> _Tools:
     return normalized or None
 
 
-def _effort(value: Any) -> str:
-    effort = _required_text(value, "reasoning effort").strip().lower()
-    if effort not in INKLING2_EFFORT_MAP:
+def _effort(value: Any) -> str | float:
+    from models.inkling2_small.serving.chat_format import coerce_effort_value
+
+    res = coerce_effort_value(value, strict_named=True)
+    if res is None:
         raise ValueError("unsupported reasoning effort")
-    return effort
+    return res
+
+
+def _extract_output_config_effort(container: Any) -> str | float | None:
+    if not isinstance(container, Mapping):
+        return None
+    oc = container.get("output_config")
+    if oc is None:
+        return None
+    if not isinstance(oc, Mapping):
+        raise ValueError("output_config must be an object")
+    if oc.get("effort") is None:
+        return None
+    return _effort(oc["effort"])
 
 
 def _normalize_effort(body: Mapping[str, Any]) -> str | None:
@@ -352,8 +367,17 @@ def _normalize_effort(body: Mapping[str, Any]) -> str | None:
             effort = "high"
         else:
             effort = "max"
+    from models.inkling2_small.serving.chat_format import extract_current_turn_output_config_effort
+
+    raw_msgs = body.get("messages")
+    msg_effort = extract_current_turn_output_config_effort(raw_msgs, strict_named=True)
+    top_oc_effort = _extract_output_config_effort(body)
+    if msg_effort is not None:
+        return msg_effort
     if body.get("reasoning_effort") is not None:
         return _effort(body["reasoning_effort"])
+    if top_oc_effort is not None and effort != "none":
+        return top_oc_effort
     return effort
 
 

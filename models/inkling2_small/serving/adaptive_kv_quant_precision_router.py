@@ -105,19 +105,21 @@ def _kv_mode_bytes_per_page(
     include_quest_bounds: bool,
 ) -> int:
     """Exact per-chip bytes per global KV page matching `compute_v3_hbm_kv_budget` 1:1."""
-    kv_dtype_bytes = 1.0 if kv_mode == "int8" else 0.5
+    kv_dtype_bytes = 1.0 if kv_mode == "int8" else (0.75 if kv_mode == "k8v4_for" else 0.5)
     kv_data_per_page = int(round(2 * num_global_layers * h_kv * page_size * head_dim * kv_dtype_bytes))
-    # 8-row aligned bf16 per-token scales for K and V
-    kv_scales_per_page = 2 * num_global_layers * h_kv * 8 * page_size * 2
+    sc_elems_per_page = int(page_size) if int(page_size) == 1024 else 8 * int(page_size)
+    # Compact 1x (8, 128) bf16 native tile scales when page_size == 1024 (else 8-row aligned)
+    kv_scales_per_page = 2 * num_global_layers * h_kv * sc_elems_per_page * 2
+    v_means_per_page = (num_global_layers * h_kv * 8 * head_dim * 2) if kv_mode == "k8v4_for" else 0
     # DSpark Layer-2 INT8 global paged pool aligned 1:1 with GlobalKVPoolV3
     dspark_kv_per_page = (
-        (2 * h_kv * page_size * head_dim + 2 * h_kv * 8 * page_size * 2)
+        (2 * h_kv * page_size * head_dim + 2 * h_kv * sc_elems_per_page * 2)
         if has_dspark
         else 0
     )
     # Optional Quest per-page bf16 (k_min, k_max) bounding boxes
     quest_bounds_per_page = (2 * num_global_layers * h_kv * head_dim * 2) if include_quest_bounds else 0
-    return kv_data_per_page + kv_scales_per_page + dspark_kv_per_page + quest_bounds_per_page
+    return kv_data_per_page + kv_scales_per_page + v_means_per_page + dspark_kv_per_page + quest_bounds_per_page
 
 
 def _hybrid_near_ring_bytes(

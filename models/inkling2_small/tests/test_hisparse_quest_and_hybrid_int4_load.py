@@ -451,8 +451,8 @@ def test_project_global_pages_matches_v5p_hbm_budget_and_quantifies_hybrid_int4_
     avail_base = int(b_int8["available_kv_bytes"])
     caps = kv_router_mod.compare_kv_mode_capacities(avail_base, max_slots=32, has_dspark=True)
 
-    assert caps["int8"].bytes_per_page == b_int8["bytes_per_page"] == 5_308_416
-    assert caps["hybrid_int4"].bytes_per_page == b_hyb["bytes_per_page"] == 3_211_264
+    assert caps["int8"].bytes_per_page == b_int8["bytes_per_page"] == 4_792_320
+    assert caps["hybrid_int4"].bytes_per_page == b_hyb["bytes_per_page"] == 2_695_168
     assert caps["hybrid_int4"].hybrid_near_ring_bytes == 281_419_776
     assert caps["int8"].projected_pages == b_int8["recommended_pages"]
     assert caps["hybrid_int4"].projected_pages == b_hyb["recommended_pages"]

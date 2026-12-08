@@ -188,13 +188,31 @@ def _rescale(stats, lane_max):
     return acc * alpha, m_new, l * alpha
 
 
+def _sc_halves_256(sc_ref_2d, off: int) -> tuple[jax.Array, jax.Array]:
+    """Load two `(1, 128)` fp32 scale halves for `[off : off + 256]` from `(8, 128)` or `(8, P)` VMEM."""
+    if sc_ref_2d.shape[-1] == 128:
+        full = sc_ref_2d[:, :].astype(jnp.float32)  # Single (8, 128) tile: VMEM -> 1 VREG
+        r0 = off // 128
+        return full[r0 : r0 + 1, :], full[r0 + 1 : r0 + 2, :]
+    s = sc_ref_2d[0:1, off : off + 256].astype(jnp.float32)
+    return s[:, :128], s[:, 128:]
+
+
+def _sc_row_256(sc_ref_2d, off: int) -> jax.Array:
+    """Load `(1, 256)` fp32 scales for `[off : off + 256]` from `(8, 128)` or `(8, P)` VMEM."""
+    if sc_ref_2d.shape[-1] == 128:
+        s0, s1 = _sc_halves_256(sc_ref_2d, off)
+        return jnp.concatenate((s0, s1), axis=1)
+    return sc_ref_2d[0:1, off : off + 256].astype(jnp.float32)
+
+
 def _qk_far256(q, pool, slot, off, scale_log2):
     """Load a single aligned 256x128 RHS, even for a 512-token update."""
-    k_ref, ks_ref = pool[0], pool[2]  # VMEM: (slots, P, D), scales (slots, 8, P)
+    k_ref, ks_ref = pool[0], pool[2]  # VMEM: (slots, P, D), scales (slots, 8, 128|P)
     sl = slice(off, off + 256)  # Static token interval within a valid page
     k = k_ref[slot, sl, :].astype(jnp.bfloat16)  # VMEM -> VREG (256, 128)
     raw = _qk(q, k)  # (R, 256) fp32
-    ks = ks_ref[slot, 0:1, sl].astype(jnp.float32) * scale_log2  # (1, 256)
+    ks = _sc_row_256(ks_ref.at[slot], off) * scale_log2  # (1, 256)
     return raw * ks
 
 
@@ -214,7 +232,7 @@ def _qk_far256_i8(q_pair, pool, slot, off, scale_log2):
     if k.dtype == jnp.int4:
         k = k.astype(jnp.int8)
     raw = _qk_i8(q_i8, k).astype(jnp.float32)  # (R, 256) fp32
-    ks = ks_ref[slot, 0:1, sl].astype(jnp.float32)
+    ks = _sc_row_256(ks_ref.at[slot], off)
     return raw * (qsc * ks)
 
 
@@ -236,9 +254,9 @@ def _add_pv256(pool, slot, off, lg, stats):
     p1 = jnp.exp2(lg[:, 128:] - m)
     p_sum = p0 + p1
     mass = mass + p_sum  # Keep the lane sum deferred until the final page.
-    vs = vs_ref[slot, 0:1, sl].astype(jnp.float32)  # VMEM -> VREG (1, 256)
-    p = jnp.concatenate(((p0 * vs[:, :128]).astype(jnp.bfloat16),
-                         (p1 * vs[:, 128:]).astype(jnp.bfloat16)), axis=1)
+    vs0, vs1 = _sc_halves_256(vs_ref.at[slot], off)
+    p = jnp.concatenate(((p0 * vs0).astype(jnp.bfloat16),
+                         (p1 * vs1).astype(jnp.bfloat16)), axis=1)
     v = v_ref[slot, sl, :].astype(jnp.bfloat16)  # VMEM -> VREG (256, 128)
     acc = acc + _pv(p, v)
     if len(pool) == 5:
@@ -321,8 +339,13 @@ def _stage_half(ring, stage, slot, off, scale_log2):
     sl = slice(off, off + 512)
     k[slot, sl, :] = kr[slot, sl, :].astype(jnp.bfloat16)  # (512, 128)
     v[slot, sl, :] = vr[slot, sl, :].astype(jnp.bfloat16)
-    ks[slot, :, sl] = ksr[slot, :, sl].astype(jnp.float32) * scale_log2  # (8, 512)
-    vs[slot, :, sl] = vsr[slot, :, sl].astype(jnp.float32)
+    if ksr.shape[-1] == 128:
+        if off == 0:
+            ks[slot, :, :] = ksr[slot, :, :].astype(jnp.float32) * scale_log2  # (8, 128)
+            vs[slot, :, :] = vsr[slot, :, :].astype(jnp.float32)
+    else:
+        ks[slot, :, sl] = ksr[slot, :, sl].astype(jnp.float32) * scale_log2  # (8, 512)
+        vs[slot, :, sl] = vsr[slot, :, sl].astype(jnp.float32)
 
 
 def _pair(ref, u):
@@ -530,10 +553,10 @@ def _near_chunk(ci, bank, near, k_rel_T_scr, q, r_blk, qp_lim, near_k_start,
     rel = rel * LOG2E
     pos0 = near_k_start + ci * 256 + jnp.arange(128, dtype=jnp.int32)[None, :]
     ok0, ok1 = pos0 < qp_lim, pos0 + 128 < qp_lim  # (R, 128) bool x2
-    ks = ks_ref[bank, page, 0:1, sl].astype(jnp.float32)  # (1, 256)
+    ks0_raw, ks1_raw = _sc_halves_256(ks_ref.at[bank, page], sub * 256)
     # Mask *before* products, not just after exp2. In particular 0 * NaN is NaN.
-    ks0 = jnp.where(ok0, ks[:, :128], 0.0) * scale_log2
-    ks1 = jnp.where(ok1, ks[:, 128:], 0.0) * scale_log2
+    ks0 = jnp.where(ok0, ks0_raw, 0.0) * scale_log2
+    ks1 = jnp.where(ok1, ks1_raw, 0.0) * scale_log2
     lg0 = jnp.where(ok0, raw[:, :128] * ks0 + rel[:, :128], NEG_INF)
     lg1 = jnp.where(ok1, raw[:, 128:] * ks1 + rel[:, 128:], NEG_INF)
     acc, m, mass = _rescale(state, jnp.maximum(lg0, lg1))
@@ -541,10 +564,10 @@ def _near_chunk(ci, bank, near, k_rel_T_scr, q, r_blk, qp_lim, near_k_start,
     p0 = jnp.where(ok0, jnp.exp2(lg0 - m), 0.0)
     p1 = jnp.where(ok1, jnp.exp2(lg1 - m), 0.0)
     p_sum = p0 + p1
-    vs = vs_ref[bank, page, 0:1, sl].astype(jnp.float32)  # VMEM -> VREG
+    vs0_raw, vs1_raw = _sc_halves_256(vs_ref.at[bank, page], sub * 256)
     p = jnp.concatenate((
-        (p0 * jnp.where(ok0, vs[:, :128], 0.0)).astype(jnp.bfloat16),
-        (p1 * jnp.where(ok1, vs[:, 128:], 0.0)).astype(jnp.bfloat16),
+        (p0 * jnp.where(ok0, vs0_raw, 0.0)).astype(jnp.bfloat16),
+        (p1 * jnp.where(ok1, vs1_raw, 0.0)).astype(jnp.bfloat16),
     ), axis=1)  # (R, 256) bf16
     v = v_ref[bank, page, sl, :].astype(jnp.bfloat16)  # (256, 128)
     acc = acc + _pv(p, v)
@@ -766,26 +789,30 @@ def _build_shared_far_cost_estimate(
     page_size: int,
     est_pages: int,
     kv_dtype: jnp.dtype,
+    scale_tile_elems: int | None = None,
 ) -> pl.CostEstimate:
     """Estimate the independent shared-prefix call for the XLA scheduler."""
     elem_b = _kv_elem_bytes(kv_dtype)
     kv_page_b = page_size * head_dim * elem_b
+    sc_elems = (8 * page_size) if scale_tile_elems is None else int(scale_tile_elems)
     flops = int(h_kv * est_pages * (4 * q_aligned * page_size * head_dim + 6 * q_aligned * page_size))
     trans = int(h_kv * est_pages * (q_aligned * page_size + q_aligned))
     bytes_acc = int(
-        h_kv * est_pages * (2 * kv_page_b + 2 * 8 * page_size * 2)
+        h_kv * est_pages * (2 * kv_page_b + 2 * sc_elems * 2)
         + h_kv * q_aligned * head_dim * 2
         + h_kv * q_aligned * (head_dim + 256) * 4
     )
     return pl.CostEstimate(flops=flops, transcendentals=trans, bytes_accessed=bytes_acc)
 
 
-def _build_fused_stage2_cost_estimate(bsz, h_kv, q_pad, head_dim, page_size, est_priv_pages, kv_dtype):
+def _build_fused_stage2_cost_estimate(
+    bsz, h_kv, q_pad, head_dim, page_size, est_priv_pages, kv_dtype, sc_bytes_per_tok: int = 4
+):
     """Scheduling estimate, not a page count: both kernels use SMEM counts."""
     rows = bsz * h_kv * q_pad
     tokens = (est_priv_pages + 2) * page_size
     flops = rows * (tokens * (4 * head_dim + 6) + 2 * head_dim * 2 * page_size)
-    kv_bytes = bsz * h_kv * tokens * (2 * head_dim * _kv_elem_bytes(kv_dtype) + 2 * 8 * 2)
+    kv_bytes = bsz * h_kv * tokens * (2 * head_dim * _kv_elem_bytes(kv_dtype) + sc_bytes_per_tok)
     io_bytes = rows * head_dim * (3 * 2 + 4 * 4) + 16 * 7168 * 2
     return pl.CostEstimate(flops=flops, transcendentals=rows * (tokens + 4),
                            bytes_accessed=kv_bytes + io_bytes)
@@ -795,7 +822,7 @@ def _ring_scratch(prefix, pools):
     """Static on-chip page buffers. Never allocate scratch from an SMEM length."""
     k, v, ks, vs = pools[:4]
     pd = (*prefix, BLOCKSPEC_PAGE_SIZE, HEAD_DIM)
-    sp = (*prefix, 8, BLOCKSPEC_PAGE_SIZE)
+    sp = (*prefix, *ks.shape[-2:])
     base = (pltpu.VMEM(pd, k.dtype), pltpu.VMEM(pd, v.dtype),
             pltpu.VMEM(sp, ks.dtype), pltpu.VMEM(sp, vs.dtype))
     if len(pools) == 5:
@@ -820,7 +847,8 @@ def _launch_shared_prefix_chunk(q_stacked, pools, bt_1, meta_1, *, scale_log2, e
                         memory_space=pltpu.MemorySpace.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     ps = (_SH_STAGE_PAGES, BLOCKSPEC_PAGE_SIZE, d)
-    ss = (_SH_STAGE_PAGES, 8, BLOCKSPEC_PAGE_SIZE)
+    sc_tile_2d = tuple(int(x) for x in pools[2].shape[-2:])
+    ss = (_SH_STAGE_PAGES, *sc_tile_2d)
     scratch = (*_ring_scratch((_SH_STAGE_PAGES,), pools),
                pltpu.VMEM(ps, jnp.bfloat16), pltpu.VMEM(ps, jnp.bfloat16),
                pltpu.VMEM(ss, jnp.float32), pltpu.VMEM(ss, jnp.float32),
@@ -843,7 +871,8 @@ def _launch_shared_prefix_chunk(q_stacked, pools, bt_1, meta_1, *, scale_log2, e
             disable_bounds_checks=(not _is_tpu_interpret_active()),
         ),
         cost_estimate=_build_shared_far_cost_estimate(
-            h_kv, n_aligned, d, BLOCKSPEC_PAGE_SIZE, est_pages, pools[0].dtype),
+            h_kv, n_aligned, d, BLOCKSPEC_PAGE_SIZE, est_pages, pools[0].dtype,
+            scale_tile_elems=sc_tile_2d[0] * sc_tile_2d[1]),
         name="inkling2_v5p_shared_prefix_far_for" if has_vm else "inkling2_v5p_shared_prefix_far",
     )(bt_1, meta_1, q_4d, *pools)
     # Keep m/l replicated; avoid a strided HBM column extract just to broadcast
@@ -953,7 +982,8 @@ def _fused_priv_far_and_near_single_qtile(
             disable_bounds_checks=(not _is_tpu_interpret_active()),
         ),
         cost_estimate=_build_fused_stage2_cost_estimate(
-            b, h, q_pad, d, BLOCKSPEC_PAGE_SIZE, max(1, f // 2), pools[0].dtype),
+            b, h, q_pad, d, BLOCKSPEC_PAGE_SIZE, max(1, f // 2), pools[0].dtype,
+            sc_bytes_per_tok=(4 if int(pools[2].shape[-1]) == 128 else 32)),
         name=k_name,
     )(far_bt_smem, seq_meta_smem, q_pos_smem, group(q_hb), group(acc_init),
       group(m_init_log2, NEG_INF), group(l_init), group(r_blk), rbw_pad_rev_T,
@@ -1031,6 +1061,13 @@ def _head_table(block_tables, h):
     return block_tables
 
 
+def _flat_page_scales_3d(sc_4d: jax.Array, page_size: int) -> jax.Array:
+    """Normalize `(num_pages, H_kv, 8, 128)` or `(num_pages, H_kv, 8, P)` into `(num_pages, H_kv, P)`."""
+    if sc_4d.shape[-2] * sc_4d.shape[-1] == page_size:
+        return sc_4d.reshape(*sc_4d.shape[:-2], page_size)
+    return sc_4d[..., 0, :]
+
+
 def _singleton_far(q_h, pools, bt, counts, scale_log2, v_means_4d=None):
     """No-while XLA path for a single query sequence and KV head.
 
@@ -1038,7 +1075,10 @@ def _singleton_far(q_h, pools, bt, counts, scale_log2, v_means_4d=None):
     select a live ID, then contribute zero mass; an empty stream reads no page.
     """
     _, _, rows, d = q_h.shape
-    kp, vp, ksc, vsc = pools[:4]
+    kp, vp, ksc_raw, vsc_raw = pools[:4]
+    page_size = int(kp.shape[-2])
+    ksc = _flat_page_scales_3d(ksc_raw, page_size)
+    vsc = _flat_page_scales_3d(vsc_raw, page_size)
     def empty(_):
         return (jnp.zeros((1, 1, rows, d), jnp.float32),
                 jnp.full((1, 1, rows), NEG_INF, jnp.float32),
@@ -1047,14 +1087,14 @@ def _singleton_far(q_h, pools, bt, counts, scale_log2, v_means_4d=None):
         live = jnp.arange(bt.shape[-1]) < counts[0]  # (F,) bool
         ids = jnp.where(live, bt[0, 0], bt[0, 0, 0])
         k = kp[ids, 0].astype(jnp.bfloat16)  # (F,P,D)
-        ks = jnp.where(live[:, None], ksc[ids, 0, 0, :].astype(jnp.float32), 0.0)
+        ks = jnp.where(live[:, None], ksc[ids, 0, :].astype(jnp.float32), 0.0)
         score = (jnp.einsum("rd,fpd->frp", q_h[0, 0], k, preferred_element_type=jnp.float32)
                  * (ks[:, None, :] * scale_log2))
         maximum = jnp.where(live[:, None], jnp.max(score, axis=2), NEG_INF)
         prob = jnp.where(live[:, None, None],
                          jnp.exp2(jnp.where(live[:, None, None], score, NEG_INF)
                                   - maximum[..., None]), 0.0)
-        vs = jnp.where(live[:, None], vsc[ids, 0, 0, :].astype(jnp.float32), 0.0)
+        vs = jnp.where(live[:, None], vsc[ids, 0, :].astype(jnp.float32), 0.0)
         a = jnp.einsum("frp,fpd->frd", (prob * vs[:, None, :]).astype(jnp.bfloat16),
                        vp[ids, 0].astype(jnp.bfloat16), preferred_element_type=jnp.float32)
         p_mass = jnp.sum(prob, axis=2)  # (F, rows)
@@ -1092,10 +1132,14 @@ def _far_pages_xla_ref(
     nfar_i32 = jnp.clip(num_far_pages.astype(jnp.int32), 0, max_pages)
     active_pages = jnp.max(nfar_i32)
     q_bf16 = q_h.astype(jnp.bfloat16)
+    page_size = int(k_pages_4d.shape[-2])
 
     if bsz == 1 and h_kv == 1:
         return _singleton_far(q_bf16, (k_pages_4d, v_pages_4d, k_scales_4d, v_scales_4d),
                               bt, nfar_i32, scale_log2, v_means_4d=v_means_4d)
+
+    ks_3d = _flat_page_scales_3d(k_scales_4d, page_size)
+    vs_3d = _flat_page_scales_3d(v_scales_4d, page_size)
 
     def _one_seq(q_b, bt_b, nfar_b):
         def _page_step(p_idx, carry):
@@ -1107,14 +1151,14 @@ def _far_pages_xla_ref(
                 col = jnp.minimum(p_idx, jnp.maximum(nfar_b - 1, 0))
                 phys = bt_b[:, col]  # (H,) bounded physical IDs, one per head
                 kp = k_pages_4d[phys, heads].astype(jnp.bfloat16)
-                ks = jnp.where(live, k_scales_4d[phys, heads, 0, :].astype(jnp.float32), 0.0) * scale_log2
+                ks = jnp.where(live, ks_3d[phys, heads, :].astype(jnp.float32), 0.0) * scale_log2
                 lg = jnp.einsum("hqd,hpd->hqp", q_b, kp, preferred_element_type=jnp.float32) * ks[:, None, :]
                 m_c = jnp.max(lg, axis=-1)
                 m_new = jnp.maximum(m_p, m_c)
                 alpha = jnp.where(m_p > jnp.float32(-1e29), jnp.exp2(m_p - m_new), jnp.float32(0.0))
                 probs = jnp.exp2(lg - m_new[:, :, None])
                 p_mass = jnp.sum(probs, axis=-1)  # (H, q_grp)
-                vs = jnp.where(live, v_scales_4d[phys, heads, 0, :].astype(jnp.float32), 0.0)
+                vs = jnp.where(live, vs_3d[phys, heads, :].astype(jnp.float32), 0.0)
                 p_vs = (probs * vs[:, None, :]).astype(jnp.bfloat16)
                 vp = v_pages_4d[phys, heads].astype(jnp.bfloat16)
                 pv = jnp.einsum("hqp,hpd->hqd", p_vs, vp, preferred_element_type=jnp.float32)
@@ -1172,6 +1216,7 @@ def _global_paged_attention_v3_xla_fallback(
     far_block_tables: jax.Array | None,
     v_means_rot_5d: jax.Array | None = None,
     v_is_fwht_rotated: bool = False,
+    v_new_is_fwht_rotated: bool = False,
 ) -> jax.Array:
     """Pure-JAX fallback for CPU execution or specialized ring/unrotated modes."""
     bsz, q_len, h_q, head_dim = q.shape
@@ -1232,8 +1277,10 @@ def _global_paged_attention_v3_xla_fallback(
         sc_shape = kv_shape[:-1]
         kn_bf16 = kp_4d[pids, hi].reshape(kv_shape).astype(jnp.bfloat16)
         vn_bf16 = vp_4d[pids, hi].reshape(kv_shape).astype(jnp.bfloat16)
-        ks_f32 = ks_4d[pids, hi, 0, :].reshape(sc_shape).astype(jnp.float32)
-        vs_f32 = vs_4d[pids, hi, 0, :].reshape(sc_shape).astype(jnp.float32)
+        ks_3d_fb = _flat_page_scales_3d(ks_4d, page_size)
+        vs_3d_fb = _flat_page_scales_3d(vs_4d, page_size)
+        ks_f32 = ks_3d_fb[pids, hi, :].reshape(sc_shape).astype(jnp.float32)
+        vs_f32 = vs_3d_fb[pids, hi, :].reshape(sc_shape).astype(jnp.float32)
 
     valid_near = near_key_ok[:, None, :] & (dist >= 0)
     ks_safe = jnp.where(valid_near[:, None, :, :], ks_f32[:, :, None, :], 0.0)
@@ -1275,7 +1322,7 @@ def _global_paged_attention_v3_xla_fallback(
     ac, mc, lc = _current_and_sink(q_h.astype(jnp.bfloat16).transpose(1, 0, 2, 3),
                                     r_hb, sinks, rel_bias_w, q_positions,
                                     k_new, v_new, scale_log2)
-    if v_is_fwht_rotated:
+    if v_is_fwht_rotated and not v_new_is_fwht_rotated:
         from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
         ac = fwht_rotate_128(ac, dtype=jnp.float32)
     mf, mn = m_far_log2.transpose(1, 0, 2), m_near_log2.transpose(1, 0, 2)
@@ -1322,6 +1369,7 @@ def global_paged_attention_concurrent_v4(
     use_int8_qk: bool = True,
     v_means_rot: jax.Array | None = None,
     v_is_fwht_rotated: bool = False,
+    v_new_is_fwht_rotated: bool = False,
 ) -> jax.Array:
     """Orchestrates Stage 1 Shared-Prefix Far, XLA Pre-Merge, Stage 2 Fused Private+Near, and Gate."""
     del num_splits  # Superseded by Megacore-balanced single-pass Pallas schedule (`num_splits = 1`)
@@ -1365,10 +1413,14 @@ def global_paged_attention_concurrent_v4(
         else (k_pages_5d, v_pages_5d, k_scales_5d, v_scales_5d)
     )
     vm_ok = (v_means_5d is None) or (v_means_5d.ndim == 5 and v_means_5d.shape[-2:] == (8, head_dim))
+    sc_shape_ok = (
+        k_scales_5d.shape[-2:] in ((8, page_size), (8, 128))
+        and v_scales_5d.shape[-2:] == k_scales_5d.shape[-2:]
+    )
     can_use_two_stage_pallas = (
         _should_use_pallas(use_pallas) and near_k_ring is None and q_unrotated is None and vm_ok
         and page_size == BLOCKSPEC_PAGE_SIZE and head_dim == HEAD_DIM
-        and k_scales_5d.shape[-2:] == (8, page_size) and v_scales_5d.shape[-2:] == (8, page_size)
+        and sc_shape_ok
         and rel_bias_w.shape == (REL_EXTENT, D_REL) and r.shape[-1] == D_REL
         and far_bt.ndim == 2 and block_tables.ndim == 2 and far_max_pages > 0
         and (far_max_pages + 16) * 4 <= _FAR_SMEM_MAX_BT_BYTES
@@ -1382,7 +1434,8 @@ def global_paged_attention_concurrent_v4(
             q_unrotated=q_unrotated, near_k_ring=near_k_ring, near_v_ring=near_v_ring,
             near_k_sc=near_k_sc, near_v_sc=near_v_sc, near_ring_pos=near_ring_pos,
             far_block_tables=far_block_tables, v_means_rot_5d=v_means_5d,
-            v_is_fwht_rotated=bool(v_is_fwht_rotated))
+            v_is_fwht_rotated=bool(v_is_fwht_rotated),
+            v_new_is_fwht_rotated=bool(v_new_is_fwht_rotated))
 
     # Only entry Q transpose. Stage 1 stacks B*Q*g rows with a reshape; Stage 2
     # just groups B. r_hb retains Q and g separately to form the 8x16 diagonal.
@@ -1403,7 +1456,7 @@ def global_paged_attention_concurrent_v4(
     # Independent XLA branch: the current-step PV must not depend on shared m.
     acc_cs, m_cs, l_cs = _current_and_sink(q_hb, r_hb, sinks, rel_bias_w, q_positions,
                                             k_new, v_new, scale_log2)
-    if v_is_fwht_rotated:
+    if v_is_fwht_rotated and not v_new_is_fwht_rotated:
         from models.inkling2_small.kernels.fwht_kv import fwht_rotate_128
         acc_cs = fwht_rotate_128(acc_cs, dtype=jnp.float32)
     use_shared_prefix = (bsz >= 2 and not

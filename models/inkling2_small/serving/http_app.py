@@ -1017,14 +1017,29 @@ def _anthropic_to_openai_messages(
                 }
             )
 
-    effort: Optional[str] = None
+    from models.inkling2_small.serving.chat_format import (
+        coerce_effort_value,
+        extract_current_turn_output_config_effort,
+    )
+
+    def _msg_or_body_output_config_effort(container: Any) -> Any:
+        if not isinstance(container, Mapping):
+            return None
+        oc = container.get("output_config")
+        if oc is None:
+            return None
+        if not isinstance(oc, Mapping):
+            raise ValueError("output_config must be an object")
+        return coerce_effort_value(oc.get("effort"))
+
+    effort: Any = None
     thinking = body.get("thinking")
     if isinstance(thinking, dict):
         ttype = str(thinking.get("type", "")).lower()
         if ttype == "disabled":
             effort = "none"
-        elif thinking.get("effort"):
-            effort = str(thinking["effort"])
+        elif thinking.get("effort") is not None:
+            effort = coerce_effort_value(thinking["effort"])
         elif ttype in ("enabled", "adaptive"):
             raw_budget = thinking.get("budget_tokens")
             if isinstance(raw_budget, bool):
@@ -1040,8 +1055,16 @@ def _anthropic_to_openai_messages(
                 effort = "high"
             else:
                 effort = "max"
-    if body.get("reasoning_effort"):
-        effort = str(body["reasoning_effort"])
+
+    msg_effort = extract_current_turn_output_config_effort(body.get("messages"))
+    top_oc_effort = _msg_or_body_output_config_effort(body)
+
+    if msg_effort is not None:
+        effort = msg_effort
+    elif body.get("reasoning_effort") is not None:
+        effort = coerce_effort_value(body["reasoning_effort"])
+    elif top_oc_effort is not None and effort != "none":
+        effort = top_oc_effort
 
     return out_msgs, tools_out, effort
 
@@ -4034,7 +4057,26 @@ def build_v3_app(
             thinking = body.get("thinking")
             if thinking is not None and not isinstance(thinking, dict):
                 raise ValueError("thinking must be an object")
-            reasoning_effort = body.get("reasoning_effort") or (thinking or {}).get("effort")
+            output_cfg = body.get("output_config")
+            if output_cfg is not None and not isinstance(output_cfg, dict):
+                raise ValueError("output_config must be an object")
+            reasoning_obj = body.get("reasoning")
+            if reasoning_obj is not None and not isinstance(reasoning_obj, dict):
+                raise ValueError("reasoning must be an object")
+            from models.inkling2_small.serving.chat_format import (
+                coerce_effort_value,
+                extract_current_turn_output_config_effort,
+            )
+
+            msg_oc_eff = extract_current_turn_output_config_effort(body.get("messages"))
+            cand_efforts = (
+                msg_oc_eff,
+                coerce_effort_value(body.get("reasoning_effort")),
+                coerce_effort_value((output_cfg or {}).get("effort")),
+                coerce_effort_value((reasoning_obj or {}).get("effort")),
+                coerce_effort_value((thinking or {}).get("effort")),
+            )
+            reasoning_effort: Any = next((v for v in cand_efforts if v is not None), None)
             raw_max = (
                 body.get("max_completion_tokens")
                 if body.get("max_completion_tokens") is not None
@@ -5538,6 +5580,22 @@ def build_v3_app(
             )
             bps_a = anthropic_cache_planner.extract_breakpoints(b_a)
             msgs_a, tls_a, eff_a = _anthropic_to_openai_messages(b_a, vision_encoder=venc_a)
+            verdict_a = tool_loop_breaker.evaluate_messages(msgs_a)
+            if verdict_a.action == "inject_loop_warning":
+                msgs_a = tool_loop_breaker.apply_warning_if_needed(msgs_a, verdict_a)
+            elif verdict_a.action == "reject_runaway_loop":
+                # On /v1/messages (Claude Code), nudge instead of HTTP 400 so the live session
+                # breaks its loop and ends/pivots cleanly without crashing the conversation.
+                nudge_msg = {
+                    "role": "system",
+                    "content": (
+                        "STOP REPEATING THE SAME TOOL CALL. Your last tool calls repeated without progress. "
+                        "If waiting on a background task or monitor, end your turn immediately with zero tool calls; "
+                        "otherwise take a different action or report the blocker."
+                    ),
+                }
+                if not msgs_a or msgs_a[-1] != nudge_msg:
+                    msgs_a = [*msgs_a, nudge_msg]
             raw_max_a = b_a.get("max_tokens")
             if isinstance(raw_max_a, bool):
                 raise ValueError("max_tokens must be an integer")
@@ -6614,6 +6672,8 @@ def run_v3_gguf_server(
 
     kv_dt = jnp.int4 if kv_mode in ("int4", "hybrid_int4") else jnp.int8
     if global_kv_pages <= 0 or global_kv_pages == 1280:
+        import gc
+        gc.collect()
         global_kv_pages = recommend_global_kv_pages(
             jax.devices(),
             max_slots=max_batch_size,
@@ -6622,6 +6682,7 @@ def run_v3_gguf_server(
             k_dtype_bytes=(1.0 if kv_mode == "k8v4_for" else None),
             v_dtype_bytes=(0.5 if kv_mode == "k8v4_for" else None),
             include_v_means_rot=(kv_mode == "k8v4_for"),
+            reserve_xla_gib=4.5,
             fallback_pages=max(1280, int(global_kv_pages)),
             include_hybrid_near_ring=(kv_mode == "hybrid_int4"),
         )

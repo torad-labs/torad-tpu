@@ -64,20 +64,25 @@ def build_batch_restore_gkv_pages_fn(mesh: Mesh) -> Callable:
         safe_phys = jnp.where(valid, phys_pages, jnp.int32(pool_sz))
         l_idx = jnp.arange(g.k_pages.shape[0], dtype=jnp.int32)[:, None]
 
-        ks_8x = jnp.broadcast_to(
-            ks_1x[:, :, :, None, :],
-            (ks_1x.shape[0], ks_1x.shape[1], ks_1x.shape[2], g.k_scales.shape[3], ks_1x.shape[3]),
-        )
-        vs_8x = jnp.broadcast_to(
-            vs_1x[:, :, :, None, :],
-            (vs_1x.shape[0], vs_1x.shape[1], vs_1x.shape[2], g.v_scales.shape[3], vs_1x.shape[3]),
-        )
+        sc_shape_2d = g.k_scales.shape[-2:]
+        if sc_shape_2d[0] * sc_shape_2d[1] == ks_1x.shape[3]:
+            ks_dev = ks_1x.reshape(*ks_1x.shape[:3], *sc_shape_2d)
+            vs_dev = vs_1x.reshape(*vs_1x.shape[:3], *sc_shape_2d)
+        else:
+            ks_dev = jnp.broadcast_to(
+                ks_1x[:, :, :, None, :],
+                (ks_1x.shape[0], ks_1x.shape[1], ks_1x.shape[2], g.k_scales.shape[3], ks_1x.shape[3]),
+            )
+            vs_dev = jnp.broadcast_to(
+                vs_1x[:, :, :, None, :],
+                (vs_1x.shape[0], vs_1x.shape[1], vs_1x.shape[2], g.v_scales.shape[3], vs_1x.shape[3]),
+            )
 
         out = g._replace(
             k_pages=g.k_pages.at[l_idx, safe_phys].set(kp.astype(g.k_pages.dtype), mode="drop"),
             v_pages=g.v_pages.at[l_idx, safe_phys].set(vp.astype(g.v_pages.dtype), mode="drop"),
-            k_scales=g.k_scales.at[l_idx, safe_phys].set(ks_8x.astype(g.k_scales.dtype), mode="drop"),
-            v_scales=g.v_scales.at[l_idx, safe_phys].set(vs_8x.astype(g.v_scales.dtype), mode="drop"),
+            k_scales=g.k_scales.at[l_idx, safe_phys].set(ks_dev.astype(g.k_scales.dtype), mode="drop"),
+            v_scales=g.v_scales.at[l_idx, safe_phys].set(vs_dev.astype(g.v_scales.dtype), mode="drop"),
         )
         if getattr(g, "v_means_rot", None) is not None:
             if vm_1x is None:
@@ -184,19 +189,24 @@ def build_batch_restore_dkv_pages_fn(mesh: Mesh) -> Callable:
         safe_phys = jnp.where(valid, phys_pages, jnp.int32(pool_sz))
         l_idx = jnp.arange(d.k_pages_glob.shape[0], dtype=jnp.int32)[:, None]
 
-        ks_8x = jnp.broadcast_to(
-            ks_1x[:, :, :, None, :],
-            (ks_1x.shape[0], ks_1x.shape[1], ks_1x.shape[2], d.k_scales_glob.shape[3], ks_1x.shape[3]),
-        )
-        vs_8x = jnp.broadcast_to(
-            vs_1x[:, :, :, None, :],
-            (vs_1x.shape[0], vs_1x.shape[1], vs_1x.shape[2], d.v_scales_glob.shape[3], vs_1x.shape[3]),
-        )
+        dsc_shape_2d = d.k_scales_glob.shape[-2:]
+        if dsc_shape_2d[0] * dsc_shape_2d[1] == ks_1x.shape[3]:
+            ks_dev = ks_1x.reshape(*ks_1x.shape[:3], *dsc_shape_2d)
+            vs_dev = vs_1x.reshape(*vs_1x.shape[:3], *dsc_shape_2d)
+        else:
+            ks_dev = jnp.broadcast_to(
+                ks_1x[:, :, :, None, :],
+                (ks_1x.shape[0], ks_1x.shape[1], ks_1x.shape[2], d.k_scales_glob.shape[3], ks_1x.shape[3]),
+            )
+            vs_dev = jnp.broadcast_to(
+                vs_1x[:, :, :, None, :],
+                (vs_1x.shape[0], vs_1x.shape[1], vs_1x.shape[2], d.v_scales_glob.shape[3], vs_1x.shape[3]),
+            )
         out = d._replace(
             k_pages_glob=d.k_pages_glob.at[l_idx, safe_phys].set(kp.astype(d.k_pages_glob.dtype), mode="drop"),
             v_pages_glob=d.v_pages_glob.at[l_idx, safe_phys].set(vp.astype(d.v_pages_glob.dtype), mode="drop"),
-            k_scales_glob=d.k_scales_glob.at[l_idx, safe_phys].set(ks_8x.astype(d.k_scales_glob.dtype), mode="drop"),
-            v_scales_glob=d.v_scales_glob.at[l_idx, safe_phys].set(vs_8x.astype(d.v_scales_glob.dtype), mode="drop"),
+            k_scales_glob=d.k_scales_glob.at[l_idx, safe_phys].set(ks_dev.astype(d.k_scales_glob.dtype), mode="drop"),
+            v_scales_glob=d.v_scales_glob.at[l_idx, safe_phys].set(vs_dev.astype(d.v_scales_glob.dtype), mode="drop"),
         )
         return jax.tree.map(lambda a: a[None, ...], out)
 
