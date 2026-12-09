@@ -68,20 +68,30 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           JAX_PLATFORMS: cpu
-          XLA_FLAGS: "--xla_force_host_platform_device_count=4"
         run: |
           python -m pytest -v models/inkling2_small/tests/test_concurrent_serving_soak_e2e.py
 
-      - name: Run serving and CPU/interpret unit tests (excluding TPU AOT, lowering & silicon)
+      - name: Run 4-device CPU TP4/EP4 loader and router tests
         if: ${{ !cancelled() }}
         env:
           JAX_PLATFORMS: cpu
           XLA_FLAGS: "--xla_force_host_platform_device_count=4"
         run: |
+          python -m pytest -q \
+            models/inkling2_small/tests/test_k5_expert_chip_balance.py \
+            models/inkling2_small/tests/test_safetensors_stream_loader.py
+
+      - name: Run serving and CPU/interpret unit tests (excluding TPU AOT, lowering & silicon)
+        if: ${{ !cancelled() }}
+        env:
+          JAX_PLATFORMS: cpu
+        run: |
           mapfile -t test_files < <(
             find models/inkling2_small/tests -maxdepth 1 -name 'test_*.py' \
               ! -name 'test_real_silicon_stack.py' \
               ! -name 'test_concurrent_serving_soak_e2e.py' \
+              ! -name 'test_k5_expert_chip_balance.py' \
+              ! -name 'test_safetensors_stream_loader.py' \
               | LC_ALL=C sort
           )
           mid=$(( ${#test_files[@]} / 2 ))
