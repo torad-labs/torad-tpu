@@ -540,6 +540,7 @@ def test_live_prefill_fault_cordons_http_and_blocks_new_generation():
     from models.inkling2_small.serving.http_app import build_v3_app
 
     class EngineBoundary:
+        _hold_exec_lock = LiveTPUv3Engine._hold_exec_lock
         set_numerical_canary_hook = LiveTPUv3Engine.set_numerical_canary_hook
         _trip_live_nan_latch = LiveTPUv3Engine._trip_live_nan_latch
         _check_live_prefill_logits = LiveTPUv3Engine._check_live_prefill_logits

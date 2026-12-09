@@ -235,8 +235,8 @@ def test_target_forward_preserves_pre_softcap_nan_and_inf(monkeypatch, mode):
         scale = z(2, 5, 4, 2, 1)
         conv = z(2, 5, 4, 3, 256)
         post = z(2, 5, 4, 3, 1)
-        swa = (kv, kv, scale, scale, conv, conv, post, post)
-        return carry, (swa, *(None,) * 8, conv[:, 0], conv[:, 0], post[:, 0], post[:, 0])
+        swa = (kv, kv, scale, scale, conv, conv, post, post, None)
+        return carry, (swa, *(None,) * 9, conv[:, 0], conv[:, 0], post[:, 0], post[:, 0], None)
 
     monkeypatch.setattr(runtime, "choose_v3_scan_unroll", lambda *a: SimpleNamespace(outer_unroll=1))
     monkeypatch.setattr(jax.lax, "scan", layers)
@@ -250,7 +250,7 @@ def test_target_forward_preserves_pre_softcap_nan_and_inf(monkeypatch, mode):
     gkv = runtime.GlobalKVPoolV3(dummy, dummy, dummy, dummy)
     conv = jnp.zeros((12, 1, 3, 1))
     slots = runtime.SessionSlotStatesV3(dummy, dummy, dummy, dummy, jnp.zeros((1, 1)), conv, conv, conv, conv)
-    swa_w = SimpleNamespace(w_qkvgr_i8=dummy)
+    swa_w = SimpleNamespace(w_qkvgr_i8=dummy, rel_bias=dummy, k_conv=dummy, v_conv=dummy)
     rows = jnp.zeros((4,), dtype=jnp.int32)
     enabled = jnp.ones((4,), dtype=jnp.bool_)
 

@@ -12,6 +12,10 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
+from .chat_format import (
+    coerce_effort_value,
+    extract_current_turn_output_config_effort,
+)
 from .offline_batch_idle_filler import (
     BatchJobSummaryV3,
     OfflineBatchIdleSpoolerV3,
@@ -134,8 +138,6 @@ def _tools(value: Any) -> list[dict[str, Any]]:
 
 
 def _coerce_batch_effort(val: Any) -> str | float:
-    from models.inkling2_small.serving.chat_format import coerce_effort_value
-
     res = coerce_effort_value(val, strict_named=True)
     if res is None:
         raise ValueError("effort cannot be empty")
@@ -156,8 +158,6 @@ def _extract_batch_output_config_effort(container: Any) -> str | float | None:
 
 
 def _reasoning_effort(params: Mapping[str, Any]) -> str | float | None:
-    from models.inkling2_small.serving.chat_format import extract_current_turn_output_config_effort
-
     raw_msgs = params.get("messages")
     msg_eff = extract_current_turn_output_config_effort(raw_msgs, strict_named=True)
     top_oc_eff = _extract_batch_output_config_effort(params)

@@ -43,6 +43,8 @@ jobs:
             "jax[cpu]" \
             ml_dtypes \
             numpy \
+            "Pillow>=10.4" \
+            "pypdfium2>=4.30" \
             fastapi \
             httpx \
             uvicorn \

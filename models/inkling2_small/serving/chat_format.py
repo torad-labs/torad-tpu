@@ -1185,7 +1185,9 @@ class Inkling2StreamParser:
                 return delta
 
             # In tool mode (`is_special_token is None`), hold back a trailing `<|end_message|>` (plus any partial
-            # `<|...` follow-up tag) so we can distinguish literal `"<|end_message|>..."` from `<|end_message|><|...` or EOF.
+            # `<|...` follow-up tag) ONLY when scanning up to it leaves the JSON scanner inside an open string
+            # literal, so literal `"<|end_message|>"` vs unclosed-quote recovery can inspect the next tag or EOF
+            # while closed tool JSON emits immediately upon `<|end_message|>`.
             em_hold = -1
             if is_special_token is None and self._mode == "tool":
                 em_idx = self._buf.rfind(END_MESSAGE)
@@ -1197,7 +1199,20 @@ class Inkling2StreamParser:
                         and len(after_em) < MAX_CONTROL_TAG_LEN
                         and not any(ch.isspace() for ch in after_em)
                     ):
-                        em_hold = em_idx
+                        in_s = self._tool_scan_in_str
+                        esc_s = self._tool_scan_esc
+                        for ch in self._buf[:em_idx]:
+                            if in_s:
+                                if esc_s:
+                                    esc_s = False
+                                elif ch == "\\":
+                                    esc_s = True
+                                elif ch == '"':
+                                    in_s = False
+                            elif ch == '"':
+                                in_s = True
+                        if in_s:
+                            em_hold = em_idx
 
             # Hold back any trailing partial `<|...` control tag (or single trailing `<`) until complete,
             # bounded by MAX_CONTROL_TAG_LEN and no whitespace so literal `<|` in prose/code never stalls!

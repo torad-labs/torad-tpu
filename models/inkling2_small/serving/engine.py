@@ -5595,7 +5595,7 @@ class LiveTPUv3Engine:
                 return None
             if snap is not None and not self._boundary_dspark_compatible(snap):
                 snap = None
-        if getattr(self.gkv, "v_means_rot", None) is not None:
+        if getattr(getattr(self, "gkv", None), "v_means_rot", None) is not None:
             if page.v_means_rot is None:
                 return None
             if not bool(np.all(np.isfinite(np.asarray(page.v_means_rot, dtype=np.float32)))):

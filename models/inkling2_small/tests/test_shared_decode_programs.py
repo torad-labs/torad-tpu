@@ -62,6 +62,13 @@ def _run_traffic(weights, dspark_w):
         enable_prefix_cache=False,
     )
     engine._rng = np.random.default_rng(2026)
+    # Keep both runs on identical nominal batch buckets so `_resolve_warm_decode_bucket`
+    # does not pad B=1 up to B=4 only when `uses_shared_prefix_program` is patched False.
+    engine._resolve_warm_decode_bucket = (
+        lambda active_sess, _mode, *, plain: engine_mod.decode_batch_bucket(
+            max(1, len(active_sess)), engine_mod.DECODE_BATCH_BUCKETS
+        )
+    )
     rng = np.random.default_rng(91)
     anchors = {
         sid: engine.prefill(sid, [int(x) for x in rng.integers(0, 480, size=(n,))], temperature=0.0)

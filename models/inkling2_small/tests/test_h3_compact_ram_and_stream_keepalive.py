@@ -79,7 +79,7 @@ def test_cli_compact_snapshots_default_true_and_escape_hatches(monkeypatch):
     monkeypatch.setattr(
         cli_mod,
         "clamp_host_kv_gb_to_available_ram",
-        lambda gb: 88.5 if gb == 128.0 else gb,
+        lambda gb: 88.5 if gb == cli_mod.DEFAULT_HOST_KV_GB else gb,
     )
     monkeypatch.delenv("TORAD_TPU_COMPACT_SNAPSHOTS", raising=False)
     assert cli_mod.main(["--model", "gs://bucket/inkling2.gguf"]) == 0

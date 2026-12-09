@@ -443,23 +443,23 @@ def test_deadline_viability_checks_expired_at_ingress_and_prefill_cost_after_cac
             assert expired.status_code == 504
             assert closed_sessions == []
 
-            # 2) Cold miss after begin_prefill cache lookup -> HTTP 504 BEFORE SSE headers (both stream=False and True).
+            # 2) Unexpired strict budget is NOT rejected on heuristic `cold_toks` estimates (only real
+            #    deadline expiry rejects; avoids false 504s during cold bursts).
             eng.warm_hit = False
             cold = client.post(
                 "/v1/chat/completions",
                 json={"messages": [{"role": "user", "content": long_prompt}], "max_tokens": 1, "stream": stream},
-                headers={"X-Torad-Remaining-Budget-Ms": "20"},
+                headers={"X-Torad-Remaining-Budget-Ms": "500"},
             )
-            assert cold.status_code == 504
-            assert cold.json()["error"]["code"] == "insufficient_budget_for_prefill"
-            assert len(closed_sessions) == 1 and closed_sessions[0][1] is False
+            assert cold.status_code == 200, cold.text
+            assert len(closed_sessions) == 1
 
-            # 3) Matching turn resolved inside begin_prefill (e.g. after _async_turn_parker wait) -> 200 OK!
+            # 3) Matching warm turn resolved inside begin_prefill also returns 200 OK.
             eng.warm_hit = True
             warm = client.post(
                 "/v1/chat/completions",
                 json={"messages": [{"role": "user", "content": long_prompt}], "max_tokens": 1, "stream": stream},
-                headers={"X-Torad-Remaining-Budget-Ms": "20"},
+                headers={"X-Torad-Remaining-Budget-Ms": "500"},
             )
             assert warm.status_code == 200, warm.text
     finally:

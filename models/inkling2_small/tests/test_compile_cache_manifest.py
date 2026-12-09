@@ -59,8 +59,9 @@ def test_matrix_matches_serving_buckets_and_draft_shape(abi):
     matrix = build_expected_serving_shape_matrix(abi)
     assert len({shape.shape_digest(abi) for shape in matrix}) == len(matrix)
     assert {shape.tier for shape in matrix} == {"essential", "background"}
+    # When DSpark is active (`draft_depth > 0`), plain decode folds into `dspark_decode` via `anchor_only`.
     assert {shape.program_kind for shape in matrix} == {
-        "prefill", "prefill_commit", "plain_decode", "dspark_decode",
+        "prefill", "prefill_commit", "dspark_decode",
     }
     assert {s.q_len for s in matrix if s.program_kind == "prefill"} == {
         16, 64, 256, 512, 1024, 2048,
