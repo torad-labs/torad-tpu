@@ -51,8 +51,7 @@ jobs:
             anyio \
             tokenizers \
             pytest \
-            pytest-asyncio \
-            pytest-xdist
+            pytest-asyncio
 
       - name: Cython compile check on core serving modules
         run: |
@@ -79,7 +78,14 @@ jobs:
           JAX_PLATFORMS: cpu
           XLA_FLAGS: "--xla_force_host_platform_device_count=4"
         run: |
-          python -m pytest -q -n 2 --dist loadfile models/inkling2_small/tests \
-            --ignore=models/inkling2_small/tests/test_real_silicon_stack.py \
-            --ignore=models/inkling2_small/tests/test_concurrent_serving_soak_e2e.py \
+          mapfile -t test_files < <(
+            find models/inkling2_small/tests -maxdepth 1 -name 'test_*.py' \
+              ! -name 'test_real_silicon_stack.py' \
+              ! -name 'test_concurrent_serving_soak_e2e.py' \
+              | LC_ALL=C sort
+          )
+          mid=$(( ${#test_files[@]} / 2 ))
+          python -m pytest -q "${test_files[@]:0:mid}" \
+            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
+          python -m pytest -q "${test_files[@]:mid}" \
             -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
