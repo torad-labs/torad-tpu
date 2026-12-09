@@ -2884,9 +2884,15 @@ def global_paged_attention_v3(
     # Also handles asymmetric `K=INT8, V=FoR+FWHT-INT4` (`k8v4_for`) natively in Stage 1 + Stage 2!
     eff_v4_pallas = _should_use_pallas(use_pallas)
     is_asymmetric_k8v4 = (k_pages.dtype == jnp.int8) and (v_pages.dtype == jnp.int4)
+    needs_v4_for = (
+        is_asymmetric_k8v4
+        or (v_means_rot is not None)
+        or bool(v_is_fwht_rotated)
+        or bool(v_new_is_fwht_rotated)
+    )
     if (
-        (eff_v4_pallas or is_asymmetric_k8v4 or (v_means_rot is not None) or v_is_fwht_rotated)
-        and (not _is_tpu_interpret_active() or is_asymmetric_k8v4 or (v_means_rot is not None) or v_is_fwht_rotated)
+        (eff_v4_pallas or needs_v4_for)
+        and (not _is_tpu_interpret_active() or needs_v4_for)
         and k_pages.dtype in (jnp.int8, jnp.int4)
         and (v_pages.dtype == k_pages.dtype or is_asymmetric_k8v4)
         and near_k_ring is None
@@ -2901,7 +2907,7 @@ def global_paged_attention_v3(
         and block_tables.ndim == 2
         and (far_block_tables is None or far_block_tables.ndim == 2)
         and g_ratio <= 64
-        and not (bsz == 1 and h_kv == 1 and eff_v4_pallas and not is_asymmetric_k8v4)
+        and not (bsz == 1 and h_kv == 1 and eff_v4_pallas and not needs_v4_for)
     ):
         from models.inkling2_small.kernels.global_attn_concurrent_v4 import (
             global_paged_attention_concurrent_v4,
@@ -2916,6 +2922,14 @@ def global_paged_attention_v3(
             v_is_fwht_rotated=bool(v_is_fwht_rotated),
             v_new_is_fwht_rotated=bool(v_new_is_fwht_rotated),
         )
+    if needs_v4_for:
+        raise ValueError(
+            "Asymmetric k8v4 / Frame-of-Reference / FWHT-rotated V attention requires "
+            "global_paged_attention_concurrent_v4 "
+            f"(got k={k_pages.dtype}, v={v_pages.dtype}, page_size={page_size}, "
+            f"head_dim={head_dim}, k_scales={k_scales.shape}, v_scales={v_scales.shape}, "
+            f"g_ratio={g_ratio})"
+        )
 
     q_h = q.reshape(bsz, q_len, h_kv, g_ratio, head_dim).transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, q_grp, head_dim)
 
@@ -2923,6 +2937,14 @@ def global_paged_attention_v3(
     num_far_pages = global_num_far_pages_v3(q_pos_min, page_size=page_size)  # (B,)
     far_bt = block_tables if far_block_tables is None else far_block_tables
     far_max_pages = far_bt.shape[1]
+    far_count = (
+        jnp.minimum(
+            jnp.minimum(num_far_pages, far_max_pages),
+            jnp.sum(far_bt > 0, axis=-1).astype(jnp.int32),
+        )
+        if far_block_tables is not None
+        else num_far_pages
+    )
 
     def _empty_far(_):
         return (
@@ -2952,8 +2974,8 @@ def global_paged_attention_v3(
     )
     if use_shared_prefix:
         sp_i32 = jnp.asarray(shared_prefix_pages, dtype=jnp.int32)
-        has_far = num_far_pages > 0
-        min_positive = jnp.min(jnp.where(has_far, num_far_pages, far_max_pages))
+        has_far = far_count > 0
+        min_positive = jnp.min(jnp.where(has_far, far_count, far_max_pages))
         n_shared = jnp.where(jnp.any(has_far), jnp.clip(sp_i32, 0, min_positive), 0)
         acc_sh, m_sh, l_sh = jax.lax.cond(
             n_shared > 0,
@@ -2967,7 +2989,7 @@ def global_paged_attention_v3(
         )
         cols = jnp.minimum(jnp.arange(far_max_pages, dtype=jnp.int32) + n_shared, far_max_pages - 1)
         priv_bt = far_bt[:, cols]
-        priv_nfar = jnp.maximum(num_far_pages - n_shared, 0)
+        priv_nfar = jnp.maximum(far_count - n_shared, 0)
         acc_pr, m_pr, l_pr = jax.lax.cond(
             jnp.any(priv_nfar > 0),
             lambda _: _run_per_seq_far(priv_bt, priv_nfar),
@@ -2985,10 +3007,10 @@ def global_paged_attention_v3(
         acc_far = acc_sh * w_sh[:, :, :, None] + acc_pr * w_pr[:, :, :, None]
         m_far = jnp.where(l_far > 0.0, m_far, NEG_INF)
     else:
-        has_far = jnp.any(num_far_pages > 0)
+        has_far = jnp.any(far_count > 0)
         acc_far, m_far, l_far = jax.lax.cond(
             has_far,
-            lambda _: _run_per_seq_far(far_bt, num_far_pages),
+            lambda _: _run_per_seq_far(far_bt, far_count),
             _empty_far,
             None,
         )

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 import math
 import os
+from pathlib import Path
 import shutil
 import sys
 from typing import Callable, Mapping, Optional, Sequence, Tuple
@@ -165,8 +167,23 @@ def clamp_host_kv_gb_to_available_ram(
 def _is_mixed_w3w4_model_source(model: Optional[str]) -> bool:
     if not model:
         return False
-    low = str(model).strip().lower()
-    return any(tok in low for tok in ("mixed-w3w4", "mixed_w3w4", "w3w4", "odd4"))
+    raw = str(model).strip()
+    if not raw:
+        return False
+    low = raw.lower().rstrip("/")
+    if low.endswith(".gguf"):
+        return False
+    if not low.startswith(("http://", "https://", "gs://", "s3://")):
+        manifest_path = Path(raw) / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(doc, Mapping):
+                    return str(doc.get("moe_sharding") or "").strip().lower() == "mixed_w3w4_tp4"
+            except Exception:
+                pass
+    tail = low.rsplit("/", 1)[-1].split("?", 1)[0]
+    return any(tok in tail for tok in ("mixed-w3w4", "mixed_w3w4", "w3w4", "odd4"))
 
 
 def resolve_kv_mode(

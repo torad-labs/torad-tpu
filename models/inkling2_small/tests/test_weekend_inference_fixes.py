@@ -627,3 +627,744 @@ def test_host_kv_pool_uses_single_flat_buffer_per_page_for_linux_vma_safety():
     assert len(owners) == 1
     pool.free_slot(slot)
     assert pool.bytes_used == 0
+
+
+def test_stream_parser_chunk_split_tags_literal_non_special_and_backslash_ctrl():
+    from models.inkling2_small.serving.chat_format import (
+        CONTENT_THINKING,
+        ENDOFTEXT,
+        _escape_raw_json_string_controls,
+    )
+
+    # 1. `is_special_token=False` MUST stay literal even when `self._buf` had leftover partial `<|`:
+    p_lit = Inkling2StreamParser()
+    p_lit.feed(f"{MSG_MODEL}{CONTENT_THINKING}", is_special_token=True)
+    p_lit.feed("checking <|", is_special_token=None)  # leaves `<|` in `self._buf`
+    p_lit.feed(f"{END_MESSAGE}{CONTENT_TEXT}NOT_A_LEAK", is_special_token=False)
+    p_lit.feed(END_MESSAGE, is_special_token=True)
+    p_lit.feed(CONTENT_TEXT, is_special_token=True)
+    p_lit.feed("final answer", is_special_token=False)
+    p_lit.flush()
+    assert f"checking <|{END_MESSAGE}{CONTENT_TEXT}NOT_A_LEAK" == "".join(p_lit.full_reasoning)
+    assert "".join(p_lit.full_content) == "final answer"
+
+    # 2. Chunk split right after `<|endoftext|>` inside a tool JSON string MUST NOT stop early:
+    p_eos = Inkling2StreamParser()
+    p_eos.feed(f'{MSG_MODEL}Edit{CONTENT_TOOL_JSON}{{"name":"Edit","args":{{"s":"a {ENDOFTEXT}')
+    assert not p_eos.stopped
+    p_eos.feed(f' b"}}}}{END_MESSAGE}')
+    assert not p_eos.stopped
+    p_eos.feed(END_SAMPLING)
+    assert p_eos.stopped
+    assert len(p_eos.all_tool_calls) == 1
+    assert json.loads(p_eos.all_tool_calls[0]["function"]["arguments"]) == {"s": f"a {ENDOFTEXT} b"}
+
+    # 3. Same-chunk tool entry + trailing `<|end_message|>` inside unclosed quote recovers cleanly:
+    p_same = Inkling2StreamParser()
+    p_same.feed(f'{MSG_MODEL}Bash{CONTENT_TOOL_JSON}{{"name":"Bash","args":{{"cmd":"unclosed{END_MESSAGE}')
+    p_same.feed(f'{MSG_MODEL}Read{CONTENT_TOOL_JSON}{{"name":"Read","args":{{"p":"x"}}}}{END_MESSAGE}{END_SAMPLING}')
+    p_same.flush()
+    assert len(p_same.all_tool_calls) == 2
+    assert p_same.all_tool_calls[1]["function"]["name"] == "Read"
+    assert json.loads(p_same.all_tool_calls[1]["function"]["arguments"]) == {"p": "x"}
+
+    # 4. Same-chunk tool entry + trailing literal `<|end_message|>` inside valid JSON string preserves it:
+    p_same_lit = Inkling2StreamParser()
+    p_same_lit.feed(f'{MSG_MODEL}Edit{CONTENT_TOOL_JSON}{{"name":"Edit","args":{{"s":"{END_MESSAGE}')
+    p_same_lit.feed(f' tail"}}}}{END_MESSAGE}{END_SAMPLING}')
+    p_same_lit.flush()
+    assert len(p_same_lit.all_tool_calls) == 1
+    assert json.loads(p_same_lit.all_tool_calls[0]["function"]["arguments"]) == {"s": f"{END_MESSAGE} tail"}
+
+    # 5. Raw `\<LF>` (e.g. bash line continuation) inside tool JSON string escapes to valid JSON losslessly:
+    raw_json = '{"cmd":"echo a \\\nb"}'
+    escaped = _escape_raw_json_string_controls(raw_json)
+    assert json.loads(escaped) == {"cmd": "echo a \\\nb"}
+
+    p_ctrl = Inkling2StreamParser()
+    p_ctrl.feed(f'{MSG_MODEL}Bash{CONTENT_TOOL_JSON}{{"name":"Bash","args":{{"cmd":"echo a \\')
+    p_ctrl.feed(f'\nb"}}}}{END_MESSAGE}{END_SAMPLING}')
+    p_ctrl.flush()
+    assert not p_ctrl.had_invalid_tool_json
+    assert len(p_ctrl.all_tool_calls) == 1
+    assert json.loads(p_ctrl.all_tool_calls[0]["function"]["arguments"]) == {"cmd": "echo a \\\nb"}
+
+    # 6. Plain untagged text followed by stop marker in ONE chunk MUST match two-chunk split:
+    p_one = Inkling2StreamParser()
+    d_one = p_one.feed(f"plain answer{ENDOFTEXT}")
+    p_one.flush()
+    p_two = Inkling2StreamParser()
+    p_two.feed("plain answer")
+    p_two.feed(ENDOFTEXT)
+    p_two.flush()
+    assert d_one.stopped and p_one.stopped and p_two.stopped
+    assert "".join(p_one.full_content) == "plain answer"
+    assert "".join(p_two.full_content) == "plain answer"
+
+
+def test_effort_consistency_across_tool_loops_and_all_http_endpoints():
+    from fastapi.testclient import TestClient
+    from models.inkling2_small.serving import http_app
+    from models.inkling2_small.serving.anthropic_count_tokens_endpoint import normalize_count_tokens_body
+    from models.inkling2_small.serving.anthropic_message_batches_bridge import _openai_body
+    from models.inkling2_small.serving.chat_format import (
+        coerce_effort_value,
+        extract_current_turn_output_config_effort,
+    )
+    from models.inkling2_small.serving.openai_responses_stateful_bridge import StatefulResponsesBridgeV3
+    from models.inkling2_small.tests.test_http_app_stabilization_e2e import Scheduler, make_app
+
+    # 1. Out-of-range numeric strings raise ValueError even when strict_named=False:
+    for bad in ("1.5", "-0.1", "nan", "inf"):
+        with pytest.raises(ValueError):
+            coerce_effort_value(bad, strict_named=False)
+
+    # 2. Anthropic tool_use -> tool_result (+ <system-reminder>) loop preserves initiating turn effort:
+    anth_loop = [
+        {"role": "user", "content": "turn 1", "output_config": {"effort": "low"}},
+        {"role": "assistant", "content": [{"type": "text", "text": "done 1"}]},
+        {"role": "user", "content": "turn 2", "output_config": {"effort": "max"}},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                {"type": "text", "text": "<system-reminder>keep going</system-reminder>"},
+            ],
+        },
+    ]
+    assert extract_current_turn_output_config_effort(anth_loop) == "max"
+
+    # 3. OpenAI tool_calls -> tool loop preserves initiating turn effort without leaking Turn 1:
+    oai_loop = [
+        {"role": "user", "content": "turn 1", "output_config": {"effort": "low"}},
+        {"role": "assistant", "content": "done 1"},
+        {"role": "user", "content": "turn 2", "output_config": {"effort": "xhigh"}},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "res"},
+    ]
+    assert extract_current_turn_output_config_effort(oai_loop) == "xhigh"
+
+    # Turn 2 without output_config STILL never inherits Turn 1's effort even through a Turn-2 tool loop:
+    oai_loop_no_oc = [
+        {"role": "user", "content": "turn 1", "output_config": {"effort": "low"}},
+        {"role": "assistant", "content": "done 1"},
+        {"role": "user", "content": "turn 2"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "res"},
+    ]
+    assert extract_current_turn_output_config_effort(oai_loop_no_oc) is None
+
+    # A brand-new substantive user message directly after an older tool_result MUST NOT inherit older turn effort:
+    after_tool_new_user = [
+        {"role": "user", "content": "turn 1", "output_config": {"effort": "max"}},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        {"role": "user", "content": "completely new question"},
+    ]
+    assert extract_current_turn_output_config_effort(after_tool_new_user) is None
+
+    # 4. `/v1/messages/count_tokens` accepts enabled+output_config.effort while rejecting bare enabled:
+    body_en_oc = {
+        "model": "m",
+        "max_tokens": 64,
+        "thinking": {"type": "enabled"},
+        "output_config": {"effort": "max"},
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert normalize_count_tokens_body(body_en_oc)[2] == "max"
+    assert http_app._anthropic_to_openai_messages(body_en_oc)[2] == "max"
+    assert _openai_body(body_en_oc)["reasoning_effort"] == "max"
+
+    # 5. `/v1/chat/completions` honors `thinking: {"type": "disabled"}` and `budget_tokens`:
+    sched = Scheduler([{"content": "ok"}, {"done": True, "finish_reason": "stop", "prompt_tokens": 8, "completion_tokens": 1}])
+    app = make_app(sched)
+    with TestClient(app) as client:
+        r_dis = client.post(
+            "/v1/chat/completions",
+            json={"model": "fixture", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}},
+        )
+        r_bud = client.post(
+            "/v1/chat/completions",
+            json={"model": "fixture", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "enabled", "budget_tokens": 4096}},
+        )
+    assert r_dis.status_code == 200
+    assert r_bud.status_code == 200
+    assert "Thinking effort level: 0<|end_message|>" in "".join(chr(c) for c in sched.submissions[0][0])
+    assert "Thinking effort level: 0.7<|end_message|>" in "".join(chr(c) for c in sched.submissions[1][0])
+
+    # 6. `/v1/responses` accepts numeric effort, output_config, and alias-reuses prefix cache:
+    bridge = StatefulResponsesBridgeV3()
+    t1 = bridge.resolve_request({"input": "q1", "output_config": {"effort": "ultracode"}})
+    assert t1.reasoning_effort == "max"
+    rep = bridge.build_and_store_response(
+        response_id="resp_alias", model="m", resolved=t1, content="a1", committed_token_ids=[10, 20]
+    )
+    t2 = bridge.resolve_request({"previous_response_id": rep["id"], "input": "q2", "reasoning": {"effort": 0.99}})
+    assert t2.reasoning_effort == 0.99
+    assert t2.prior_token_ids == (10, 20)
+
+
+def test_cli_mixed_w3w4_manifest_detection_and_linewrapped_base64(tmp_path):
+    import base64
+    from models.inkling2_small.serving.cli import resolve_kv_mode
+    from models.inkling2_small.serving.turn_continuity import _extract_image_bytes_from_part
+
+    # 1. `.gguf` inside a path mentioning `odd4` MUST resolve to `hybrid_int4`, not `k8v4_for`:
+    gguf_path = tmp_path / "odd4-workspace" / "inkling2.gguf"
+    assert resolve_kv_mode("auto", max_batch_size=32, max_context=442368, model=str(gguf_path)) == "hybrid_int4"
+
+    # 2. Local checkpoint dir with `manifest.json` is authoritative:
+    ckpt_w3w4 = tmp_path / "clean_name_ckpt"
+    ckpt_w3w4.mkdir()
+    (ckpt_w3w4 / "manifest.json").write_text(json.dumps({"moe_sharding": "mixed_w3w4_tp4"}), encoding="utf-8")
+    assert resolve_kv_mode("auto", max_batch_size=32, max_context=442368, model=str(ckpt_w3w4)) == "k8v4_for"
+
+    ckpt_w4 = tmp_path / "odd4_parent" / "regular_w4"
+    ckpt_w4.mkdir(parents=True)
+    (ckpt_w4 / "manifest.json").write_text(json.dumps({"moe_sharding": "w4_tp4"}), encoding="utf-8")
+    assert resolve_kv_mode("auto", max_batch_size=32, max_context=442368, model=str(ckpt_w4)) == "hybrid_int4"
+
+    # 3. Line-wrapped base64 image decodes cleanly across continuity, `/v1/messages`, and `/v1/messages/count_tokens`,
+    #    while non-whitespace garbage is strictly rejected everywhere:
+    from models.inkling2_small.serving import http_app
+    from models.inkling2_small.serving.anthropic_count_tokens_endpoint import normalize_count_tokens_body
+    from models.inkling2_small.serving.turn_continuity import _decode_data_uri_or_b64
+
+    payload = b"\x89PNG\r\n\x1a\n" + b"test-image-bytes" * 4
+    b64 = base64.b64encode(payload).decode("ascii")
+    wrapped = b64[:12] + "\n" + b64[12:24] + "\r\n" + b64[24:]
+    got = _extract_image_bytes_from_part({"type": "image", "source": {"type": "base64", "data": wrapped}})
+    assert got == payload
+
+    anth_img_body = {
+        "model": "m",
+        "max_tokens": 32,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": wrapped},
+                    }
+                ],
+            }
+        ],
+    }
+    msgs_out, _, _ = http_app._anthropic_to_openai_messages(anth_img_body, vision_encoder=object())
+    assert msgs_out[0]["content"][0]["bytes"] == payload
+    ct_msgs, _, _ = normalize_count_tokens_body(anth_img_body, vision_enabled=True)
+    assert ct_msgs[0]["content"][0]["bytes"] == payload
+
+    bad_b64 = "abc!@#=="
+    assert _decode_data_uri_or_b64(bad_b64) is None
+    bad_body = {
+        "model": "m",
+        "max_tokens": 32,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": bad_b64},
+                    }
+                ],
+            }
+        ],
+    }
+    with pytest.raises(ValueError):
+        http_app._anthropic_to_openai_messages(bad_body, vision_encoder=object())
+    with pytest.raises(ValueError):
+        normalize_count_tokens_body(bad_body, vision_enabled=True)
+
+
+def test_scheduler_thinking_force_close_returns_to_dspark_and_ignores_eos_when_requested():
+    from models.inkling2_small.serving.scheduler import AsyncLiveTPUv3Scheduler
+    from models.inkling2_small.serving.chat_format import (
+        CONTENT_TEXT,
+        CONTENT_THINKING,
+        CONTENT_TOOL_JSON,
+        END_MESSAGE,
+        END_SAMPLING,
+        ENDOFTEXT,
+        MSG_MODEL,
+    )
+
+    vocab = {
+        1: MSG_MODEL,
+        2: CONTENT_THINKING,
+        3: CONTENT_TEXT,
+        4: CONTENT_TOOL_JSON,
+        5: END_MESSAGE,
+        6: END_SAMPLING,
+        7: ENDOFTEXT,
+        10: "thought ",
+        11: "answer ",
+        12: f"literal {END_MESSAGE}{CONTENT_TEXT}",
+        13: f"literal {ENDOFTEXT}",
+    }
+
+    class _Tok:
+        def get_vocab(self):
+            return {v: k for k, v in vocab.items()}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(vocab.get(int(i), f"t{i}") for i in ids)
+
+    class _MiniSession:
+        def __init__(self, sid, toks):
+            self.session_id = sid
+            self.prefill_tokens = list(toks)
+            self.prefill_pos = 0
+            self.token_ids = list(toks)
+            self.seq_len = len(toks)
+            self.max_pages = 8
+            self.page_table = [1]
+
+    class _MiniEngine:
+        def __init__(self):
+            self.dspark_weights = object()
+            self.max_slots = 4
+            self.max_context = 4096
+            self.page_size = 1024
+            self.max_batch_size = 4
+            self.draft_depth = 7
+            self.supports_stochastic_dspark = True
+            self.sessions = {}
+            self.plain_calls = 0
+            self.dspark_calls = 0
+            self.first_tok = 2  # <|content_thinking|>
+            self._next_script = [12] + [10] * 110 + [3] + [11] * 24 + [6]
+            self._pos = 0
+
+        def begin_prefill(self, sid, toks):
+            s = _MiniSession(sid, toks)
+            self.sessions[sid] = s
+            return s
+
+        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0):
+            s = self.sessions[sid]
+            n = len(s.prefill_tokens) - s.prefill_pos
+            s.prefill_pos = len(s.prefill_tokens)
+            s.token_ids = list(s.prefill_tokens)
+            s.seq_len = len(s.token_ids)
+            return n, self.first_tok
+
+        def _pop_tok(self):
+            if self._pos < len(self._next_script):
+                t = self._next_script[self._pos]
+                self._pos += 1
+                return t
+            return 6
+
+        def decode_step_plain(self, sids, inps, **kw):
+            self.plain_calls += 1
+            outs = []
+            for sid, inp in zip(sids, inps):
+                s = self.sessions[sid]
+                s.token_ids.append(int(inp))
+                s.seq_len += 1
+                outs.append(self._pop_tok())
+            return outs
+
+        def decode_step_dspark(self, sids, inps, **kw):
+            self.dspark_calls += 1
+            res = []
+            for sid, inp in zip(sids, inps):
+                s = self.sessions[sid]
+                s.token_ids.append(int(inp))
+                s.seq_len += 1
+                res.append([self._pop_tok(), self._pop_tok()])
+            return res
+
+        def close_session(self, sid):
+            self.sessions.pop(sid, None)
+
+    eng = _MiniEngine()
+    sched = AsyncLiveTPUv3Scheduler(eng, _Tok(), use_dspark=True, max_batch_size=4)
+    try:
+        assert sched._has_full_control_vocab is True
+        # 0. Verify P1-1 lookahead guard holds when `force_plain_step_once=True` even after `thinking_forced_closed=True`:
+        from types import SimpleNamespace
+        fake_act = SimpleNamespace(
+            pending_force_end_thinking=False,
+            force_plain_step_once=True,
+            in_thinking_block=False,
+            thinking_forced_closed=True,
+            req=SimpleNamespace(max_tokens=200),
+            tpu_emitted_tokens=100,
+        )
+        assert sched._holds_lookahead_for_thinking_guard([fake_act]) is True
+        fake_act.force_plain_step_once = False
+        assert sched._holds_lookahead_for_thinking_guard([fake_act]) is False
+
+        # 1. Thinking loop force-close MUST return to DSpark after 1 plain refresh step (never stuck in plain):
+        _, q1 = sched.submit(
+            [1],
+            max_tokens=200,
+            temperature=0.0,
+            top_p=1.0,
+        )
+        items = []
+        while (it := q1.get(timeout=5.0)) is not None:
+            items.append(it)
+        reasoning_text = "".join(x.get("reasoning", "") for x in items)
+        # Token 12 decoded to literal `<|end_message|><|content_text|>` — MUST stay inside reasoning!
+        assert f"literal {END_MESSAGE}{CONTENT_TEXT}" in reasoning_text
+        # Loop guard MUST have triggered force-close and returned immediately to DSpark after 1 plain refresh step:
+        assert sched.forced_thinking_closes.get("loop", 0) >= 1
+        assert eng.plain_calls == 1
+        assert eng.dspark_calls >= 10
+
+        # 2. `ignore_eos=True` MUST NOT halt on decoded `<|endoftext|>` token 13 or stop token 6:
+        eng.first_tok = 3  # <|content_text|>
+        eng._next_script = [13, 6, 11, 11, 11, 11]
+        eng._pos = 0
+        _, q2 = sched.submit(
+            [1],
+            max_tokens=5,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        items2 = []
+        while (it := q2.get(timeout=5.0)) is not None:
+            items2.append(it)
+        done2 = [x for x in items2 if x.get("done")]
+        assert done2 and done2[-1]["finish_reason"] == "length"
+        assert done2[-1]["completion_tokens"] == 5
+    finally:
+        sched.stop()
+
+
+def test_async_lookahead_ignore_eos_mixed_batch_and_missing_stop_vocab_fallback():
+    import jax.numpy as jnp
+    import numpy as np
+    from models.inkling2_small.serving.async_decode_pipeline import (
+        PLAIN_META_HDR,
+        PipelineBatchSignature,
+        advance_dspark_meta_on_device,
+        advance_plain_meta_on_device,
+        dspark_meta_layout,
+    )
+    from models.inkling2_small.serving.chat_format import (
+        CONTENT_TEXT,
+        CONTENT_THINKING,
+        CONTENT_TOOL_JSON,
+        END_MESSAGE,
+        END_SAMPLING,
+        ENDOFTEXT,
+        MSG_MODEL,
+    )
+    from models.inkling2_small.serving.scheduler import AsyncLiveTPUv3Scheduler
+
+    # 1. Real 6-method async pipeline test exercising `meta[:, 3]` bit-1 `ignore_eos` + `advance_*_meta_on_device`:
+    vocab = {
+        1: MSG_MODEL,
+        2: CONTENT_THINKING,
+        3: CONTENT_TEXT,
+        4: CONTENT_TOOL_JSON,
+        5: END_MESSAGE,
+        6: END_SAMPLING,
+        7: ENDOFTEXT,
+        10: "thought ",
+        11: "post_eos ",
+        12: "ok ",
+    }
+
+    class _Tok:
+        def get_vocab(self):
+            return {v: k for k, v in vocab.items()}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(vocab.get(int(i), f"t{i}") for i in ids)
+
+    class _Sess:
+        def __init__(self, sid, toks, slot_id):
+            self.session_id = sid
+            self.slot_id = slot_id
+            self.prefill_tokens = list(toks)
+            self.prefill_pos = 0
+            self.token_ids = list(toks)
+            self.seq_len = len(toks)
+            self.max_pages = 8
+            self.page_table = [1, 2]
+
+    class _AsyncPipelineEngine:
+        def __init__(self):
+            self.dspark_weights = object()
+            self.max_slots = 4
+            self.max_context = 4096
+            self.page_size = 1024
+            self.max_batch_size = 4
+            self.draft_depth = 1  # verify_q = 2
+            self.supports_stochastic_dspark = True
+            self.stop_token_ids = (6, 7)
+            self.sessions = {}
+            self._next_slot = 0
+            self.plain_submits = 0
+            self.dspark_submits = 0
+            self.scripts = {}  # sid -> list[int]
+            self.first_toks = {}  # prompt0 -> int
+            self.committed_lens = {}
+
+        def begin_prefill(self, sid, toks):
+            s = _Sess(sid, toks, self._next_slot)
+            self._next_slot += 1
+            self.sessions[sid] = s
+            tag = int(toks[0])
+            if tag == 100:
+                # Normal request: emits EOS (6) on step 0, would emit 11 if not stopped
+                self.scripts[sid] = [6, 11, 11, 11]
+            elif tag == 200:
+                # ignore_eos request: emits EOS (6) on step 0, then real post-EOS tokens 11, 11, 11, 11
+                self.scripts[sid] = [6, 11, 11, 11, 11, 11]
+            else:
+                # Thinking loop force-close request (async pipeline!)
+                self.scripts[sid] = [10] * 104 + [3, 12, 12, 12, 12, 6]
+            return s
+
+        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0):
+            s = self.sessions[sid]
+            n = len(s.prefill_tokens) - s.prefill_pos
+            s.prefill_pos = len(s.prefill_tokens)
+            s.token_ids = list(s.prefill_tokens)
+            s.seq_len = len(s.token_ids)
+            tag = int(s.prefill_tokens[0])
+            return n, self.first_toks.get(tag, 3)
+
+        def _pop(self, sid):
+            sc = self.scripts[sid]
+            return sc.pop(0) if sc else 12
+
+        def _run_plain_meta(self, sig, meta_j):
+            self.plain_submits += 1
+            meta_np = np.asarray(meta_j)
+            bsz = int(meta_np.shape[0])
+            valid = meta_np[:, 3] != 0
+            row_ignore_eos = (meta_np[:, 3] & 2) != 0
+            toks = np.zeros((bsz,), dtype=np.int32)
+            for i in range(len(sig.session_ids)):
+                if valid[i]:
+                    toks[i] = self._pop(sig.session_ids[i])
+                else:
+                    toks[i] = 0  # padding token when device cleared valid_batch!
+            toks_j = jnp.asarray(toks, dtype=jnp.int32)
+            eos_hit = (toks_j == 6) | (toks_j == 7)
+            hit_stop = eos_hit & (~jnp.asarray(row_ignore_eos, dtype=jnp.bool_))
+            next_meta = advance_plain_meta_on_device(
+                meta_j, toks_j, page_size=1024, meta_hdr=PLAIN_META_HDR, hit_stop=hit_stop
+            )
+            return toks_j, next_meta
+
+        def submit_plain_step(self, sids, inps, *, temperatures=None, top_ps=None, ignore_eos=None, **kw):
+            n_act = len(sids)
+            meta = np.zeros((n_act, PLAIN_META_HDR + 2), dtype=np.int32)
+            for i, sid in enumerate(sids):
+                s = self.sessions[sid]
+                p = len(s.token_ids)
+                meta[i, 0] = int(inps[i])
+                meta[i, 1] = p
+                meta[i, 2] = s.slot_id
+                meta[i, 3] = 3 if (ignore_eos is not None and bool(ignore_eos[i])) else 1
+                meta[i, 4] = p + 1
+                meta[i, 5] = s.page_table[0]
+                meta[i, 6] = p % 1024
+                meta[i, PLAIN_META_HDR : PLAIN_META_HDR + 2] = s.page_table[:2]
+            sig = PipelineBatchSignature(
+                mode="plain",
+                session_ids=tuple(sids),
+                temperatures=(0.0,) * n_act,
+                top_ps=(1.0,) * n_act,
+                shared_p=0,
+                b_pad=n_act,
+                pb=2,
+                verify_q=1,
+                stochastic_mode="greedy",
+            )
+            toks_j, next_meta = self._run_plain_meta(sig, jnp.asarray(meta))
+            return sig, toks_j, next_meta
+
+        def submit_plain_step_from_meta(self, sig, meta_dev):
+            return self._run_plain_meta(sig, meta_dev)
+
+        def commit_plain_materialized(self, sids, inps, emitted_tuples, **kw):
+            for sid, inp, em in zip(sids, inps, emitted_tuples):
+                s = self.sessions.get(sid)
+                if s is not None:
+                    s.token_ids.append(int(inp))
+                    s.seq_len = len(s.token_ids)
+                    self.committed_lens[sid] = len(s.token_ids)
+
+        def _run_dspark_meta(self, sig, meta_j):
+            self.dspark_submits += 1
+            vq = 2
+            meta_np = np.asarray(meta_j)
+            bsz = int(meta_np.shape[0])
+            valid = meta_np[:, 3] != 0
+            row_ignore_eos = (meta_np[:, 3] & 2) != 0
+            em = np.zeros((bsz, vq), dtype=np.int32)
+            n_acc = np.ones((bsz,), dtype=np.int32)
+            for i in range(len(sig.session_ids)):
+                if valid[i]:
+                    t0 = self._pop(sig.session_ids[i])
+                    t1 = self._pop(sig.session_ids[i])
+                    em[i, 0] = t0
+                    em[i, 1] = t1
+                    n_acc[i] = 2
+                else:
+                    em[i, :] = 0
+                    n_acc[i] = 1
+            em_j = jnp.asarray(em, dtype=jnp.int32)
+            n_acc_j = jnp.asarray(n_acc, dtype=jnp.int32)
+            is_stop = ((em_j == 6) | (em_j == 7)) & (~jnp.asarray(row_ignore_eos, dtype=jnp.bool_)[:, None])
+            j_idx = jnp.arange(vq, dtype=jnp.int32)[None, :]
+            first_stop_p1 = jnp.min(jnp.where(is_stop, j_idx + 1, vq), axis=1)
+            n_acc_j = jnp.where(jnp.asarray(valid), jnp.minimum(n_acc_j, first_stop_p1), jnp.int32(1))
+            hit_stop = jnp.any(is_stop & (j_idx < n_acc_j[:, None]), axis=1)
+            next_meta = advance_dspark_meta_on_device(
+                meta_j, em_j, n_acc_j, verify_q=vq, page_size=1024, hit_stop=hit_stop
+            )
+            return em_j, n_acc_j, next_meta
+
+        def submit_dspark_step(self, sids, ancs, *, temperatures=None, top_ps=None, ignore_eos=None, **kw):
+            n_act = len(sids)
+            vq = 2
+            c_base, meta_hdr = dspark_meta_layout(vq)
+            meta = np.zeros((n_act, meta_hdr + 2), dtype=np.int32)
+            for i, sid in enumerate(sids):
+                s = self.sessions[sid]
+                p0 = len(s.token_ids)
+                meta[i, 0] = int(ancs[i])
+                meta[i, 1] = p0
+                meta[i, 2] = s.slot_id
+                meta[i, 3] = 3 if (ignore_eos is not None and bool(ignore_eos[i])) else 1
+                for j in range(vq):
+                    meta[i, 4 + j] = s.page_table[0]
+                    meta[i, 4 + vq + j] = (p0 + j) % 1024
+                meta[i, meta_hdr : meta_hdr + 2] = s.page_table[:2]
+            sig = PipelineBatchSignature(
+                mode="dspark",
+                session_ids=tuple(sids),
+                temperatures=(0.0,) * n_act,
+                top_ps=(1.0,) * n_act,
+                shared_p=0,
+                b_pad=n_act,
+                pb=2,
+                verify_q=vq,
+                stochastic_mode="greedy",
+            )
+            em_j, n_acc_j, next_meta = self._run_dspark_meta(sig, jnp.asarray(meta))
+            return sig, em_j, n_acc_j, next_meta
+
+        def submit_dspark_step_from_meta(self, sig, meta_dev):
+            return self._run_dspark_meta(sig, meta_dev)
+
+        def commit_dspark_materialized(self, sids, ancs, emitted_tuples, **kw):
+            for sid, anc, em in zip(sids, ancs, emitted_tuples):
+                s = self.sessions.get(sid)
+                if s is not None:
+                    s.token_ids.append(int(anc))
+                    if len(em) > 1:
+                        s.token_ids.extend(int(t) for t in em[:-1])
+                    s.seq_len = len(s.token_ids)
+                    self.committed_lens[sid] = len(s.token_ids)
+
+        def close_session(self, sid, **kw):
+            self.sessions.pop(sid, None)
+
+    eng = _AsyncPipelineEngine()
+    sched = AsyncLiveTPUv3Scheduler(eng, _Tok(), use_dspark=True, max_batch_size=4)
+    try:
+        assert sched._supports_async_pipeline is True
+        # Mixed batch `[normal, ignore_eos]` under async lookahead:
+        rid_norm, q_norm = sched.submit([100], max_tokens=6, temperature=0.0, top_p=1.0, ignore_eos=False)
+        rid_ig, q_ig = sched.submit([200], max_tokens=5, temperature=0.0, top_p=1.0, ignore_eos=True)
+        out_norm, out_ig = [], []
+        while (it := q_norm.get(timeout=5.0)) is not None:
+            out_norm.append(it)
+        while (it := q_ig.get(timeout=5.0)) is not None:
+            out_ig.append(it)
+        done_norm = [x for x in out_norm if x.get("done")][-1]
+        done_ig = [x for x in out_ig if x.get("done")][-1]
+        assert done_norm["finish_reason"] == "stop"
+        assert done_ig["finish_reason"] == "length"
+        assert done_ig["completion_tokens"] == 5
+        ig_text = "".join(x.get("content", "") for x in out_ig)
+        # MUST receive real post-EOS tokens (`post_eos`), NEVER padding `t0`!
+        assert "post_eos" in ig_text and "t0" not in ig_text
+        # KV state for `ignore_eos` session MUST have advanced across the post-EOS steps:
+        ig_sid = f"sess-{rid_ig}"
+        assert eng.committed_lens[ig_sid] >= 4
+
+        # Thinking loop force-close through the REAL 6-method async pipeline returns to DSpark after 1 plain step:
+        eng.plain_submits = 0
+        eng.dspark_submits = 0
+        eng.first_toks[300] = 2  # <|content_thinking|>
+        _, q_loop = sched.submit([300], max_tokens=200, temperature=0.0, top_p=1.0)
+        loop_items = []
+        while (it := q_loop.get(timeout=5.0)) is not None:
+            loop_items.append(it)
+        assert sched.forced_thinking_closes.get("loop", 0) >= 1
+        assert eng.plain_submits == 1
+        assert eng.dspark_submits >= 10
+    finally:
+        sched.stop()
+
+    # 2. Structural-only tokenizer (5 structural tags, EMPTY stop set) MUST keep textual EOS stopping active:
+    vocab_no_stop = {
+        1: MSG_MODEL,
+        2: CONTENT_THINKING,
+        3: CONTENT_TEXT,
+        4: CONTENT_TOOL_JSON,
+        5: END_MESSAGE,
+        10: "hello ",
+        11: ENDOFTEXT,
+    }
+
+    class _NoStopTok:
+        def get_vocab(self):
+            # Intentionally expose the 5 structural tags but omit stop markers from vocab
+            return {v: k for k, v in vocab_no_stop.items() if v != ENDOFTEXT}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(vocab_no_stop.get(int(i), "") for i in ids)
+
+    class _SyncNoStopEngine:
+        def __init__(self):
+            self.max_slots = 2
+            self.max_context = 4096
+            self.sessions = {}
+            self._script = [10, 11, 10, 10, 10]
+
+        def begin_prefill(self, sid, toks):
+            s = _Sess(sid, toks, 0)
+            self.sessions[sid] = s
+            return s
+
+        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0):
+            s = self.sessions[sid]
+            s.prefill_pos = len(s.prefill_tokens)
+            return len(s.prefill_tokens), 3
+
+        def decode_step_plain(self, sids, inps, **kw):
+            return [self._script.pop(0) if self._script else 10 for _ in sids]
+
+        def close_session(self, sid, **kw):
+            self.sessions.pop(sid, None)
+
+    sched_ns = AsyncLiveTPUv3Scheduler(_SyncNoStopEngine(), _NoStopTok(), use_dspark=False, max_batch_size=2)
+    try:
+        assert sched_ns._stop_token_ids == frozenset()
+        assert sched_ns._has_full_control_vocab is False
+        _, q_ns = sched_ns.submit([1], max_tokens=20, temperature=0.0, top_p=1.0)
+        ns_items = []
+        while (it := q_ns.get(timeout=5.0)) is not None:
+            ns_items.append(it)
+        done_ns = [x for x in ns_items if x.get("done")][-1]
+        assert done_ns["finish_reason"] == "stop"
+        assert "".join(x.get("content", "") for x in ns_items) == "hello "
+    finally:
+        sched_ns.stop()

@@ -2912,9 +2912,13 @@ def _make_plain_decode_step_fn(
 
         row_nonfinite = valid_batch & (next_tokens < 0)
         next_tokens = jnp.where(valid_batch, next_tokens, jnp.int32(0))
+        row_ignore_eos = (packed_meta[:, 3] & jnp.int32(2)) != jnp.int32(0)
         plain_hit_stop = row_nonfinite
-        for _stid in stop_token_ids:
-            plain_hit_stop = plain_hit_stop | (next_tokens == jnp.int32(_stid))
+        if stop_token_ids:
+            eos_hit = jnp.zeros_like(valid_batch)
+            for _stid in stop_token_ids:
+                eos_hit = eos_hit | (next_tokens == jnp.int32(_stid))
+            plain_hit_stop = plain_hit_stop | (eos_hit & (~row_ignore_eos))
         next_meta = advance_plain_meta_on_device(
             packed_meta,
             next_tokens,
@@ -3632,10 +3636,12 @@ def _make_fused_dspark_step_fn(
         # Clamp `n_accepts` at the earliest stop token (`<|content_model_end_sampling|>` / `<|endoftext|>`)
         # BEFORE post-accept KV/ShortConv/DSpark scatter so 0 post-EOS tokens ever enter slot/page state
         # and 100% of completed DSpark turns park cleanly!
+        row_ignore_eos = (packed_meta[:, 3] & jnp.int32(2)) != jnp.int32(0)
         if stop_token_ids:
             is_stop = jnp.zeros_like(emitted8, dtype=jnp.bool_)
             for _stid in stop_token_ids:
                 is_stop = is_stop | (emitted8 == jnp.int32(_stid))
+            is_stop = is_stop & (~row_ignore_eos[:, None])
             j_idx = jnp.arange(verify_q, dtype=jnp.int32)[None, :]
             first_stop_plus1 = jnp.min(
                 jnp.where(is_stop, j_idx + jnp.int32(1), jnp.int32(verify_q)),
@@ -9031,6 +9037,36 @@ class LiveTPUv3Engine:
             setattr(self, attr, arr)
         return arr
 
+    def _is_decode_key_warm(
+        self,
+        b_pad: int,
+        pb: int,
+        stochastic_mode: str,
+        *,
+        plain: bool,
+    ) -> bool:
+        use_plain_prog = bool(plain) and not self._uses_folded_plain_dspark()
+        cache = (
+            getattr(self, "_plain_decode_compiled", None)
+            if use_plain_prog
+            else getattr(self, "_fused_dspark_compiled", None)
+        )
+        if not cache:
+            return True
+        has_dspark = (
+            getattr(self, "dspark_weights", None) is not None
+            and getattr(self, "dkv", None) is not None
+            and getattr(self, "_dspark_arrs", None) is not None
+        )
+        use_adaptive = (not use_plain_prog) and self._uses_adaptive_verify()
+        shared_b = uses_shared_prefix_program(b_pad)
+        key = (
+            (b_pad, pb, stochastic_mode, shared_b, has_dspark)
+            if use_plain_prog
+            else (b_pad, pb, stochastic_mode, use_adaptive, shared_b)
+        )
+        return key in cache
+
     def _resolve_warm_decode_bucket(
         self,
         active_sess: list[LiveSession],
@@ -9136,6 +9172,7 @@ class LiveTPUv3Engine:
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
         preallocate_lookahead: bool = True,
+        ignore_eos: Sequence[bool] | None = None,
     ) -> tuple[PipelineBatchSignature, Any, jax.Array]:
         """Pack metadata and dispatch a Plain decode step asynchronously (returns device futures)."""
         n_act = len(session_ids)
@@ -9161,6 +9198,8 @@ class LiveTPUv3Engine:
             raise KVPagePoolExhausted(starved)
         if preallocate_lookahead:
             reserved_pf = self._reserved_prefill_pages()
+            cur_pb = self._choose_page_bucket(sess_list)
+            cur_pb_warm = self._is_decode_key_warm(b_pad, cur_pb, stochastic_mode, plain=True)
             for i in range(n_act):
                 if len(self._free_pages) <= reserved_pf:
                     break
@@ -9168,6 +9207,12 @@ class LiveTPUv3Engine:
                 la_target = len(s.token_ids) + 2
                 la_need = (la_target + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
                 if la_target <= self.max_context and la_need <= self.max_pages_per_seq and len(s.page_table) < la_need:
+                    if cur_pb_warm:
+                        la_pb = self._choose_page_bucket(sess_list, override_pages=la_need)
+                        if la_pb > cur_pb and not self._is_decode_key_warm(
+                            b_pad, la_pb, stochastic_mode, plain=True
+                        ):
+                            continue
                     try:
                         self._ensure_pages(s, la_target, respect_prefill_reservations=True)
                     except RuntimeError:
@@ -9186,7 +9231,7 @@ class LiveTPUv3Engine:
                 meta[i, 0] = int(input_tokens[i])
                 meta[i, 1] = p
                 meta[i, 2] = s.slot_id
-                meta[i, 3] = 1
+                meta[i, 3] = 3 if (ignore_eos is not None and bool(ignore_eos[i])) else 1
                 # Only slot 0 is valid/written under `anchor_only=True`; slots 1..verify_q-1 stay 0.
                 meta[i, 4] = s.page_table[p // BLOCKSPEC_PAGE_SIZE]
                 meta[i, 4 + verify_q] = p % BLOCKSPEC_PAGE_SIZE
@@ -9222,7 +9267,7 @@ class LiveTPUv3Engine:
                 meta[i, 0] = int(input_tokens[i])
                 meta[i, 1] = p
                 meta[i, 2] = s.slot_id
-                meta[i, 3] = 1
+                meta[i, 3] = 3 if (ignore_eos is not None and bool(ignore_eos[i])) else 1
                 meta[i, 4] = p + 1
                 meta[i, 5] = s.page_table[p // BLOCKSPEC_PAGE_SIZE]
                 meta[i, 6] = p % BLOCKSPEC_PAGE_SIZE
@@ -9491,6 +9536,7 @@ class LiveTPUv3Engine:
         temperatures: list[float] | None = None,
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
+        ignore_eos: Sequence[bool] | None = None,
     ) -> list[int]:
         """Single-dispatch batched 1-token decode across `B` sessions (1 packed host->TPU transfer!)."""
         n_act = len(session_ids)
@@ -9501,6 +9547,7 @@ class LiveTPUv3Engine:
             top_ps=top_ps,
             top_p=top_p,
             preallocate_lookahead=False,
+            ignore_eos=ignore_eos,
         )
         # Single tiny host sync: (b_pad,) int32 (4 bytes at B=1!)
         next_np = np.asarray(next_tokens)
@@ -9543,6 +9590,7 @@ class LiveTPUv3Engine:
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
         preallocate_lookahead: bool = True,
+        ignore_eos: Sequence[bool] | None = None,
     ) -> tuple[PipelineBatchSignature, jax.Array, jax.Array, jax.Array]:
         """Pack metadata and dispatch a DSpark step asynchronously (all sessions must have verify_q headroom)."""
         n_act = len(session_ids)
@@ -9570,6 +9618,8 @@ class LiveTPUv3Engine:
             raise KVPagePoolExhausted(starved)
         if preallocate_lookahead:
             reserved_pf = self._reserved_prefill_pages()
+            cur_pb = self._choose_page_bucket(sess_list)
+            cur_pb_warm = self._is_decode_key_warm(b_pad, cur_pb, stochastic_mode, plain=False)
             for i in range(n_act):
                 if len(self._free_pages) <= reserved_pf:
                     break
@@ -9577,6 +9627,12 @@ class LiveTPUv3Engine:
                 la_target = len(s.token_ids) + 2 * verify_q
                 la_need = (la_target + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
                 if la_target <= self.max_context and la_need <= self.max_pages_per_seq and len(s.page_table) < la_need:
+                    if cur_pb_warm:
+                        la_pb = self._choose_page_bucket(sess_list, override_pages=la_need)
+                        if la_pb > cur_pb and not self._is_decode_key_warm(
+                            b_pad, la_pb, stochastic_mode, plain=False
+                        ):
+                            continue
                     try:
                         self._ensure_pages(s, la_target, respect_prefill_reservations=True)
                     except RuntimeError:
@@ -9592,7 +9648,7 @@ class LiveTPUv3Engine:
             meta[i, 0] = int(anchor_tokens[i])
             meta[i, 1] = p0
             meta[i, 2] = s.slot_id
-            meta[i, 3] = 1
+            meta[i, 3] = 3 if (ignore_eos is not None and bool(ignore_eos[i])) else 1
             for j in range(verify_q):
                 pj = p0 + j
                 meta[i, 4 + j] = s.page_table[pj // BLOCKSPEC_PAGE_SIZE]
@@ -9740,6 +9796,7 @@ class LiveTPUv3Engine:
         temperatures: list[float] | None = None,
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
+        ignore_eos: Sequence[bool] | None = None,
     ) -> list[list[int]]:
         """Fused single-call Tuned DSpark Speculative Decode (`draft K(B) -> verify K(B)+1 -> accept -> scatter -> commit`)."""
         n_total = len(session_ids)
@@ -9755,7 +9812,12 @@ class LiveTPUv3Engine:
             return [
                 [t]
                 for t in self.decode_step_plain(
-                    session_ids, anchor_tokens, temperatures=temps, top_ps=tps, top_p=top_p
+                    session_ids,
+                    anchor_tokens,
+                    temperatures=temps,
+                    top_ps=tps,
+                    top_p=top_p,
+                    ignore_eos=ignore_eos,
                 )
             ]
 
@@ -9788,7 +9850,10 @@ class LiveTPUv3Engine:
             p_toks = [anchor_tokens[i] for i in plain_indices]
             p_temps = [temps[i] for i in plain_indices]
             p_tps = [tps[i] for i in plain_indices]
-            p_out = self.decode_step_plain(p_sids, p_toks, temperatures=p_temps, top_ps=p_tps, top_p=top_p)
+            p_ig = [bool(ignore_eos[i]) for i in plain_indices] if ignore_eos is not None else None
+            p_out = self.decode_step_plain(
+                p_sids, p_toks, temperatures=p_temps, top_ps=p_tps, top_p=top_p, ignore_eos=p_ig
+            )
             for idx, tok in zip(plain_indices, p_out):
                 results[idx] = [tok]
         if not spec_indices:
@@ -9798,6 +9863,7 @@ class LiveTPUv3Engine:
         spec_ancs = [anchor_tokens[i] for i in spec_indices]
         spec_temps = [temps[i] for i in spec_indices]
         spec_tps = [tps[i] for i in spec_indices]
+        spec_ig = [bool(ignore_eos[i]) for i in spec_indices] if ignore_eos is not None else None
         sig, emitted8, n_accepts, _ = self.submit_dspark_step(
             spec_sids,
             spec_ancs,
@@ -9805,6 +9871,7 @@ class LiveTPUv3Engine:
             top_ps=spec_tps,
             top_p=top_p,
             preallocate_lookahead=False,
+            ignore_eos=spec_ig,
         )
 
         # Single tiny host transfer: (b_pad, verify_q) + (b_pad,) int32

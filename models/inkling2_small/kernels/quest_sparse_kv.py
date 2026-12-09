@@ -681,15 +681,26 @@ def quest_sparse_far_attention_ref_v3(
     qh = q32.transpose(0, 2, 1, 3, 4).reshape(bsz, h_kv, q_len * groups, head_dim)
     logits = jnp.einsum("bhqd,bhkd->bhqk", qh, k_sel) * scale
 
+    page_size = k.shape[2]
     if top_k_pages is None:
         # Mask invalid far pages in the full path.
-        page_size = k.shape[2]
         valid_page = jnp.arange(max_pages, dtype=jnp.int32)[None, :] < n_far[:, None]
-        valid_tok = jnp.broadcast_to(
+        valid_tok_mask = jnp.broadcast_to(
             valid_page[:, :, None], (bsz, max_pages, page_size)
-        ).reshape(bsz, -1)
-        logits = jnp.where(valid_tok[:, None, None, :], logits, jnp.float32(NEGATIVE_INF_F32))
+        ).reshape(bsz, 1, 1, -1)
+    else:
+        # Mask trailing dummy page-0 slots emitted when num_far_pages < top_k_pages or streaming-clamped.
+        valid_page = block_sel > 0
+        if valid_page.ndim == 2:
+            valid_tok_mask = jnp.broadcast_to(
+                valid_page[:, :, None], (bsz, block_sel.shape[-1], page_size)
+            ).reshape(bsz, 1, 1, -1)
+        else:
+            valid_tok_mask = jnp.broadcast_to(
+                valid_page[:, :, :, None], (bsz, h_kv, block_sel.shape[-1], page_size)
+            ).reshape(bsz, h_kv, 1, -1)
 
-    probs = jax.nn.softmax(logits, axis=-1)
+    logits = jnp.where(valid_tok_mask, logits, jnp.float32(NEGATIVE_INF_F32))
+    probs = jnp.where(valid_tok_mask, jax.nn.softmax(logits, axis=-1), jnp.float32(0.0))
     out = jnp.einsum("bhqk,bhkd->bhqd", probs, v_sel)
     return out.reshape(bsz, h_kv, q_len, groups, head_dim).transpose(0, 2, 1, 3, 4)

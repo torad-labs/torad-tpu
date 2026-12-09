@@ -55,8 +55,21 @@ def _canonicalize_json_value(val: Any) -> Any:
     return val
 
 
+_B64_WS_TRANS = str.maketrans("", "", " \t\r\n")
+
+
+def decode_strict_base64(raw: str) -> bytes:
+    """Decode base64 after stripping RFC 4648/MIME ASCII whitespace, strictly rejecting invalid chars."""
+    cleaned = raw.translate(_B64_WS_TRANS)
+    if not cleaned:
+        raise ValueError("base64 data cannot be empty")
+    return base64.b64decode(cleaned, validate=True)
+
+
 def _decode_data_uri_or_b64(raw_str: str) -> Optional[bytes]:
     s = raw_str.strip()
+    if not s:
+        return None
     if s.startswith("data:"):
         comma = s.find(",")
         if comma < 0:
@@ -65,12 +78,12 @@ def _decode_data_uri_or_b64(raw_str: str) -> Optional[bytes]:
         payload = s[comma + 1 :]
         if ";base64" in meta:
             try:
-                return binascii.a2b_base64(payload)
+                return decode_strict_base64(payload)
             except (binascii.Error, ValueError):
                 return None
         return payload.encode("utf-8")
     try:
-        return binascii.a2b_base64(s)
+        return decode_strict_base64(s)
     except (binascii.Error, ValueError):
         return None
 
@@ -369,7 +382,7 @@ def _extract_image_bytes_from_part(part: dict[str, Any]) -> Optional[bytes]:
         if stype == "bytes" and isinstance(src.get("bytes"), (bytes, bytearray, memoryview)):
             return bytes(src["bytes"])
         if stype == "base64" and isinstance(src.get("data"), str):
-            return base64.b64decode(src["data"], validate=True)
+            return _decode_data_uri_or_b64(src["data"])
         if stype == "url" and isinstance(src.get("url"), str) and src["url"].startswith("data:"):
             return _decode_data_uri_or_b64(src["url"])
     if isinstance(part.get("data"), str):

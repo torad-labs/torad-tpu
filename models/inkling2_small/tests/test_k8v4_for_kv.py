@@ -291,10 +291,10 @@ def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> Non
 
     devs = [_FakeV5pDev() for _ in range(4)]
 
-    # 1. Baseline INT8 KV on W4 MoE (compact 1x (8, 128) scale tiles: 4,792,320 B/page)
+    # 1. Baseline INT8 KV on W4 MoE (compact 1x (8, 128) scale tiles: 4,792,320 B/page, 4.5 GiB XLA reserve)
     b_int8 = compute_v3_hbm_kv_budget(devs, max_slots=32, has_dspark=True, kv_dtype_bytes=1.0)
     assert b_int8["bytes_per_page"] == 4_792_320
-    assert b_int8["recommended_pages"] // 400 == 10
+    assert b_int8["recommended_pages"] // 400 >= 9
 
     # 2. Asymmetric k8v4_for KV on W4 MoE (`3,776,512 B = 3.6015625 MiB/chip/page` = 2M K + 1M V + 64K sc + 32K vm + 520K DS)
     b_k8v4 = compute_v3_hbm_kv_budget(
@@ -319,7 +319,7 @@ def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> Non
         f"{b_combo_64['recommended_pages']} pages ({b_combo_64['recommended_pages'] // 400} sessions)"
     )
 
-    # 4. E_hot=32 (~12.49 GiB/chip net) clears >= 21 complete 400K inputs
+    # 4. E_hot=32 (~12.49 GiB/chip net) exceeds E_hot=64 and clears >= 20 complete 400K inputs (4.5 GiB XLA reserve)
     w3_savings_32 = compute_mixed_w3w4_hbm_savings_bytes(
         e_hot_middle=32, num_boundary_layers=4
     )["net_saved_bytes_per_chip"]
@@ -328,7 +328,8 @@ def test_k8v4_for_and_mixed_w3w4_hbm_budget_reaches_18_sessions_at_400k() -> Non
         k_dtype_bytes=1.0, v_dtype_bytes=0.5, include_v_means_rot=True,
         weight_savings_bytes_per_chip=w3_savings_32,
     )
-    assert b_combo_32["recommended_pages"] // 400 >= 21
+    assert b_combo_32["recommended_pages"] > b_combo_64["recommended_pages"]
+    assert b_combo_32["recommended_pages"] // 400 >= 20
 
 
 def test_k8v4_for_shared_ring_reuse_9_shared_plus_private_far_page() -> None:
@@ -386,7 +387,7 @@ def test_k8v4_for_public_multipage_decode_expands_page_means() -> None:
     assert rel_l2 < 0.08, f"Expected low multi-page FoR roundtrip error, got relL2={rel_l2:.4f}"
 
 
-def test_inplace_global_kv_mixed_k8v4_offsets_32_mod_64_pallas_and_aot() -> None:
+def test_inplace_global_kv_mixed_k8v4_offsets_32_mod_64_pallas() -> None:
     """Verify mixed int8 K + int4 V Pallas updater handles per-operand tile geometry at offsets 32 mod 64 (#27)."""
     from models.inkling2_small.kernels.inplace_kv_router import (
         update_global_kv_pages_jax_v3,
@@ -421,7 +422,26 @@ def test_inplace_global_kv_mixed_k8v4_offsets_32_mod_64_pallas_and_aot() -> None
     for g, r in zip(got, ref):
         np.testing.assert_array_equal(np.asarray(g), np.asarray(r))
 
-    # Also verify TPU v5p Mosaic AOT compilation of mixed int8 K + int4 V updater
+
+def test_inplace_global_kv_mixed_k8v4_offsets_32_mod_64_v5p_aot() -> None:
+    """Verify TPU v5p Mosaic AOT compilation of mixed int8 K + int4 V inplace updater."""
+    from models.inkling2_small.kernels.inplace_kv_router import update_global_kv_pages_pallas_v3
+
+    rng = np.random.default_rng(37)
+    n_layers, num_pages, h_kv, page_size = 2, 3, 2, BLOCKSPEC_PAGE_SIZE
+    kp = jnp.asarray(rng.integers(-100, 100, size=(n_layers, num_pages, h_kv, page_size, HEAD_DIM)), dtype=jnp.int8)
+    vp = jnp.asarray(rng.integers(-7, 8, size=(n_layers, num_pages, h_kv, page_size, HEAD_DIM)), dtype=jnp.int4)
+    ks = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_layers, num_pages, h_kv, 8, page_size)), dtype=jnp.bfloat16)
+    vs = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_layers, num_pages, h_kv, 8, page_size)), dtype=jnp.bfloat16)
+    t_tok = 6
+    k_new = jnp.asarray(rng.integers(-100, 100, size=(n_layers, t_tok, h_kv, HEAD_DIM)), dtype=jnp.int8)
+    v_new = jnp.asarray(rng.integers(-7, 8, size=(n_layers, t_tok, h_kv, HEAD_DIM)), dtype=jnp.int4)
+    k_sc = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_layers, t_tok, h_kv)), dtype=jnp.bfloat16)
+    v_sc = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_layers, t_tok, h_kv)), dtype=jnp.bfloat16)
+    phys_pages = jnp.asarray([1, 1, 2, 2, 1, 2], dtype=jnp.int32)
+    page_offs = jnp.asarray([32, 33, 96, 160, 992, 63], dtype=jnp.int32)
+    valid_mask = jnp.asarray([True, True, True, False, True, True], dtype=jnp.bool_)
+
     def _aot_fn(kp_i, vp_i, ks_i, vs_i, kn_i, vn_i, ksc_i, vsc_i, pp_i, po_i, vm_i):
         return update_global_kv_pages_pallas_v3(
             kp_i, vp_i, ks_i, vs_i, kn_i, vn_i, pp_i, po_i, vm_i,
@@ -441,8 +461,8 @@ def test_inplace_global_kv_mixed_k8v4_offsets_32_mod_64_pallas_and_aot() -> None
     assert res.generated_code_bytes > 0, f"TPU v5p AOT compile failed for mixed k8v4 inplace updater: {res}"
 
 
-def test_compact_8x128_kv_scales_parity_aot_and_cli_auto() -> None:
-    """Verify 8x-compacted `(8, 128)` native KV scale tiles match `(8, 1024)` bit-for-bit across all kernels + v5p AOT."""
+def test_compact_8x128_kv_scales_parity_and_cli_auto() -> None:
+    """Verify 8x-compacted `(8, 128)` native KV scale tiles match `(8, 1024)` bit-for-bit across all CPU/interpret kernels."""
     from models.inkling2_small.kernels.flash_swa_prefill import gather_global_kv_pages_pallas_v3
     from models.inkling2_small.kernels.inplace_kv_router import (
         update_global_kv_pages_jax_v3,
@@ -512,6 +532,16 @@ def test_compact_8x128_kv_scales_parity_aot_and_cli_auto() -> None:
     np.testing.assert_array_equal(np.asarray(g_ks), np.asarray(ks_u_jax[0, [1, 2]].reshape(2, 2, 1024)))
     np.testing.assert_array_equal(np.asarray(g_vs), np.asarray(vs_u_jax[0, [1, 2]].reshape(2, 2, 1024)))
 
+
+def test_compact_8x128_kv_scales_v5p_aot() -> None:
+    """Verify TPU v5p Mosaic AOT compile of compact `(8, 128)` scales across Stage-1/Stage-2 v4 and B=32 DSpark."""
+    fx = _make_k8v4_for_fixture(bsz=2, q_len=2, num_far=4, near_tokens=300, shared_pages=2, seed=91)
+    ks_1x = fx["k_scales"][:, :, :, 0, :]
+    vs_1x = fx["v_scales"][:, :, :, 0, :]
+    ks_compact = ks_1x.reshape(*ks_1x.shape[:-1], 8, 128)
+    vs_compact = vs_1x.reshape(*vs_1x.shape[:-1], 8, 128)
+    v_new_rot = fwht_rotate_128(fx["v_new"], dtype=jnp.bfloat16)
+
     # 4. TPU v5p Mosaic AOT compile of Stage-1 + Stage-2 concurrent v4 with compact `(8, 128)` scales
     def _v4_compact_aot(q, r, s, rbw, kp, vp, ks, vs, vm, bt, qp, sl, kn_a, vn_a, g):
         return global_paged_attention_concurrent_v4(
@@ -559,3 +589,144 @@ def test_compact_8x128_kv_scales_parity_aot_and_cli_auto() -> None:
         target="v5p",
     )
     assert res_b32.generated_code_bytes > 0, f"v5p AOT failed for B=32 shared-prefix compact (8, 128): {res_b32}"
+
+
+def test_fwht_kv_compact_8x128_scales_dequant_and_pallas_parity() -> None:
+    """Verify `dequant_unpack_int4_v3` and `_far_splitk_fwht_int4_partials_pallas` support compact `(8, 128)` scales."""
+    from models.inkling2_small.kernels.fwht_kv import (
+        _far_splitk_fwht_int4_partials_pallas,
+        dequant_unpack_int4_v3,
+        quantize_kv_fwht_int4_v3,
+    )
+
+    rng = np.random.default_rng(141)
+    num_pages, h_kv, page_size = 3, 2, BLOCKSPEC_PAGE_SIZE
+    k_raw = jnp.asarray(rng.normal(0.0, 0.5, size=(num_pages, h_kv, page_size, HEAD_DIM)), dtype=jnp.bfloat16)
+    v_raw = jnp.asarray(rng.normal(0.0, 0.5, size=(num_pages, h_kv, page_size, HEAD_DIM)), dtype=jnp.bfloat16)
+    k_u8, k_sc_1d, v_u8, v_sc_1d = quantize_kv_fwht_int4_v3(k_raw, v_raw, rotate_k=True, rotate_v=False)
+
+    ks_legacy = jnp.broadcast_to(k_sc_1d[:, :, None, :], (num_pages, h_kv, 8, page_size))
+    vs_legacy = jnp.broadcast_to(v_sc_1d[:, :, None, :], (num_pages, h_kv, 8, page_size))
+    ks_compact = k_sc_1d.reshape(num_pages, h_kv, 8, 128)
+    vs_compact = v_sc_1d.reshape(num_pages, h_kv, 8, 128)
+
+    k_deq_leg = dequant_unpack_int4_v3(k_u8, ks_legacy, unrotate=True, dtype=jnp.float32)
+    k_deq_cmp = dequant_unpack_int4_v3(k_u8, ks_compact, unrotate=True, dtype=jnp.float32)
+    np.testing.assert_array_equal(np.asarray(k_deq_cmp), np.asarray(k_deq_leg))
+
+    q_pad = jnp.asarray(rng.normal(0.0, 0.3, size=(1, h_kv, 8, HEAD_DIM)), dtype=jnp.bfloat16)
+    bt = jnp.asarray([[1, 2]], dtype=jnp.int32)
+    eff_sl = jnp.asarray([2048], dtype=jnp.int32)
+    is_interp = jax.default_backend() != "tpu"
+    acc_leg, m_leg, l_leg = _far_splitk_fwht_int4_partials_pallas(
+        q_pad, k_u8, v_u8, ks_legacy, vs_legacy, bt, eff_sl,
+        num_splits=2, scale=HEAD_DIM ** -0.5, interpret=is_interp,
+    )
+    acc_cmp, m_cmp, l_cmp = _far_splitk_fwht_int4_partials_pallas(
+        q_pad, k_u8, v_u8, ks_compact, vs_compact, bt, eff_sl,
+        num_splits=2, scale=HEAD_DIM ** -0.5, interpret=is_interp,
+    )
+    np.testing.assert_allclose(np.asarray(acc_cmp), np.asarray(acc_leg), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(m_cmp), np.asarray(m_leg), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(l_cmp), np.asarray(l_leg), rtol=1e-5, atol=1e-5)
+
+
+def test_quest_dummy_page_zero_masking_and_v4_for_guards() -> None:
+    """Verify trailing dummy page-0 slots never contaminate Quest attention, and unsupported FoR/FWHT configs raise."""
+    from models.inkling2_small.kernels.attention import global_paged_attention_v3
+    from models.inkling2_small.kernels.quest_sparse_kv import (
+        compute_page_k_bounds_v3,
+        quest_sparse_far_attention_ref_v3,
+    )
+
+    fx = _make_k8v4_for_fixture(bsz=2, q_len=1, num_far=4, near_tokens=128, shared_pages=0, seed=151)
+    # Poison physical page 0 with extreme K/V values so ANY leak from dummy page 0 corrupts output!
+    kp_poison = fx["k_pages"].at[:, 0].set(jnp.int8(120))
+    vp_poison = fx["v_pages"].at[:, 0].set(jnp.int4(7))
+    ks_poison = fx["k_scales"].at[:, 0].set(jnp.bfloat16(10.0))
+    vs_poison = fx["v_scales"].at[:, 0].set(jnp.bfloat16(50.0))
+    vm_poison = fx["v_means_5d"].at[:, 0].set(jnp.bfloat16(100.0))
+
+    # Row 0 has 1 real far page + 3 trailing 0s; Row 1 has 2 real far pages + 2 trailing 0s.
+    far_bt_padded = jnp.asarray([[1, 0, 0, 0], [5, 6, 0, 0]], dtype=jnp.int32)
+    out_clean = global_paged_attention_concurrent_v4(
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+        fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0, shared_prefix_pages=0,
+        use_pallas=False, gate=fx["gate"], far_block_tables=far_bt_padded,
+        v_means_rot=fx["v_means_5d"], v_is_fwht_rotated=True,
+    )
+    out_poison = global_paged_attention_concurrent_v4(
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        kp_poison, vp_poison, ks_poison, vs_poison,
+        fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0, shared_prefix_pages=0,
+        use_pallas=False, gate=fx["gate"], far_block_tables=far_bt_padded,
+        v_means_rot=vm_poison, v_is_fwht_rotated=True,
+    )
+    np.testing.assert_allclose(np.asarray(out_poison, np.float32), np.asarray(out_clean, np.float32), rtol=1e-5, atol=1e-5)
+
+    # Also verify 3D per-head `(B, H, F)` Quest table with UNEQUAL live counts across heads masks dummy page 0:
+    far_bt_3d = jnp.asarray(
+        [
+            [[1, 2, 0, 0], [1, 0, 0, 0]],
+            [[5, 0, 0, 0], [5, 6, 7, 0]],
+        ],
+        dtype=jnp.int32,
+    )
+    out_3d_clean = global_paged_attention_concurrent_v4(
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+        fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0, shared_prefix_pages=0,
+        use_pallas=False, gate=fx["gate"], far_block_tables=far_bt_3d,
+        v_means_rot=fx["v_means_5d"], v_is_fwht_rotated=True,
+    )
+    out_3d_poison = global_paged_attention_concurrent_v4(
+        fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+        kp_poison, vp_poison, ks_poison, vs_poison,
+        fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+        k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0, shared_prefix_pages=0,
+        use_pallas=False, gate=fx["gate"], far_block_tables=far_bt_3d,
+        v_means_rot=vm_poison, v_is_fwht_rotated=True,
+    )
+    np.testing.assert_allclose(np.asarray(out_3d_poison, np.float32), np.asarray(out_3d_clean, np.float32), rtol=1e-5, atol=1e-5)
+
+    # Also verify `quest_sparse_far_attention_ref_v3` masks dummy page 0 when `num_far < top_k` and handles `num_far == 0`:
+    rng = np.random.default_rng(152)
+    k_ref = jnp.asarray(rng.normal(0.0, 0.3, size=(6, 2, 16, 32)), dtype=jnp.float32)
+    v_ref = jnp.asarray(rng.normal(0.0, 0.3, size=(6, 2, 16, 32)), dtype=jnp.float32)
+    k_ref_p = k_ref.at[0].set(25.0)
+    v_ref_p = v_ref.at[0].set(1000.0)
+    q_ref = jnp.asarray(rng.normal(0.0, 0.3, size=(2, 1, 2, 2, 32)), dtype=jnp.float32)
+    bt_ref = jnp.asarray([[1, 2, 0, 0], [3, 4, 0, 0]], dtype=jnp.int32)
+    nfar_ref = jnp.asarray([1, 0], dtype=jnp.int32)
+    km1, kx1 = compute_page_k_bounds_v3(k_ref, dtype=jnp.float32)
+    km2, kx2 = compute_page_k_bounds_v3(k_ref_p, dtype=jnp.float32)
+    o_clean = quest_sparse_far_attention_ref_v3(q_ref, k_ref, v_ref, bt_ref, nfar_ref, km1, kx1, top_k_pages=4)
+    o_pois = quest_sparse_far_attention_ref_v3(q_ref, k_ref_p, v_ref_p, bt_ref, nfar_ref, km2, kx2, top_k_pages=4)
+    np.testing.assert_allclose(np.asarray(o_pois[0]), np.asarray(o_clean[0]), rtol=1e-5, atol=1e-5)
+    assert np.all(np.isfinite(np.asarray(o_pois[1])))
+    np.testing.assert_array_equal(np.asarray(o_pois[1]), np.zeros_like(np.asarray(o_pois[1])))
+
+    # `v_new_is_fwht_rotated=True` with `v_is_fwht_rotated=False` MUST raise ValueError:
+    with pytest.raises(ValueError, match="v_new_is_fwht_rotated"):
+        global_paged_attention_concurrent_v4(
+            fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+            fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+            fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+            k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0,
+            use_pallas=False, v_is_fwht_rotated=False, v_new_is_fwht_rotated=True,
+        )
+
+    # Unsupported FoR / FWHT fallback in `global_paged_attention_v3` MUST raise instead of silently dropping `v_means_rot`:
+    with pytest.raises(ValueError, match="global_paged_attention_concurrent_v4"):
+        global_paged_attention_v3(
+            fx["q"], fx["r"], fx["sinks"], fx["rel_bias_w"],
+            fx["k_pages"], fx["v_pages"], fx["k_scales"], fx["v_scales"],
+            fx["block_tables"], fx["q_positions"], fx["seq_lens"],
+            k_new=fx["k_new"], v_new=fx["v_new"], layer_idx=0,
+            use_pallas=False, unrotate_far_acc_fwht=True,
+            v_means_rot=fx["v_means_5d"], v_is_fwht_rotated=True,
+        )

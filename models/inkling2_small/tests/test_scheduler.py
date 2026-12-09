@@ -626,19 +626,19 @@ def test_recommend_global_kv_pages_exact_hbm3_byte_accounting():
 
     pages_i8 = recommend_global_kv_pages([dev_v5p], kv_dtype_bytes=1.0)
     assert pages_i8 % 64 == 0
-    assert 3840 <= pages_i8 <= 4160, f"Unexpected INT8 page recommendation: {pages_i8}"
+    assert 3584 <= pages_i8 <= 3904, f"Unexpected INT8 page recommendation: {pages_i8}"
 
     pages_i4 = recommend_global_kv_pages([dev_v5p], kv_dtype_bytes=0.5)
     assert pages_i4 % 64 == 0
     assert pages_i4 >= 5504, f"Unexpected INT4 page recommendation: {pages_i4}"
     assert pages_i4 > pages_i8
 
-    # Also check with main + DSpark weights (~75.50 GiB in use -> 3,520 INT8 / 6,272 INT4 with compact 1x(8,128) scales)
+    # Also check with main + DSpark weights (~75.50 GiB in use -> 3,328 INT8 / 5,888 INT4 with reserve_xla_gib=4.5)
     dev_with_dspark_w = _MockDevice(
         {"bytes_limit": limit_bytes, "bytes_in_use": int(round(75.50 * gib))}
     )
-    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=1.0) == 3520
-    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=0.5) == 6272
+    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=1.0) == 3328
+    assert recommend_global_kv_pages([dev_with_dspark_w], kv_dtype_bytes=0.5) == 5888
 
     # Measured capacity is authoritative; tight telemetry never forces the fallback allocation.
     dev_tight = _MockDevice({"bytes_limit": limit_bytes, "bytes_in_use": int(round(92.0 * gib))})

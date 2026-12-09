@@ -143,12 +143,6 @@ def _compute_special_token_bundle(
     vocab = tokenizer.get_vocab() if callable(getattr(tokenizer, "get_vocab", None)) else {}
     if not isinstance(vocab, dict):
         vocab = {}
-    ids: set[int] = set()
-    for tok_str in STOP_TOKEN_STRINGS:
-        tid = vocab.get(tok_str)
-        if tid is not None:
-            ids.add(int(tid))
-
     def _pick(marker: str) -> Optional[int]:
         val = vocab.get(marker)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
@@ -162,6 +156,12 @@ def _compute_special_token_bundle(
             except Exception:
                 pass
         return None
+
+    ids: set[int] = set()
+    for tok_str in STOP_TOKEN_STRINGS:
+        tid = _pick(tok_str)
+        if tid is not None:
+            ids.add(int(tid))
 
     ctrl_ids: set[int] = set(ids)
     for m_str in (MSG_MODEL, CONTENT_THINKING, CONTENT_TEXT, CONTENT_TOOL_JSON, END_MESSAGE):
@@ -706,6 +706,7 @@ class PackedDecodeStepMeta:
     temperatures: list[float]
     top_ps: list[float]
     has_stochastic: bool
+    has_forced_plain_once: bool = False
 
     @classmethod
     def empty(cls) -> "PackedDecodeStepMeta":
@@ -829,6 +830,10 @@ class AsyncLiveTPUv3Scheduler:
             self._end_message_token_id,
             self._control_token_ids,
         ) = resolve_tokenizer_special_ids(tokenizer)
+        self._has_full_control_vocab: bool = (
+            bool(self._stop_token_ids)
+            and (len(self._control_token_ids - self._stop_token_ids) >= 5)
+        )
         self.forced_thinking_closes: dict[str, int] = {"loop": 0, "cliff": 0}
 
         self._inbox: "queue.SimpleQueue[Optional[_PendingRequest]]" = queue.SimpleQueue()
@@ -881,6 +886,30 @@ class AsyncLiveTPUv3Scheduler:
         )
         self._engine_stop_token_ids: frozenset[int] = frozenset(
             int(t) for t in (getattr(engine, "stop_token_ids", ()) or ())
+        )
+        def _fn_accepts_kw(fn: Any, kw_name: str) -> bool:
+            if not callable(fn):
+                return False
+            try:
+                import inspect as _inspect_kw
+                sig_p = _inspect_kw.signature(fn).parameters
+                return kw_name in sig_p or any(
+                    p.kind == _inspect_kw.Parameter.VAR_KEYWORD for p in sig_p.values()
+                )
+            except (TypeError, ValueError):
+                return False
+
+        self._submit_dspark_accepts_ignore_eos: bool = _fn_accepts_kw(
+            getattr(engine, "submit_dspark_step", None), "ignore_eos"
+        )
+        self._submit_plain_accepts_ignore_eos: bool = _fn_accepts_kw(
+            getattr(engine, "submit_plain_step", None), "ignore_eos"
+        )
+        self._decode_dspark_accepts_ignore_eos: bool = _fn_accepts_kw(
+            getattr(engine, "decode_step_dspark", None), "ignore_eos"
+        )
+        self._decode_plain_accepts_ignore_eos: bool = _fn_accepts_kw(
+            getattr(engine, "decode_step_plain", None), "ignore_eos"
         )
         self._pipeline = AsyncDecodePipelineController(
             page_size=BLOCKSPEC_PAGE_SIZE,
@@ -1325,7 +1354,23 @@ class AsyncLiveTPUv3Scheduler:
             return
         if act.first_token_time is None:
             act.first_token_time = time.perf_counter()
-        piece, hit_eos = act.decoder.push(tok_id)
+        tid_i = int(tok_id)
+        is_ctrl = bool(
+            self._control_token_ids
+            and tid_i in self._control_token_ids
+            and not (act.req.ignore_eos and tid_i in self._stop_token_ids)
+        )
+        if is_ctrl and getattr(act.decoder, "_pending_ids", None):
+            pending_piece = act.decoder.flush()
+            if pending_piece:
+                pending_delta = act.parser.feed(
+                    pending_piece,
+                    is_special_token=(False if self._has_full_control_vocab else None),
+                )
+                self._emit_parsed_delta(act, pending_delta)
+                if act._detok_stopped:
+                    return
+        piece, hit_eos = act.decoder.push(tid_i)
         act.emitted_tokens += 1
         if hit_eos:
             if act._stop_hold_buf:
@@ -1340,8 +1385,8 @@ class AsyncLiveTPUv3Scheduler:
         if piece:
             is_spec: Optional[bool] = (
                 True
-                if (self._control_token_ids and int(tok_id) in self._control_token_ids)
-                else None
+                if is_ctrl
+                else (False if self._has_full_control_vocab else None)
             )
             delta = act.parser.feed(piece, is_special_token=is_spec)
             self._emit_parsed_delta(act, delta)
@@ -2787,7 +2832,9 @@ class AsyncLiveTPUv3Scheduler:
             session_id=job.session_id,
             next_input_token=ti,
             decoder=IncrementalTokenizerDecoder(self.tokenizer, stop_ids=req_stop_ids),
-            parser=Inkling2StreamParser(stop_on_control_strings=not bool(req_stop_ids)),
+            parser=Inkling2StreamParser(
+                stop_on_control_strings=(not job.req.ignore_eos and not bool(self._stop_token_ids))
+            ),
             is_stochastic=(job.req.temperature > 1e-5),
             cached_tokens=job.cached_tokens,
             tpu_emitted_tokens=1,
@@ -3460,6 +3507,7 @@ class AsyncLiveTPUv3Scheduler:
         pl_temps: list[float] = []
         pl_top_ps: list[float] = []
         pl_has_stoch = False
+        pl_has_forced_plain_once = False
 
         for act in self._active:
             if act.req.cancelled.is_set():
@@ -3489,6 +3537,7 @@ class AsyncLiveTPUv3Scheduler:
             use_plain_once = act.force_plain_step_once
             if use_plain_once:
                 act.force_plain_step_once = False
+                pl_has_forced_plain_once = True
             if (
                 self.use_dspark
                 and not use_plain_once
@@ -3527,6 +3576,7 @@ class AsyncLiveTPUv3Scheduler:
             temperatures=pl_temps,
             top_ps=pl_top_ps,
             has_stochastic=pl_has_stoch,
+            has_forced_plain_once=pl_has_forced_plain_once,
         )
         return dspark_meta, plain_meta
 
@@ -3540,10 +3590,10 @@ class AsyncLiveTPUv3Scheduler:
         if self._end_message_token_id is None:
             return False
         for act in acts:
-            if not act.in_thinking_block or act.thinking_forced_closed:
-                continue
             if act.pending_force_end_thinking or act.force_plain_step_once:
                 return True
+            if not act.in_thinking_block or act.thinking_forced_closed:
+                continue
             reserve = self._thinking_answer_cliff_reserve(act.req.max_tokens)
             if reserve > 0 and (act.req.max_tokens - act.tpu_emitted_tokens) <= reserve + 16:
                 return True
@@ -3620,6 +3670,7 @@ class AsyncLiveTPUv3Scheduler:
             and end_msg_tid is not None
             and act.in_thinking_block
             and not act.thinking_forced_closed
+            and kept[-1] != th_tid
         ):
             cliff_reserve = self._thinking_answer_cliff_reserve(max_toks)
             cliff_hit = cliff_reserve > 0 and (max_toks - act.tpu_emitted_tokens) <= cliff_reserve
@@ -4163,13 +4214,19 @@ class AsyncLiveTPUv3Scheduler:
                                     grp_toks = [a.next_input_token for a in grp_acts_t]
                                     grp_temps = list(grp.temperatures) if grp.stochastic_mode != "greedy" else None
                                     grp_tps = list(grp.top_ps) if grp.stochastic_mode != "greedy" else None
+                                    grp_ig = [a.req.ignore_eos for a in grp_acts_t]
+                                    grp_kw: dict[str, Any] = {
+                                        "temperatures": grp_temps,
+                                        "top_ps": grp_tps,
+                                    }
+                                    if any(grp_ig) and self._submit_dspark_accepts_ignore_eos:
+                                        grp_kw["ignore_eos"] = grp_ig
                                     try:
                                         self._beat_watchdog("decode")
                                         sig, emitted_dev, n_acc_dev, next_meta_dev = self.engine.submit_dspark_step(
                                             grp_sids,
                                             grp_toks,
-                                            temperatures=grp_temps,
-                                            top_ps=grp_tps,
+                                            **grp_kw,
                                         )
                                         h0 = self._pipeline.submit_initial(
                                             sig,
@@ -4225,13 +4282,19 @@ class AsyncLiveTPUv3Scheduler:
                                         self._fail_decode_group(grp_acts_t, err_msg, detok_entries)
                                 else:
                                     pl_acts_t = tuple(plain_meta.acts)
+                                    pl_ig = [a.req.ignore_eos for a in pl_acts_t]
+                                    pl_kw: dict[str, Any] = {
+                                        "temperatures": plain_meta.temperatures,
+                                        "top_ps": plain_meta.top_ps,
+                                    }
+                                    if any(pl_ig) and self._submit_plain_accepts_ignore_eos:
+                                        pl_kw["ignore_eos"] = pl_ig
                                     try:
                                         self._beat_watchdog("decode")
                                         sig, tok_dev, next_meta_dev = self.engine.submit_plain_step(
                                             plain_meta.session_ids,
                                             plain_meta.input_tokens,
-                                            temperatures=plain_meta.temperatures,
-                                            top_ps=plain_meta.top_ps,
+                                            **pl_kw,
                                         )
                                         h0 = self._pipeline.submit_initial(
                                             sig,
@@ -4244,7 +4307,8 @@ class AsyncLiveTPUv3Scheduler:
                                         self._drain_inbox()
                                         prefill_due = self._is_prefill_interleave_due()
                                         if (
-                                            not self._holds_lookahead_for_thinking_guard(pl_acts_t)
+                                            not (self.use_dspark and plain_meta.has_forced_plain_once)
+                                            and not self._holds_lookahead_for_thinking_guard(pl_acts_t)
                                             and self._pipeline.can_pipeline_step(
                                             mode=sig.mode,
                                             session_ids=sig.session_ids,
@@ -4303,18 +4367,18 @@ class AsyncLiveTPUv3Scheduler:
                                         survivor_start = len(still_active)
                                         try:
                                             self._beat_watchdog("decode")
+                                            ds_ig = [a.req.ignore_eos for a in grp_acts]
+                                            ds_kw: dict[str, Any] = {}
                                             if grp.stochastic_mode != "greedy":
-                                                emitted_lists = self.engine.decode_step_dspark(
-                                                    grp_sids,
-                                                    grp_toks,
-                                                    temperatures=list(grp.temperatures),
-                                                    top_ps=list(grp.top_ps),
-                                                )
-                                            else:
-                                                emitted_lists = self.engine.decode_step_dspark(
-                                                    grp_sids,
-                                                    grp_toks,
-                                                )
+                                                ds_kw["temperatures"] = list(grp.temperatures)
+                                                ds_kw["top_ps"] = list(grp.top_ps)
+                                            if any(ds_ig) and self._decode_dspark_accepts_ignore_eos:
+                                                ds_kw["ignore_eos"] = ds_ig
+                                            emitted_lists = self.engine.decode_step_dspark(
+                                                grp_sids,
+                                                grp_toks,
+                                                **ds_kw,
+                                            )
                                             t_post0 = time.perf_counter()
                                             use_adapt_fn = getattr(self.engine, "_uses_adaptive_verify", None)
                                             use_adapt_cur = (
@@ -4368,11 +4432,17 @@ class AsyncLiveTPUv3Scheduler:
                                     survivor_start = len(still_active)
                                     try:
                                         self._beat_watchdog("decode")
+                                        pl_ig_sync = [a.req.ignore_eos for a in plain_meta.acts]
+                                        pl_sync_kw: dict[str, Any] = {
+                                            "temperatures": plain_meta.temperatures,
+                                            "top_ps": plain_meta.top_ps,
+                                        }
+                                        if any(pl_ig_sync) and self._decode_plain_accepts_ignore_eos:
+                                            pl_sync_kw["ignore_eos"] = pl_ig_sync
                                         next_toks = self.engine.decode_step_plain(
                                             plain_meta.session_ids,
                                             plain_meta.input_tokens,
-                                            temperatures=plain_meta.temperatures,
-                                            top_ps=plain_meta.top_ps,
+                                            **pl_sync_kw,
                                         )
                                         t_post0 = time.perf_counter()
                                         b_pad_p = decode_batch_bucket(max(1, len(plain_meta.acts)))
@@ -4574,7 +4644,7 @@ def compute_v3_hbm_kv_budget(
     has_dspark: bool = True,
     dspark_ctx_len: int = 4096,
     kv_dtype_bytes: float = 1.0,
-    reserve_xla_gib: float = 3.5,
+    reserve_xla_gib: float = 4.5,
     fallback_pages: int = 1280,
     page_size: int = BLOCKSPEC_PAGE_SIZE,
     h_kv: int = 2,
@@ -4739,7 +4809,7 @@ def recommend_global_kv_pages(
     has_dspark: bool = True,
     dspark_ctx_len: int = 4096,
     kv_dtype_bytes: float = 1.0,
-    reserve_xla_gib: float = 3.5,
+    reserve_xla_gib: float = 4.5,
     fallback_pages: int = 1280,
     page_size: int = BLOCKSPEC_PAGE_SIZE,
     h_kv: int = 2,

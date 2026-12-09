@@ -385,15 +385,39 @@ class StatefulResponsesBridgeV3:
         tools_match = "tools" not in body or (
             _json_text(tools or [], sort_keys=True) == _json_text(prior_tools or [], sort_keys=True)
         )
+        from models.inkling2_small.serving.chat_format import (
+            _format_thinking_effort,
+            coerce_effort_value,
+            extract_current_turn_output_config_effort,
+        )
+
         prior_effort = previous.reasoning_effort if previous is not None else None
-        effort = prior_effort
+        effort: Any = prior_effort
+        raw_input_items = body.get("input")
+        msg_oc_eff = extract_current_turn_output_config_effort(raw_input_items)
+        raw_oc = body.get("output_config")
+        if raw_oc is not None and not isinstance(raw_oc, Mapping):
+            raise ValueError("output_config must be an object")
+        top_oc_eff = coerce_effort_value(raw_oc.get("effort")) if raw_oc is not None else None
+        top_req_eff = (
+            coerce_effort_value(body["reasoning_effort"])
+            if body.get("reasoning_effort") is not None
+            else None
+        )
         if "reasoning" in body:
             reasoning = body["reasoning"]
             if reasoning is not None and not isinstance(reasoning, Mapping):
                 raise ValueError("reasoning must be an object")
-            effort = reasoning.get("effort", prior_effort) if reasoning is not None else None
-            if effort is not None and not isinstance(effort, str):
-                raise ValueError("reasoning effort must be text")
+            if reasoning is None:
+                effort = None
+            elif "effort" in reasoning:
+                effort = coerce_effort_value(reasoning["effort"])
+        if msg_oc_eff is not None:
+            effort = msg_oc_eff
+        elif top_req_eff is not None:
+            effort = top_req_eff
+        elif top_oc_eff is not None:
+            effort = top_oc_eff
 
         max_tokens = body.get("max_output_tokens")
         if max_tokens is None:
@@ -405,9 +429,12 @@ class StatefulResponsesBridgeV3:
         if top_p is not None and top_p > 1:
             raise ValueError("top_p must be between 0 and 1")
         model = body.get("model")
+        effort_match = (effort == prior_effort) or (
+            _format_thinking_effort(effort) == _format_thinking_effort(prior_effort)
+        )
         can_reuse = (
             prior is not None and instructions_match and tools_match
-            and effort == prior_effort and (model is None or model == prior.model)
+            and effort_match and (model is None or model == prior.model)
         )
 
         return ResolvedResponsesTurnV3(

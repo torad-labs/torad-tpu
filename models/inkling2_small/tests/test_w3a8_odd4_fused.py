@@ -416,3 +416,131 @@ def test_sharded_checkpoint_odd4_u32_save_reload_roundtrip(tmp_path) -> None:
     assert reloaded_w.moe.w3_cold.w_dn_u32.dtype == jnp.uint32
     np.testing.assert_array_equal(np.asarray(reloaded_w.moe.w3_cold.w_gu_u32), gu_ref)
     np.testing.assert_array_equal(np.asarray(reloaded_w.moe.w3_cold.w_dn_u32), dn_ref)
+
+
+def test_odd4_cold_group_size_plumbing_guards_and_single_layer_dispatch() -> None:
+    """Verify `cold_gu_group_size` (G128 vs G64), 20-bit mixed prefill packing, guards, single-layer odd4, and Pallas odd-k_top padding."""
+    from jax.experimental.pallas import tpu as pltpu
+    from models.inkling2_small.kernels.moe_mixed_w3w4 import (
+        MixedW3W4TP4ExpertWeights,
+        MixedW3W4TP4LayerWeights,
+        moe_tp4_mixed_w3w4_forward,
+        moe_tp4_mixed_w3w4_stacked_forward,
+    )
+    from models.inkling2_small.kernels.moe_w4a8 import moe_tp4_w4a8_forward
+    from models.inkling2_small.kernels.w3a8_odd4_fused_pallas import (
+        mixed_w3w4_odd4_moe_tp4_prefill_pallas,
+        mixed_w3w4_odd4_tp4_forward,
+        w3a8_odd4_moe_tp4_prefill_pipelined_pallas,
+    )
+
+    w4_hot_4d, w3_bp_4d, w3_odd4_4d, mixed_ref = _make_small_stacked_weights(
+        seed=901, n_layers=1, e_hot=2, e_cold=2, k_dim=256, i_loc=64, d_dim=512
+    )
+    w4_hot = jax.tree.map(lambda a: a[0], w4_hot_4d)
+    w3_odd4 = jax.tree.map(lambda a: a[0], w3_odd4_4d)
+    rng = np.random.default_rng(902)
+    x4 = jnp.asarray(rng.normal(0.0, 0.5, size=(4, 256)), dtype=jnp.bfloat16)
+    ids4 = jnp.asarray([[0, 2], [1, 3], [2, 0], [3, 1]], dtype=jnp.int32)
+    rw4 = jnp.full((4, 2), 0.5, dtype=jnp.float32)
+
+    # 1. Single-layer `moe_tp4_mixed_w3w4_forward` dispatches Odd-INT4 (`W3A8TP4Odd4ColdExpertWeights`) cleanly:
+    layer_w = MixedW3W4TP4LayerWeights(e_hot=2, w4_hot=w4_hot, w3_cold=w3_odd4)
+    out_single = moe_tp4_mixed_w3w4_forward(
+        x4, ids4, rw4, layer_w, group_size_w4=64, axis_name=None, use_pallas=False, interpret=True
+    )
+    out_direct = mixed_w3w4_odd4_tp4_forward(
+        x4, ids4, rw4, w4_hot, w3_odd4, group_size_w4=64, axis_name=None, interpret=True
+    )
+    np.testing.assert_allclose(np.asarray(out_single, np.float32), np.asarray(out_direct, np.float32), rtol=1e-4, atol=1e-4)
+
+    # 2. Distinct G128 scales at K=256 (padded to 8 rows -> identical shape to G64!) MUST be plumbed through
+    #    both `moe_tp4_mixed_w3w4_forward` and `moe_tp4_mixed_w3w4_stacked_forward`:
+    sc_g128 = np.zeros((1, 2, 8, 128), dtype=np.float32)
+    sc_g128[:, :, 0, :] = 0.01   # K in [0..127]
+    sc_g128[:, :, 1, :] = 0.25   # K in [128..255]
+    # Put sentinel scales in rows 2..3 so G64 produces a wildly different answer if `cold_gu_group_size=128` is ignored!
+    sc_g128[:, :, 2, :] = 0.001
+    sc_g128[:, :, 3, :] = 0.001
+    sc_g128_bf = jnp.asarray(sc_g128, dtype=jnp.bfloat16)
+    # Build matching G64 scale tensor where rows (0,1)=0.01 and (2,3)=0.25 for independent ground-truth reference:
+    sc_g64_equiv = np.zeros((1, 2, 8, 128), dtype=np.float32)
+    sc_g64_equiv[:, :, 0:2, :] = 0.01
+    sc_g64_equiv[:, :, 2:4, :] = 0.25
+    w3_odd4_g128_4d = w3_odd4_4d._replace(w_gu_sc=sc_g128_bf)
+    w3_odd4_g64ref_4d = w3_odd4_4d._replace(w_gu_sc=jnp.asarray(sc_g64_equiv, dtype=jnp.bfloat16))
+
+    ids_cold = jnp.asarray([[2, 3], [3, 2], [2, 3], [3, 2]], dtype=jnp.int32)
+    ref_g128 = mixed_w3w4_odd4_tp4_forward(
+        x4, ids_cold, rw4, w4_hot, jax.tree.map(lambda a: a[0], w3_odd4_g64ref_4d),
+        group_size_w4=64, cold_gu_group_size=64, axis_name=None, interpret=True,
+    )
+    lw_g128 = MixedW3W4TP4LayerWeights(e_hot=2, w4_hot=w4_hot, w3_cold=jax.tree.map(lambda a: a[0], w3_odd4_g128_4d))
+    out_sl_g128 = moe_tp4_mixed_w3w4_forward(
+        x4, ids_cold, rw4, lw_g128, group_size_w4=64, cold_gu_group_size=128, axis_name=None, use_pallas=False, interpret=True
+    )
+    out_sl_g64_wrong = moe_tp4_mixed_w3w4_forward(
+        x4, ids_cold, rw4, lw_g128, group_size_w4=64, cold_gu_group_size=64, axis_name=None, use_pallas=False, interpret=True
+    )
+    np.testing.assert_allclose(np.asarray(out_sl_g128, np.float32), np.asarray(ref_g128, np.float32), rtol=1e-3, atol=1e-3)
+    assert float(jnp.max(jnp.abs(out_sl_g128.astype(jnp.float32) - out_sl_g64_wrong.astype(jnp.float32)))) > 1e-2
+
+    stacked_g128 = MixedW3W4TP4ExpertWeights(
+        w4_boundary=mixed_ref.w4_boundary,
+        w4_hot=w4_hot_4d,
+        w3_cold=w3_odd4_g128_4d,
+        layer_is_boundary=mixed_ref.layer_is_boundary,
+        layer_bank_idx=mixed_ref.layer_bank_idx,
+    )
+    out_st_g128 = moe_tp4_mixed_w3w4_stacked_forward(
+        x4, ids_cold, rw4, stacked_g128, layer_idx=0, group_size_w4=64, cold_gu_group_size=128, axis_name=None, use_pallas=False, interpret=True
+    )
+    np.testing.assert_allclose(np.asarray(out_st_g128, np.float32), np.asarray(ref_g128, np.float32), rtol=1e-3, atol=1e-3)
+
+    # 3. `mixed_w3w4_moe_tp4_dedup_in_vmem_pallas` rejects `n_tok > 256` and `return_padded8=True`:
+    x257 = jnp.zeros((257, 256), dtype=jnp.bfloat16)
+    ids257 = jnp.zeros((257, 2), dtype=jnp.int32)
+    rw257 = jnp.ones((257, 2), dtype=jnp.float32)
+    with pytest.raises(ValueError, match="1 <= n_tok <= 256"):
+        mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
+            x257, ids257, rw257, w4_hot, w3_odd4, group_size_w4=64, axis_name=None, interpret=True
+        )
+    with pytest.raises(ValueError, match="return_padded8"):
+        mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
+            x4, ids4, rw4, w4_hot, w3_odd4, group_size_w4=64, axis_name=None, return_padded8=True, interpret=True
+        )
+
+    # 4. Mixed prefill accepts 20-bit route counts (`8192 * 8 = 65536 > 65535`), while cold-only still enforces 16-bit:
+    s_x = jax.ShapeDtypeStruct((8192, 256), jnp.bfloat16)
+    s_ids = jax.ShapeDtypeStruct((8192, 8), jnp.int32)
+    s_rw = jax.ShapeDtypeStruct((8192, 8), jnp.float32)
+    out_shape_mixed = jax.eval_shape(
+        lambda x_a, i_a, w_a: mixed_w3w4_odd4_moe_tp4_prefill_pallas(
+            x_a, i_a, w_a, w4_hot, w3_odd4, group_size_w4=64, axis_name=None, interpret=True
+        ),
+        s_x, s_ids, s_rw,
+    )
+    assert out_shape_mixed.shape == (8192, 512)
+    with pytest.raises(ValueError, match="65535"):
+        jax.eval_shape(
+            lambda x_a, i_a, w_a: w3a8_odd4_moe_tp4_prefill_pipelined_pallas(
+                x_a, i_a, w_a, w3_odd4, axis_name=None, interpret=True
+            ),
+            s_x, s_ids, s_rw,
+        )
+
+    # 5. Pallas `moe_tp4_w4a8_forward` with `n_tok=1`, odd `k_top=3`, `return_padded8=True` hits `moe_w4a8.py:5456`
+    #    and returns `(8, D)` with row 0 matching reference and rows 1..7 zero-padded:
+    x1 = jnp.asarray(rng.normal(0.0, 0.5, size=(1, 256)), dtype=jnp.bfloat16)
+    ids1_odd = jnp.asarray([[0, 1, 0]], dtype=jnp.int32)
+    rw1_odd = jnp.asarray([[0.4, 0.3, 0.3]], dtype=jnp.float32)
+    ref_odd = moe_tp4_w4a8_forward(
+        x1, ids1_odd, rw1_odd, w4_hot, group_size=64, axis_name=None, use_pallas=False, return_padded8=True
+    )
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+        out_pad8 = moe_tp4_w4a8_forward(
+            x1, ids1_odd, rw1_odd, w4_hot, group_size=64, axis_name=None, use_pallas=True, return_padded8=True
+        )
+    assert out_pad8.shape == (8, 512)
+    np.testing.assert_allclose(np.asarray(out_pad8[0], np.float32), np.asarray(ref_odd[0], np.float32), rtol=2e-2, atol=2e-2)
+    np.testing.assert_array_equal(np.asarray(out_pad8[1:], np.float32), np.zeros((7, 512), dtype=np.float32))

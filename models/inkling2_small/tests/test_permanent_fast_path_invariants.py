@@ -197,8 +197,8 @@ def test_permanent_dspark_batch_adaptive_draft_depths_and_fused_drafter_graph(mo
         ctx_pos_swa=_tp(jnp.int32, 9, 64),
         k_pages_glob=_tp(jnp.int8, 1, 4, 2, 1024, 128),
         v_pages_glob=_tp(jnp.int8, 1, 4, 2, 1024, 128),
-        k_scales_glob=_tp(jnp.bfloat16, 1, 4, 2, 8, 1024),
-        v_scales_glob=_tp(jnp.bfloat16, 1, 4, 2, 8, 1024),
+        k_scales_glob=_tp(jnp.bfloat16, 1, 4, 2, 8, 128),
+        v_scales_glob=_tp(jnp.bfloat16, 1, 4, 2, 8, 128),
         last_f_rnn=_tp(jnp.bfloat16, 9, d_m),
     )
 

@@ -687,7 +687,7 @@ def scatter_global_kv_masked(
 
     new_kp = g_kp.at[blk_3d, phys_3d, h_3d, offs_3d].set(gkq_f, mode="drop")
     new_vp = g_vp.at[blk_3d, phys_3d, h_3d, offs_3d].set(gvq_f, mode="drop")
-    if int(g_ks.shape[-2]) * int(g_ks.shape[-1]) == int(g_kp.shape[-2]):
+    if int(g_ks.shape[-2]) == 8 and int(g_ks.shape[-1]) == 128 and int(g_kp.shape[-2]) == 1024:
         r_3d = offs_3d >> jnp.int32(7)
         c_3d = offs_3d & jnp.int32(127)
         new_ks = g_ks.at[blk_3d, phys_3d, h_3d, r_3d, c_3d].set(gksc_f, mode="drop")

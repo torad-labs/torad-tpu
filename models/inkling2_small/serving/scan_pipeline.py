@@ -611,7 +611,7 @@ def _scatter_block_global_kv(
     new_vp = v_pages.at[b_2d, p_2d, h_2d, o_2d].set(gvq_f, mode="drop")
 
     if k_scales.ndim == 5:
-        if int(k_scales.shape[-2]) * int(k_scales.shape[-1]) == int(k_pages.shape[-2]):
+        if int(k_scales.shape[-2]) == 8 and int(k_scales.shape[-1]) == 128 and int(k_pages.shape[-2]) == 1024:
             r_2d = o_2d >> jnp.int32(7)
             c_2d = o_2d & jnp.int32(127)
             new_ks = k_scales.at[b_2d, p_2d, h_2d, r_2d, c_2d].set(gksc_f, mode="drop")

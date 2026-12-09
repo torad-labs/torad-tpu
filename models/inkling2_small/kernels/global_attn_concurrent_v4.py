@@ -1063,12 +1063,12 @@ def _head_table(block_tables, h):
 
 def _flat_page_scales_3d(sc_4d: jax.Array, page_size: int) -> jax.Array:
     """Normalize `(num_pages, H_kv, 8, 128)` or `(num_pages, H_kv, 8, P)` into `(num_pages, H_kv, P)`."""
-    if sc_4d.shape[-2] * sc_4d.shape[-1] == page_size:
+    if int(sc_4d.shape[-2]) > 1 and int(sc_4d.shape[-2]) * int(sc_4d.shape[-1]) == page_size:
         return sc_4d.reshape(*sc_4d.shape[:-2], page_size)
     return sc_4d[..., 0, :]
 
 
-def _singleton_far(q_h, pools, bt, counts, scale_log2, v_means_4d=None):
+def _singleton_far(q_h, pools, bt, counts, scale_log2, v_means_4d=None, *, skip_zero_pages: bool = False):
     """No-while XLA path for a single query sequence and KV head.
 
     Reduce independent per-page triples in parallel. Inactive logical entries
@@ -1085,6 +1085,8 @@ def _singleton_far(q_h, pools, bt, counts, scale_log2, v_means_4d=None):
                 jnp.zeros((1, 1, rows), jnp.float32))
     def reduce_pages(_):
         live = jnp.arange(bt.shape[-1]) < counts[0]  # (F,) bool
+        if skip_zero_pages:
+            live = live & (bt[0, 0] > 0)
         ids = jnp.where(live, bt[0, 0], bt[0, 0, 0])
         k = kp[ids, 0].astype(jnp.bfloat16)  # (F,P,D)
         ks = jnp.where(live[:, None], ksc[ids, 0, :].astype(jnp.float32), 0.0)
@@ -1102,10 +1104,11 @@ def _singleton_far(q_h, pools, bt, counts, scale_log2, v_means_4d=None):
             vm = jnp.where(live[:, None], v_means_4d[ids, 0, 0, :].astype(jnp.float32), 0.0)  # (F, D)
             a = a + p_mass[..., None] * vm[:, None, :]
         m = jnp.max(maximum, axis=0)
-        w = jnp.exp2(maximum - m[None, :])  # (F,rows) fp32
+        w = jnp.where(live[:, None], jnp.exp2(maximum - m[None, :]), jnp.float32(0.0))  # (F,rows) fp32
         return (jnp.sum(a * w[..., None], axis=0)[None, None], m[None, None],
                 jnp.sum(p_mass * w, axis=0)[None, None])
-    return jax.lax.cond(counts[0] > 0, reduce_pages, empty, None)
+    has_live = (counts[0] > 0) & (jnp.any((jnp.arange(bt.shape[-1]) < counts[0]) & (bt[0, 0] > 0)) if skip_zero_pages else jnp.bool_(True))
+    return jax.lax.cond(has_live, reduce_pages, empty, None)
 
 
 def _far_pages_xla_ref(
@@ -1119,6 +1122,7 @@ def _far_pages_xla_ref(
     *,
     scale_log2: float,
     v_means_4d: jax.Array | None = None,
+    skip_zero_pages: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Exact pure-JAX reference for Far paged attention returning `(acc, m_log2, l)`."""
     bsz, h_kv, q_grp, head_dim = q_h.shape
@@ -1136,7 +1140,7 @@ def _far_pages_xla_ref(
 
     if bsz == 1 and h_kv == 1:
         return _singleton_far(q_bf16, (k_pages_4d, v_pages_4d, k_scales_4d, v_scales_4d),
-                              bt, nfar_i32, scale_log2, v_means_4d=v_means_4d)
+                              bt, nfar_i32, scale_log2, v_means_4d=v_means_4d, skip_zero_pages=skip_zero_pages)
 
     ks_3d = _flat_page_scales_3d(k_scales_4d, page_size)
     vs_3d = _flat_page_scales_3d(v_scales_4d, page_size)
@@ -1150,20 +1154,22 @@ def _far_pages_xla_ref(
                 live = p_idx < nfar_b
                 col = jnp.minimum(p_idx, jnp.maximum(nfar_b - 1, 0))
                 phys = bt_b[:, col]  # (H,) bounded physical IDs, one per head
+                live_h = (live & (phys > 0)) if skip_zero_pages else jnp.broadcast_to(live, (h_kv,))
                 kp = k_pages_4d[phys, heads].astype(jnp.bfloat16)
-                ks = jnp.where(live, ks_3d[phys, heads, :].astype(jnp.float32), 0.0) * scale_log2
+                ks = jnp.where(live_h[:, None], ks_3d[phys, heads, :].astype(jnp.float32), 0.0) * scale_log2
                 lg = jnp.einsum("hqd,hpd->hqp", q_b, kp, preferred_element_type=jnp.float32) * ks[:, None, :]
+                lg = jnp.where(live_h[:, None, None], lg, jnp.float32(NEG_INF))
                 m_c = jnp.max(lg, axis=-1)
                 m_new = jnp.maximum(m_p, m_c)
                 alpha = jnp.where(m_p > jnp.float32(-1e29), jnp.exp2(m_p - m_new), jnp.float32(0.0))
-                probs = jnp.exp2(lg - m_new[:, :, None])
+                probs = jnp.where(live_h[:, None, None], jnp.exp2(lg - m_new[:, :, None]), jnp.float32(0.0))
                 p_mass = jnp.sum(probs, axis=-1)  # (H, q_grp)
-                vs = jnp.where(live, vs_3d[phys, heads, :].astype(jnp.float32), 0.0)
+                vs = jnp.where(live_h[:, None], vs_3d[phys, heads, :].astype(jnp.float32), 0.0)
                 p_vs = (probs * vs[:, None, :]).astype(jnp.bfloat16)
                 vp = v_pages_4d[phys, heads].astype(jnp.bfloat16)
                 pv = jnp.einsum("hqp,hpd->hqd", p_vs, vp, preferred_element_type=jnp.float32)
                 if v_means_4d is not None:
-                    vm = jnp.where(live, v_means_4d[phys, heads, 0, :].astype(jnp.float32), 0.0)  # (H, D)
+                    vm = jnp.where(live_h[:, None], v_means_4d[phys, heads, 0, :].astype(jnp.float32), 0.0)  # (H, D)
                     pv = pv + p_mass[:, :, None] * vm[:, None, :]
                 return a_p * alpha[:, :, None] + pv, m_new, l_p * alpha + p_mass
 
@@ -1219,6 +1225,11 @@ def _global_paged_attention_v3_xla_fallback(
     v_new_is_fwht_rotated: bool = False,
 ) -> jax.Array:
     """Pure-JAX fallback for CPU execution or specialized ring/unrotated modes."""
+    if v_new_is_fwht_rotated and not v_is_fwht_rotated:
+        raise ValueError(
+            "v_new_is_fwht_rotated=True requires v_is_fwht_rotated=True so current-step V "
+            "and cached V pages live in the same Hadamard basis"
+        )
     bsz, q_len, h_q, head_dim = q.shape
     h_kv = int(k_pages_5d.shape[2])
     page_size = int(k_pages_5d.shape[3])
@@ -1239,10 +1250,18 @@ def _global_paged_attention_v3_xla_fallback(
     q_pos_min = jnp.min(q_positions, axis=1).astype(jnp.int32)
     num_far_pages = global_num_far_pages_v3(q_pos_min, page_size=page_size)
     far_bt = block_tables if far_block_tables is None else far_block_tables
+    far_count = (
+        jnp.minimum(
+            jnp.minimum(num_far_pages, int(far_bt.shape[-1])),
+            jnp.sum(far_bt > 0, axis=-1).astype(jnp.int32),
+        )
+        if (far_block_tables is not None and far_bt.ndim == 2)
+        else num_far_pages
+    )
 
     acc_far, m_far_log2, l_far = _far_pages_xla_ref(
-        q_h, kp_4d, vp_4d, ks_4d, vs_4d, far_bt, num_far_pages, scale_log2=scale_log2,
-        v_means_4d=vm_4d,
+        q_h, kp_4d, vp_4d, ks_4d, vs_4d, far_bt, far_count, scale_log2=scale_log2,
+        v_means_4d=vm_4d, skip_zero_pages=(far_block_tables is not None),
     )
 
     if q_unrotated is not None:
@@ -1426,6 +1445,11 @@ def global_paged_attention_concurrent_v4(
         and (far_max_pages + 16) * 4 <= _FAR_SMEM_MAX_BT_BYTES
         and g_ratio <= _PR_SEQ_MAX_Q_ROWS and not (bsz == 1 and h_kv == 1)
     )
+    if v_new_is_fwht_rotated and not v_is_fwht_rotated:
+        raise ValueError(
+            "v_new_is_fwht_rotated=True requires v_is_fwht_rotated=True so current-step V "
+            "and cached V pages live in the same Hadamard basis"
+        )
     if not can_use_two_stage_pallas:
         return _global_paged_attention_v3_xla_fallback(
             q, r, sinks, rel_bias_w, k_pages_5d, v_pages_5d, k_scales_5d, v_scales_5d,
@@ -1447,6 +1471,8 @@ def global_paged_attention_concurrent_v4(
     q_min = jnp.min(q_positions, axis=1)  # (B,) i32
     num_far_pages = global_num_far_pages_v3(q_min, page_size=page_size)
     far_count = jnp.minimum(num_far_pages, far_max_pages)
+    if far_block_tables is not None:
+        far_count = jnp.minimum(far_count, jnp.sum(far_bt > 0, axis=-1).astype(jnp.int32))
     has_far = far_count > 0
     layer_i = jnp.clip(jnp.asarray(eff_layer_idx, jnp.int32), 0, num_layers - 1)
     far_bt_clamped = jnp.clip(far_bt.astype(jnp.int32), 0, num_phys - 1)  # (B,F) -> SMEM

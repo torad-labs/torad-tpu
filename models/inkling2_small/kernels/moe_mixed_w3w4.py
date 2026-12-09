@@ -1364,6 +1364,7 @@ def moe_tp4_mixed_w3w4_forward(
     layer_weights: MixedW3W4TP4LayerWeights,
     *,
     group_size_w4: int = W4A8_DEFAULT_GROUP_SIZE,
+    cold_gu_group_size: int | None = None,
     axis_name: str | None = "tp",
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
@@ -1376,7 +1377,7 @@ def moe_tp4_mixed_w3w4_forward(
     Executes at most ONE `psum` across `axis_name` after summing hot + cold partial outputs.
     """
     e_hot = int(layer_weights.e_hot)
-    if layer_weights.w3_cold is None or e_hot <= 0 and layer_weights.w3_cold is None:
+    if layer_weights.w3_cold is None:
         return moe_tp4_w4a8_forward(
             x,
             topk_ids,
@@ -1387,6 +1388,27 @@ def moe_tp4_mixed_w3w4_forward(
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             use_pallas=use_pallas,
+        )
+
+    eff_pallas = (_is_tpu_backend() or bool(interpret) or _is_tpu_interpret_mode(False)) if use_pallas is None else bool(use_pallas)
+    if hasattr(layer_weights.w3_cold, "w_gu_u32"):
+        from models.inkling2_small.kernels.w3a8_odd4_fused_pallas import (
+            mixed_w3w4_odd4_tp4_forward,
+        )
+
+        return mixed_w3w4_odd4_tp4_forward(
+            x,
+            topk_ids,
+            topk_weights,
+            layer_weights.w4_hot,
+            layer_weights.w3_cold,
+            layer_idx=None,
+            group_size_w4=group_size_w4,
+            cold_gu_group_size=cold_gu_group_size,
+            axis_name=axis_name,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            interpret=(bool(interpret) or not eff_pallas),
         )
 
     is_hot = (topk_ids >= 0) & (topk_ids < e_hot)
@@ -1408,7 +1430,6 @@ def moe_tp4_mixed_w3w4_forward(
         use_pallas=use_pallas,
     )
 
-    eff_pallas = (_is_tpu_backend() or bool(interpret) or _is_tpu_interpret_mode(False)) if use_pallas is None else bool(use_pallas)
     has_cold = jnp.any(is_cold & (topk_weights.astype(jnp.float32) > 0.0))
 
     def _add_cold(_):
@@ -1464,6 +1485,7 @@ def moe_tp4_mixed_w3w4_stacked_forward(
     *,
     layer_idx: jax.Array | int,
     group_size_w4: int = W4A8_DEFAULT_GROUP_SIZE,
+    cold_gu_group_size: int | None = None,
     max_tiles: int | None = None,
     tile_rows: int | None = None,
     axis_name: str | None = "tp",
@@ -1525,6 +1547,7 @@ def moe_tp4_mixed_w3w4_stacked_forward(
                 weights.w3_cold,
                 layer_idx=b_idx,
                 group_size_w4=group_size_w4,
+                cold_gu_group_size=cold_gu_group_size,
                 max_tiles=max_tiles,
                 tile_rows=(32 if tile_rows is None else int(tile_rows)),
                 axis_name=None,

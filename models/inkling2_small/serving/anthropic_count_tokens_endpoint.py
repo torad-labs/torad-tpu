@@ -120,8 +120,10 @@ def _normalize_anthropic_image_block(
         b64_data = source.get("data")
         if not isinstance(b64_data, str) or not b64_data.strip():
             raise ValueError(f"{field} image.source.data must be a non-empty base64 string")
+        from models.inkling2_small.serving.turn_continuity import decode_strict_base64
+
         try:
-            raw_b = base64.b64decode(b64_data, validate=True)
+            raw_b = decode_strict_base64(b64_data)
         except (binascii.Error, ValueError) as exc:
             raise ValueError(f"{field} invalid base64 image data: {exc}") from exc
         if len(raw_b) < 8:
@@ -334,9 +336,16 @@ def _extract_output_config_effort(container: Any) -> str | float | None:
     return _effort(oc["effort"])
 
 
-def _normalize_effort(body: Mapping[str, Any]) -> str | None:
+def _normalize_effort(body: Mapping[str, Any]) -> str | float | None:
+    from models.inkling2_small.serving.chat_format import extract_current_turn_output_config_effort
+
+    raw_msgs = body.get("messages")
+    msg_effort = extract_current_turn_output_config_effort(raw_msgs, strict_named=True)
+    top_oc_effort = _extract_output_config_effort(body)
+    req_effort = _effort(body["reasoning_effort"]) if body.get("reasoning_effort") is not None else None
+
     thinking = body.get("thinking")
-    effort = None
+    effort: str | float | None = None
     if thinking is not None:
         if not isinstance(thinking, Mapping):
             raise ValueError("thinking must be an object")
@@ -349,7 +358,13 @@ def _normalize_effort(body: Mapping[str, Any]) -> str | None:
         budget = thinking.get("budget_tokens")
         if "budget_tokens" in thinking and (type(budget) is not int or budget <= 0):
             raise ValueError("thinking.budget_tokens must be a positive integer")
-        if kind == "enabled" and budget is None:
+        has_alt_effort = (
+            explicit is not None
+            or msg_effort is not None
+            or req_effort is not None
+            or top_oc_effort is not None
+        )
+        if kind == "enabled" and budget is None and not has_alt_effort:
             raise ValueError("thinking.budget_tokens is required when thinking is enabled")
         if kind is None and explicit is None:
             raise ValueError("thinking requires a type or effort")
@@ -367,15 +382,10 @@ def _normalize_effort(body: Mapping[str, Any]) -> str | None:
             effort = "high"
         else:
             effort = "max"
-    from models.inkling2_small.serving.chat_format import extract_current_turn_output_config_effort
-
-    raw_msgs = body.get("messages")
-    msg_effort = extract_current_turn_output_config_effort(raw_msgs, strict_named=True)
-    top_oc_effort = _extract_output_config_effort(body)
     if msg_effort is not None:
         return msg_effort
-    if body.get("reasoning_effort") is not None:
-        return _effort(body["reasoning_effort"])
+    if req_effort is not None:
+        return req_effort
     if top_oc_effort is not None and effort != "none":
         return top_oc_effort
     return effort

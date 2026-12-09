@@ -5453,6 +5453,8 @@ def moe_tp4_w4a8_forward(
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
         )
+        if return_padded8 and n_tok == 1:
+            local_bf16 = jnp.pad(local_bf16, ((0, 7), (0, 0)))
         if axis_name is not None:
             return jax.lax.psum(local_bf16, axis_name=axis_name)
         return local_bf16

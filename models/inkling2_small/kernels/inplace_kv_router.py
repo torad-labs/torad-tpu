@@ -2225,7 +2225,7 @@ def update_global_kv_pages_jax_v3(
 
     new_kp = kp.at[l_idx, p_idx, h_idx, o_idx, :].set(kq, mode="drop")
     new_vp = vp.at[l_idx, p_idx, h_idx, o_idx, :].set(vq, mode="drop")
-    if int(ks.shape[-2]) * int(ks.shape[-1]) == page_size:
+    if int(ks.shape[-2]) == 8 and int(ks.shape[-1]) == 128 and page_size == 1024:
         r_idx = o_idx >> jnp.int32(7)
         c_idx = o_idx & jnp.int32(127)
         new_ks = ks.at[l_idx, p_idx, h_idx, r_idx, c_idx].set(ksc, mode="drop")

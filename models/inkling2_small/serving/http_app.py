@@ -761,8 +761,10 @@ def _decode_data_uri_payload(uri: str) -> Tuple[str, bytes]:
     media_type = parts[0].lower() if parts and "/" in parts[0] else "application/octet-stream"
     is_b64 = any(p.lower() == "base64" for p in parts)
     if is_b64:
+        from models.inkling2_small.serving.turn_continuity import decode_strict_base64
+
         try:
-            raw = base64.b64decode(payload, validate=True)
+            raw = decode_strict_base64(payload)
         except (binascii.Error, ValueError) as exc:
             raise ValueError(f"Invalid base64 in data URI: {exc}") from exc
     else:
@@ -823,8 +825,10 @@ def _normalize_single_media_part(
                 b64_d = src.get("data")
                 if not isinstance(b64_d, str) or not b64_d.strip():
                     raise ValueError("image.source.data must be a non-empty base64 string")
+                from models.inkling2_small.serving.turn_continuity import decode_strict_base64
+
                 try:
-                    raw = base64.b64decode(b64_d, validate=True)
+                    raw = decode_strict_base64(b64_d)
                 except (binascii.Error, ValueError) as exc:
                     raise ValueError(f"Invalid base64 image data: {exc}") from exc
                 mtype = str(src.get("media_type") or "image/png").lower()
@@ -842,7 +846,9 @@ def _normalize_single_media_part(
                     return [{"type": "image_bytes", "bytes": raw, "media_type": mtype, "sha256": hashlib.sha256(raw).hexdigest()}]
                 raise ValueError(f"Unsupported {ptype} source URL scheme")
         if isinstance(part.get("data"), str) and part["data"].strip():
-            raw = base64.b64decode(part["data"], validate=True)
+            from models.inkling2_small.serving.turn_continuity import decode_strict_base64
+
+            raw = decode_strict_base64(part["data"])
             return [{"type": "image_bytes", "bytes": raw, "media_type": "image/png", "sha256": hashlib.sha256(raw).hexdigest()}]
         raise ValueError(f"Malformed {ptype} content block")
 
@@ -1020,6 +1026,7 @@ def _anthropic_to_openai_messages(
     from models.inkling2_small.serving.chat_format import (
         coerce_effort_value,
         extract_current_turn_output_config_effort,
+        resolve_thinking_effort_from_obj,
     )
 
     def _msg_or_body_output_config_effort(container: Any) -> Any:
@@ -1032,29 +1039,8 @@ def _anthropic_to_openai_messages(
             raise ValueError("output_config must be an object")
         return coerce_effort_value(oc.get("effort"))
 
-    effort: Any = None
     thinking = body.get("thinking")
-    if isinstance(thinking, dict):
-        ttype = str(thinking.get("type", "")).lower()
-        if ttype == "disabled":
-            effort = "none"
-        elif thinking.get("effort") is not None:
-            effort = coerce_effort_value(thinking["effort"])
-        elif ttype in ("enabled", "adaptive"):
-            raw_budget = thinking.get("budget_tokens")
-            if isinstance(raw_budget, bool):
-                raise ValueError("budget_tokens must be an integer")
-            budget = int(raw_budget or 0)
-            if budget <= 0:
-                effort = "high"
-            elif budget <= 2048:
-                effort = "low"
-            elif budget <= 8192:
-                effort = "medium"
-            elif budget <= 24576:
-                effort = "high"
-            else:
-                effort = "max"
+    effort: Any = resolve_thinking_effort_from_obj(thinking) if isinstance(thinking, Mapping) else None
 
     msg_effort = extract_current_turn_output_config_effort(body.get("messages"))
     top_oc_effort = _msg_or_body_output_config_effort(body)
@@ -4066,17 +4052,26 @@ def build_v3_app(
             from models.inkling2_small.serving.chat_format import (
                 coerce_effort_value,
                 extract_current_turn_output_config_effort,
+                resolve_thinking_effort_from_obj,
             )
 
+            thinking_eff = resolve_thinking_effort_from_obj(thinking)
             msg_oc_eff = extract_current_turn_output_config_effort(body.get("messages"))
-            cand_efforts = (
-                msg_oc_eff,
-                coerce_effort_value(body.get("reasoning_effort")),
-                coerce_effort_value((output_cfg or {}).get("effort")),
-                coerce_effort_value((reasoning_obj or {}).get("effort")),
-                coerce_effort_value((thinking or {}).get("effort")),
-            )
-            reasoning_effort: Any = next((v for v in cand_efforts if v is not None), None)
+            top_req_eff = coerce_effort_value(body.get("reasoning_effort"))
+            top_oc_eff = coerce_effort_value((output_cfg or {}).get("effort"))
+            top_reasoning_eff = coerce_effort_value((reasoning_obj or {}).get("effort"))
+            if msg_oc_eff is not None:
+                reasoning_effort: Any = msg_oc_eff
+            elif top_req_eff is not None:
+                reasoning_effort = top_req_eff
+            elif thinking_eff == "none":
+                reasoning_effort = "none"
+            elif top_oc_eff is not None:
+                reasoning_effort = top_oc_eff
+            elif top_reasoning_eff is not None:
+                reasoning_effort = top_reasoning_eff
+            else:
+                reasoning_effort = thinking_eff
             raw_max = (
                 body.get("max_completion_tokens")
                 if body.get("max_completion_tokens") is not None
@@ -6515,6 +6510,15 @@ def run_v3_gguf_server(
         os.environ["TORAD_TPU_HICACHE_WRITE_THROUGH"] = "1" if hicache_write_through else "0"
     if quest_min_context_tokens is not None:
         os.environ["TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS"] = str(int(quest_min_context_tokens))
+    if str(kv_mode).strip().lower() == "auto":
+        from models.inkling2_small.serving.cli import resolve_kv_mode
+
+        kv_mode = resolve_kv_mode(
+            kv_mode,
+            max_batch_size=max_batch_size,
+            max_context=max_context,
+            model=model_source,
+        )
     if kv_mode not in V3_DIRECT_GGUF_KV_MODES:
         raise ValueError(
             f"Unsupported --kv-mode={kv_mode!r} for direct-GGUF v3 serving; "

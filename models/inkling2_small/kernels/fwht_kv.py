@@ -548,6 +548,12 @@ def dequant_unpack_int4_v3(
             sc_f32 = scales.astype(jnp.float32)
         elif (
             packed_u8.ndim >= 2
+            and packed_u8.shape[-2] == 1024
+            and scales.shape == packed_u8.shape[:-2] + (8, 128)
+        ):
+            sc_f32 = scales.reshape(packed_u8.shape[:-2] + (1024,)).astype(jnp.float32)
+        elif (
+            packed_u8.ndim >= 2
             and scales.shape == packed_u8.shape[:-2] + (8, packed_u8.shape[-2])
         ):
             sc_f32 = scales[..., 0, :].astype(jnp.float32)
@@ -598,7 +604,12 @@ def scatter_global_kv_fwht_int4_pages_v3(
     )
     has_8_row = k_scales.ndim == 4
     page_size = int(k_pages.shape[-2])
-    is_compact_128 = has_8_row and (int(k_scales.shape[-2]) * int(k_scales.shape[-1]) == page_size)
+    is_compact_128 = (
+        has_8_row
+        and int(k_scales.shape[-2]) == 8
+        and int(k_scales.shape[-1]) == 128
+        and page_size == 1024
+    )
     k_sc_cast = k_sc.astype(k_scales.dtype)
     v_sc_cast = v_sc.astype(v_scales.dtype)
 
@@ -675,7 +686,7 @@ def _extract_scale_3d(scales: jax.Array, num_pages: int, h_kv: int, page_size: i
     """Normalize `(num_pages, H_kv, page_size)` or `(num_pages, H_kv, 8, 128|page_size)` scales for JAX ref."""
     if scales.shape == (num_pages, h_kv, page_size):
         return scales
-    if scales.ndim == 4 and scales.shape[:2] == (num_pages, h_kv) and scales.shape[2] * scales.shape[3] == page_size:
+    if scales.ndim == 4 and scales.shape[:2] == (num_pages, h_kv) and scales.shape[2] == 8 and scales.shape[2] * scales.shape[3] == page_size:
         return scales.reshape(num_pages, h_kv, page_size)
     if scales.shape == (num_pages, h_kv, 8, page_size):
         return scales[:, :, 0, :]
@@ -863,6 +874,17 @@ def _far_splitk_fwht_int4_partials_pallas(
 
     max_pages = block_tables.shape[1]
     scales_has_8_row = k_scales.ndim == (5 if is_5d else 4)
+    sc_w = int(k_scales.shape[-1])
+    is_compact_128 = (
+        scales_has_8_row
+        and int(k_scales.shape[-2]) == 8
+        and sc_w == 128
+        and page_size == 1024
+    )
+    if scales_has_8_row and not (is_compact_128 or sc_w == page_size):
+        raise ValueError(
+            f"Unsupported 8-row scale width {sc_w} for page_size={page_size} (expected 128 or {page_size})"
+        )
 
     # Zero-copy metadata swapaxes(-1, -2): XLA physical layout for u8[..., 1024, 64] already
     # places 1024 as minor, so swapping to (..., 64, 1024) eliminates ALL HBM relayout copies
@@ -879,7 +901,7 @@ def _far_splitk_fwht_int4_partials_pallas(
     scale_log2 = float(scale * LOG2E)
     neg_inf_log2 = float(NEG_INF * LOG2E)
 
-    ks_vmem_shape = (2, 8, page_size) if scales_has_8_row else (2, page_size)
+    ks_vmem_shape = (2, 8, sc_w) if scales_has_8_row else (2, page_size)
 
     def kernel_fn(
         bt_smem,
@@ -1042,16 +1064,17 @@ def _far_splitk_fwht_int4_partials_pallas(
                 [(vu & 0x0F) - 8, ((vu >> 4) & 0x0F) - 8], axis=0
             ).astype(jnp.bfloat16)
 
-            ks_row = (
-                ks_vmem[slot, 0:1, :].astype(jnp.float32)
-                if scales_has_8_row
-                else ks_vmem[slot][None, :].astype(jnp.float32)
-            )
-            vs_row = (
-                vs_vmem[slot, 0:1, :].astype(jnp.float32)
-                if scales_has_8_row
-                else vs_vmem[slot][None, :].astype(jnp.float32)
-            )
+            if is_compact_128:
+                ks_full = ks_vmem[slot, :, :].astype(jnp.float32)
+                vs_full = vs_vmem[slot, :, :].astype(jnp.float32)
+                ks_row = jnp.concatenate([ks_full[r : r + 1, :] for r in range(8)], axis=1)
+                vs_row = jnp.concatenate([vs_full[r : r + 1, :] for r in range(8)], axis=1)
+            elif scales_has_8_row:
+                ks_row = ks_vmem[slot, 0:1, :].astype(jnp.float32)
+                vs_row = vs_vmem[slot, 0:1, :].astype(jnp.float32)
+            else:
+                ks_row = ks_vmem[slot][None, :].astype(jnp.float32)
+                vs_row = vs_vmem[slot][None, :].astype(jnp.float32)
 
             gp = it_idx * num_splits + s_idx
             pos = gp * page_size + col_offs

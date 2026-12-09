@@ -171,6 +171,8 @@ def _reasoning_effort(params: Mapping[str, Any]) -> str | float | None:
     if not isinstance(thinking, Mapping):
         raise ValueError("thinking must be an object")
     kind = thinking.get("type")
+    if isinstance(kind, str):
+        kind = kind.lower()
     if kind == "disabled":
         if msg_eff is not None:
             return msg_eff

@@ -17,6 +17,7 @@ for OpenAI `/v1/chat/completions` (used by Splice `dialect = "openai-chat"`) and
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import base64
 import hashlib
@@ -96,16 +97,113 @@ def coerce_effort_value(val: Any, *, strict_named: bool = False) -> Any:
             return "max"
         if s in INKLING2_EFFORT_MAP:
             return s
+        parsed_num = False
         try:
             num = float(s)
+            parsed_num = True
         except ValueError:
             num = math.nan
-        if math.isfinite(num) and 0.0 <= num <= 1.0:
+        if parsed_num:
+            if not math.isfinite(num) or num < 0.0 or num > 1.0:
+                raise ValueError("numeric effort must be finite in [0.0, 1.0]")
             return max(0.0, min(0.99, num))
         if strict_named:
             raise ValueError("unsupported reasoning effort")
         return s
     raise ValueError("effort must be a string or number")
+
+
+def resolve_thinking_effort_from_obj(
+    thinking: Any,
+    *,
+    strict_named: bool = False,
+) -> Any:
+    """Resolve effort from an Anthropic/OpenAI `thinking` object (`disabled`, `effort`, or `budget_tokens`)."""
+    if thinking is None:
+        return None
+    if not isinstance(thinking, Mapping):
+        raise ValueError("thinking must be an object")
+    raw_type = thinking.get("type")
+    ttype = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    if ttype == "disabled":
+        return "none"
+    if thinking.get("effort") is not None:
+        return coerce_effort_value(thinking["effort"], strict_named=strict_named)
+    if ttype in ("enabled", "adaptive"):
+        raw_budget = thinking.get("budget_tokens")
+        if isinstance(raw_budget, bool):
+            raise ValueError("budget_tokens must be an integer")
+        budget = int(raw_budget or 0)
+        if budget <= 0:
+            return "high"
+        if budget <= 2048:
+            return "low"
+        if budget <= 8192:
+            return "medium"
+        if budget <= 24576:
+            return "high"
+        return "max"
+    return None
+
+
+def _is_system_reminder_text(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return True
+    pos = 0
+    n = len(s)
+    found = False
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        if not s.startswith("<system-reminder>", pos):
+            return False
+        end = s.find("</system-reminder>", pos + len("<system-reminder>"))
+        if end == -1:
+            return False
+        pos = end + len("</system-reminder>")
+        found = True
+    return found
+
+
+def _is_tool_result_continuation_msg(msg: Mapping[str, Any]) -> bool:
+    role = msg.get("role")
+    role_norm = role.strip().lower() if isinstance(role, str) else ""
+    if role_norm == "tool":
+        return True
+    if role_norm != "user":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, (list, tuple)) or not content:
+        return False
+    saw_tool_result = False
+    for blk in content:
+        if not isinstance(blk, Mapping):
+            return False
+        btype = str(blk.get("type") or "").strip().lower()
+        if btype == "tool_result":
+            saw_tool_result = True
+            continue
+        if btype in ("text", "input_text"):
+            txt = blk.get("text")
+            if isinstance(txt, str) and _is_system_reminder_text(txt):
+                continue
+        return False
+    return saw_tool_result
+
+
+def _is_tool_calling_assistant_msg(msg: Mapping[str, Any]) -> bool:
+    tcs = msg.get("tool_calls")
+    if isinstance(tcs, (list, tuple)) and len(tcs) > 0:
+        return True
+    content = msg.get("content")
+    if isinstance(content, (list, tuple)):
+        for blk in content:
+            if isinstance(blk, Mapping) and str(blk.get("type") or "").strip().lower() == "tool_use":
+                return True
+    return False
 
 
 def extract_current_turn_output_config_effort(
@@ -115,28 +213,38 @@ def extract_current_turn_output_config_effort(
 ) -> Any:
     """Extract per-message `output_config.effort` from the current trailing user turn only.
 
-    Stops scanning backwards once an `assistant` message is reached so a historical earlier turn's
-    `output_config.effort` never overrides the current request's top-level `output_config.effort`
-    or invalidates a 400K prefix/parked-turn cache.
+    Walks backwards through active tool-call continuation loops (`tool` messages or Anthropic
+    `tool_result`-only / `<system-reminder>` `user` messages plus the preceding tool-calling
+    `assistant` messages) back to the initiating user message, while stopping at any completed
+    (non-tool-loop) `assistant` turn so a historical earlier turn's `output_config.effort` never
+    overrides the current request's top-level effort or invalidates a 400K prefix/parked-turn cache.
     """
     if not isinstance(messages, (list, tuple)):
         return None
+    in_tool_continuation = False
     for m_raw in reversed(messages):
-        if not isinstance(m_raw, dict):
+        if not isinstance(m_raw, Mapping):
             continue
         role = m_raw.get("role")
-        if isinstance(role, str) and role.strip().lower() == "assistant":
+        role_norm = role.strip().lower() if isinstance(role, str) else ""
+        if role_norm == "assistant":
+            if in_tool_continuation and _is_tool_calling_assistant_msg(m_raw):
+                in_tool_continuation = False
+                continue
             break
         oc = m_raw.get("output_config")
-        if oc is None:
-            continue
-        if not isinstance(oc, dict):
-            raise ValueError("output_config must be an object")
-        raw_e = oc.get("effort")
-        if raw_e is not None:
-            coerced = coerce_effort_value(raw_e, strict_named=strict_named)
-            if coerced is not None:
-                return coerced
+        if oc is not None:
+            if not isinstance(oc, Mapping):
+                raise ValueError("output_config must be an object")
+            raw_e = oc.get("effort")
+            if raw_e is not None:
+                coerced = coerce_effort_value(raw_e, strict_named=strict_named)
+                if coerced is not None:
+                    return coerced
+        if _is_tool_result_continuation_msg(m_raw):
+            in_tool_continuation = True
+        elif role_norm == "user":
+            break
     return None
 
 
@@ -757,7 +865,13 @@ def _escape_raw_json_string_controls(text: str) -> str:
         if in_str:
             if esc:
                 esc = False
-                out.append(ch)
+                code = ord(ch)
+                if code < 0x20:
+                    out.append("\\")
+                    out.append(_RAW_JSON_CTRL_ESCAPES.get(ch, f"\\u{code:04x}"))
+                    changed = True
+                else:
+                    out.append(ch)
                 continue
             if ch == "\\":
                 esc = True
@@ -974,6 +1088,14 @@ class Inkling2StreamParser:
             if self._cur_tool_args_in_str:
                 if self._cur_tool_args_esc:
                     self._cur_tool_args_esc = False
+                    code = ord(ch)
+                    if code < 0x20:
+                        if escaped_piece is None:
+                            escaped_piece = [buf[start:i]]
+                        escaped_piece.append("\\")
+                        escaped_piece.append(_RAW_JSON_CTRL_ESCAPES.get(ch, f"\\u{code:04x}"))
+                        i += 1
+                        continue
                 elif ch == "\\":
                     self._cur_tool_args_esc = True
                 elif ch == '"':
@@ -1117,28 +1239,6 @@ class Inkling2StreamParser:
             delta.content_delta += piece
             self.full_content.append(piece)
 
-    def _find_unquoted_stop_marker(self, text: str) -> int:
-        if not self._stop_on_control_strings:
-            return -1
-        stop_pos = -1
-        for sm in STOP_CONTROL_STRINGS:
-            start = 0
-            while True:
-                idx = text.find(sm, start)
-                if idx == -1:
-                    break
-                # Ignore literal `<|endoftext|>` inside a JSON tool payload when non-tag JSON text follows it.
-                in_or_entering_tool = (self._mode == "tool") or (CONTENT_TOOL_JSON in text[:idx])
-                if in_or_entering_tool:
-                    after = text[idx + len(sm) :]
-                    if after and not after.startswith("<|"):
-                        start = idx + len(sm)
-                        continue
-                if stop_pos == -1 or idx < stop_pos:
-                    stop_pos = idx
-                break
-        return stop_pos
-
     def feed(self, piece: str, *, is_special_token: Optional[bool] = None) -> ParsedDelta:
         delta = ParsedDelta()
         if self.stopped or not piece:
@@ -1146,18 +1246,25 @@ class Inkling2StreamParser:
             return delta
 
         # Exact token-ID path from TPU scheduler: zero ambiguity between real special tokens and literal strings.
-        if is_special_token is False and not self._buf:
+        if is_special_token is False:
+            if self._buf:
+                rem = self._buf
+                self._buf = ""
+                self._append_literal_piece(rem, delta)
             self._append_literal_piece(piece, delta)
             return delta
         if is_special_token is True:
             if self._buf:
                 rem = self._buf
                 self._buf = ""
-                sub = self._consume_text(rem, at_eof=False)
+                sub, _ = self._consume_text(rem, at_eof=True)
                 delta.reasoning_delta += sub.reasoning_delta
                 delta.content_delta += sub.content_delta
                 delta.tool_calls.extend(sub.tool_calls)
                 delta.tool_call_deltas.extend(sub.tool_call_deltas)
+                if sub.stopped or self.stopped:
+                    delta.stopped = True
+                    return delta
             # A true special control token closes any unclosed quote state from malformed JSON immediately.
             self._tool_scan_in_str = False
             self._tool_scan_esc = False
@@ -1165,88 +1272,41 @@ class Inkling2StreamParser:
         self._buf += piece
 
         while self._buf and not self.stopped:
-            # Check for stop markers first
-            stop_pos = self._find_unquoted_stop_marker(self._buf)
-            if stop_pos != -1:
-                before = self._buf[:stop_pos]
-                self._buf = ""
-                if before:
-                    sub = self._consume_text(before, at_eof=True)
-                    delta.reasoning_delta += sub.reasoning_delta
-                    delta.content_delta += sub.content_delta
-                    delta.tool_calls.extend(sub.tool_calls)
-                    delta.tool_call_deltas.extend(sub.tool_call_deltas)
-                if self._mode == "tool" and self._tool_buf.strip():
-                    self._emit_tool(self._tool_buf, delta, unterminated=True)
-                    self._tool_buf = ""
-                    self._mode = "idle"
-                self.stopped = True
-                delta.stopped = True
-                return delta
-
-            # In tool mode (`is_special_token is None`), hold back a trailing `<|end_message|>` (plus any partial
-            # `<|...` follow-up tag) ONLY when scanning up to it leaves the JSON scanner inside an open string
-            # literal, so literal `"<|end_message|>"` vs unclosed-quote recovery can inspect the next tag or EOF
-            # while closed tool JSON emits immediately upon `<|end_message|>`.
-            em_hold = -1
-            if is_special_token is None and self._mode == "tool":
-                em_idx = self._buf.rfind(END_MESSAGE)
-                if em_idx != -1:
-                    after_em = self._buf[em_idx + len(END_MESSAGE) :]
-                    if not after_em or (
-                        after_em.startswith("<")
-                        and "|>" not in after_em
-                        and len(after_em) < MAX_CONTROL_TAG_LEN
-                        and not any(ch.isspace() for ch in after_em)
-                    ):
-                        in_s = self._tool_scan_in_str
-                        esc_s = self._tool_scan_esc
-                        for ch in self._buf[:em_idx]:
-                            if in_s:
-                                if esc_s:
-                                    esc_s = False
-                                elif ch == "\\":
-                                    esc_s = True
-                                elif ch == '"':
-                                    in_s = False
-                            elif ch == '"':
-                                in_s = True
-                        if in_s:
-                            em_hold = em_idx
-
             # Hold back any trailing partial `<|...` control tag (or single trailing `<`) until complete,
-            # bounded by MAX_CONTROL_TAG_LEN and no whitespace so literal `<|` in prose/code never stalls!
+            # bounded by MAX_CONTROL_TAG_LEN and no whitespace so literal `<|` in prose/code never stalls.
             lt = self._buf.rfind("<|")
             tail = self._buf[lt:] if lt != -1 else ""
-            if em_hold != -1:
-                ready = self._buf[:em_hold]
-                self._buf = self._buf[em_hold:]
-                if not ready:
-                    break
-            elif (
+            partial_tail = ""
+            if (
                 lt != -1
                 and "|>" not in tail
                 and len(tail) < MAX_CONTROL_TAG_LEN
                 and not any(ch.isspace() for ch in tail)
             ):
                 ready = self._buf[:lt]
-                self._buf = tail
-                if not ready:
-                    break
+                partial_tail = tail
             elif self._buf.endswith("<"):
                 ready = self._buf[:-1]
-                self._buf = "<"
-                if not ready:
-                    break
+                partial_tail = "<"
             else:
                 ready = self._buf
-                self._buf = ""
 
-            sub = self._consume_text(ready, at_eof=False)
+            if not ready:
+                self._buf = partial_tail
+                break
+
+            self._buf = ""
+            sub, held_tail = self._consume_text(ready, at_eof=False)
             delta.reasoning_delta += sub.reasoning_delta
             delta.content_delta += sub.content_delta
             delta.tool_calls.extend(sub.tool_calls)
             delta.tool_call_deltas.extend(sub.tool_call_deltas)
+            if sub.stopped or self.stopped:
+                self.stopped = True
+                delta.stopped = True
+                self._buf = ""
+                return delta
+            self._buf = held_tail + partial_tail
             if self._buf:
                 break
 
@@ -1265,12 +1325,29 @@ class Inkling2StreamParser:
             or text.startswith(ENDOFTEXT, after_idx)
         )
 
-    def _find_tool_end_boundary(self, text: str, pos: int, *, at_eof: bool = False) -> Tuple[int, int]:
+    @staticmethod
+    def _is_possible_control_followup_prefix(text: str, after_idx: int) -> bool:
+        if after_idx >= len(text):
+            return True
+        rem = text[after_idx:]
+        if rem == "<":
+            return True
+        return (
+            rem.startswith("<|")
+            and "|>" not in rem
+            and len(rem) < MAX_CONTROL_TAG_LEN
+            and not any(ch.isspace() for ch in rem)
+        )
+
+    def _find_tool_end_boundary(
+        self, text: str, pos: int, *, at_eof: bool = False
+    ) -> Tuple[int, int, int, bool]:
         """Find the end of a tool JSON block while ignoring literal tags inside valid JSON strings.
 
-        Even if malformed JSON left an unbalanced `"`, still recovers cleanly whenever `<|end_message|>`
-        is immediately followed by another Inkling control tag (`<|message_model|>`, `<|content_*|>`, stop tag)
-        or EOF (`flush()`), preventing one bad quote from swallowing parallel tool calls or final text.
+        Returns `(end_idx, end_tag_len, hold_idx, is_stop)`. When scanning inside an open JSON string
+        and an `<|end_message|>` or stop tag sits at the end of a non-EOF chunk (or before a partial
+        `<|...` tag), returns `hold_idx = idx` so `feed()` holds the ambiguous tail until the next
+        chunk or `flush()` resolves whether it is literal JSON content or an unclosed-quote recovery.
         """
         idx = pos
         n = len(text)
@@ -1285,14 +1362,39 @@ class Inkling2StreamParser:
                     esc = True
                 elif ch == '"':
                     in_str = False
-                elif (
-                    ch == "<"
-                    and text.startswith(END_MESSAGE, idx)
-                    and self._is_control_followup(text, idx + len(END_MESSAGE), at_eof=at_eof)
-                ):
-                    self._tool_scan_in_str = False
-                    self._tool_scan_esc = False
-                    return idx, len(END_MESSAGE)
+                elif ch == "<" and idx + 1 < n and text[idx + 1] == "|":
+                    if text.startswith(END_MESSAGE, idx):
+                        after_idx = idx + len(END_MESSAGE)
+                        if self._is_control_followup(text, after_idx, at_eof=at_eof):
+                            self._tool_scan_in_str = False
+                            self._tool_scan_esc = False
+                            return idx, len(END_MESSAGE), -1, False
+                        if not at_eof and self._is_possible_control_followup_prefix(text, after_idx):
+                            self._tool_scan_in_str = in_str
+                            self._tool_scan_esc = esc
+                            return -1, 0, idx, False
+                        idx = after_idx
+                        continue
+                    if self._stop_on_control_strings:
+                        matched_stop = ""
+                        for sm in STOP_CONTROL_STRINGS:
+                            if text.startswith(sm, idx):
+                                matched_stop = sm
+                                break
+                        if matched_stop:
+                            after_idx = idx + len(matched_stop)
+                            if self._is_control_followup(text, after_idx, at_eof=at_eof):
+                                self._tool_scan_in_str = False
+                                self._tool_scan_esc = False
+                                return idx, len(matched_stop), -1, True
+                            if not at_eof and self._is_possible_control_followup_prefix(
+                                text, after_idx
+                            ):
+                                self._tool_scan_in_str = in_str
+                                self._tool_scan_esc = esc
+                                return -1, 0, idx, False
+                            idx = after_idx
+                            continue
                 idx += 1
                 continue
             if ch == '"':
@@ -1303,7 +1405,13 @@ class Inkling2StreamParser:
                 if text.startswith(END_MESSAGE, idx):
                     self._tool_scan_in_str = False
                     self._tool_scan_esc = False
-                    return idx, len(END_MESSAGE)
+                    return idx, len(END_MESSAGE), -1, False
+                if self._stop_on_control_strings:
+                    for sm in STOP_CONTROL_STRINGS:
+                        if text.startswith(sm, idx):
+                            self._tool_scan_in_str = False
+                            self._tool_scan_esc = False
+                            return idx, len(sm), -1, True
                 if (
                     text.startswith(MSG_MODEL, idx)
                     or text.startswith(CONTENT_TOOL_JSON, idx)
@@ -1312,23 +1420,43 @@ class Inkling2StreamParser:
                 ):
                     self._tool_scan_in_str = False
                     self._tool_scan_esc = False
-                    return idx, 0
+                    return idx, 0, -1, False
             idx += 1
         self._tool_scan_in_str = in_str
         self._tool_scan_esc = esc
-        return -1, 0
+        return -1, 0, -1, False
 
-    def _consume_text(self, text: str, *, at_eof: bool = False) -> ParsedDelta:
+    def _find_earliest_stop(self, text: str, pos: int) -> int:
+        if not self._stop_on_control_strings:
+            return -1
+        best = -1
+        for sm in STOP_CONTROL_STRINGS:
+            idx = text.find(sm, pos)
+            if idx != -1 and (best == -1 or idx < best):
+                best = idx
+        return best
+
+    def _consume_text(self, text: str, *, at_eof: bool = False) -> Tuple[ParsedDelta, str]:
         delta = ParsedDelta()
         pos = 0
         n = len(text)
         while pos < n:
             if self._mode in ("idle", "header"):
-                # Look for <|content_thinking|>, <|content_text|>, or <|content_invoke_tool_json|>
+                # Look for <|content_thinking|>, <|content_text|>, <|content_invoke_tool_json|>, or stop tags
                 i_th = text.find(CONTENT_THINKING, pos)
                 i_tx = text.find(CONTENT_TEXT, pos)
                 i_tl = text.find(CONTENT_TOOL_JSON, pos)
-                cands = [(i, m) for i, m in ((i_th, "thinking"), (i_tx, "text"), (i_tl, "tool")) if i != -1]
+                i_st = self._find_earliest_stop(text, pos)
+                cands = [
+                    (i, m)
+                    for i, m in (
+                        (i_th, "thinking"),
+                        (i_tx, "text"),
+                        (i_tl, "tool"),
+                        (i_st, "stop"),
+                    )
+                    if i != -1
+                ]
                 if not cands:
                     rem = text[pos:]
                     if MSG_MODEL in rem:
@@ -1343,6 +1471,20 @@ class Inkling2StreamParser:
                         self.full_content.append(rem)
                     break
                 idx, next_mode = min(cands, key=lambda x: x[0])
+                if next_mode == "stop":
+                    prefix = text[pos:idx]
+                    if (
+                        self._mode == "idle"
+                        and prefix.strip()
+                        and MSG_MODEL not in prefix
+                        and not prefix.startswith("<|")
+                    ):
+                        self._mode = "text"
+                        delta.content_delta += prefix
+                        self.full_content.append(prefix)
+                    self.stopped = True
+                    delta.stopped = True
+                    return delta, ""
                 hdr = text[pos:idx]
                 if MSG_MODEL in hdr:
                     self._tool_name_hint = hdr.split(MSG_MODEL)[-1]
@@ -1360,10 +1502,23 @@ class Inkling2StreamParser:
                 pos = idx + tag_len
             else:
                 if self._mode == "tool":
-                    end_i, end_tag_len = self._find_tool_end_boundary(text, pos, at_eof=at_eof)
+                    end_i, end_tag_len, hold_i, is_stop = self._find_tool_end_boundary(
+                        text, pos, at_eof=at_eof
+                    )
+                    if hold_i != -1:
+                        chunk = text[pos:hold_i]
+                        if chunk:
+                            self._tool_buf += chunk
+                            self._stream_tool_progress(delta)
+                        return delta, text[hold_i:]
                 else:
                     end_i = text.find(END_MESSAGE, pos)
                     end_tag_len = len(END_MESSAGE) if end_i != -1 else 0
+                    stop_i = self._find_earliest_stop(text, pos)
+                    is_stop = stop_i != -1 and (end_i == -1 or stop_i < end_i)
+                    if is_stop:
+                        end_i = stop_i
+                        end_tag_len = 0
                 chunk = text[pos:end_i] if end_i != -1 else text[pos:]
                 if self._mode == "thinking":
                     if chunk:
@@ -1377,6 +1532,14 @@ class Inkling2StreamParser:
                     if chunk:
                         self._tool_buf += chunk
                         self._stream_tool_progress(delta)
+                if is_stop:
+                    if self._mode == "tool" and self._tool_buf.strip():
+                        self._emit_tool(self._tool_buf, delta, unterminated=True)
+                        self._tool_buf = ""
+                        self._mode = "idle"
+                    self.stopped = True
+                    delta.stopped = True
+                    return delta, ""
                 if end_i != -1:
                     if self._mode == "tool":
                         self._emit_tool(self._tool_buf, delta)
@@ -1386,18 +1549,21 @@ class Inkling2StreamParser:
                     pos = end_i + end_tag_len
                 else:
                     break
-        return delta
+        return delta, ""
 
     def flush(self) -> ParsedDelta:
         delta = ParsedDelta(stopped=self.stopped)
         if self._buf:
             rem = self._buf
             self._buf = ""
-            sub = self._consume_text(rem, at_eof=True)
+            sub, _ = self._consume_text(rem, at_eof=True)
             delta.reasoning_delta += sub.reasoning_delta
             delta.content_delta += sub.content_delta
             delta.tool_calls.extend(sub.tool_calls)
             delta.tool_call_deltas.extend(sub.tool_call_deltas)
+            if sub.stopped or self.stopped:
+                self.stopped = True
+                delta.stopped = True
         if self._mode == "tool" and self._tool_buf.strip():
             self._emit_tool(self._tool_buf, delta, unterminated=True)
             self._tool_buf = ""

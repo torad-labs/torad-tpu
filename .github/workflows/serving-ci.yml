@@ -53,13 +53,15 @@ jobs:
             pytest \
             pytest-asyncio
 
-      - name: Cython compile check on core serving modules
+      - name: Cython compile check on core serving, kernel, and vision modules
         run: |
           stage_dir="$(mktemp -d)"
           trap 'rm -rf "$stage_dir"' EXIT
           cp -R models scripts "$stage_dir/"
           cython -3 -X annotation_typing=False --fast-fail \
             "$stage_dir"/models/inkling2_small/spec.py \
+            "$stage_dir"/models/inkling2_small/kernels/*.py \
+            "$stage_dir"/models/inkling2_small/vision/*.py \
             "$stage_dir"/models/inkling2_small/loader/*.py \
             "$stage_dir"/models/inkling2_small/serving/*.py \
             "$stage_dir"/scripts/build_binary.py
@@ -71,7 +73,7 @@ jobs:
         run: |
           python -m pytest -v models/inkling2_small/tests/test_concurrent_serving_soak_e2e.py
 
-      - name: Run 4-device CPU TP4/EP4 loader and router tests
+      - name: Run 4-device CPU TP4/EP4 loader, router, and tree-spec tests
         if: ${{ !cancelled() }}
         env:
           JAX_PLATFORMS: cpu
@@ -79,7 +81,18 @@ jobs:
         run: |
           python -m pytest -q \
             models/inkling2_small/tests/test_k5_expert_chip_balance.py \
-            models/inkling2_small/tests/test_safetensors_stream_loader.py
+            models/inkling2_small/tests/test_safetensors_stream_loader.py \
+            models/inkling2_small/tests/test_tree_spec_bridge.py
+
+      - name: Run 4-device CPU Odd-INT4 fused kernel & checkpoint tests
+        if: ${{ !cancelled() }}
+        env:
+          JAX_PLATFORMS: cpu
+          XLA_FLAGS: "--xla_force_host_platform_device_count=4"
+        run: |
+          python -m pytest -q \
+            models/inkling2_small/tests/test_w3a8_odd4_fused.py \
+            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
 
       - name: Run serving and CPU/interpret unit tests (excluding TPU AOT, lowering & silicon)
         if: ${{ !cancelled() }}
@@ -92,6 +105,8 @@ jobs:
               ! -name 'test_concurrent_serving_soak_e2e.py' \
               ! -name 'test_k5_expert_chip_balance.py' \
               ! -name 'test_safetensors_stream_loader.py' \
+              ! -name 'test_tree_spec_bridge.py' \
+              ! -name 'test_w3a8_odd4_fused.py' \
               | LC_ALL=C sort
           )
           mid=$(( ${#test_files[@]} / 2 ))

@@ -468,6 +468,7 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
     *,
     layer_idx: jax.Array | int | None = None,
     group_size_w4: int = W4A8_DEFAULT_GROUP_SIZE,
+    cold_gu_group_size: int | None = None,
     axis_name: str | None = "tp",
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
@@ -849,6 +850,7 @@ def mixed_w3w4_moe_tp4_small_dedup_pallas(
                         k_dim=k_dim,
                         gu_col_chunks=gu_col_chunks,
                         is_x_reg=False,
+                        cold_gu_group_size=cold_gu_group_size,
                     )
 
                     @pl.when(has_next2)
@@ -1008,6 +1010,7 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
     *,
     layer_idx: jax.Array | int | None = None,
     group_size_w4: int = W4A8_DEFAULT_GROUP_SIZE,
+    cold_gu_group_size: int | None = None,
     axis_name: str | None = "tp",
     situ_beta: float = MLP_GATE_SOFTCAP,
     situ_linear_beta: float = MLP_UP_SOFTCAP,
@@ -1047,7 +1050,21 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
 
     n_tok = int(x_bf16.shape[0])
     k_top = int(topk_ids.shape[1])
+    if n_tok < 1 or n_tok > 256:
+        raise ValueError(
+            f"mixed_w3w4_moe_tp4_dedup_in_vmem_pallas expects 1 <= n_tok <= 256, got {n_tok}"
+        )
+    if return_padded8:
+        raise ValueError(
+            "return_padded8 is only supported by mixed_w3w4_moe_tp4_small_dedup_pallas (n_tok <= 8)"
+        )
+    _ = x_padded8
     n_routes = n_tok * k_top
+    if n_routes > 0xFFFF or e_tot > 0x3FFF:
+        raise ValueError(
+            f"Route packing limit exceeded in mixed_w3w4_moe_tp4_dedup_in_vmem_pallas: "
+            f"n_routes={n_routes} (max 65535), e_tot={e_tot} (max 16383)"
+        )
     if n_routes == 0:
         return jnp.zeros((n_tok, d_dim), dtype=jnp.bfloat16)
 
@@ -1539,6 +1556,7 @@ def mixed_w3w4_moe_tp4_dedup_in_vmem_pallas(
                             k_dim=k_dim,
                             gu_col_chunks=gu_col_chunks,
                             is_x_reg=False,
+                            cold_gu_group_size=cold_gu_group_size,
                         )
                         hf = _tp4_situ_from_packed_gu(
                             acc_gu * row_xsc,
@@ -1778,6 +1796,7 @@ def w3a8_odd4_moe_tp4_prefill_pipelined_pallas(
     weights: W3A8TP4Odd4ColdExpertWeights,
     *,
     layer_idx: jax.Array | int | None = None,
+    cold_gu_group_size: int | None = None,
     max_tiles: int | None = None,
     tile_rows: int = 32,
     axis_name: str | None = "tp",
@@ -1815,6 +1834,11 @@ def w3a8_odd4_moe_tp4_prefill_pipelined_pallas(
 
     n_tok = int(x_bf16.shape[0])
     k_top = int(topk_ids.shape[1])
+    if n_tok * k_top > 0xFFFF:
+        raise ValueError(
+            f"w3a8_odd4_moe_tp4_prefill_pipelined_pallas requires n_tok * k_top <= 65535, "
+            f"got {n_tok} * {k_top} = {n_tok * k_top}"
+        )
     bm = int(tile_rows)
     if bm % 8 != 0:
         raise ValueError(f"Expected tile_rows % 8 == 0, got {bm}")
@@ -1980,6 +2004,7 @@ def w3a8_odd4_moe_tp4_prefill_pipelined_pallas(
                         k_dim=k_dim,
                         gu_col_chunks=gu_col_chunks,
                         is_x_reg=False,
+                        cold_gu_group_size=cold_gu_group_size,
                     )
                     row_xsc = xsc_buf.at[cur_xbuf][:, 0:1]
                     row_rw = rw_buf.at[cur_xbuf][:, 0:1]
@@ -2148,21 +2173,26 @@ def _fast_pack_mixed_tp4_tiles_with_inv(
     k_top = int(topk_ids.shape[1])
     n_assign = n_tok * k_top
     e_tot = e_hot + e_cold
+    if n_assign > 0xFFFFF or e_tot > 0x3FF:
+        raise ValueError(
+            f"_fast_pack_mixed_tp4_tiles_with_inv packing limit exceeded: "
+            f"n_assign={n_assign} (max 1048575), e_tot={e_tot} (max 1023)"
+        )
 
     raw_exp = topk_ids.astype(jnp.int32).reshape(-1)
     raw_rw = topk_weights.astype(jnp.float32).reshape(-1)
     valid = (raw_rw > 0.0) & (raw_exp >= 0) & (raw_exp < e_tot)
     eff_exp = jnp.where(valid, raw_exp, jnp.int32(e_tot))
     route_idx = jnp.arange(n_assign, dtype=jnp.int32)
-    sort_key = (eff_exp << jnp.int32(16)) | route_idx
+    sort_key = (eff_exp << jnp.int32(20)) | route_idx
     sorted_key, sorted_rw = jax.lax.sort(
         [sort_key, jnp.where(valid, raw_rw, jnp.float32(0.0))],
         dimension=0,
         is_stable=False,
         num_keys=1,
     )
-    sorted_exp = sorted_key >> jnp.int32(16)
-    order = sorted_key & jnp.int32(0xFFFF)
+    sorted_exp = sorted_key >> jnp.int32(20)
+    order = sorted_key & jnp.int32(0xFFFFF)
     sorted_tok = order // jnp.int32(k_top)
     sorted_valid = sorted_exp < jnp.int32(e_tot)
 
@@ -2249,6 +2279,7 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
     *,
     layer_idx: jax.Array | int | None = None,
     group_size_w4: int = W4A8_DEFAULT_GROUP_SIZE,
+    cold_gu_group_size: int | None = None,
     max_tiles: int | None = None,
     tile_rows: int = 32,
     axis_name: str | None = "tp",
@@ -2266,6 +2297,11 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
       - ONE Dual-TC Pallas launch with 2-slot Hot W4 ring + 3-slot Cold Odd-INT4 ring,
         overlapping `cold[0..2]` prefetch under the last hot expert!
     """
+    if return_padded8:
+        raise ValueError(
+            "return_padded8 is only supported by mixed_w3w4_moe_tp4_small_dedup_pallas (n_tok <= 8)"
+        )
+    _ = x_padded8
     is_4d = w4_hot.w_gu_i4.ndim == 4
     h_gu_i4, h_gu_sc, h_dn_i4, h_dn_sc = w4_hot
     c_gu_u32, c_gu_sc, c_dn_u32, c_dn_sc = w3_cold
@@ -2624,6 +2660,7 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
                         k_dim=k_dim,
                         gu_col_chunks=gu_col_chunks,
                         is_x_reg=False,
+                        cold_gu_group_size=cold_gu_group_size,
                     )
                     row_xsc = xsc_buf.at[cur_xbuf][:, 0:1]
                     row_rw = rw_buf.at[cur_xbuf][:, 0:1]
@@ -2798,6 +2835,7 @@ def mixed_w3w4_odd4_tp4_forward(
     *,
     layer_idx: jax.Array | int | None = None,
     group_size_w4: int = W4A8_DEFAULT_GROUP_SIZE,
+    cold_gu_group_size: int | None = None,
     max_tiles: int | None = None,
     tile_rows: int = 32,
     axis_name: str | None = "tp",
@@ -2818,6 +2856,7 @@ def mixed_w3w4_odd4_tp4_forward(
             w3_cold,
             layer_idx=layer_idx,
             group_size_w4=group_size_w4,
+            cold_gu_group_size=cold_gu_group_size,
             axis_name=axis_name,
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
@@ -2834,6 +2873,7 @@ def mixed_w3w4_odd4_tp4_forward(
             w3_cold,
             layer_idx=layer_idx,
             group_size_w4=group_size_w4,
+            cold_gu_group_size=cold_gu_group_size,
             axis_name=axis_name,
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
@@ -2847,6 +2887,7 @@ def mixed_w3w4_odd4_tp4_forward(
         w3_cold,
         layer_idx=layer_idx,
         group_size_w4=group_size_w4,
+        cold_gu_group_size=cold_gu_group_size,
         max_tiles=max_tiles,
         tile_rows=tile_rows,
         axis_name=axis_name,
