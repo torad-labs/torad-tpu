@@ -109,8 +109,15 @@ jobs:
               ! -name 'test_w3a8_odd4_fused.py' \
               | LC_ALL=C sort
           )
-          mid=$(( ${#test_files[@]} / 2 ))
-          python -m pytest -q "${test_files[@]:0:mid}" \
+          total=${#test_files[@]}
+          q1=$(( total / 4 ))
+          q2=$(( total / 2 ))
+          q3=$(( (total * 3) / 4 ))
+          python -m pytest -q "${test_files[@]:0:q1}" \
             -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
-          python -m pytest -q "${test_files[@]:mid}" \
+          python -m pytest -q "${test_files[@]:q1:q2-q1}" \
+            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
+          python -m pytest -q "${test_files[@]:q2:q3-q2}" \
+            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
+          python -m pytest -q "${test_files[@]:q3}" \
             -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
