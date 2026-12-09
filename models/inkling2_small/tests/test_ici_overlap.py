@@ -531,7 +531,9 @@ np.testing.assert_array_equal(np.asarray(y_sharded), np.asarray(y_s_ref))
 """
     env = dict(os.environ)
     env["JAX_PLATFORMS"] = "cpu"
-    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+    base_xla_flags = env.get("XLA_FLAGS", "").strip()
+    if "--xla_force_host_platform_device_count=" not in base_xla_flags:
+        env["XLA_FLAGS"] = f"{base_xla_flags} --xla_force_host_platform_device_count=4".strip()
     env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.run(
         [sys.executable, "-c", script],
