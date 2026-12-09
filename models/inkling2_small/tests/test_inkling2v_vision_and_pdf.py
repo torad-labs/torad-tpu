@@ -564,12 +564,17 @@ def test_full_inkling2v_encoder_matches_numpy_reference_and_bucket_masking(tmp_p
     assert bucketed_part.embeddings.dtype == ml_dtypes.bfloat16
     assert len(bucketed_part.token_ids) == 6
 
-    np.testing.assert_allclose(
-        unpadded_part.embeddings.astype(np.float32),
-        bucketed_part.embeddings.astype(np.float32),
-        rtol=1e-5,
-        atol=1e-5,
-    )
+    # Both unpadded (N=24) and bucketed (N=64) run identical masked math, but different
+    # CPU GEMM tilings (e.g. AVX vs AVX-512) can nudge an fp32 sum by ~1e-7 across a
+    # bf16 half-ULP midpoint (~0.01% of elements). Enforce <=1 bf16 ULP everywhere and
+    # >99.9% bitwise identity so any real padding leak still fails loudly.
+    unp_f32 = unpadded_part.embeddings.astype(np.float32)
+    bkt_f32 = bucketed_part.embeddings.astype(np.float32)
+    unp_u16 = unpadded_part.embeddings.view(np.uint16).astype(np.int32)
+    bkt_u16 = bucketed_part.embeddings.view(np.uint16).astype(np.int32)
+    ulp_diff = np.where((unp_f32 == 0.0) & (bkt_f32 == 0.0), 0, np.abs(unp_u16 - bkt_u16))
+    assert int(np.max(ulp_diff)) <= 1
+    assert float(np.mean(ulp_diff == 0)) > 0.999
     # Exact bfloat16 rounding bound: |bf16(x_jax) - ref_f32| <= 2^-8 * |ref_f32| + f32_eps (~2e-5)
     np.testing.assert_allclose(
         bucketed_part.embeddings.astype(np.float32),
