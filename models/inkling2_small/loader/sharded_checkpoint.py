@@ -974,14 +974,40 @@ def _choose_axis0_slices(per_chip_shape: tuple[int, ...], total_nbytes: int, max
     return slices
 
 
+def read_checkpoint_mmproj_spec(prefix: str) -> tuple[str | None, str | None]:
+    """Return `(mmproj_source, expected_sha256)` if a sharded checkpoint bundles an mmproj GGUF."""
+    try:
+        raw = _read_small_object(prefix, MANIFEST_FILENAME)
+        manifest = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, None
+    mm_fn = manifest.get("mmproj_filename")
+    if not isinstance(mm_fn, str) or not mm_fn.strip():
+        return None, None
+    mm_fn = mm_fn.strip()
+    if "/" in mm_fn or "\\" in mm_fn or mm_fn in (".", ".."):
+        raise ValueError(f"Invalid mmproj_filename in checkpoint manifest: {mm_fn!r}")
+    mm_sha = manifest.get("mmproj_sha256")
+    eff_sha = str(mm_sha).strip().lower() if isinstance(mm_sha, str) and mm_sha.strip() else None
+    p_str = str(prefix).strip()
+    if p_str.startswith(("gs://", "http://", "https://")):
+        return f"{p_str.rstrip('/')}/{mm_fn}", eff_sha
+    cand = (Path(p_str).expanduser() / mm_fn).resolve()
+    if not cand.is_file():
+        return None, None
+    return str(cand), eff_sha
+
+
 def save_sharded_checkpoint(
     weights: Inkling2WeightsV3,
     prefix: str,
     *,
     dspark_weights: TunedDSparkWeightsV3 | None = None,
     tokenizer_path: str | Path | None = None,
+    mmproj_path: str | Path | None = None,
     source_main: str | None = None,
     source_dspark: str | None = None,
+    source_mmproj: str | None = None,
     expert_permutation_sha256: str | None = None,
     bundle_threshold_bytes: int = DEFAULT_BUNDLE_THRESHOLD_BYTES,
     max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
@@ -1017,6 +1043,15 @@ def save_sharded_checkpoint(
         total_bytes += _write_object(prefix, TOKENIZER_FILENAME, tok_bytes, content_type="application/json")
         num_objects += 1
         has_tokenizer = True
+
+    mmproj_filename: str | None = None
+    mmproj_sha256: str | None = None
+    if mmproj_path is not None:
+        mm_bytes = Path(mmproj_path).read_bytes()
+        mmproj_sha256 = hashlib.sha256(mm_bytes).hexdigest()
+        mmproj_filename = f"mmproj-{mmproj_sha256[:16]}.gguf"
+        total_bytes += _write_object(prefix, mmproj_filename, mm_bytes)
+        num_objects += 1
 
     bundle_bufs: list[bytearray] = [bytearray() for _ in range(num_chips)]
     bundle_entries: list[dict[str, Any]] = []
@@ -1160,6 +1195,9 @@ def save_sharded_checkpoint(
         "has_dspark": dspark_weights is not None,
         "has_tokenizer": has_tokenizer,
         "tokenizer_path": TOKENIZER_FILENAME if has_tokenizer else None,
+        "mmproj_filename": mmproj_filename,
+        "mmproj_sha256": mmproj_sha256,
+        "source_mmproj": source_mmproj if source_mmproj is not None else (str(mmproj_path) if mmproj_path is not None else None),
         "source_main": source_main,
         "source_dspark": source_dspark,
         "total_weight_bytes": total_bytes,
@@ -3058,6 +3096,7 @@ __all__ = [
     "load_sharded_checkpoint",
     "maybe_restore_compile_cache_from_checkpoint",
     "pack_int4_to_u8_jax",
+    "read_checkpoint_mmproj_spec",
     "save_sharded_checkpoint",
     "snapshot_compile_cache_keys",
     "unpack_u8_to_int4_jax",

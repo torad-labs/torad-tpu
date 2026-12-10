@@ -43,6 +43,16 @@ ABLITERATED_MMPROJ_SHA256: str = (
 )
 ABLITERATED_MMPROJ_SHA256_PREFIX: str = "06e2b478ca029ab3"
 
+# Stock non-abliterated Inkling 2 Small F16 vision projector (422 v.*/mm.* tensors)
+OFFICIAL_MMPROJ_GGUF_URL: str = (
+    "https://huggingface.co/unsloth/Inkling-2-Small-GGUF/resolve/"
+    "42593c63926d23380ea03d643ab2cde742427608/mmproj-F16.gguf"
+)
+OFFICIAL_MMPROJ_SHA256: str = (
+    "f7f518e8ebe3b2c1fdd7109a22f9cda302cbe429c024ba5850647605438116dc"
+)
+OFFICIAL_MMPROJ_SHA256_PREFIX: str = "f7f518e8ebe3b2c1"
+
 
 @dataclass(frozen=True)
 class Inkling2vWeights:
@@ -109,11 +119,14 @@ def _find_cached_mmproj_in_dir(
 ) -> Optional[Path]:
     if not directory.is_dir():
         return None
-    eff_expected = (
-        expected_sha256.strip().lower()
-        if expected_sha256
-        else (ABLITERATED_MMPROJ_SHA256.lower() if sha_prefix == ABLITERATED_MMPROJ_SHA256_PREFIX else None)
-    )
+    if expected_sha256:
+        eff_expected = expected_sha256.strip().lower()
+    elif sha_prefix == ABLITERATED_MMPROJ_SHA256_PREFIX:
+        eff_expected = ABLITERATED_MMPROJ_SHA256.lower()
+    elif sha_prefix == OFFICIAL_MMPROJ_SHA256_PREFIX:
+        eff_expected = OFFICIAL_MMPROJ_SHA256.lower()
+    else:
+        eff_expected = None
     candidates: list[Path] = []
     exact = directory / f"mmproj-{sha_prefix}.gguf"
     if exact.is_file():
@@ -219,31 +232,39 @@ def resolve_or_download_mmproj_gguf(
     if raw_spec and not _is_remote_source(raw_spec):
         p = Path(raw_spec).expanduser()
         if p.is_file():
-            req_sha = expected_sha256 or (
-                ABLITERATED_MMPROJ_SHA256 if ABLITERATED_MMPROJ_SHA256_PREFIX in p.name else None
-            )
+            req_sha = expected_sha256
+            if not req_sha:
+                if ABLITERATED_MMPROJ_SHA256_PREFIX in p.name:
+                    req_sha = ABLITERATED_MMPROJ_SHA256
+                elif OFFICIAL_MMPROJ_SHA256_PREFIX in p.name:
+                    req_sha = OFFICIAL_MMPROJ_SHA256
             if req_sha and _sha256_file(p) != req_sha.strip().lower():
                 raise ValueError(
                     f"Local mmproj SHA-256 mismatch for {p}: expected {req_sha!r}"
                 )
             return p.resolve()
         if p.is_dir():
-            official_cands = [
-                c for c in sorted(p.glob("*.gguf"))
-                if ABLITERATED_MMPROJ_SHA256_PREFIX in c.name and c.is_file()
-            ]
-            if official_cands:
-                found = _find_cached_mmproj_in_dir(
-                    p,
-                    ABLITERATED_MMPROJ_SHA256_PREFIX,
-                    expected_sha256=expected_sha256 or ABLITERATED_MMPROJ_SHA256,
-                )
-                if found is not None:
-                    return found
-                raise ValueError(
-                    f"Cached official mmproj in {p} failed full SHA-256 verification "
-                    f"(expected {expected_sha256 or ABLITERATED_MMPROJ_SHA256!r})"
-                )
+            known_pins = (
+                (ABLITERATED_MMPROJ_SHA256_PREFIX, ABLITERATED_MMPROJ_SHA256),
+                (OFFICIAL_MMPROJ_SHA256_PREFIX, OFFICIAL_MMPROJ_SHA256),
+            )
+            for pin_prefix, pin_sha in known_pins:
+                pinned_cands = [
+                    c for c in sorted(p.glob("*.gguf"))
+                    if pin_prefix in c.name and c.is_file()
+                ]
+                if pinned_cands:
+                    found = _find_cached_mmproj_in_dir(
+                        p,
+                        pin_prefix,
+                        expected_sha256=expected_sha256 or pin_sha,
+                    )
+                    if found is not None:
+                        return found
+                    raise ValueError(
+                        f"Cached official mmproj in {p} failed full SHA-256 verification "
+                        f"(expected {expected_sha256 or pin_sha!r})"
+                    )
             any_gguf = sorted(c for c in p.glob("*mmproj*.gguf") if c.is_file() and c.stat().st_size > 0)
             if any_gguf:
                 cand = any_gguf[0].resolve()
@@ -253,27 +274,34 @@ def resolve_or_download_mmproj_gguf(
         raise FileNotFoundError(f"mmproj GGUF not found at {raw_spec!r}")
 
     target_url = raw_spec or ABLITERATED_MMPROJ_GGUF_URL
-    is_official = (
-        ABLITERATED_MMPROJ_SHA256 in target_url
-        or ABLITERATED_MMPROJ_SHA256_PREFIX in target_url
-    )
+    known_pin_prefix: Optional[str] = None
+    known_pin_sha: Optional[str] = None
+    if ABLITERATED_MMPROJ_SHA256 in target_url or ABLITERATED_MMPROJ_SHA256_PREFIX in target_url:
+        known_pin_prefix = ABLITERATED_MMPROJ_SHA256_PREFIX
+        known_pin_sha = expected_sha256 or ABLITERATED_MMPROJ_SHA256
+    elif (
+        target_url == OFFICIAL_MMPROJ_GGUF_URL
+        or OFFICIAL_MMPROJ_SHA256 in target_url
+        or OFFICIAL_MMPROJ_SHA256_PREFIX in target_url
+    ):
+        known_pin_prefix = OFFICIAL_MMPROJ_SHA256_PREFIX
+        known_pin_sha = expected_sha256 or OFFICIAL_MMPROJ_SHA256
 
-    if is_official:
-        official_sha = expected_sha256 or ABLITERATED_MMPROJ_SHA256
+    if known_pin_prefix is not None:
         for probe_dir in (eff_cache_dir, Path.home() / "weights"):
             hit = _find_cached_mmproj_in_dir(
                 probe_dir,
-                ABLITERATED_MMPROJ_SHA256_PREFIX,
-                expected_sha256=official_sha,
+                known_pin_prefix,
+                expected_sha256=known_pin_sha,
             )
             if hit is not None:
                 return hit
-        dst = eff_cache_dir / f"mmproj-{ABLITERATED_MMPROJ_SHA256_PREFIX}.gguf"
+        dst = eff_cache_dir / f"mmproj-{known_pin_prefix}.gguf"
         return _download_atomic_mmproj(
             target_url,
             dst,
-            expected_sha256=official_sha,
-            expected_sha_prefix=ABLITERATED_MMPROJ_SHA256_PREFIX,
+            expected_sha256=known_pin_sha,
+            expected_sha_prefix=known_pin_prefix,
         )
 
     parsed_path = Path(urlparse(target_url).path)
@@ -559,6 +587,9 @@ __all__ = [
     "ABLITERATED_MMPROJ_GGUF_URL",
     "ABLITERATED_MMPROJ_SHA256",
     "ABLITERATED_MMPROJ_SHA256_PREFIX",
+    "OFFICIAL_MMPROJ_GGUF_URL",
+    "OFFICIAL_MMPROJ_SHA256",
+    "OFFICIAL_MMPROJ_SHA256_PREFIX",
     "Inkling2vWeights",
     "load_inkling2v_weights",
     "resolve_or_download_mmproj_gguf",

@@ -103,6 +103,10 @@ from models.inkling2_small.serving.moe_expert_load_tracker import (
 
 UNCENSORED_HF_REPO = "benthecarman/Inkling-2-Small-uncensored"
 UNCENSORED_HF_REVISION = "71d34fecf8627cb6bb747574141aebb3141933fb"
+OFFICIAL_MXFP8_HF_REPO = "thinkingmachines/Inkling-2-Small-MXFP8"
+OFFICIAL_MXFP8_HF_REVISION = "14f2cb29a5d0f4c1fda8f645fa339e936c2147a2"
+OFFICIAL_HF_REPO = "thinkingmachines/Inkling-2-Small"
+OFFICIAL_HF_REVISION = "885d78bfca61a7e9a498e33cfa7ad35850533b8c"
 NVFP4_GPTQ_HF_REPO = "btbtyler09/Inkling-2-Small-NVFP4"
 NVFP4_GPTQ_HF_REVISION = "b3ad9efcc3821a212aa3a87ee33fc96aa94465bf"
 
@@ -1001,41 +1005,30 @@ def _convert_dense_layer_per_chip(
         target["router_bias"][c].append(router_b)
 
 
-def _load_dspark_raw_per_chip(
-    dspark_source: str | Path,
+def _pack_dspark_leaves_per_chip(
+    read_tensor: Callable[[str], np.ndarray],
     *,
     num_chips: int,
     target_lm_head_f32: np.ndarray,
-    cache_path: Path | None = None,
+    n_layers: int,
+    inter: int,
+    rank: int,
+    vocab: int,
+    unpadded_vocab: int,
+    q_dim: int,
+    kv_dim: int,
+    rope_freq_base: float,
+    final_logit_softcapping: float,
+    safetensors_names: bool,
 ) -> tuple[dict[str, tuple[str, tuple[int, ...], list[np.ndarray]]], dict[str, Any]]:
-    """Convert Tuned DSpark (`dspark-g7` GGUF) with FP64-folded clean `target_lm_head_f32`.
-
-    Returns `(leaves_by_name, dspark_scalars)` where `bfloat16` arrays are raw `<u2` uint16.
-    """
-    src_str = str(dspark_source)
-    if _is_remote_source(src_str):
-        if cache_path is None:
-            cache_path = Path(f"/tmp/dspark_tuned_{os.getpid()}.gguf")
-        local_path = download_file_parallel(src_str, cache_path)
-    else:
-        local_path = Path(src_str)
-
-    index = parse_gguf_index(str(local_path))
-    md = index.metadata
-    n_layers = int(md.get("dflash.block_count", 5))
-    hidden = int(md.get("dflash.embedding_length", 4608))
-    inter = int(md.get("dflash.feed_forward_length", 18432))
-    rank = int(md.get("dflash.dspark.markov_rank", 256))
-    vocab = int(md.get("dflash.vocab_size", 201024))
-    unpadded_vocab = int(md.get("dflash.vocab_size_unpadded", 200058))
+    """Shared TP=4 W8A8 + FP64-lm_head-folded DSpark packer for GGUF and `mtp.safetensors`."""
     v_loc = vocab // num_chips
+    q_loc = q_dim // num_chips
+    kv_loc = kv_dim // num_chips
+    i_loc = inter // num_chips
 
-    def _rd(name: str) -> np.ndarray:
-        info = index.tensors[name]
-        raw = fetch_bytes_parallel(index.source, False, info.abs_offset, info.nbytes)
-        return dequantize_tensor(raw, info.ggml_type, info.shape_np)
-
-    fuse_w = _rd("dspark_fuse.weight").astype(np.float32)
+    fuse_key = "fuse_weight" if safetensors_names else "dspark_fuse.weight"
+    fuse_w = read_tensor(fuse_key).astype(np.float32)
     fuse_w_shift = fuse_w - np.max(fuse_w, axis=-1, keepdims=True)
     fuse_alpha = (np.exp(fuse_w_shift) / np.sum(np.exp(fuse_w_shift), axis=-1, keepdims=True)).astype(np.float32)
 
@@ -1046,29 +1039,41 @@ def _load_dspark_raw_per_chip(
     )
     per_chip: dict[str, list[list[np.ndarray]]] = {k: [[] for _ in range(num_chips)] for k in layer_keys}
 
-    q_dt = index.tensors["blk.0.attn_q.weight"].shape_np
-    kv_dt = index.tensors["blk.0.attn_k.weight"].shape_np
-    q_loc = q_dt[0] // num_chips
-    kv_loc = kv_dt[0] // num_chips
-    i_loc = inter // num_chips
-
     for il in range(n_layers):
-        p = f"blk.{il}."
-        df_n = _rd(p + "dflare_norm.weight").astype(np.float32)
-        at_n = _rd(p + "attn_norm.weight").astype(np.float32)
-        ff_n = _rd(p + "ffn_norm.weight").astype(np.float32)
-        qn = _rd(p + "attn_q_norm.weight").astype(np.float32)
-        kn = _rd(p + "attn_k_norm.weight").astype(np.float32)
-        kcn = _rd(p + "attn_k_ctx_norm.weight").astype(np.float32)
-        wq = _rd(p + "attn_q.weight").T
-        wk = _rd(p + "attn_k.weight").T
-        wv = _rd(p + "attn_v.weight").T
-        wkc = _rd(p + "attn_k_ctx.weight").T
-        wvc = _rd(p + "attn_v_ctx.weight").T
-        wo = _rd(p + "attn_output.weight").T
-        wg = _rd(p + "ffn_gate.weight").T
-        wu = _rd(p + "ffn_up.weight").T
-        wd = _rd(p + "ffn_down.weight").T
+        if safetensors_names:
+            p = f"layers.{il}."
+            df_n = read_tensor(p + "dflare_norm.weight").astype(np.float32)
+            at_n = read_tensor(p + "input_layernorm.weight").astype(np.float32)
+            ff_n = read_tensor(p + "post_attention_layernorm.weight").astype(np.float32)
+            qn = read_tensor(p + "self_attn.q_norm.weight").astype(np.float32)
+            kn = read_tensor(p + "self_attn.k_norm.weight").astype(np.float32)
+            kcn = read_tensor(p + "self_attn.k_norm_ctx.weight").astype(np.float32)
+            wq = read_tensor(p + "self_attn.q_proj.weight").T
+            wk = read_tensor(p + "self_attn.k_proj.weight").T
+            wv = read_tensor(p + "self_attn.v_proj.weight").T
+            wkc = read_tensor(p + "self_attn.k_proj_ctx.weight").T
+            wvc = read_tensor(p + "self_attn.v_proj_ctx.weight").T
+            wo = read_tensor(p + "self_attn.o_proj.weight").T
+            wg = read_tensor(p + "mlp.gate_proj.weight").T
+            wu = read_tensor(p + "mlp.up_proj.weight").T
+            wd = read_tensor(p + "mlp.down_proj.weight").T
+        else:
+            p = f"blk.{il}."
+            df_n = read_tensor(p + "dflare_norm.weight").astype(np.float32)
+            at_n = read_tensor(p + "attn_norm.weight").astype(np.float32)
+            ff_n = read_tensor(p + "ffn_norm.weight").astype(np.float32)
+            qn = read_tensor(p + "attn_q_norm.weight").astype(np.float32)
+            kn = read_tensor(p + "attn_k_norm.weight").astype(np.float32)
+            kcn = read_tensor(p + "attn_k_ctx_norm.weight").astype(np.float32)
+            wq = read_tensor(p + "attn_q.weight").T
+            wk = read_tensor(p + "attn_k.weight").T
+            wv = read_tensor(p + "attn_v.weight").T
+            wkc = read_tensor(p + "attn_k_ctx.weight").T
+            wvc = read_tensor(p + "attn_v_ctx.weight").T
+            wo = read_tensor(p + "attn_output.weight").T
+            wg = read_tensor(p + "ffn_gate.weight").T
+            wu = read_tensor(p + "ffn_up.weight").T
+            wd = read_tensor(p + "ffn_down.weight").T
 
         for c in range(num_chips):
             per_chip["dflare_norm"][c].append(df_n)
@@ -1110,18 +1115,28 @@ def _load_dspark_raw_per_chip(
             per_chip["w_down_i8"][c].append(wi8)
             per_chip["w_down_sc"][c].append(np.broadcast_to(sc[None, :], (8, sc.shape[0])).copy())
 
-    dspark_norm = _rd("dspark_norm.weight").astype(np.float32)
-    output_norm = _rd("output_norm.weight").astype(np.float32)
-    mask_embd_u16 = _f32_to_bf16_u16_np(_rd("mask_embd.weight"))
-    markov_w1_u16 = _f32_to_bf16_u16_np(_rd("markov_w1.weight"))
+    if safetensors_names:
+        dspark_norm = read_tensor("markov_head.dflare_norm.weight").astype(np.float32)
+        output_norm = read_tensor("norm.weight").astype(np.float32)
+        mask_embd_u16 = _f32_to_bf16_u16_np(read_tensor("mask_embed"))
+        markov_w1_u16 = _f32_to_bf16_u16_np(read_tensor("markov_head.markov_w1.weight"))
+        jp_w = read_tensor("markov_head.rnn_proj.weight").T
+        jp_b = read_tensor("markov_head.rnn_proj.bias").astype(np.float32)
+        ho_w = read_tensor("markov_head.hidden_out.weight").astype(np.float64)
+        ho_b = read_tensor("markov_head.hidden_out.bias").astype(np.float64)
+    else:
+        dspark_norm = read_tensor("dspark_norm.weight").astype(np.float32)
+        output_norm = read_tensor("output_norm.weight").astype(np.float32)
+        mask_embd_u16 = _f32_to_bf16_u16_np(read_tensor("mask_embd.weight"))
+        markov_w1_u16 = _f32_to_bf16_u16_np(read_tensor("markov_w1.weight"))
+        jp_w = read_tensor("joint_proj.weight").T
+        jp_b = read_tensor("joint_proj.bias").astype(np.float32)
+        ho_w = read_tensor("dspark_hidden_out.weight").astype(np.float64)
+        ho_b = read_tensor("dspark_hidden_out.bias").astype(np.float64)
 
-    jp_w = _rd("joint_proj.weight").T
     jp_step_u16 = _f32_to_bf16_u16_np(jp_w[: 2 * rank, :])
     jp_ctx_u16 = _f32_to_bf16_u16_np(jp_w[2 * rank :, :])
-    jp_b = _rd("joint_proj.bias").astype(np.float32)
 
-    ho_w = _rd("dspark_hidden_out.weight").astype(np.float64)
-    ho_b = _rd("dspark_hidden_out.bias").astype(np.float64)
     fold_w_chips: list[np.ndarray] = []
     fold_b_chips: list[np.ndarray] = []
     for c in range(num_chips):
@@ -1148,11 +1163,173 @@ def _load_dspark_raw_per_chip(
     out["dspark.fold_b"] = ("bfloat16", tuple(fold_b_chips[0].shape), fold_b_chips)
 
     scalars = {
-        "rope_freq_base": float(md.get("dflash.rope.freq_base", 1_000_000.0)),
-        "final_logit_softcapping": float(md.get("dflash.final_logit_softcapping", 30.0)),
-        "unpadded_vocab_size": unpadded_vocab,
+        "rope_freq_base": float(rope_freq_base),
+        "final_logit_softcapping": float(final_logit_softcapping),
+        "unpadded_vocab_size": int(unpadded_vocab),
     }
     return out, scalars
+
+
+def _load_dspark_safetensors_raw_per_chip(
+    mtp_source: str | Path,
+    *,
+    num_chips: int,
+    target_lm_head_f32: np.ndarray,
+    repo_config: dict[str, Any] | None = None,
+    cache_path: Path | None = None,
+) -> tuple[dict[str, tuple[str, tuple[int, ...], list[np.ndarray]]], dict[str, Any]]:
+    """Convert stock HF `mtp.safetensors` DSpark drafter with FP64-folded clean `target_lm_head_f32`."""
+    src_str = str(mtp_source)
+    cleanup_tmp = False
+    if _is_remote_source(src_str):
+        if cache_path is None:
+            cache_path = Path(f"/tmp/dspark_mtp_{os.getpid()}.safetensors")
+            cleanup_tmp = True
+        local_path = download_file_parallel(_resolve_fast_url(src_str), cache_path, max_workers=24)
+    else:
+        local_path = Path(src_str).expanduser()
+        if not local_path.is_file():
+            raise FileNotFoundError(f"DSpark safetensors not found at {local_path}")
+
+    try:
+        with local_path.open("rb") as fh:
+            raw8 = fh.read(8)
+            if len(raw8) != 8:
+                raise ValueError(f"Truncated safetensors header in {local_path}")
+            hlen = struct.unpack("<Q", raw8)[0]
+            hdr = json.loads(fh.read(hlen).decode("utf-8"))
+            data_start = 8 + hlen
+
+        entries: dict[str, SafetensorsTensorEntry] = {}
+        for tname, meta in hdr.items():
+            if tname == "__metadata__":
+                continue
+            off_lo, off_hi = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+            entries[tname] = SafetensorsTensorEntry(
+                name=tname,
+                shard_file=local_path.name,
+                dtype=str(meta["dtype"]),
+                shape=tuple(int(d) for d in meta["shape"]),
+                abs_offset=data_start + off_lo,
+                nbytes=off_hi - off_lo,
+            )
+
+        layer_ids = sorted(
+            {
+                int(k.split(".")[1])
+                for k in entries
+                if k.startswith("layers.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+            }
+        )
+        if not layer_ids:
+            raise ValueError(f"No `layers.<idx>.*` tensors found in DSpark safetensors {local_path}")
+        n_layers = max(layer_ids) + 1
+        q_dim = int(entries["layers.0.self_attn.q_proj.weight"].shape[0])
+        kv_dim = int(entries["layers.0.self_attn.k_proj.weight"].shape[0])
+        inter = int(entries["layers.0.mlp.gate_proj.weight"].shape[0])
+        vocab, rank = (
+            int(entries["markov_head.markov_w1.weight"].shape[0]),
+            int(entries["markov_head.markov_w1.weight"].shape[1]),
+        )
+
+        rcfg = repo_config or {}
+        mcfg = rcfg.get("mtp_config") or {}
+        tcfg = rcfg.get("text_config") or {}
+        rope_freq_base = float(mcfg.get("rope_theta", 1_000_000.0))
+        final_softcap = float(tcfg.get("final_logit_softcapping", 30.0))
+        unpadded_vocab = int(tcfg.get("unpadded_vocab_size", min(vocab, 200058)))
+
+        with local_path.open("rb") as fh:
+            def _rd_st(name: str) -> np.ndarray:
+                ent = entries[name]
+                fh.seek(ent.abs_offset)
+                raw = fh.read(ent.nbytes)
+                if len(raw) != ent.nbytes:
+                    raise EOFError(f"Truncated read for {name} in {local_path}")
+                return _decode_st_f32(raw, ent)
+
+            return _pack_dspark_leaves_per_chip(
+                _rd_st,
+                num_chips=num_chips,
+                target_lm_head_f32=target_lm_head_f32,
+                n_layers=n_layers,
+                inter=inter,
+                rank=rank,
+                vocab=vocab,
+                unpadded_vocab=unpadded_vocab,
+                q_dim=q_dim,
+                kv_dim=kv_dim,
+                rope_freq_base=rope_freq_base,
+                final_logit_softcapping=final_softcap,
+                safetensors_names=True,
+            )
+    finally:
+        if cleanup_tmp:
+            try:
+                local_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _load_dspark_raw_per_chip(
+    dspark_source: str | Path,
+    *,
+    num_chips: int,
+    target_lm_head_f32: np.ndarray,
+    repo_config: dict[str, Any] | None = None,
+    cache_path: Path | None = None,
+) -> tuple[dict[str, tuple[str, tuple[int, ...], list[np.ndarray]]], dict[str, Any]]:
+    """Convert DSpark (`dspark-g7` GGUF or stock `mtp.safetensors`) with FP64-folded clean `target_lm_head_f32`.
+
+    Returns `(leaves_by_name, dspark_scalars)` where `bfloat16` arrays are raw `<u2` uint16.
+    """
+    src_str = str(dspark_source)
+    if src_str.lower().split("?", 1)[0].endswith(".safetensors"):
+        return _load_dspark_safetensors_raw_per_chip(
+            src_str,
+            num_chips=num_chips,
+            target_lm_head_f32=target_lm_head_f32,
+            repo_config=repo_config,
+            cache_path=cache_path,
+        )
+
+    if _is_remote_source(src_str):
+        if cache_path is None:
+            cache_path = Path(f"/tmp/dspark_tuned_{os.getpid()}.gguf")
+        local_path = download_file_parallel(src_str, cache_path)
+    else:
+        local_path = Path(src_str)
+
+    index = parse_gguf_index(str(local_path))
+    md = index.metadata
+    n_layers = int(md.get("dflash.block_count", 5))
+    inter = int(md.get("dflash.feed_forward_length", 18432))
+    rank = int(md.get("dflash.dspark.markov_rank", 256))
+    vocab = int(md.get("dflash.vocab_size", 201024))
+    unpadded_vocab = int(md.get("dflash.vocab_size_unpadded", 200058))
+    q_dim = int(index.tensors["blk.0.attn_q.weight"].shape_np[0])
+    kv_dim = int(index.tensors["blk.0.attn_k.weight"].shape_np[0])
+
+    def _rd(name: str) -> np.ndarray:
+        info = index.tensors[name]
+        raw = fetch_bytes_parallel(index.source, False, info.abs_offset, info.nbytes)
+        return dequantize_tensor(raw, info.ggml_type, info.shape_np)
+
+    return _pack_dspark_leaves_per_chip(
+        _rd,
+        num_chips=num_chips,
+        target_lm_head_f32=target_lm_head_f32,
+        n_layers=n_layers,
+        inter=inter,
+        rank=rank,
+        vocab=vocab,
+        unpadded_vocab=unpadded_vocab,
+        q_dim=q_dim,
+        kv_dim=kv_dim,
+        rope_freq_base=float(md.get("dflash.rope.freq_base", 1_000_000.0)),
+        final_logit_softcapping=float(md.get("dflash.final_logit_softcapping", 30.0)),
+        safetensors_names=False,
+    )
 
 
 _SWA_FIELD_DTYPES: dict[str, str] = {
@@ -1314,18 +1491,22 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         print(f"[st_convert] Warning: tokenizer.json not found in {source} ({exc})", flush=True)
 
     # Optional: copy self-contained F16 vision projector beside checkpoint
+    mmproj_filename: str | None = None
+    mmproj_sha256: str | None = None
     if mmproj_source:
         mm_str = str(mmproj_source)
         if _is_remote_source(mm_str):
             mm_tmp = Path(f"/tmp/mmproj_{os.getpid()}.gguf")
             try:
-                download_file_parallel(mm_str, mm_tmp, max_workers=16)
+                download_file_parallel(_resolve_fast_url(mm_str), mm_tmp, max_workers=16)
                 mm_bytes = mm_tmp.read_bytes()
             finally:
                 mm_tmp.unlink(missing_ok=True)
         else:
             mm_bytes = Path(mm_str).read_bytes()
-        total_bytes += _write_object(dest_prefix, "mmproj-06e2b478ca029ab3.gguf", mm_bytes)
+        mmproj_sha256 = hashlib.sha256(mm_bytes).hexdigest()
+        mmproj_filename = f"mmproj-{mmproj_sha256[:16]}.gguf"
+        total_bytes += _write_object(dest_prefix, mmproj_filename, mm_bytes)
         num_objects += 1
 
     def _upload_one(rel_path: str, raw_arr: np.ndarray) -> tuple[str, int, str]:
@@ -1478,12 +1659,20 @@ def stream_convert_safetensors_to_sharded_checkpoint(
     # Prepare DSpark (with clean BF16 unembed FP64-folded into fold_w / fold_b!) before freeing unembed_f32
     dspark_leaves: dict[str, tuple[str, tuple[int, ...], list[np.ndarray]]] | None = None
     dspark_scalars: dict[str, Any] | None = None
-    if dspark_source is not None:
-        print("[st_convert] Converting Tuned DSpark and FP64-folding clean BF16 LM head...", flush=True)
+    eff_dspark_source: str | Path | None = dspark_source
+    if isinstance(eff_dspark_source, str) and eff_dspark_source.strip().lower() in ("auto", "mtp.safetensors"):
+        eff_dspark_source = (
+            f"{repo_idx.base_source}/mtp.safetensors"
+            if repo_idx.is_url
+            else str(Path(repo_idx.base_source) / "mtp.safetensors")
+        )
+    if eff_dspark_source is not None:
+        print(f"[st_convert] Converting DSpark ({eff_dspark_source}) and FP64-folding clean BF16 LM head...", flush=True)
         dspark_leaves, dspark_scalars = _load_dspark_raw_per_chip(
-            dspark_source,
+            eff_dspark_source,
             num_chips=num_chips,
             target_lm_head_f32=unembed_f32,
+            repo_config=repo_idx.config,
         )
     del unembed_f32
 
@@ -1896,8 +2085,11 @@ def stream_convert_safetensors_to_sharded_checkpoint(
         "has_dspark": dspark_scalars is not None,
         "has_tokenizer": has_tokenizer,
         "tokenizer_path": TOKENIZER_FILENAME if has_tokenizer else None,
+        "mmproj_filename": mmproj_filename,
+        "mmproj_sha256": mmproj_sha256,
+        "source_mmproj": str(mmproj_source) if mmproj_source is not None else None,
         "source_main": source,
-        "source_dspark": str(dspark_source) if dspark_source is not None else None,
+        "source_dspark": str(eff_dspark_source) if eff_dspark_source is not None else None,
         "total_weight_bytes": total_bytes,
         "bundle_files": bundle_files,
         "main_scalars": main_scalars,

@@ -391,3 +391,258 @@ def test_manifest_tamper_detected(tmp_path: Path) -> None:
             dspark_source=None,
             mmproj_source=None,
         )
+
+
+def test_stock_mtp_safetensors_dspark_and_bundled_mmproj_roundtrip(tmp_path: Path) -> None:
+    """Verify stock non-abliterated `mtp.safetensors` DSpark + content-addressed `mmproj` round-trip."""
+    import hashlib
+
+    from models.inkling2_small.loader.sharded_checkpoint import read_checkpoint_mmproj_spec
+
+    rng = np.random.default_rng(77)
+    st_dir = tmp_path / "stock_mxfp8"
+    st_dir.mkdir()
+
+    hidden, inter, n_experts, vocab, rank = 192, 384, 4, 256, 32
+    q_dim, kv_dim, dspark_inter, dspark_layers = 128, 64, 256, 2
+    cfg = {
+        "model_type": "inkling2",
+        "text_config": {
+            "hidden_size": hidden,
+            "num_hidden_layers": 2,
+            "moe_intermediate_size": inter,
+            "n_routed_experts": n_experts,
+            "vocab_size": vocab,
+            "unpadded_vocab_size": 250,
+            "local_layer_ids": [0],
+            "final_logit_softcapping": 30.0,
+        },
+        "mtp_config": {
+            "hidden_size": hidden,
+            "num_hidden_layers": dspark_layers,
+            "intermediate_size": dspark_inter,
+            "markov_rank": rank,
+            "rope_theta": 1_000_000.0,
+        },
+    }
+    (st_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (st_dir / "tokenizer.json").write_text('{"version":"1.0","model":{"vocab":{}}}', encoding="utf-8")
+    (st_dir / "hf_quant_config.json").write_text(
+        json.dumps(
+            {
+                "quant_method": "inkling2",
+                "model": {
+                    "parameter_groups": [
+                        {
+                            "weight_transform": "mxfp8_nearest",
+                            "tensors": [
+                                f"model.llm.layers.{li}.mlp.experts.{tn}"
+                                for li in range(2)
+                                for tn in ("w13_weight", "w2_weight")
+                            ],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _bf16_entry(shape: tuple[int, ...], scale: float = 0.05):
+        arr = rng.normal(0.0, scale, size=shape).astype(np.float32)
+        u16 = _f32_to_bf16_u16_np(arr)
+        return "BF16", shape, u16.tobytes()
+
+    def _f32_entry(shape: tuple[int, ...], scale: float = 0.1):
+        arr = rng.normal(0.0, scale, size=shape).astype(np.float32)
+        return "F32", shape, arr.tobytes()
+
+    valid_e4m3 = np.array([c for c in range(256) if (c & 0x7F) != 0x7F], dtype=np.uint8)
+    unembed_f32 = rng.normal(0.0, 0.05, size=(vocab, hidden)).astype(np.float32)
+    unembed_u16 = _f32_to_bf16_u16_np(unembed_f32)
+    unembed_bf16_f32 = (unembed_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+    tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+        "model.llm.embed.weight": _bf16_entry((vocab, hidden)),
+        "model.llm.embed_norm.weight": _bf16_entry((hidden,)),
+        "model.llm.attn_res.output_query": _f32_entry((hidden,)),
+        "model.llm.norm.weight": _bf16_entry((hidden,)),
+        "model.llm.unembed.weight": ("BF16", (vocab, hidden), unembed_u16.tobytes()),
+        "model.llm.attn_res.mlp_queries.0": _f32_entry((hidden,)),
+        "model.llm.attn_res.mlp_queries.1": _f32_entry((hidden,)),
+        "model.llm.attn_res.attn_queries.0": _f32_entry((3, hidden)),
+    }
+    for l_idx in range(2):
+        p = f"model.llm.layers.{l_idx}."
+        tensors[p + "attn.wq_du.weight"] = _bf16_entry((6144, hidden))
+        tensors[p + "attn.gate_attn.weight"] = _bf16_entry((6144, hidden))
+        tensors[p + "attn.wk_dv.weight"] = _bf16_entry((1024, hidden))
+        tensors[p + "attn.wv_dv.weight"] = _bf16_entry((1024, hidden))
+        tensors[p + "attn.wr_du.weight"] = _bf16_entry((768, hidden))
+        tensors[p + "attn.attn_sink_proj.weight"] = _bf16_entry((48, hidden))
+        tensors[p + "attn.wo_ud.weight"] = _bf16_entry((hidden, 6144))
+        tensors[p + "attn.q_l2_clip.scale"] = _bf16_entry((48, 128))
+        tensors[p + "attn.rel_l2_clip.scale"] = _bf16_entry((48, 16))
+        tensors[p + "attn.rel_logits_proj.proj"] = _bf16_entry((16, 1024))
+        tensors[p + "attn_sconv.weight"] = _bf16_entry((hidden, 1, 4))
+        tensors[p + "mlp_sconv.weight"] = _bf16_entry((hidden, 1, 4))
+        tensors[p + "mlp_norm.weight"] = _bf16_entry((hidden,))
+        tensors[p + "mlp.gate.weight"] = _bf16_entry((n_experts, hidden))
+        tensors[p + "mlp.gate.bias"] = _f32_entry((n_experts,))
+        if l_idx == 0:
+            tensors[p + "attn_norm.weight"] = _bf16_entry((hidden,))
+            tensors[p + "attn.k_sconv.weight"] = _bf16_entry((1024, 1, 4))
+            tensors[p + "attn.v_sconv.weight"] = _bf16_entry((1024, 1, 4))
+        else:
+            tensors[p + "q_input_norm.weight"] = _bf16_entry((hidden,))
+            tensors[p + "k_input_norm.weight"] = _bf16_entry((hidden,))
+            tensors[p + "v_input_norm.weight"] = _bf16_entry((hidden,))
+            tensors[p + "attn.k_sconv.static_w"] = _bf16_entry((4, 1024))
+            tensors[p + "attn.v_sconv.static_w"] = _bf16_entry((4, 1024))
+            tensors[p + "attn.k_sconv.weight_proj"] = _bf16_entry((32, hidden))
+            tensors[p + "attn.v_sconv.weight_proj"] = _bf16_entry((32, hidden))
+        # All layers MXFP8 (matches thinkingmachines/Inkling-2-Small-MXFP8)
+        m13_u8 = rng.choice(valid_e4m3, size=(n_experts, 2 * inter, hidden))
+        m13_sc = rng.integers(122, 128, size=(n_experts, 2 * inter, hidden // 32), dtype=np.uint8)
+        m2_u8 = rng.choice(valid_e4m3, size=(n_experts, hidden, inter))
+        m2_sc = rng.integers(122, 128, size=(n_experts, hidden, inter // 32), dtype=np.uint8)
+        tensors[p + "mlp.experts.w13_weight"] = ("F8_E4M3", m13_u8.shape, m13_u8.tobytes())
+        tensors[p + "mlp.experts.w13_weight_scale"] = ("U8", m13_sc.shape, m13_sc.tobytes())
+        tensors[p + "mlp.experts.w2_weight"] = ("F8_E4M3", m2_u8.shape, m2_u8.tobytes())
+        tensors[p + "mlp.experts.w2_weight_scale"] = ("U8", m2_sc.shape, m2_sc.tobytes())
+
+    _write_safetensors_file(st_dir / "model-00001-of-00001.safetensors", tensors)
+    (st_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in tensors}}),
+        encoding="utf-8",
+    )
+
+    # Stock mtp.safetensors with exact HF tensor names (no MANIFEST.json in repo!)
+    ho_w_f32 = rng.normal(0.0, 0.05, size=(hidden, rank)).astype(np.float32)
+    ho_w_u16 = _f32_to_bf16_u16_np(ho_w_f32)
+    ho_w_bf16_f64 = (ho_w_u16.astype(np.uint32) << np.uint32(16)).view(np.float32).astype(np.float64)
+    ho_b_f32 = rng.normal(0.0, 0.05, size=(hidden,)).astype(np.float32)
+    ho_b_u16 = _f32_to_bf16_u16_np(ho_b_f32)
+    ho_b_bf16_f64 = (ho_b_u16.astype(np.uint32) << np.uint32(16)).view(np.float32).astype(np.float64)
+
+    mtp_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+        "fuse_weight": _bf16_entry((6, 8)),
+        "markov_head.dflare_norm.weight": _bf16_entry((hidden,)),
+        "norm.weight": _bf16_entry((hidden,)),
+        "mask_embed": _bf16_entry((hidden,)),
+        "markov_head.markov_w1.weight": _bf16_entry((vocab, rank)),
+        "markov_head.rnn_proj.weight": _bf16_entry((3 * rank, 2 * rank + 2 * hidden)),
+        "markov_head.rnn_proj.bias": _bf16_entry((3 * rank,)),
+        "markov_head.hidden_out.weight": ("BF16", (hidden, rank), ho_w_u16.tobytes()),
+        "markov_head.hidden_out.bias": ("BF16", (hidden,), ho_b_u16.tobytes()),
+    }
+    for il in range(dspark_layers):
+        lp = f"layers.{il}."
+        mtp_tensors[lp + "dflare_norm.weight"] = _bf16_entry((hidden,))
+        mtp_tensors[lp + "input_layernorm.weight"] = _bf16_entry((hidden,))
+        mtp_tensors[lp + "post_attention_layernorm.weight"] = _bf16_entry((hidden,))
+        mtp_tensors[lp + "self_attn.q_norm.weight"] = _bf16_entry((128,))
+        mtp_tensors[lp + "self_attn.k_norm.weight"] = _bf16_entry((128,))
+        mtp_tensors[lp + "self_attn.k_norm_ctx.weight"] = _bf16_entry((128,))
+        mtp_tensors[lp + "self_attn.q_proj.weight"] = _bf16_entry((q_dim, hidden))
+        mtp_tensors[lp + "self_attn.k_proj.weight"] = _bf16_entry((kv_dim, hidden))
+        mtp_tensors[lp + "self_attn.v_proj.weight"] = _bf16_entry((kv_dim, hidden))
+        mtp_tensors[lp + "self_attn.k_proj_ctx.weight"] = _bf16_entry((kv_dim, hidden))
+        mtp_tensors[lp + "self_attn.v_proj_ctx.weight"] = _bf16_entry((kv_dim, hidden))
+        mtp_tensors[lp + "self_attn.o_proj.weight"] = _bf16_entry((hidden, q_dim))
+        mtp_tensors[lp + "mlp.gate_proj.weight"] = _bf16_entry((dspark_inter, hidden))
+        mtp_tensors[lp + "mlp.up_proj.weight"] = _bf16_entry((dspark_inter, hidden))
+        mtp_tensors[lp + "mlp.down_proj.weight"] = _bf16_entry((hidden, dspark_inter))
+    _write_safetensors_file(st_dir / "mtp.safetensors", mtp_tensors)
+
+    # Stock mmproj payload (distinct from abliterated hash!)
+    fake_mmproj_bytes = b"GGUF-synthetic-stock-mmproj-payload-" * 64
+    fake_mmproj_sha = hashlib.sha256(fake_mmproj_bytes).hexdigest()
+    fake_mmproj = tmp_path / "mmproj-F16.gguf"
+    fake_mmproj.write_bytes(fake_mmproj_bytes)
+
+    out_ckpt = tmp_path / "stock_out"
+    stream_convert_safetensors_to_sharded_checkpoint(
+        source=str(st_dir),
+        dest_prefix=str(out_ckpt),
+        dspark_source="auto",
+        mmproj_source=str(fake_mmproj),
+        num_chips=4,
+        group_size=96,
+        exp_batch=4,
+    )
+
+    manifest = json.loads((out_ckpt / "manifest.json").read_text(encoding="utf-8"))
+    expected_mm_name = f"mmproj-{fake_mmproj_sha[:16]}.gguf"
+    assert manifest["has_dspark"] is True
+    assert manifest["mmproj_filename"] == expected_mm_name
+    assert manifest["mmproj_sha256"] == fake_mmproj_sha
+    assert (out_ckpt / expected_mm_name).read_bytes() == fake_mmproj_bytes
+    mm_src, mm_sha = read_checkpoint_mmproj_spec(str(out_ckpt))
+    assert mm_src == str((out_ckpt / expected_mm_name).resolve())
+    assert mm_sha == fake_mmproj_sha
+
+    devices = list(jax.devices())[:4]
+    mesh = Mesh(np.array(devices), axis_names=("tp",))
+    w_loaded, ds_loaded, tok_loaded, _ = load_sharded_checkpoint(
+        str(out_ckpt), mesh=mesh, load_dspark=True, verify_sha256=True
+    )
+    assert ds_loaded is not None
+    assert ds_loaded.w_qkv_i8.shape == (4, dspark_layers, hidden, (q_dim + 2 * kv_dim) // 4)
+    assert ds_loaded.fold_w.shape == (4, rank, vocab // 4)
+    assert ds_loaded.fold_b.shape == (4, vocab // 4)
+    assert ds_loaded.unpadded_vocab_size == 250
+    assert ds_loaded.rope_freq_base == 1_000_000.0
+
+    # Verify exact FP64 lm_head fold on chip 0
+    v_loc = vocab // 4
+    want_fw0 = (unembed_bf16_f32[:v_loc].astype(np.float64) @ ho_w_bf16_f64).T.astype(np.float32)
+    want_fb0 = (unembed_bf16_f32[:v_loc].astype(np.float64) @ ho_b_bf16_f64).astype(np.float32)
+    np.testing.assert_allclose(
+        np.asarray(ds_loaded.fold_w[0], dtype=np.float32),
+        np.asarray(jnp.asarray(want_fw0, dtype=jnp.bfloat16), dtype=np.float32),
+        rtol=0.0,
+        atol=0.0,
+    )
+    np.testing.assert_allclose(
+        np.asarray(ds_loaded.fold_b[0], dtype=np.float32),
+        np.asarray(jnp.asarray(want_fb0, dtype=jnp.bfloat16), dtype=np.float32),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    # Verify Stage-2 save_sharded_checkpoint preserves bundled mmproj metadata + bytes
+    out_stage2 = tmp_path / "stock_stage2"
+    save_sharded_checkpoint(
+        w_loaded,
+        str(out_stage2),
+        dspark_weights=ds_loaded,
+        tokenizer_path=tok_loaded,
+        mmproj_path=mm_src,
+    )
+    mm_src2, mm_sha2 = read_checkpoint_mmproj_spec(str(out_stage2))
+    assert mm_src2 == str((out_stage2 / expected_mm_name).resolve())
+    assert mm_sha2 == fake_mmproj_sha
+
+
+def test_quantize_cli_stock_preset() -> None:
+    from models.inkling2_small.loader.mmproj_loader import (
+        ABLITERATED_MMPROJ_GGUF_URL,
+        OFFICIAL_MMPROJ_GGUF_URL,
+    )
+    from models.inkling2_small.loader.safetensors_stream_loader import (
+        OFFICIAL_MXFP8_HF_REPO,
+        OFFICIAL_MXFP8_HF_REVISION,
+        UNCENSORED_HF_REPO,
+        UNCENSORED_HF_REVISION,
+    )
+    from scripts.quantize_safetensors_to_tpu import parse_args
+
+    stock_args = parse_args(["--stock", "--dest", "/tmp/stock_ckpt"])
+    assert stock_args.source == f"{OFFICIAL_MXFP8_HF_REPO}@{OFFICIAL_MXFP8_HF_REVISION}"
+    assert stock_args.dspark_url == "auto"
+    assert stock_args.mmproj_url == OFFICIAL_MMPROJ_GGUF_URL
+
+    default_args = parse_args(["--dest", "/tmp/unc_ckpt"])
+    assert default_args.source == f"{UNCENSORED_HF_REPO}@{UNCENSORED_HF_REVISION}"
+    assert default_args.mmproj_url == ABLITERATED_MMPROJ_GGUF_URL

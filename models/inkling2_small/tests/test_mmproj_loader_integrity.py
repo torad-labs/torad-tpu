@@ -13,6 +13,9 @@ from models.inkling2_small.loader.mmproj_loader import (
     ABLITERATED_MMPROJ_GGUF_URL,
     ABLITERATED_MMPROJ_SHA256,
     ABLITERATED_MMPROJ_SHA256_PREFIX,
+    OFFICIAL_MMPROJ_GGUF_URL,
+    OFFICIAL_MMPROJ_SHA256,
+    OFFICIAL_MMPROJ_SHA256_PREFIX,
     _find_cached_mmproj_in_dir,
     resolve_or_download_mmproj_gguf,
 )
@@ -59,6 +62,42 @@ def test_custom_large_mmproj_server_ignoring_range_is_not_corrupted(tmp_path: Pa
         assert all(r is None for r in range_headers_seen)
     finally:
         srv.shutdown()
+
+
+def test_stock_official_mmproj_pin_and_cache_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify stock non-abliterated mmproj pin enforces full 64-hex SHA-256 verification."""
+    assert len(OFFICIAL_MMPROJ_SHA256) == 64
+    assert OFFICIAL_MMPROJ_SHA256.startswith(OFFICIAL_MMPROJ_SHA256_PREFIX)
+    assert OFFICIAL_MMPROJ_SHA256 != ABLITERATED_MMPROJ_SHA256
+    assert "unsloth/Inkling-2-Small-GGUF" in OFFICIAL_MMPROJ_GGUF_URL
+
+    cache_dir = tmp_path / "stock_mmproj_cache"
+    cache_dir.mkdir(parents=True)
+    corrupt = cache_dir / f"mmproj-{OFFICIAL_MMPROJ_SHA256_PREFIX}.gguf"
+    corrupt.write_bytes(b"GGUF-corrupted-stock-mmproj")
+    assert _find_cached_mmproj_in_dir(cache_dir, OFFICIAL_MMPROJ_SHA256_PREFIX) is None
+    with pytest.raises(ValueError, match="SHA-256"):
+        resolve_or_download_mmproj_gguf(str(cache_dir))
+
+    authentic = b"GGUF-stock-official-mmproj-bytes-" * 512
+    auth_sha = hashlib.sha256(authentic).hexdigest()
+    auth_prefix = auth_sha[:16]
+
+    import models.inkling2_small.loader.mmproj_loader as loader_mod
+
+    monkeypatch.setattr(loader_mod, "OFFICIAL_MMPROJ_SHA256", auth_sha)
+    monkeypatch.setattr(loader_mod, "OFFICIAL_MMPROJ_SHA256_PREFIX", auth_prefix)
+
+    stock_cached = cache_dir / f"mmproj-{auth_prefix}.gguf"
+    stock_cached.write_bytes(authentic)
+    admitted = resolve_or_download_mmproj_gguf(
+        OFFICIAL_MMPROJ_GGUF_URL,
+        cache_dir=cache_dir,
+    )
+    assert admitted == stock_cached.resolve()
 
 
 def test_official_cached_mmproj_enforces_full_sha256_and_rejects_tampered_cache(
@@ -124,3 +163,39 @@ def test_official_cached_mmproj_enforces_full_sha256_and_rejects_tampered_cache(
         assert hashlib.sha256(repaired.read_bytes()).hexdigest() == auth_sha
     finally:
         srv.shutdown()
+
+
+def test_stock_official_mmproj_pin_and_cache_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify stock non-abliterated mmproj pin enforces full 64-hex SHA-256 verification."""
+    assert len(OFFICIAL_MMPROJ_SHA256) == 64
+    assert OFFICIAL_MMPROJ_SHA256.startswith(OFFICIAL_MMPROJ_SHA256_PREFIX)
+    assert OFFICIAL_MMPROJ_SHA256 != ABLITERATED_MMPROJ_SHA256
+    assert "unsloth/Inkling-2-Small-GGUF" in OFFICIAL_MMPROJ_GGUF_URL
+
+    cache_dir = tmp_path / "stock_mmproj_cache"
+    cache_dir.mkdir(parents=True)
+    corrupt = cache_dir / f"mmproj-{OFFICIAL_MMPROJ_SHA256_PREFIX}.gguf"
+    corrupt.write_bytes(b"GGUF-corrupted-stock-mmproj")
+    assert _find_cached_mmproj_in_dir(cache_dir, OFFICIAL_MMPROJ_SHA256_PREFIX) is None
+    with pytest.raises(ValueError, match="SHA-256"):
+        resolve_or_download_mmproj_gguf(str(cache_dir))
+
+    authentic = b"GGUF-stock-official-mmproj-bytes-" * 512
+    auth_sha = hashlib.sha256(authentic).hexdigest()
+    auth_prefix = auth_sha[:16]
+
+    import models.inkling2_small.loader.mmproj_loader as loader_mod
+
+    monkeypatch.setattr(loader_mod, "OFFICIAL_MMPROJ_SHA256", auth_sha)
+    monkeypatch.setattr(loader_mod, "OFFICIAL_MMPROJ_SHA256_PREFIX", auth_prefix)
+
+    stock_cached = cache_dir / f"mmproj-{auth_prefix}.gguf"
+    stock_cached.write_bytes(authentic)
+    admitted = resolve_or_download_mmproj_gguf(
+        OFFICIAL_MMPROJ_GGUF_URL,
+        cache_dir=cache_dir,
+    )
+    assert admitted == stock_cached.resolve()

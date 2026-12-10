@@ -6460,6 +6460,7 @@ def _load_startup_vision_encoder(
     *,
     cache_dir: Path,
     mesh: Optional[Any] = None,
+    expected_sha256: Optional[str] = None,
 ) -> Optional[Any]:
     """Load `Inkling2vWeights` + `Inkling2vEncoder` onto `mesh` ahead of HBM KV budget sizing."""
     from models.inkling2_small.loader.mmproj_loader import (
@@ -6468,7 +6469,11 @@ def _load_startup_vision_encoder(
     )
     from models.inkling2_small.vision.inkling2v import Inkling2vEncoder
 
-    mmproj_path = resolve_or_download_mmproj_gguf(mmproj_source, cache_dir=cache_dir)
+    mmproj_path = resolve_or_download_mmproj_gguf(
+        mmproj_source,
+        cache_dir=cache_dir,
+        expected_sha256=expected_sha256,
+    )
     v_weights = load_inkling2v_weights(mmproj_path, mesh=mesh)
     return Inkling2vEncoder(v_weights, mesh=mesh)
 
@@ -6596,6 +6601,7 @@ def run_v3_gguf_server(
     from models.inkling2_small.loader.sharded_checkpoint import (
         is_sharded_checkpoint_source,
         load_sharded_checkpoint,
+        read_checkpoint_mmproj_spec,
         save_sharded_checkpoint,
         upload_compile_cache_to_checkpoint,
     )
@@ -6668,10 +6674,25 @@ def run_v3_gguf_server(
         or bool(os.environ.get("TORAD_MMPROJ_PATH", "").strip())
         or weights is not None
     ):
+        eff_mmproj_source = mmproj_source
+        eff_mmproj_sha256: Optional[str] = None
+        if (
+            eff_mmproj_source is None
+            and sharded_source
+            and not any(
+                (os.environ.get(k) or "").strip()
+                for k in ("TORAD_MMPROJ_PATH", "TORAD_TPU_MMPROJ_URL", "TORAD_MMPROJ_URL")
+            )
+        ):
+            ckpt_mm_src, ckpt_mm_sha = read_checkpoint_mmproj_spec(model_source)
+            if ckpt_mm_src is not None:
+                eff_mmproj_source = ckpt_mm_src
+                eff_mmproj_sha256 = ckpt_mm_sha
         vision_encoder = _load_startup_vision_encoder(
-            mmproj_source,
+            eff_mmproj_source,
             cache_dir=cache_dir,
             mesh=getattr(weights, "mesh", None),
+            expected_sha256=eff_mmproj_sha256,
         )
 
     kv_dt = jnp.int4 if kv_mode in ("int4", "hybrid_int4") else jnp.int8

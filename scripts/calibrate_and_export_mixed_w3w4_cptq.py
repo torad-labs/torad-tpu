@@ -1014,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
         MANIFEST_FILENAME,
         _read_small_object,
         load_sharded_checkpoint,
+        read_checkpoint_mmproj_spec,
         save_sharded_checkpoint,
     )
     from models.inkling2_small.serving.engine import LiveTPUv3Engine
@@ -1170,13 +1171,29 @@ def main(argv: list[str] | None = None) -> int:
     del cap_ref
     gc.collect()
 
-    # Export production sharded checkpoint WITH DSpark, tokenizer.json & canonical expert_permutation_sha256!
+    # Preserve any bundled vision projector (e.g. stock non-abliterated mmproj) from base-ckpt
+    bundled_mmproj_local: Path | None = None
+    bundled_mmproj_src: str | None = None
+    base_mm_src, base_mm_sha = read_checkpoint_mmproj_spec(args.base_ckpt)
+    if base_mm_src is not None:
+        from models.inkling2_small.loader.mmproj_loader import resolve_or_download_mmproj_gguf
+
+        bundled_mmproj_local = resolve_or_download_mmproj_gguf(
+            base_mm_src,
+            cache_dir=tok_tmp_dir,
+            expected_sha256=base_mm_sha,
+        )
+        bundled_mmproj_src = base_mm_src
+
+    # Export production sharded checkpoint WITH DSpark, tokenizer.json, mmproj & canonical expert_permutation_sha256!
     save_rep = save_sharded_checkpoint(
         weights_final,
         args.out_ckpt,
         dspark_weights=dspark_w,
         tokenizer_path=tok_path,
+        mmproj_path=bundled_mmproj_local,
         source_main=args.base_ckpt,
+        source_mmproj=bundled_mmproj_src,
         expert_permutation_sha256=final_summary["expert_permutation_sha256"],
     )
     mem_final = sample_memory_snapshot(devs)
