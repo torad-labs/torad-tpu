@@ -89,6 +89,7 @@ def _collect_module_targets(repo_root: Path, *, git_sha: str | None = None) -> l
         ModuleTarget(
             "models.inkling2_small.__init__",
             "models/inkling2_small/__init__",
+            source_path=repo_root / "models/inkling2_small/__init__.py",
             generated_source=_baked_package_init_source(repo_root, resolved_sha),
         ),
         ModuleTarget(
