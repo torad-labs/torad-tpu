@@ -1060,7 +1060,7 @@ def convert_sharded_checkpoint(
                 del stacked
 
         src_chunk_cache.clear()
-        del src_bundle_raw
+        src_bundle_raw = b""
         gc.collect()
 
     # 4) Write per-chip `bundle.bin` objects and finalize `manifest.json` LAST.

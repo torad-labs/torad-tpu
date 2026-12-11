@@ -1135,7 +1135,7 @@ def _request_log_enabled() -> bool:
     return os.environ.get("TORAD_TPU_REQUEST_LOG", "1").strip().lower() not in ("0", "false", "off", "no")
 
 
-def _log_request(call: "_GenerationCall") -> None:
+def _log_request(call: Any) -> None:
     usage = getattr(call.span, "usage", None) if call.span is not None else None
     if not isinstance(usage, dict) or not usage:
         e2e_fallback = round(call.elapsed_ms(), 3)

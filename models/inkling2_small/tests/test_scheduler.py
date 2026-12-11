@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import pytest
 from tokenizers import Tokenizer

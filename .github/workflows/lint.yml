@@ -38,6 +38,8 @@ jobs:
           python -m pip install --quiet "ruff>=0.8" pyyaml
           ruff check --select=E9,F63,F7,F82 models scripts examples harness
           python - << 'PY'
+          import textwrap
+          code = textwrap.dedent("""
           import pathlib, re, tomllib, yaml
 
           with open("pyproject.toml", "rb") as f:
@@ -55,11 +57,13 @@ jobs:
           ]
           for mf in md_files:
               txt = mf.read_text(encoding="utf-8")
-              for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", txt):
+              for m in re.finditer(r"\\[[^\\]]+\\]\\(([^)]+)\\)", txt):
                   href = m.group(1).split("#", 1)[0]
                   if not href or href.startswith(("http://", "https://", "mailto:")):
                       continue
                   target = (mf.parent / href).resolve()
                   assert target.exists(), f"Broken relative link in {mf}: {href} -> {target}"
           print(f"Validated {len(md_files)} Markdown files, CITATION.cff, pyproject.toml, and GitHub workflows.")
+          """)
+          exec(compile(code, "<hygiene-check>", "exec"), {})
           PY

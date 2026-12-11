@@ -1425,7 +1425,7 @@ def convert_w4_to_mixed_w3w4_on_tpu_fast(
     }
 
 
-def _ordered_shards(arr: jax.Array, num_chips: int) -> list[Any]:
+def _ordered_shards(arr: Any, num_chips: int) -> list[Any]:
     by_idx = {}
     for s in arr.addressable_shards:
         idx0 = s.index[0]
