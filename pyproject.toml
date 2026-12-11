@@ -1,27 +1,73 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "torad-tpu"
 version = "0.1.0"
-requires-python = ">=3.11"
+description = "Pallas TPU v5p-8 inference engine, Mixed W3/W4 Odd-INT4 MoE, k8v4_for 400K KV, and on-device DSpark speculative decoding for Inkling 2 Small"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+keywords = [
+    "tpu",
+    "jax",
+    "pallas",
+    "llm-inference",
+    "speculative-decoding",
+    "quantization",
+    "moe",
+    "v5p",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
-    "cython>=3.0",
+    "anyio>=4.0",
     "fastapi>=0.115",
     "httpx>=0.27",
     "huggingface-hub>=0.24",
-    "jax>=0.4",
+    "jax>=0.12.1",
     "ml-dtypes>=0.5",
     "numpy>=2.0",
     "Pillow>=10.4",
     "pypdfium2>=4.30",
-    "pytest>=8.0",
     "pyyaml>=6.0",
     "scipy>=1.13",
-    "setuptools>=69.0",
     "tokenizers>=0.20",
     "uvicorn>=0.30",
 ]
 
-[tool.uv]
-package = false
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+build = [
+    "cython>=3.0",
+    "setuptools>=69.0",
+    "wheel>=0.44",
+]
+
+[project.scripts]
+torad-tpu-serve = "models.inkling2_small.serving.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/torad-labs/torad-tpu"
+Repository = "https://github.com/torad-labs/torad-tpu"
+Issues = "https://github.com/torad-labs/torad-tpu/issues"
+Documentation = "https://github.com/torad-labs/torad-tpu/tree/main/docs"
+
+[tool.setuptools.packages.find]
+include = ["models*", "harness*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

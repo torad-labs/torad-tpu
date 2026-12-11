@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug in kernels, checkpoint loading, quantization, or HTTP serving
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware / TPU Type
+      placeholder: "e.g. Cloud TPU v5p-8 (us-east5-a), or CPU interpret mode"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions (commit / binary SHA, Python, JAX, libtpu)
+      placeholder: "e.g. torad-tpu-serve 5e0783a, Python 3.12.16, jax 0.12.1, libtpu 0.0.53.3"
+    validations:
+      required: true
+  - type: input
+    id: checkpoint
+    attributes:
+      label: Checkpoint & launch flags
+      placeholder: "e.g. models.torad.ai official-14f2cb29a5 Mixed W3/W4, --kv-mode k8v4_for"
+    validations:
+      required: false
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps & logs
+      description: Minimal command/request and relevant stderr or /health output (strip any API keys or private URLs).
+      render: shell
+    validations:
+      required: true

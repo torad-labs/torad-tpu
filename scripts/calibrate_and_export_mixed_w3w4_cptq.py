@@ -34,8 +34,8 @@ tool-use trajectories with **TRUE 2-pass real-engine replay** (zero synthetic `d
 
 Usage on TPU v5p-8:
   python scripts/calibrate_and_export_mixed_w3w4_cptq.py \\
-    --base-ckpt gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8 \\
-    --out-ckpt gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-400k \\
+    --base-ckpt gs://your-regional-bucket/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-w4a8 \\
+    --out-ckpt gs://your-regional-bucket/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-400k \\
     --out-calib-archive /tmp/cptq_calib_200k_400k.npz \\
     --e-hot 64 --boundary-layers 0,1,46,47
 """

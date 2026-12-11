@@ -1,7 +1,13 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.venv/
+.claude/
+.codegraph/
 dist/
+build/
+*.egg-info/
+uv.lock
 vllm-torchtpu/
 *.gguf
 *.safetensors

@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--ckpt",
         type=str,
-        default="gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261206",
+        default="https://models.torad.ai/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261210",
     )
     ap.add_argument("--sessions", type=int, default=20, help="Distinct 409,600-token HBM3 hot sessions (default: 20).")
     ap.add_argument("--context-len", type=int, default=409_600, help="Exact prompt length per session (default: 409600).")

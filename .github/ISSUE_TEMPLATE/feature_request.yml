@@ -1,0 +1,25 @@
+name: Feature or Kernel Request
+description: Propose a new serving feature, kernel optimization, or model/hardware support
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Problem or goal
+      description: What user workflow, latency/throughput target, or hardware capability does this unlock?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: High-level design, affected modules (kernels, loader, serving, CLI), and any trade-offs.
+    validations:
+      required: false
+  - type: textarea
+    id: verification
+    attributes:
+      label: How should success be verified?
+      description: E.g. CPU/interpret parity tolerances, real-silicon v5p-8 non-greedy (T=1.0, top_p=1.0) metrics.
+    validations:
+      required: false

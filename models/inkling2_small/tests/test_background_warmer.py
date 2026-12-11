@@ -368,7 +368,7 @@ def test_compile_cache_tag_and_cross_region_mirrors(server, monkeypatch):
 
     monkeypatch.setenv(
         "TORAD_TPU_COMPILE_CACHE_MIRRORS",
-        "gs://torad-rig-weights-us-central1/ckpt, gs://torad-rig-weights-us-east5/ckpt",
+        "gs://mirror-bucket-a/ckpt, gs://mirror-bucket-b/ckpt",
     )
     uploads: list[str] = []
     failed_once = False
@@ -380,7 +380,7 @@ def test_compile_cache_tag_and_cross_region_mirrors(server, monkeypatch):
     def upload(_directory, prefix, **_kwargs):
         nonlocal failed_once
         uploads.append(prefix)
-        if "us-east5" in prefix and not failed_once:
+        if "mirror-bucket-b" in prefix and not failed_once:
             failed_once = True
             raise PermissionError("transient mirror error")
 
@@ -394,6 +394,6 @@ def test_compile_cache_tag_and_cross_region_mirrors(server, monkeypatch):
     run(warmup_shapes, run_uvicorn, upload)
     assert set(uploads) == {
         "gs://test-bucket/checkpoint",
-        "gs://torad-rig-weights-us-central1/ckpt",
-        "gs://torad-rig-weights-us-east5/ckpt",
+        "gs://mirror-bucket-a/ckpt",
+        "gs://mirror-bucket-b/ckpt",
     }
