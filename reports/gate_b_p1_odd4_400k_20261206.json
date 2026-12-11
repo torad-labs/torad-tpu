@@ -1,6 +1,6 @@
 {
-  "ckpt_baseline": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
-  "ckpt_p1_odd4_400k": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261206",
+  "ckpt_baseline": "gs://<regional-gcs-bucket>/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
+  "ckpt_p1_odd4_400k": "gs://<regional-gcs-bucket>/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261206",
   "note_17_session_decode": "6,912-page (17x409,600) LiveTPUv3Engine initialized cleanly at 91.56/95.73 GiB/chip; Spot v5p-8 preempted at 1.14h inside the 17x409,600 unique prefill before the final 17-way decode steps completed. All 3 arms (arm0, arm1, arm2) completed and persisted to GCS.",
   "hbm_budgets": {
     "baseline_w4_int8": {

@@ -4,7 +4,7 @@ Inkling 2 Small + Tuned DSpark serving engine for 4-chip Cloud TPU `v5p-8` (`tor
 
 ## Performance & Reliability Invariants
 
-Every invariant below is enforced by `models/inkling2_small/tests/test_permanent_fast_path_invariants.py`. Run that suite via `on-mac` or `on-box` whenever changing kernels, drafter, warmup, scheduler, HTTP streaming, CLI defaults, or binary packaging.
+Every invariant below is enforced by `models/inkling2_small/tests/test_permanent_fast_path_invariants.py`. Run that suite whenever changing kernels, drafter, warmup, scheduler, HTTP streaming, CLI defaults, or binary packaging.
 
 - **Zero live XLA compilation under `_exec_lock`**: Every shape live prefill or decode can dispatch is declared in `models/inkling2_small/serving/warmup_planner.py`. Foreground boot compiles only the 7 essential shapes (`(1, 2048)` prefill + commit + vision `(1, 2048)`, `(1, 32)` fused decode with plain fallback folded in via traced `anchor_only`); until background warmup finishes, live requests pad up into already-warm shapes so no request ever compiles while holding `_exec_lock`.
 - **Fused Pallas kernels across all reachable decode & prefill shapes**:

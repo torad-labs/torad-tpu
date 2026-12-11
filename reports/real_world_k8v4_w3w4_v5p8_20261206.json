@@ -1,5 +1,5 @@
 {
-  "ckpt": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
+  "ckpt": "gs://<regional-gcs-bucket>/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
   "elapsed_total_s": 1608.8,
   "conversion": {
     "e_hot": 64,

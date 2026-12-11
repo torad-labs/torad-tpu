@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use torad-tpu, its Odd-INT4 Pallas MoE kernels, or the 200K–400K CPTQ / k8v4_for TPU serving stack, please cite it using the metadata below."
+title: "torad-tpu: Pallas TPU v5p-8 Inference Engine for Inkling 2 Small"
+version: 0.1.0
+date-released: "2026-12-11"
+url: "https://github.com/torad-labs/torad-tpu"
+repository-code: "https://github.com/torad-labs/torad-tpu"
+license: Apache-2.0
+type: software
+authors:
+  - name: "Torad Labs"
+    website: "https://torad.ai"
+keywords:
+  - tpu
+  - jax
+  - pallas
+  - llm-inference
+  - speculative-decoding
+  - quantization
+  - moe
+  - v5p

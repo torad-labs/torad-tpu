@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stream-mirror quantized TPU `W4A8` and 4-bit GPU `NVFP4` Uncensored Inkling 2 Small into R2 `qgre-models`.
 
-Runs on a trusted host (`on-mac` or `torad-server`) using `rclone` / keyring `qgre-models-r2` S3
+Runs on an operator host using `rclone` S3/R2
 multipart uploads with bounded memory and full resume/idempotency (`manifest.json` uploaded last).
 """
 
@@ -33,7 +33,7 @@ from models.inkling2_small.loader.safetensors_stream_loader import (
     parse_safetensors_repo_index,
 )
 
-DEFAULT_R2_REMOTE_BUCKET = "rig-r2:qgre-models"
+DEFAULT_R2_REMOTE_BUCKET = os.environ.get("TORAD_R2_REMOTE_BUCKET", "r2:models-bucket")
 DEFAULT_MODEL_SUBPATH = "models/inkling2/inkling-2-small/uncensored-71d34fecf8"
 
 

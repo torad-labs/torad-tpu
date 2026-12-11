@@ -48,6 +48,7 @@ Hardware parity vs legacy reference: `min_normal_cosine = 0.999949`, `min_cancel
 ### 1.4 Stock Non-Abliterated `Inkling-2-Small-MXFP8` Export & Live Check (Dec 10, Commit `5e0783a`)
 
 - **Public checkpoint (`models.torad.ai`)**: `https://models.torad.ai/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261210` (`251.16 GiB`, `351` objects; `62.64 GiB/chip` model HBM, `mean_hot_route_coverage = 0.606`, native stock `mtp.safetensors` DSpark + content-addressed stock `mmproj-f7f518e8ebe3b2c1.gguf`).
+  - **Stock checkpoint export report**: [cptq_p1_odd4_400k_stock_official_14f2cb29a5_20261210.json](reports/cptq_p1_odd4_400k_stock_official_14f2cb29a5_20261210.json).
 - **Live TPU `v5p-8` sanity check**: loaded `268.99 GB` in `57.4 s` (`4,688 MB/s` from co-located GCS), initialized `LiveTPUv3Engine` (`kv_mode=k8v4_for`, `chip0_HBM = 62.85 / 95.73 GiB`), verified bundled stock `mmproj` SHA-256 (`f7f518e8ebe3b2c1...`), and ran 16 fused speculative decode steps at `3.00 tok/step`. (A separate `c=23`/`c=32` fleet benchmark on the stock checkpoint has not yet been run; the fleet numbers in Section 1.1 are from the identically-shaped abliterated Odd-INT4 checkpoint.)
 
 ---

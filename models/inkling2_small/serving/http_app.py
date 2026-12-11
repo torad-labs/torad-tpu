@@ -47,6 +47,7 @@ import numpy as np
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import ClientDisconnect
 
+from models.inkling2_small import __version__ as _TORAD_TPU_VERSION, get_build_sha as _get_torad_tpu_build_sha
 from models.inkling2_small.kernels.attention import BLOCKSPEC_PAGE_SIZE
 from models.inkling2_small.serving.adaptive_sse_frame_coalescer import AdaptiveSSECoalescerPolicyV3
 from models.inkling2_small.serving.agent_loop_circuit_breaker import AgentToolLoopBreakerV3
@@ -2241,6 +2242,8 @@ def build_v3_app(
             health_status = "ok"
         payload = {
             "status": health_status,
+            "version": _TORAD_TPU_VERSION,
+            "build_sha": _get_torad_tpu_build_sha(),
             "canary_healthy": canary_healthy,
             "mode": "tpu_v5p_direct_gguf_v3",
             "model_id": model_id,

@@ -1,7 +1,7 @@
 {
-  "ckpt_baseline": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
-  "ckpt_cptq_400k": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-400k-20261206",
-  "calib_archive_gcs": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-400k-20261206/cptq_calib_200k_400k.npz",
+  "ckpt_baseline": "gs://<regional-gcs-bucket>/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
+  "ckpt_cptq_400k": "gs://<regional-gcs-bucket>/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-400k-20261206",
+  "calib_archive_gcs": "gs://<regional-gcs-bucket>/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-400k-20261206/cptq_calib_200k_400k.npz",
   "note_17_session_decode": "6,912-page (17x409,600) LiveTPUv3Engine initialized cleanly at 91.56/95.73 GiB/chip; full 17x409,600 unique prefill hit 1h Spot hard stop before live 17-way decode steps completed.",
   "hbm_budgets": {
     "baseline_w4_int8": {

@@ -1,0 +1,26 @@
+[Unit]
+Description=torad-tpu-serve — Inkling 2 Small HTTP server on Cloud TPU v5p-8
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="VIRTUAL_ENV=%h/tpu_venv"
+Environment="TORAD_TPU_HOST=127.0.0.1"
+Environment="TORAD_TPU_PORT=8090"
+Environment="TORAD_TPU_MODEL_ID=Inkling-2-Small"
+Environment="TORAD_TPU_MODEL=https://models.torad.ai/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261210"
+Environment="TORAD_TPU_KV_MODE=k8v4_for"
+Environment="TORAD_TPU_MAX_CONTEXT=442368"
+Environment="TORAD_TPU_MAX_BATCH_SIZE=32"
+Environment="TORAD_TPU_DRAFT_DEPTH=7"
+EnvironmentFile=-/etc/default/torad-tpu-serve
+ExecStart=%h/torad-serve/torad-tpu-serve/torad-tpu-serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=default.target

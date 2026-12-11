@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage Ubuntu 22.04 image for 4-chip Cloud TPU v5p-8 serving (`torad-tpu-serve`).
+#
+# Build:
+#   docker build -f deploy/Dockerfile.tpu -t torad-tpu-serve:latest .
+#
+# Run on a Cloud TPU v5p-8 VM:
+#   sudo sysctl -w vm.max_map_count=4194304
+#   docker run --rm --privileged --net=host torad-tpu-serve:latest \
+#     --host 127.0.0.1 --port 8090 --model-id Inkling-2-Small \
+#     --model "https://models.torad.ai/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261210" \
+#     --kv-mode k8v4_for --max-context 442368 --max-batch-size 32 --draft-depth 7
+
+FROM --platform=linux/amd64 ubuntu:22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends gcc libc6-dev binutils curl ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+ENV PATH="/root/.local/bin:${PATH}"
+
+RUN uv venv --python 3.12 /opt/bvenv \
+    && uv pip install --python /opt/bvenv/bin/python cython pip setuptools wheel numpy
+
+WORKDIR /src
+COPY . /src
+ARG TORAD_TPU_BUILD_SHA=""
+RUN TORAD_TPU_BUILD_SHA="${TORAD_TPU_BUILD_SHA}" /opt/bvenv/bin/python scripts/build_binary.py \
+    --out-dir /out --skip-tarball --jobs "$(nproc)"
+
+
+FROM --platform=linux/amd64 ubuntu:22.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends ca-certificates curl libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+ENV PATH="/root/.local/bin:${PATH}"
+
+RUN uv venv --python 3.12 /opt/tpu_venv \
+    && uv pip install --python /opt/tpu_venv/bin/python \
+       "jax[tpu]==0.12.1" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html \
+       numpy ml_dtypes tokenizers fastapi uvicorn httpx anyio Pillow pypdfium2 \
+    && rm -rf /root/.cache
+
+COPY --from=builder /out/torad-tpu-serve /opt/torad-tpu-serve
+
+ENV VIRTUAL_ENV=/opt/tpu_venv
+WORKDIR /opt/torad-tpu-serve
+EXPOSE 8090
+
+ENTRYPOINT ["/opt/torad-tpu-serve/torad-tpu-serve"]
+CMD ["--host", "127.0.0.1", "--port", "8090", "--model-id", "Inkling-2-Small", "--model", "https://models.torad.ai/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261210", "--kv-mode", "k8v4_for", "--max-context", "442368", "--max-batch-size", "32", "--draft-depth", "7"]

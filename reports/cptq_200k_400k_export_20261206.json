@@ -1,6 +1,6 @@
 {
-  "base_ckpt": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
-  "out_ckpt": "gs://torad-rig-weights-us-central1/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-400k-20261206",
+  "base_ckpt": "gs://<regional-gcs-bucket>/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-w4a8",
+  "out_ckpt": "gs://<regional-gcs-bucket>/models/inkling2/inkling-2-small/uncensored-71d34fecf8/tpu-v5p-mixed-w3w4-cptq-400k-20261206",
   "out_calib_archive": "/tmp/cptq_calib_200k_400k.npz",
   "total_elapsed_s": 1840.8,
   "memory_after_pass0": {

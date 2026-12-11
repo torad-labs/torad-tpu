@@ -102,9 +102,12 @@ The MoE prologue quantizer is **ON by default** across silicon-verified TP=4 sha
 | Guide | What it covers |
 |---|---|
 | [Quickstart (Cloud TPU `v5p-8`)](docs/quickstart-tpu-v5p.md) | VM creation, venv setup, binary install, launch flags, client examples, troubleshooting |
+| [Client Examples & Claude Code](examples/README.md) | Claude Code `/v1/messages` setup, OpenAI streaming + tools, Anthropic thinking + vision/PDF |
+| [Docker & Systemd Deployment](deploy/Dockerfile.tpu) | Multi-stage Ubuntu 22.04 `Dockerfile.tpu`, `install_tpu_vm.sh` one-liner, and systemd service |
 | [Architecture Overview](docs/architecture.md) | Odd-INT4 MoE, `k8v4_for` KV, on-device 5L DSpark, scheduler & 3-tier KV cache |
 | [Quantization Pipeline](docs/quantization.md) | Stage 1 (`MXFP8` -> `W4A8`) + Stage 2 (`200K–400K` CPTQ -> Mixed W3/W4) |
 | [API & CLI Reference](docs/api.md) | OpenAI/Anthropic endpoints, auth, `/health`, `/metrics`, CLI flags & env vars |
+| [Scripts Guide](scripts/README.md) | Map of core user tools, long-context fleet benchmarks, and kernel ablation scripts |
 | [Benchmark Findings](BENCHMARK_FINDINGS.md) | Full real-silicon `v5p-8` tables, Gate A/B parity, and historical Wave A/B/C log |
 | [Contributing](CONTRIBUTING.md) | Local CPU/interpret test commands, kernel parity rules, PR checklist |
 | [Security Policy](SECURITY.md) | Private vulnerability reporting |

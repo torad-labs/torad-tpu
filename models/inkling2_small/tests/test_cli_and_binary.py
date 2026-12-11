@@ -197,6 +197,21 @@ def test_launcher_sigpipe_and_bundle_wheel_and_skip_tarball_contracts(tmp_path: 
     assert any(d.startswith("pillow") for d in deps_lower)
     assert any(d.startswith("pypdfium2") for d in deps_lower)
 
+    # B5: --version / -V prints version + build SHA and exits cleanly without touching TPU hardware
+    from models.inkling2_small import __version__, format_version_string, get_build_sha
+    from models.inkling2_small.serving.cli import build_arg_parser
+
+    assert __version__ == "0.1.0"
+    assert len(get_build_sha()) >= 6
+    ver_parser = build_arg_parser(environ={})
+    with pytest.raises(SystemExit) as exc_info:
+        ver_parser.parse_args(["--version"])
+    assert exc_info.value.code == 0
+    assert __version__ in format_version_string()
+    assert manifest["version"] == __version__
+    assert "git_sha" in manifest
+
+
 
 def test_verify_source_free_bundle_enforces_ubuntu_2204_glibc_2_35_ceiling(tmp_path: Path):
     import scripts.build_binary as bb

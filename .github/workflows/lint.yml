@@ -1,0 +1,65 @@
+name: Lint & Hygiene
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint-and-hygiene:
+    name: Syntax, Links, Schemas & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan on commit range
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.21.2 \
+            detect --source=/repo --log-opts="-n 5" --redact -v
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ruff syntax & undefined-name check + Markdown/YAML/TOML validation
+        run: |
+          python -m pip install --quiet "ruff>=0.8" pyyaml
+          ruff check --select=E9,F63,F7,F82 models scripts examples harness
+          python - << 'PY'
+          import pathlib, re, tomllib, yaml
+
+          with open("pyproject.toml", "rb") as f:
+              tomllib.load(f)
+
+          for yf in [pathlib.Path("CITATION.cff"), *sorted(pathlib.Path(".github").rglob("*.yml"))]:
+              doc = yaml.safe_load(yf.read_text(encoding="utf-8"))
+              assert isinstance(doc, dict), f"Invalid YAML in {yf}"
+
+          md_files = [
+              *sorted(pathlib.Path(".").glob("*.md")),
+              *sorted(pathlib.Path("docs").glob("*.md")),
+              pathlib.Path("examples/README.md"),
+              pathlib.Path("scripts/README.md"),
+          ]
+          for mf in md_files:
+              txt = mf.read_text(encoding="utf-8")
+              for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", txt):
+                  href = m.group(1).split("#", 1)[0]
+                  if not href or href.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  target = (mf.parent / href).resolve()
+                  assert target.exists(), f"Broken relative link in {mf}: {href} -> {target}"
+          print(f"Validated {len(md_files)} Markdown files, CITATION.cff, pyproject.toml, and GitHub workflows.")
+          PY

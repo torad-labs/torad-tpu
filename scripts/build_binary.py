@@ -58,14 +58,38 @@ class ModuleTarget:
     generated_source: str | None = None
 
 
-def _collect_module_targets(repo_root: Path) -> list[ModuleTarget]:
+def _resolve_build_git_sha(repo_root: Path) -> str:
+    env_sha = os.environ.get("TORAD_TPU_BUILD_SHA", "").strip()
+    if env_sha:
+        return env_sha
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _baked_package_init_source(repo_root: Path, git_sha: str) -> str:
+    src = (repo_root / "models/inkling2_small/__init__.py").read_text(encoding="utf-8")
+    return src.replace('__build_sha__ = "source"', f'__build_sha__ = "{git_sha}"', 1)
+
+
+def _collect_module_targets(repo_root: Path, *, git_sha: str | None = None) -> list[ModuleTarget]:
     """Collect every production runtime module to compile into stripped ELF `.so` files."""
+    resolved_sha = git_sha or _resolve_build_git_sha(repo_root)
     pkg_inits = [
         ModuleTarget("models.__init__", "models/__init__", generated_source='"""Compiled package."""\n'),
         ModuleTarget(
             "models.inkling2_small.__init__",
             "models/inkling2_small/__init__",
-            source_path=repo_root / "models/inkling2_small/__init__.py",
+            generated_source=_baked_package_init_source(repo_root, resolved_sha),
         ),
         ModuleTarget(
             "models.inkling2_small.kernels.__init__",
@@ -990,8 +1014,11 @@ def build_bundle(
         shutil.rmtree(bundle_dir)
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
+    from models.inkling2_small import __version__ as pkg_version
+
+    git_sha = _resolve_build_git_sha(REPO_ROOT)
     t0 = time.perf_counter()
-    targets = _collect_module_targets(REPO_ROOT)
+    targets = _collect_module_targets(REPO_ROOT, git_sha=git_sha)
     compiled_sos = compile_cython_modules(targets, lib_so_dir, jobs=jobs, opt_flag="-O3")
     t_cython = time.perf_counter() - t0
 
@@ -1011,6 +1038,8 @@ def build_bundle(
 
     r2_key = "releases/torad-tpu-serve/torad-tpu-serve-linux-x86_64.tar.gz"
     manifest: dict[str, Any] = {
+        "version": pkg_version,
+        "git_sha": git_sha,
         "bundle_dir": str(bundle_dir),
         "arch": "linux-x86_64",
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",

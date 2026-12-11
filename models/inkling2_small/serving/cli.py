@@ -18,6 +18,7 @@ import shutil
 import sys
 from typing import Callable, Mapping, Optional, Sequence, Tuple
 
+from models.inkling2_small import format_version_string
 from models.inkling2_small.serving.compaction_guard import (
     DEFAULT_ADVERTISED_CONTEXT,
     DEFAULT_PHYSICAL_MAX_CONTEXT,
@@ -226,6 +227,12 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
             "Inkling 2 Small continuous-batching HTTP server for 4-chip Cloud TPU v5p-8 "
             "(OpenAI /v1/chat/completions + Anthropic /v1/messages)."
         ),
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {format_version_string()}",
     )
     parser.add_argument(
         "--host",
