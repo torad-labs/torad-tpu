@@ -18,6 +18,7 @@ from jax.experimental.pallas import tpu as pltpu
 import numpy as np
 import pytest
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.kernels.attention import dispatch as attn_mod
 from torad_tpu.kernels.attention import sliding_window as fswa_mod
 from torad_tpu.kernels.attention.dispatch import (
@@ -519,7 +520,7 @@ def test_p1f_step_prefill_chunk_skips_wait_until_idle_on_pipelined_engine():
             self.page_table = [1, 2, 3, 4]
             self.snapshot_target_pages = frozenset()
 
-    class _PipelinedEng:
+    class _PipelinedEng(NoPrefillReservations):
         max_slots = 16
         max_context = 327_680
         dspark_weights = None
@@ -624,7 +625,7 @@ def test_p1f_step_prefill_chunk_skips_wait_until_idle_on_pipelined_engine():
 
     # Also verify that even on a non-pipelined engine, a COMPLETED slice (`first_tok is not None`,
     # already host-synchronized via `first_tok` transfer) skips the redundant `wait_until_idle()`.
-    class _SyncOnlyEng:
+    class _SyncOnlyEng(NoPrefillReservations):
         max_slots = 16
         max_context = 327_680
         dspark_weights = None

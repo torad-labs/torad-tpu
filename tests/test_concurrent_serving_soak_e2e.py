@@ -41,6 +41,7 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel
 from tokenizers.trainers import BpeTrainer
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.scheduler.admission import (
     plan_prefix_replay_and_snapshot_targets,
@@ -181,7 +182,7 @@ class _MockLiveSession:
     target_tag: Optional[str] = None
 
 
-class DeterministicMockTPUv3Engine:
+class DeterministicMockTPUv3Engine(NoPrefillReservations):
     """Thread-safe CPU stand-in for `LiveTPUv3Engine` wired to real `TurnAwarePrefixCacheV3`
     and real `TieredKVManagerV3`, enforcing exact slot and KV physical-page conservation.
     """

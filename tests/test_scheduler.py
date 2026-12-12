@@ -15,6 +15,7 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel
 from tokenizers.trainers import BpeTrainer
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.scheduler.admission import KVPagePoolExhausted
 from torad_tpu.scheduler.loop import (
     AsyncLiveTPUv3Scheduler,
@@ -78,7 +79,7 @@ class _FakeSession:
         self.prefill_pos: int = 0
 
 
-class _ScriptedEngine:
+class _ScriptedEngine(NoPrefillReservations):
     """Configurable CPU mock of `LiveTPUv3Engine` supporting DSpark bursts, plain decode, & chunked prefill."""
 
     def __init__(
@@ -1131,3 +1132,34 @@ def test_http_self_heals_compaction_overflow_and_advertises_landing_strip():
 
 
 
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_admission_charges_only_uncached_tokens_on_either_engine(paged):
+    class PartiallyCachedEngine(_ScriptedEngine):
+        def begin_prefill(self, sid, prompt_tokens, **options):
+            session = super().begin_prefill(sid, prompt_tokens, **options)
+            session.prefill_pos = 5
+            return session
+
+    gate = threading.Event()
+
+    class GatedScheduler(AsyncLiveTPUv3Scheduler):
+        def _run_loop(self):
+            gate.wait()
+            super()._run_loop()
+
+    engine = PartiallyCachedEngine()
+    if paged:
+        engine.free_unpinned_page_count = 32
+    sched = GatedScheduler(engine, _CountingVocabTokenizer(), use_dspark=False)
+    try:
+        sched.submit([2] * 12, max_tokens=1, temperature=0.0, top_p=1.0, tenant_id="tenant-b")
+        sched._admit_pending()
+        job, = sched._prefilling
+        assert job.cached_tokens == 5
+        assert sched._vtc.virtual_time(job.req.vtc_key) == 7
+    finally:
+        sched._stop_ev.set()
+        gate.set()
+        sched.stop()

@@ -15,6 +15,7 @@ from typing import Any, Optional
 from fastapi.testclient import TestClient
 import pytest
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.api import app as http_app
 from torad_tpu.models.inkling2_small.chat import END_SAMPLING
 from torad_tpu.engine.watchdog import SchedulerHangWatchdogV3
@@ -76,7 +77,7 @@ class _MiniSession:
     resumed_from_park: bool = False
 
 
-class _AccountingScriptedEngine:
+class _AccountingScriptedEngine(NoPrefillReservations):
     """CPU-only engine implementing sync DSpark + exact prefill/decode counters."""
 
     def __init__(

@@ -364,3 +364,32 @@ def test_corrupt_decode_row_cannot_chain_or_commit_speculative_state(monkeypatch
         _, _, dkv_out, emitted, _ = result
         np.testing.assert_array_equal(emitted, [-1, 3, 0])
         np.testing.assert_array_equal(dkv_out[0], [[0, 0], [1, 0], [0, 0]])
+
+
+@pytest.mark.parametrize("size", [1, 2])
+def test_prefill_progress_tracks_only_committed_state(engine, monkeypatch, size):
+    """An allocated drafter buffer alone doesn't mean the draft state was advanced."""
+    engine.dkv = object()
+    engine._dspark_commit_fn = None
+    engine._dspark_arrs = None
+    prompts = {"first": [3, 4], "second": [2, 5, 1]}
+    ids = list(prompts)[:size]
+    for sid in ids:
+        engine.open_session(sid).prefill_tokens = prompts[sid].copy()
+    calls = []
+
+    def forward(**kw):
+        calls.append(sum(kw["valid_batch"]))
+        return *_forward_outputs(len(kw["valid_batch"])), None
+
+    monkeypatch.setattr(engine, "_run_forward_raw", forward)
+    results = engine.prefill_batched_chunks(ids)
+
+    assert calls == [size]
+    assert results == [(len(prompts[sid]), 2) for sid in ids]
+    assert engine.total_prefill_tokens == sum(len(prompts[sid]) for sid in ids)
+    for sid in ids:
+        sess = engine.sessions[sid]
+        assert sess.prefill_pos == len(prompts[sid])
+        assert sess.dspark_pos == 0
+        assert sess.token_ids == prompts[sid] and not sess.prefill_tokens
