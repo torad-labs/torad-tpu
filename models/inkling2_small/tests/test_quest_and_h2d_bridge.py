@@ -174,6 +174,14 @@ def test_quest_page_reset_and_layer_block_table_selection():
     assert sel.shape == (1, 2)
     assert sel[0].tolist() == [1, 5]
 
+    # At a single compiled width, only rows whose cached context reaches the configured
+    # threshold may discard the anti-correlated page. A speculative tail cannot tip the decision.
+    mixed = jax.jit(lambda pos: select_layer_quest_block_tables_v3(
+        jnp.broadcast_to(q, (2, 2, 12, 8)), bounds, 0, jnp.tile(bt, (2, 1)), pos,
+        top_k_pages=2, min_context_tokens=4096,
+    ))(jnp.array([[4095, 4096], [4096, 4097]], dtype=jnp.int32))
+    assert [[page for page in row if page] for row in mixed.tolist()] == [[1, 9, 5], [1, 5]]
+
     # Resetting recycled page 5 restores (+inf, -inf) without touching page 1!
     bounds_reset = reset_quest_page_bounds_v3(bounds, [5, 0])
     assert bool(jnp.all(jnp.isposinf(bounds_reset.k_min[0, 5])))

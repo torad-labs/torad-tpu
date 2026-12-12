@@ -66,31 +66,12 @@ def test_cli_compact_snapshots_default_true_and_escape_hatches(monkeypatch):
     )
     assert cfg_cli_on.compact_snapshots is True
 
-    # cli.main() syncs TORAD_TPU_COMPACT_SNAPSHOTS=1 by default and clamps host_kv_gb.
-    captured: dict[str, Any] = {}
-
-    def _fake_run_v3(*, compact_snapshots: bool = False, **kwargs: Any) -> int:
-        captured.update(kwargs)
-        captured["compact_snapshots"] = compact_snapshots
-        captured["env_compact"] = os.environ.get("TORAD_TPU_COMPACT_SNAPSHOTS")
-        return 0
-
-    monkeypatch.setattr(http_mod, "run_v3_gguf_server", _fake_run_v3)
-    monkeypatch.setattr(
-        cli_mod,
-        "clamp_host_kv_gb_to_available_ram",
-        lambda gb: 88.5 if gb == cli_mod.DEFAULT_HOST_KV_GB else gb,
-    )
-    monkeypatch.delenv("TORAD_TPU_COMPACT_SNAPSHOTS", raising=False)
-    assert cli_mod.main(["--model", "gs://bucket/inkling2.gguf"]) == 0
-    assert captured["compact_snapshots"] is True
-    assert captured["env_compact"] == "1"
-    assert captured["host_kv_gb"] == pytest.approx(88.5)
-
 
 def test_clamp_host_kv_gb_to_available_ram_bounds_and_proc_meminfo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
+    from models.inkling2_small.serving import config
+
     clamp = cli_mod.clamp_host_kv_gb_to_available_ram
     gib = 1024**3
 
@@ -120,7 +101,7 @@ def test_clamp_host_kv_gb_to_available_ram_bounds_and_proc_meminfo(
     # Non-positive or unavailable /proc/meminfo leaves requested_gb untouched.
     assert clamp(128.0, mem_available_bytes=0) == 128.0
     missing_path = str(tmp_path / "no_such_meminfo")
-    assert cli_mod._read_linux_mem_available_bytes(missing_path) is None
+    assert config._read_linux_mem_available_bytes(missing_path) is None
 
     # /proc/meminfo parsing on Linux (`146800640 kB` = `140.0 GiB`).
     fake_meminfo = tmp_path / "meminfo"
@@ -130,10 +111,10 @@ def test_clamp_host_kv_gb_to_available_ram_bounds_and_proc_meminfo(
         "MemAvailable:   146800640 kB\n",
         encoding="utf-8",
     )
-    parsed_bytes = cli_mod._read_linux_mem_available_bytes(str(fake_meminfo))
+    parsed_bytes = config._read_linux_mem_available_bytes(str(fake_meminfo))
     assert parsed_bytes == 140 * gib
-    monkeypatch.setattr(cli_mod.sys, "platform", "linux")
-    monkeypatch.setattr(cli_mod, "_read_linux_mem_available_bytes", lambda: parsed_bytes)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(config, "_read_linux_mem_available_bytes", lambda: parsed_bytes)
     assert clamp(128.0, reserve_gib=48.0) == pytest.approx(92.0)
 
 

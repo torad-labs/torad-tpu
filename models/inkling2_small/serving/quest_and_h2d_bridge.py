@@ -345,6 +345,7 @@ def select_layer_quest_block_tables_v3(
     q_positions: jax.Array,       # (B, Q) int32
     *,
     top_k_pages: int,
+    min_context_tokens: int = 0,
     page_size: int = 1024,
     always_keep_sink_pages: int = 1,
 ) -> jax.Array:
@@ -362,7 +363,8 @@ def select_layer_quest_block_tables_v3(
     h_kv = int(bounds.k_min.shape[2])
     groups = h_q // h_kv
     q_gqa = q_for_far.reshape(bsz, q_len, h_kv, groups, head_dim)
-    num_far = global_num_far_pages_v3(jnp.min(q_positions, axis=1), page_size=page_size)
+    context = jnp.min(q_positions, axis=1)
+    num_far = global_num_far_pages_v3(context, page_size=page_size)
     ub = score_quest_far_pages_v3(
         q_gqa,
         bounds.k_min[layer_idx],
@@ -371,12 +373,21 @@ def select_layer_quest_block_tables_v3(
         num_far,
         always_keep_sink_pages=always_keep_sink_pages,
     )
-    return select_quest_topk_block_tables_v3(
+    selected = select_quest_topk_block_tables_v3(
         ub,
         block_tables,
         top_k_pages=top_k_pages,
         always_keep_sink_pages=always_keep_sink_pages,
     )
+    if min_context_tokens <= 0:
+        return selected
+
+    # One static width for the whole batch. Rows below the threshold retain all Far
+    # pages, not just the best K. Page zero is padding and is excluded by attention.
+    width = min(max_pages, max(top_k_pages, (min_context_tokens + page_size - 1) // page_size))
+    sparse = jnp.pad(selected, ((0, 0), (0, width - top_k_pages)))
+    dense = jnp.where(jnp.arange(width)[None, :] < num_far[:, None], block_tables[:, :width], 0)
+    return jnp.where(context[:, None] < min_context_tokens, dense, sparse)
 
 
 __all__ = [

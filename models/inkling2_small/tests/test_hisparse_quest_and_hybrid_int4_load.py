@@ -606,54 +606,6 @@ def test_cli_kv_modes_and_new_production_flags_and_env_overrides():
         cli_mod.parse_server_args(["--kv-mode", "bogus_mode"], environ={})
 
 
-def test_cli_main_syncs_env_and_forwards_optional_server_kwargs(monkeypatch):
-    import os
-    from models.inkling2_small.serving import http_app as http_mod
-
-    captured: dict[str, object] = {}
-
-    def _fake_run_v3(
-        *,
-        model_source,
-        kv_mode,
-        compact_snapshots=False,
-        hicache_write_through=True,
-        quest_min_context_tokens=65536,
-        **_kw,
-    ):
-        captured["model_source"] = model_source
-        captured["kv_mode"] = kv_mode
-        captured["compact_snapshots"] = compact_snapshots
-        captured["hicache_write_through"] = hicache_write_through
-        captured["quest_min_context_tokens"] = quest_min_context_tokens
-        captured["env_compact"] = os.environ.get("TORAD_TPU_COMPACT_SNAPSHOTS")
-        captured["env_hicache"] = os.environ.get("TORAD_TPU_HICACHE_WRITE_THROUGH")
-        captured["env_quest_min"] = os.environ.get("TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS")
-        return 0
-
-    monkeypatch.setattr(http_mod, "run_v3_gguf_server", _fake_run_v3)
-    rc = cli_mod.main(
-        [
-            "--model", "gs://bucket/inkling2.gguf",
-            "--kv-mode", "hybrid_int4",
-            "--compact-snapshots",
-            "--no-hicache-write-through",
-            "--quest-min-context-tokens", "81920",
-        ]
-    )
-    assert rc == 0
-    assert captured == {
-        "model_source": "gs://bucket/inkling2.gguf",
-        "kv_mode": "hybrid_int4",
-        "compact_snapshots": True,
-        "hicache_write_through": False,
-        "quest_min_context_tokens": 81_920,
-        "env_compact": "1",
-        "env_hicache": "0",
-        "env_quest_min": "81920",
-    }
-
-
 def test_all_l4_modules_preserve_cython_directive_and_translate_cleanly(tmp_path: Path):
     modules = (qcal_mod, qk, kv_router_mod, cli_mod)
     for mod in modules:

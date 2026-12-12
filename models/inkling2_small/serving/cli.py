@@ -9,76 +9,37 @@ disk, HTTPS (e.g. Cloudflare R2 `packs.torad.ai`), or GCS (`gs://`) into TPU HBM
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
-import json
-import math
 import os
-from pathlib import Path
 import shutil
-import sys
-from typing import Callable, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Mapping, Optional, Sequence
 
 from models.inkling2_small import format_version_string
-from models.inkling2_small.serving.compaction_guard import (
+from .compaction_guard import resolve_advertised_context
+from .config import (
     DEFAULT_ADVERTISED_CONTEXT,
-    DEFAULT_PHYSICAL_MAX_CONTEXT,
-    resolve_advertised_context,
+    DEFAULT_COMPACT_SNAPSHOTS,
+    DEFAULT_COMPILE_CACHE_DIR,
+    DEFAULT_DRAFT_DEPTH,
+    DEFAULT_GLOBAL_KV_PAGES,
+    DEFAULT_HICACHE_WRITE_THROUGH,
+    DEFAULT_HOST,
+    DEFAULT_HOST_KV_GB,
+    DEFAULT_IDLE_OFFLOAD_TTL_S,
+    DEFAULT_KV_DISK_GB,
+    DEFAULT_MAX_BATCH_SIZE,
+    DEFAULT_MAX_CONTEXT,
+    DEFAULT_MODEL_ID,
+    DEFAULT_PORT,
+    DEFAULT_QUEST_MIN_CONTEXT_TOKENS,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_P,
+    KV_MODES,
+    KV_MODE_CLI_CHOICES,
+    ServerConfig,
+    _env_bool,
+    clamp_host_kv_gb_to_available_ram,
+    resolve_kv_mode,
 )
-
-KV_MODES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4", "k8v4_for")
-KV_MODE_CLI_CHOICES: Tuple[str, ...] = ("int8", "int4", "hybrid_int4", "k8v4_for", "auto")
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8090
-DEFAULT_MAX_CONTEXT = DEFAULT_PHYSICAL_MAX_CONTEXT  # 432 * 1024 = 442,368 (+32K compaction headroom above 400K)
-DEFAULT_MAX_BATCH_SIZE = 32
-DEFAULT_GLOBAL_KV_PAGES = 1280
-DEFAULT_DRAFT_DEPTH = 7
-DEFAULT_IDLE_OFFLOAD_TTL_S = 1800.0  # 30 minutes
-DEFAULT_HOST_KV_GB = 224.0
-DEFAULT_KV_DISK_GB = 256.0
-DEFAULT_MODEL_ID = "inkling-2-small"
-DEFAULT_COMPACT_SNAPSHOTS = True
-DEFAULT_HICACHE_WRITE_THROUGH = True
-DEFAULT_QUEST_MIN_CONTEXT_TOKENS = 65_536
-DEFAULT_HOST_RAM_RESERVE_GIB = 48.0
-_MIN_CLAMPED_HOST_KV_GB = 8.0
-_MIN_HOST_RAM_FOR_AUTO_CLAMP_GIB = 64.0
-
-_AUTO_HYBRID_MIN_BATCH = 12
-_AUTO_HYBRID_MIN_CONTEXT = 131_072
-
-
-@dataclass(frozen=True)
-class ServerConfig:
-    """Resolved CLI + environment configuration for `torad-tpu-serve`."""
-
-    host: str = DEFAULT_HOST
-    port: int = DEFAULT_PORT
-    model: Optional[str] = None
-    tokenizer: Optional[str] = None
-    dspark: Optional[str] = None
-    draft_depth: int = DEFAULT_DRAFT_DEPTH
-    kv_mode: str = "int8"
-    max_context: int = DEFAULT_MAX_CONTEXT
-    advertised_context: int = DEFAULT_ADVERTISED_CONTEXT
-    max_batch_size: int = DEFAULT_MAX_BATCH_SIZE
-    global_kv_pages: int = DEFAULT_GLOBAL_KV_PAGES
-    system_prefix_file: Optional[str] = None
-    api_key: Optional[str] = None
-    model_id: str = DEFAULT_MODEL_ID
-    log_level: str = "info"
-    idle_offload_ttl_s: float = DEFAULT_IDLE_OFFLOAD_TTL_S
-    host_kv_gb: float = DEFAULT_HOST_KV_GB
-    kv_disk_cache_dir: Optional[str] = None
-    kv_disk_gb: float = DEFAULT_KV_DISK_GB
-    quest_topk_pages: int = 0
-    export_checkpoint: Optional[str] = None
-    mmproj: Optional[str] = None
-    disable_mmproj: bool = False
-    batch_draft_depths: Optional[str] = None
-    compact_snapshots: bool = DEFAULT_COMPACT_SNAPSHOTS
-    hicache_write_through: bool = DEFAULT_HICACHE_WRITE_THROUGH
-    quest_min_context_tokens: int = DEFAULT_QUEST_MIN_CONTEXT_TOKENS
 
 
 def _env_int(env: Mapping[str, str], name: str, default: int) -> int:
@@ -93,128 +54,6 @@ def _env_float(env: Mapping[str, str], name: str, default: float) -> float:
     if raw is None or raw.strip() == "":
         return default
     return float(raw.strip())
-
-
-def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
-    raw = env.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    norm = raw.strip().lower()
-    if norm in ("1", "true", "yes", "on"):
-        return True
-    if norm in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{name} must be a boolean value (0/1/true/false/yes/no/on/off), got {raw!r}")
-
-
-def _read_linux_mem_available_bytes(meminfo_path: str = "/proc/meminfo") -> Optional[int]:
-    """Read Linux `MemAvailable` from `/proc/meminfo` in bytes, or return `None` when unavailable."""
-    try:
-        with open(meminfo_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        kib = int(parts[1])
-                        if kib > 0:
-                            return kib * 1024
-    except (OSError, ValueError):
-        return None
-    return None
-
-
-def clamp_host_kv_gb_to_available_ram(
-    requested_gb: float,
-    *,
-    mem_available_bytes: int | None = None,
-    reserve_gib: float = DEFAULT_HOST_RAM_RESERVE_GIB,
-) -> float:
-    """Clamp `requested_gb` on large-RAM hosts (`>= 64 GiB` available) to leave `reserve_gib` headroom.
-
-    Reads `/proc/meminfo` `MemAvailable` on Linux when `mem_available_bytes` is `None`. Returns
-    `requested_gb` unchanged when disabled (`<= 0`), when `/proc/meminfo` is unavailable, or when
-    available RAM is `< 64 GiB` (so 16-32 GB laptops and CI hosts are unaffected).
-    """
-    req = float(requested_gb)
-    if req <= 0.0 or not math.isfinite(req):
-        return req
-    avail_bytes: Optional[int]
-    if mem_available_bytes is None:
-        if not sys.platform.startswith("linux"):
-            return req
-        avail_bytes = _read_linux_mem_available_bytes()
-    else:
-        avail_bytes = int(mem_available_bytes)
-    if avail_bytes is None or avail_bytes <= 0:
-        return req
-    avail_gib = avail_bytes / float(1024**3)
-    if avail_gib < _MIN_HOST_RAM_FOR_AUTO_CLAMP_GIB:
-        return req
-    raw_cap = max(_MIN_CLAMPED_HOST_KV_GB, avail_gib - float(reserve_gib))
-    if req <= raw_cap:
-        return req
-    clamped = round(raw_cap, 2)
-    if clamped >= req:
-        return req
-    print(
-        f"[torad-tpu-serve] Clamping --host-kv-gb from {req:.2f} GiB to {clamped:.2f} GiB "
-        f"(MemAvailable={avail_gib:.1f} GiB, reserve={float(reserve_gib):.1f} GiB) to prevent Host RAM OOM.",
-        file=sys.stderr,
-        flush=True,
-    )
-    return clamped
-
-
-def _is_mixed_w3w4_model_source(model: Optional[str]) -> bool:
-    if not model:
-        return False
-    raw = str(model).strip()
-    if not raw:
-        return False
-    low = raw.lower().rstrip("/")
-    if low.endswith(".gguf"):
-        return False
-    if not low.startswith(("http://", "https://", "gs://", "s3://")):
-        manifest_path = Path(raw) / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if isinstance(doc, Mapping):
-                    return str(doc.get("moe_sharding") or "").strip().lower() == "mixed_w3w4_tp4"
-            except Exception:
-                pass
-    tail = low.rsplit("/", 1)[-1].split("?", 1)[0]
-    return any(tok in tail for tok in ("mixed-w3w4", "mixed_w3w4", "w3w4", "odd4"))
-
-
-def resolve_kv_mode(
-    raw_mode: str,
-    *,
-    max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
-    max_context: int = DEFAULT_MAX_CONTEXT,
-    model: Optional[str] = None,
-) -> str:
-    """Validate and resolve `--kv-mode` (`int8`, `int4`, `hybrid_int4`, `k8v4_for`, or `auto`).
-
-    When `'auto'` is passed:
-      - Selects `'k8v4_for'` for Mixed W3/W4 (`odd4`) long-context serving (`20` hot 400K HBM3
-        seats + `40` warm DDR5 400K seats = `60` total 400K sessions on `v5p-8`).
-      - Selects `'hybrid_int4'` for GGUF / W4 high-concurrency long-context serving
-        (`max_batch_size >= 12` and `max_context >= 131,072`).
-      - Selects `'int8'` otherwise.
-    """
-    norm = str(raw_mode).strip().lower()
-    if norm in KV_MODES:
-        return norm
-    if norm == "auto":
-        if int(max_batch_size) >= _AUTO_HYBRID_MIN_BATCH and int(max_context) >= _AUTO_HYBRID_MIN_CONTEXT:
-            if _is_mixed_w3w4_model_source(model):
-                return "k8v4_for"
-            return "hybrid_int4"
-        return "int8"
-    raise ValueError(
-        f"Unsupported --kv-mode={raw_mode!r}; supported modes are {KV_MODES} (or 'auto')."
-    )
 
 
 def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.ArgumentParser:
@@ -245,8 +84,11 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         default=_env_int(env, "TORAD_TPU_PORT", DEFAULT_PORT),
         help=f"Bind TCP port (env TORAD_TPU_PORT, default {DEFAULT_PORT}).",
     )
-    parser.add_argument(
-        "--model",
+    source = parser.add_mutually_exclusive_group()
+    parser.set_defaults(checkpoint_from_env=env.get("TORAD_TPU_CHECKPOINT_URL"))
+    source.add_argument("--checkpoint-url", help="Load a sharded checkpoint without probing its format.")
+    source.add_argument(
+        "--model", "--main-url",
         default=env.get("TORAD_TPU_MODEL") or None,
         help=(
             "Path, HTTPS URL, or gs:// URI to Inkling 2 Small .gguf weights or a pre-quantized "
@@ -254,12 +96,12 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         ),
     )
     parser.add_argument(
-        "--tokenizer",
+        "--tokenizer", "--tokenizer-url",
         default=env.get("TORAD_TPU_TOKENIZER") or None,
         help="Path, HTTPS URL, or gs:// URI to tokenizer.json (env TORAD_TPU_TOKENIZER).",
     )
     parser.add_argument(
-        "--dspark",
+        "--dspark", "--dspark-url",
         default=env.get("TORAD_TPU_DSPARK") or None,
         help="Optional path, HTTPS URL, or gs:// URI to Tuned DSpark .gguf drafter (env TORAD_TPU_DSPARK).",
     )
@@ -274,15 +116,14 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         ),
     )
     parser.add_argument(
-        "--kv-mode",
+        "--kv-mode", "--kv-dtype",
         dest="kv_mode",
-        default=env.get("TORAD_TPU_KV_MODE") or "int8",
+        default=env.get("TORAD_TPU_KV_MODE") or None,
         help=(
             f"Global KV cache precision/layout mode {KV_MODES} or 'auto' "
-            f"(env TORAD_TPU_KV_MODE, default 'int8'; 'hybrid_int4' saves ~38-45%% KV HBM "
-            f"with an exact 2048-token INT8 Near ring + FWHT-INT4 Far pages for ~1.6-1.8x "
-            f"more resident pages on v5p-8; 'auto' picks 'hybrid_int4' when "
-            f"--max-batch-size >= {_AUTO_HYBRID_MIN_BATCH} and --max-context >= {_AUTO_HYBRID_MIN_CONTEXT})."
+            "(env TORAD_TPU_KV_MODE). Omitted: int8, or auto for mixed W3/W4. "
+            "Auto selects k8v4_for (mixed) or hybrid_int4 (other) for long contexts "
+            "and large batches, otherwise int8."
         ),
     )
     parser.add_argument(
@@ -316,9 +157,9 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--global-kv-pages",
         dest="global_kv_pages",
         type=int,
-        default=_env_int(env, "TORAD_TPU_GLOBAL_KV_PAGES", DEFAULT_GLOBAL_KV_PAGES),
+        default=_env_int(env, "TORAD_TPU_GLOBAL_KV_PAGES", ServerConfig.global_kv_pages),
         help=(
-            "1024-token global KV pages per chip; default 1280 auto-sizes upward from free TPU HBM3 "
+            "1024-token global KV pages per chip; 0 (default) auto-sizes from free TPU HBM3 "
             "(env TORAD_TPU_GLOBAL_KV_PAGES)."
         ),
     )
@@ -439,7 +280,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
     parser.add_argument(
         "--batch-draft-depths",
         dest="batch_draft_depths",
-        default=env.get("TORAD_TPU_BATCH_DRAFT_DEPTHS") or None,
+        default=env.get("TORAD_TPU_BATCH_DRAFT_DEPTHS") or env.get("TORAD_BATCH_DRAFT_DEPTHS") or None,
         help=(
             "Optional comma-separated batch_bucket:draft_k overrides, e.g. "
             "'1:7,2:7,4:7,8:3,16:3,32:2' (env TORAD_TPU_BATCH_DRAFT_DEPTHS)."
@@ -464,6 +305,15 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         choices=("critical", "error", "warning", "info", "debug"),
         help="Uvicorn log level (default 'info').",
     )
+    parser.add_argument("--no-dspark", action="store_true", help="Disable the drafter (equivalent to --draft-depth 0).")
+    parser.add_argument("--default-temperature", type=float, default=DEFAULT_TEMPERATURE)
+    parser.add_argument("--default-top-p", type=float, default=DEFAULT_TOP_P)
+    parser.add_argument(
+        "--compile-cache-dir", default=env.get("TORAD_TPU_COMPILE_CACHE_DIR", DEFAULT_COMPILE_CACHE_DIR),
+        help="Persistent JAX compilation cache directory; pass 'none' to disable.",
+    )
+    parser.add_argument("--verify-export", action="store_true",
+                        help="Reload the exported GGUF checkpoint and verify weight digests before serving.")
     return parser
 
 
@@ -475,86 +325,40 @@ def parse_server_args(
     """Parse CLI arguments + environment overrides into a validated `ServerConfig`."""
     parser = build_arg_parser(environ=environ)
     ns = parser.parse_args(list(argv) if argv is not None else None)
-    if ns.port < 0 or ns.port > 65535:
-        raise ValueError(f"--port must be in [0, 65535], got {ns.port}")
-    if ns.max_context <= 0:
-        raise ValueError(f"--max-context must be positive, got {ns.max_context}")
+    return server_config_from_args(ns)
+
+
+def server_config_from_args(ns: argparse.Namespace) -> ServerConfig:
+    """Resolve CLI defaults and explicit overrides before opening a model or TPU."""
     if ns.advertised_context < 0:
         raise ValueError(f"--advertised-context must be >= 0, got {ns.advertised_context}")
-    resolved_advertised = resolve_advertised_context(
-        int(ns.max_context),
-        int(ns.advertised_context) if int(ns.advertised_context) > 0 else None,
-    )
-    if ns.max_batch_size <= 0:
-        raise ValueError(f"--max-batch-size must be positive, got {ns.max_batch_size}")
-    if ns.draft_depth < 0 or ns.draft_depth > 15:
-        raise ValueError(f"--draft-depth must be in [0, 15], got {ns.draft_depth}")
-    raw_argv = list(argv) if argv is not None else sys.argv[1:]
-    env_map = os.environ if environ is None else environ
-    kv_mode_explicit = bool(env_map.get("TORAD_TPU_KV_MODE")) or any(
-        a == "--kv-mode" or a.startswith("--kv-mode=") for a in raw_argv
-    )
-    eff_kv_arg = (
-        "auto"
-        if (not kv_mode_explicit and _is_mixed_w3w4_model_source(ns.model))
-        else ns.kv_mode
-    )
-    resolved_kv_mode = resolve_kv_mode(
-        eff_kv_arg,
-        max_batch_size=int(ns.max_batch_size),
-        max_context=int(ns.max_context),
-        model=ns.model,
-    )
-
-    if int(ns.quest_min_context_tokens) < 0:
-        raise ValueError(
-            f"--quest-min-context-tokens must be >= 0, got {ns.quest_min_context_tokens}"
-        )
-
-    idle_ttl = float(ns.idle_offload_ttl_s)
-    if not math.isfinite(idle_ttl):
-        raise ValueError(
-            f"--idle-offload-ttl-seconds must be finite, got {ns.idle_offload_ttl_s!r}"
-        )
-    host_kv_gb = float(ns.host_kv_gb)
-    if not math.isfinite(host_kv_gb) or host_kv_gb < 0.0:
-        raise ValueError(
-            f"--host-kv-gb must be a finite number >= 0, got {ns.host_kv_gb!r}"
-        )
-    kv_disk_gb = float(ns.kv_disk_gb)
-    if not math.isfinite(kv_disk_gb) or kv_disk_gb <= 0.0:
-        raise ValueError(
-            f"--kv-disk-gb must be a finite positive number, got {ns.kv_disk_gb!r}"
-        )
-
+    checkpoint = ns.checkpoint_url or (ns.checkpoint_from_env if not ns.model else None)
+    model = checkpoint or ns.model
+    depth = 0 if ns.no_dspark else ns.draft_depth
+    batch_depths = None
+    if ns.batch_draft_depths:
+        from .warmup_planner import parse_batch_draft_depths
+        batch_depths = parse_batch_draft_depths(ns.batch_draft_depths, max_draft_depth=depth)
     return ServerConfig(
-        host=str(ns.host),
-        port=int(ns.port),
-        model=ns.model,
-        tokenizer=ns.tokenizer,
-        dspark=ns.dspark,
-        draft_depth=int(ns.draft_depth),
-        kv_mode=resolved_kv_mode,
-        max_context=int(ns.max_context),
-        advertised_context=resolved_advertised,
-        max_batch_size=int(ns.max_batch_size),
-        global_kv_pages=int(ns.global_kv_pages),
-        system_prefix_file=ns.system_prefix_file,
-        api_key=ns.api_key if ns.api_key else None,
-        model_id=str(ns.model_id),
-        log_level=str(ns.log_level),
-        idle_offload_ttl_s=idle_ttl,
-        host_kv_gb=host_kv_gb,
-        kv_disk_cache_dir=ns.kv_disk_cache_dir if ns.kv_disk_cache_dir else None,
-        kv_disk_gb=max(0.1, kv_disk_gb),
-        quest_topk_pages=max(0, int(ns.quest_topk_pages)),
-        export_checkpoint=ns.export_checkpoint if ns.export_checkpoint else None,
-        mmproj=ns.mmproj if ns.mmproj else None,
-        disable_mmproj=bool(ns.disable_mmproj),
-        batch_draft_depths=ns.batch_draft_depths if ns.batch_draft_depths else None,
-        compact_snapshots=bool(ns.compact_snapshots),
-        hicache_write_through=bool(ns.hicache_write_through),
-        quest_min_context_tokens=int(ns.quest_min_context_tokens),
+        host=ns.host, port=ns.port, model=model, tokenizer=ns.tokenizer,
+        sharded_checkpoint=bool(checkpoint),
+        dspark=None if depth == 0 else ns.dspark, draft_depth=depth,
+        kv_mode=resolve_kv_mode(ns.kv_mode, max_batch_size=ns.max_batch_size,
+                                max_context=ns.max_context, model=model),
+        max_context=ns.max_context,
+        advertised_context=resolve_advertised_context(ns.max_context, ns.advertised_context),
+        max_batch_size=ns.max_batch_size, global_kv_pages=ns.global_kv_pages,
+        system_prefix_file=ns.system_prefix_file, api_key=ns.api_key or None,
+        model_id=ns.model_id, log_level=ns.log_level, idle_offload_ttl_s=ns.idle_offload_ttl_s,
+        host_kv_gb=ns.host_kv_gb, kv_disk_cache_dir=ns.kv_disk_cache_dir or None,
+        kv_disk_gb=ns.kv_disk_gb, quest_topk_pages=max(0, ns.quest_topk_pages),
+        export_checkpoint=ns.export_checkpoint or None, verify_export=ns.verify_export,
+        mmproj=ns.mmproj or None, disable_mmproj=ns.disable_mmproj,
+        batch_draft_depths=batch_depths, compact_snapshots=ns.compact_snapshots,
+        hicache_write_through=ns.hicache_write_through,
+        quest_min_context_tokens=ns.quest_min_context_tokens,
+        default_temperature=ns.default_temperature, default_top_p=ns.default_top_p,
+        compile_cache_dir=ns.compile_cache_dir,
     )
 
 
@@ -639,61 +443,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if is_ops_subcommand(eff_argv):
         return run_fleet_ops_command(eff_argv)
 
-    from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
+    from .startup import run_server
 
-    ensure_v5p_libtpu_flags()
-    config = parse_server_args(argv)
-    if not config.model:
-        raise ValueError("--model (or TORAD_TPU_MODEL) is required to start torad-tpu-serve.")
-
-    os.environ["TORAD_TPU_COMPACT_SNAPSHOTS"] = "1" if config.compact_snapshots else "0"
-    os.environ["TORAD_TPU_HICACHE_WRITE_THROUGH"] = "1" if config.hicache_write_through else "0"
-    os.environ["TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS"] = str(config.quest_min_context_tokens)
-
-    import inspect
-    from models.inkling2_small.serving.http_app import run_v3_gguf_server
-
-    extra_kw = {}
-    sig_params = inspect.signature(run_v3_gguf_server).parameters
-    if "mmproj_source" in sig_params:
-        extra_kw["mmproj_source"] = config.mmproj
-    if "disable_mmproj" in sig_params:
-        extra_kw["disable_mmproj"] = config.disable_mmproj
-    if "batch_draft_depths" in sig_params:
-        extra_kw["batch_draft_depths"] = config.batch_draft_depths
-    if "compact_snapshots" in sig_params:
-        extra_kw["compact_snapshots"] = config.compact_snapshots
-    if "hicache_write_through" in sig_params:
-        extra_kw["hicache_write_through"] = config.hicache_write_through
-    if "quest_min_context_tokens" in sig_params:
-        extra_kw["quest_min_context_tokens"] = config.quest_min_context_tokens
-
-    eff_host_kv_gb = clamp_host_kv_gb_to_available_ram(config.host_kv_gb)
-
-    return run_v3_gguf_server(
-        model_source=config.model,
-        tokenizer_source=config.tokenizer,
-        dspark_source=config.dspark,
-        host=config.host,
-        port=config.port,
-        model_id=config.model_id,
-        max_context=config.max_context,
-        advertised_context=config.advertised_context,
-        max_batch_size=config.max_batch_size,
-        global_kv_pages=config.global_kv_pages,
-        kv_mode=config.kv_mode,
-        api_key=config.api_key,
-        log_level=config.log_level,
-        draft_depth=config.draft_depth,
-        idle_offload_ttl_s=config.idle_offload_ttl_s,
-        host_kv_gb=eff_host_kv_gb,
-        kv_disk_cache_dir=config.kv_disk_cache_dir,
-        kv_disk_gb=config.kv_disk_gb,
-        system_prefix_file=config.system_prefix_file,
-        quest_topk_pages=config.quest_topk_pages,
-        export_checkpoint=config.export_checkpoint,
-        **extra_kw,
-    )
+    return run_server(parse_server_args(eff_argv))
 
 
 __all__ = [
@@ -718,6 +470,7 @@ __all__ = [
     "main",
     "parse_server_args",
     "resolve_kv_mode",
+    "server_config_from_args",
 ]
 
 

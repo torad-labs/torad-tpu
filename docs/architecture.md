@@ -19,6 +19,14 @@ LiveTPUv3Engine (4-chip TPU v5p-8, TP=4 / EP=4, native bf16 ICI all-reduce)
   └──  3-Tier KV Hierarchy                ──► HBM3 (6,912 pages) <-> Host DDR5 (224 GiB) <-> Optional NVMe
 ```
 
+## Startup
+
+The source launcher and packaged CLI use [one parser](../models/inkling2_small/serving/cli.py)
+and a validated [ServerConfig](../models/inkling2_small/serving/config.py).
+[Startup](../models/inkling2_small/serving/startup.py) sets TPU flags before importing JAX,
+loads the model and vision projection before sizing KV, warms the engine, and starts the HTTP service.
+Source benchmarks reuse that runtime rather than constructing another engine.
+
 ## Core Subsystems
 
 ### 1. Mixed W3/W4 Odd-INT4 (`odd4_u32`) MoE Kernels
@@ -41,4 +49,4 @@ LiveTPUv3Engine (4-chip TPU v5p-8, TP=4 / EP=4, native bf16 ICI all-reduce)
 - **3-tier KV lifecycle**: Leaf-first SHA-256 1024-token page prefix cache in HBM3, asynchronous write-through & 30-minute idle offload to Host DDR5 (`--host-kv-gb`, default `224 GiB`), and optional Tier-3 NVMe spill (`--kv-disk-cache-dir`).
 
 ### 5. Source-Free Binary Packaging (`torad-tpu-serve`)
-- [scripts/build_binary.py](../scripts/build_binary.py) compiles all 151 runtime modules via Cython + `gcc -O3 -shared -fPIC` + `strip`, embeds `libpython3.12` in a native ELF launcher with baked `v5p` `LIBTPU_INIT_ARGS`, bundles `GLIBC <= 2.35` wheels, and emits deterministic tarballs + `SHA256SUMS`.
+- [scripts/build_binary.py](../scripts/build_binary.py) compiles the runtime modules via Cython + `gcc -O3 -shared -fPIC` + `strip`, embeds `libpython3.12` in a native ELF launcher with baked `v5p` `LIBTPU_INIT_ARGS`, bundles `GLIBC <= 2.35` wheels, and emits deterministic tarballs + `SHA256SUMS`.
