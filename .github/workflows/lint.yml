@@ -37,7 +37,7 @@ jobs:
       - name: Ruff syntax & undefined-name check + Markdown/YAML/TOML validation
         run: |
           python -m pip install --quiet "ruff>=0.8" pyyaml
-          ruff check --select=E9,F63,F7,F82 models scripts examples harness
+          ruff check --select=E9,F63,F7,F82 src tests tools benchmarks scripts examples
           python - << 'PY'
           import textwrap
           code = textwrap.dedent("""
@@ -53,8 +53,10 @@ jobs:
           md_files = [
               *sorted(pathlib.Path(".").glob("*.md")),
               *sorted(pathlib.Path("docs").glob("*.md")),
-              pathlib.Path("examples/README.md"),
-              pathlib.Path("scripts/README.md"),
+              *(readme for readme in map(pathlib.Path, (
+                  "examples/README.md", "scripts/README.md", "tools/README.md",
+                  "benchmarks/README.md", "deploy/README.md",
+              )) if readme.exists()),
           ]
           for mf in md_files:
               txt = mf.read_text(encoding="utf-8")

@@ -24,7 +24,7 @@ Conversion runs in two stages on a 4-chip Cloud TPU `v5p-8` and writes directly 
 export BUCKET="gs://your-regional-bucket"
 export BASE_CKPT="$BUCKET/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-w4a8"
 
-~/tpu_venv/bin/python -u scripts/quantize_safetensors_to_tpu.py \
+~/tpu_venv/bin/python -u tools/quantize_safetensors_to_tpu.py \
   --stock \
   --dest "$BASE_CKPT" \
   --http-workers 48 \
@@ -38,7 +38,7 @@ Use `--source <hf_repo@rev | local_dir | gs://prefix>` (and optional `--dspark-u
 ```bash
 export OUT_CKPT="$BUCKET/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k"
 
-~/tpu_venv/bin/python -u scripts/calibrate_and_export_mixed_w3w4_cptq.py \
+~/tpu_venv/bin/python -u tools/calibrate_and_export_mixed_w3w4_cptq.py \
   --base-ckpt "$BASE_CKPT" \
   --out-ckpt "$OUT_CKPT" \
   --out-calib-archive /tmp/cptq_p1_calib_200k_400k.npz \

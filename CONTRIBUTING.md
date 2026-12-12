@@ -14,23 +14,23 @@ uv pip install -e ".[dev,build]"
 
 ## Running Tests Locally (CPU / Pallas Interpret Mode)
 
-Every serving, loader, and kernel parity test runs without TPU hardware using JAX CPU + Pallas `interpret=True`.
+Serving, loader, and interpret-mode checks run on the CPU. TPU lowering, AOT compilation, and real-silicon tests need their own backend. The flags below target x86-64; omit the AVX option on Arm.
 
 ```bash
 # Permanent fast-path & invariant gate
 JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" \
-  pytest -q models/inkling2_small/tests/test_permanent_fast_path_invariants.py
+  pytest -q tests/test_permanent_fast_path_invariants.py
 
 # 4-device CPU TP4/EP4 loader & Odd-INT4 tests
 JAX_PLATFORMS=cpu XLA_FLAGS="--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX" \
-  pytest -q models/inkling2_small/tests/test_safetensors_stream_loader.py \
-            models/inkling2_small/tests/test_w3a8_odd4_fused.py \
+  pytest -q tests/test_safetensors_stream_loader.py \
+            tests/test_w3a8_odd4_fused.py \
             -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
 
-# Full CPU suite (matches GitHub Actions Serving CI)
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" \
-  pytest -q models/inkling2_small/tests/ \
-  --ignore=models/inkling2_small/tests/test_real_silicon_stack.py \
+# CPU suite (CI splits this by device count and runs the soak separately)
+JAX_PLATFORMS=cpu XLA_FLAGS="--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX" \
+  pytest -q tests/ \
+  --ignore=tests/test_real_silicon_stack.py \
   -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
 ```
 
@@ -38,23 +38,20 @@ JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" \
 
 ### Cython Compile Check
 
-If you touch `models/inkling2_small/` or `scripts/build_binary.py`, confirm Cython compiles cleanly (matching `Serving CI`):
+If you touch `src/torad_tpu/` or `tools/build_binary.py`, confirm Cython compiles cleanly (matching `Serving CI`):
 
 ```bash
-cython -3 -X annotation_typing=False --fast-fail \
-  models/inkling2_small/spec.py \
-  models/inkling2_small/kernels/*.py \
-  models/inkling2_small/vision/*.py \
-  models/inkling2_small/loader/*.py \
-  models/inkling2_small/serving/*.py \
-  scripts/build_binary.py
+stage_dir="$(mktemp -d)"
+cp -R src "$stage_dir/"
+find "$stage_dir/src/torad_tpu" -name '*.py' -print0 |
+  xargs -0 cython -3 -X annotation_typing=False,binding=True,embedsignature=False --fast-fail
 ```
 
 ## Engineering Bar
 
 - **No silent fallbacks to generic XLA** on reachable serving shapes: `test_permanent_fast_path_invariants.py` enforces zero live XLA compilation under `_exec_lock` and fused Pallas dispatch across decode and prefill buckets.
 - **No greedy-only kernel/serving benchmarks**: report real-silicon TPU `v5p-8` numbers at `temperature=1.0, top_p=1.0` with exact hardware, commit SHA, and checkpoint provenance.
-- **Ubuntu 22.04 binary compatibility**: changes to `scripts/build_binary.py` or bundled wheels must preserve `GLIBC <= 2.35` on Linux `x86_64`.
+- **Ubuntu 22.04 binary compatibility**: changes to `tools/build_binary.py` or bundled wheels must preserve `GLIBC <= 2.35` on Linux `x86_64`.
 
 ## Pull Requests
 

@@ -114,13 +114,16 @@ The MoE prologue quantizer is **ON by default** across silicon-verified TP=4 sha
 
 ## Development & Source Commands
 
+The installable runtime lives under [src/torad_tpu](src/torad_tpu). Start with the
+[architecture map](docs/architecture.md#where-to-make-a-change) or the [test guide](CONTRIBUTING.md).
+Fleet operations now run from the checkout with `python -m tools.fleet`, not the server binary.
+
 ```bash
 # Install editable with dev & build tools
 uv pip install -e ".[dev,build]"
 
-# Run CPU/interpret unit test suite (3,528 tests in Serving CI)
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" pytest -q models/inkling2_small/tests/ \
-  --ignore=models/inkling2_small/tests/test_real_silicon_stack.py
+# Run the CPU fast-path tests (omit the AVX flag on Arm)
+JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" pytest -q tests/test_permanent_fast_path_invariants.py
 
 # Serve directly from source with the same flags and defaults as torad-tpu-serve
 python -u scripts/serve.py \
@@ -129,7 +132,7 @@ python -u scripts/serve.py \
   --kv-mode k8v4_for --max-context 442368 --max-batch-size 32 --draft-depth 7
 
 # Build source-free Linux x86_64 bundle (0 .py / .c / .pyc files; build on Ubuntu 22.04 for GLIBC <= 2.35)
-JAX_PLATFORMS=cpu python scripts/build_binary.py --out-dir dist --jobs 8
+JAX_PLATFORMS=cpu python tools/build_binary.py --out-dir dist --jobs 8
 ```
 
 For real multi-turn coding replays, see [scripts/claude_code_replay_inputs/README.md](scripts/claude_code_replay_inputs/README.md).

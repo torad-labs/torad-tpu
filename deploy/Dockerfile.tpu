@@ -2,7 +2,7 @@
 # Multi-stage Ubuntu 22.04 image for 4-chip Cloud TPU v5p-8 serving (`torad-tpu-serve`).
 #
 # Build:
-#   docker build -f deploy/Dockerfile.tpu -t torad-tpu-serve:latest .
+#   docker build -f deploy/Dockerfile.tpu --build-arg TORAD_TPU_BUILD_SHA="$(git rev-parse --short=7 HEAD)" -t torad-tpu-serve:latest .
 #
 # Run on a Cloud TPU v5p-8 VM:
 #   sudo sysctl -w vm.max_map_count=4194304
@@ -15,7 +15,7 @@ FROM --platform=linux/amd64 ubuntu:22.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends gcc libc6-dev binutils curl ca-certificates git \
+    && apt-get install -y -qq --no-install-recommends gcc libc6-dev binutils curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -25,9 +25,10 @@ RUN uv venv --python 3.12 /opt/bvenv \
     && uv pip install --python /opt/bvenv/bin/python cython pip setuptools wheel numpy
 
 WORKDIR /src
-COPY . /src
+COPY src/torad_tpu/ ./src/torad_tpu/
+COPY tools/build_binary.py ./tools/build_binary.py
 ARG TORAD_TPU_BUILD_SHA=""
-RUN TORAD_TPU_BUILD_SHA="${TORAD_TPU_BUILD_SHA}" /opt/bvenv/bin/python scripts/build_binary.py \
+RUN TORAD_TPU_BUILD_SHA="${TORAD_TPU_BUILD_SHA}" /opt/bvenv/bin/python tools/build_binary.py \
     --out-dir /out --skip-tarball --jobs "$(nproc)"
 
 
