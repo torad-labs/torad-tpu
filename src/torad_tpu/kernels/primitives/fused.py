@@ -1717,7 +1717,7 @@ def dspark_paged_two_way_attn_v3(
     Merges all three branches via exact FP32 online softmax. Accepts either 4D `(num_pages, H_kv, P, D)`
     or 5D `(1, num_pages, H_kv, P, D)` paged INT8 pools (with matching `(..., H_kv, 8, P)` `bf16` scales).
     """
-    from torad_tpu.kernels.attention.dispatch import (
+    from torad_tpu.kernels.attention.far import (
         blockspec_far_splitk_pallas,
         blockspec_shared_prefix_splitk_pallas,
     )

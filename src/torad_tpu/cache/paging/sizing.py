@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Any, Optional, Sequence
 from torad_tpu.config.cache import DEFAULT_GLOBAL_KV_PAGES
 from torad_tpu.config.engine import DEFAULT_MAX_BATCH_SIZE
-from torad_tpu.kernels.quantization.kv_layout import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.models.inkling2_small.config import HEAD_DIM, HIDDEN_SIZE
 
 

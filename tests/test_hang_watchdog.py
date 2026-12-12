@@ -189,7 +189,7 @@ def test_prefill_hang_is_detected_after_only_request_leaves_queue(running_schedu
     watchdog = SchedulerHangWatchdogV3(environ={}, clock_fn=clock, prefill_stall_s=10, dump_stream=io.StringIO())
 
     class BlockedPrefill(_ScriptedEngine):
-        def begin_prefill(self, sid, prompt_tokens):
+        def begin_prefill(self, sid, prompt_tokens, **_options):
             entered.set()
             assert release.wait(_WAIT_S)
             return super().begin_prefill(sid, prompt_tokens)

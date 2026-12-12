@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
+BLOCKSPEC_PAGE_SIZE = 1024
 DEFAULT_PHYSICAL_MAX_CONTEXT: int = 442_368  # 432 * 1024 tokens (400K + 32K compaction headroom)
 DEFAULT_ADVERTISED_CONTEXT: int = 409_600  # 400 * 1024 tokens
 DEFAULT_COMPACTION_HEADROOM: int = 32_768  # 32 * 1024 tokens

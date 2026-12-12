@@ -243,7 +243,7 @@ class _SingleSlotColdBurstEngine:
         self.prefill_starts: list[tuple[str, int]] = []
         self._lock = threading.Lock()
 
-    def begin_prefill(self, session_id: str, prompt_tokens: list[int], tenant_id: str = "default") -> Any:
+    def begin_prefill(self, session_id: str, prompt_tokens: list[int], tenant_id: str = "default", **_options) -> Any:
         with self._lock:
             idx = len(self.prefill_starts)
             self.prefill_starts.append((session_id, len(prompt_tokens)))

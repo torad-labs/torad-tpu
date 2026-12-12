@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 import os
 
 
@@ -32,6 +32,7 @@ def parse_batch_draft_depths(
                 or os.environ.get("TORAD_BATCH_DRAFT_DEPTHS") or DEFAULT_BATCH_DRAFT_DEPTHS)
     if isinstance(spec, str) and not spec.strip(" ,\t\n\r"):
         spec = DEFAULT_BATCH_DRAFT_DEPTHS
+    items: Iterable[Sequence[int | str]]
     if isinstance(spec, str):
         entries = (part.strip() for part in spec.split(","))
         items = (entry.split(":", 1) for entry in entries if entry)

@@ -530,6 +530,8 @@ class DeterministicMockTPUv3Engine:
         prompt_tokens: list[int],
         *,
         tenant_id: str = "default",
+        precomputed_hashes=None,
+        vision_spans=(),
     ) -> _MockLiveSession:
         if not prompt_tokens:
             raise ValueError("prompt_tokens must be non-empty")

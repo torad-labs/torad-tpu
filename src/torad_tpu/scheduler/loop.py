@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from functools import partial
 import math
 import os
 import queue
@@ -49,9 +50,9 @@ from torad_tpu.cache.paging.sizing import (
     recommend_global_kv_pages,
 )
 from torad_tpu.config.engine import DEFAULT_MAX_BATCH_SIZE
-from torad_tpu.engine.interface import Engine
+from torad_tpu.engine.interface import Engine, PipelinedDecode
 from torad_tpu.scheduler.interface import SchedulerStatus
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.models.inkling2_small.chat import (
     CONTENT_TEXT,
     CONTENT_THINKING,
@@ -163,32 +164,6 @@ class AsyncLiveTPUv3Scheduler:
         )
         self.active_decode_steps_per_prefill = max(1, int(active_decode_steps_per_prefill))
         self._decode_steps_since_prefill: int = 0
-        self._prefill_accepts_max_chunk: bool = False
-        pf_fn = getattr(engine, "prefill_one_chunk", None)
-        if pf_fn is not None:
-            try:
-                import inspect as _inspect
-
-                sig = _inspect.signature(pf_fn)
-                self._prefill_accepts_max_chunk = "max_chunk_tokens" in sig.parameters
-            except (TypeError, ValueError):
-                self._prefill_accepts_max_chunk = False
-        self._begin_prefill_accepts_tenant: bool = False
-        self._begin_prefill_accepts_hashes: bool = False
-        self._begin_prefill_accepts_vision_spans: bool = False
-        bp_fn = getattr(engine, "begin_prefill", None)
-        if bp_fn is not None:
-            try:
-                import inspect as _inspect_bp
-
-                bp_params = _inspect_bp.signature(bp_fn).parameters
-                self._begin_prefill_accepts_tenant = "tenant_id" in bp_params
-                self._begin_prefill_accepts_hashes = "precomputed_hashes" in bp_params
-                self._begin_prefill_accepts_vision_spans = "vision_spans" in bp_params
-            except (TypeError, ValueError):
-                self._begin_prefill_accepts_tenant = False
-                self._begin_prefill_accepts_hashes = False
-                self._begin_prefill_accepts_vision_spans = False
         self._deferred_heavy_req_ids: set[str] = set()
 
         # Precompute stop & thinking boundary token IDs ONCE at scheduler init (0 `get_vocab()` calls per request!)
@@ -230,54 +205,9 @@ class AsyncLiveTPUv3Scheduler:
         _eng_dd = int(getattr(engine, "draft_depth", 7) or 0)
         _init_dk = _eng_dd if _eng_dd in BatchAwareDraftControllerV3.DRAFT_CHOICES else 7
         self._draft_ctrl = BatchAwareDraftControllerV3(initial_draft_k=_init_dk)
-        self._close_accepts_commit_turn: bool = False
-        close_fn = getattr(engine, "close_session", None)
-        if close_fn is not None:
-            try:
-                import inspect as _inspect_close
-
-                self._close_accepts_commit_turn = (
-                    "commit_turn" in _inspect_close.signature(close_fn).parameters
-                )
-            except (TypeError, ValueError):
-                self._close_accepts_commit_turn = False
-        self._supports_async_pipeline: bool = all(
-            callable(getattr(engine, attr, None))
-            for attr in (
-                "submit_plain_step",
-                "submit_plain_step_from_meta",
-                "commit_plain_materialized",
-                "submit_dspark_step",
-                "submit_dspark_step_from_meta",
-                "commit_dspark_materialized",
-            )
-        )
+        self._supports_async_pipeline = isinstance(engine, PipelinedDecode)
         self._engine_stop_token_ids: frozenset[int] = frozenset(
             int(t) for t in (getattr(engine, "stop_token_ids", ()) or ())
-        )
-        def _fn_accepts_kw(fn: Any, kw_name: str) -> bool:
-            if not callable(fn):
-                return False
-            try:
-                import inspect as _inspect_kw
-                sig_p = _inspect_kw.signature(fn).parameters
-                return kw_name in sig_p or any(
-                    p.kind == _inspect_kw.Parameter.VAR_KEYWORD for p in sig_p.values()
-                )
-            except (TypeError, ValueError):
-                return False
-
-        self._submit_dspark_accepts_ignore_eos: bool = _fn_accepts_kw(
-            getattr(engine, "submit_dspark_step", None), "ignore_eos"
-        )
-        self._submit_plain_accepts_ignore_eos: bool = _fn_accepts_kw(
-            getattr(engine, "submit_plain_step", None), "ignore_eos"
-        )
-        self._decode_dspark_accepts_ignore_eos: bool = _fn_accepts_kw(
-            getattr(engine, "decode_step_dspark", None), "ignore_eos"
-        )
-        self._decode_plain_accepts_ignore_eos: bool = _fn_accepts_kw(
-            getattr(engine, "decode_step_plain", None), "ignore_eos"
         )
         self._pipeline = AsyncDecodePipelineController(
             page_size=BLOCKSPEC_PAGE_SIZE,
@@ -689,10 +619,7 @@ class AsyncLiveTPUv3Scheduler:
             self._paused_age_epoch = 0
 
     def _close_engine_session(self, session_id: str, *, commit_turn: bool = True) -> None:
-        if getattr(self, "_close_accepts_commit_turn", False):
-            self.engine.close_session(session_id, commit_turn=commit_turn)
-        else:
-            self.engine.close_session(session_id)
+        self.engine.close_session(session_id, commit_turn=commit_turn)
         self._note_capacity_wake()
 
     def _abort_engine_session(self, session_id: str) -> None:
@@ -1027,15 +954,34 @@ class AsyncLiveTPUv3Scheduler:
             dedup_within_batch=dedup_within_batch,
         )
 
-    def _call_begin_prefill(self, sid: str, req: _PendingRequest) -> Any:
-        kw: dict[str, Any] = {}
-        if self._begin_prefill_accepts_tenant:
-            kw["tenant_id"] = req.tenant_id
-        if self._begin_prefill_accepts_hashes and req.page_hashes:
-            kw["precomputed_hashes"] = req.page_hashes
-        if getattr(self, "_begin_prefill_accepts_vision_spans", False) and req.vision_spans:
-            kw["vision_spans"] = req.vision_spans
-        return self.engine.begin_prefill(sid, req.prompt_tokens, **kw)
+    def _begin_prefill(
+        self, sid: str, req: _PendingRequest, waiting_peers: Sequence[_PendingRequest],
+        snapshot_threshold: int,
+    ) -> int:
+        """Open a scoped session and mark any shared prefix before processing the first slice."""
+        if self._watchdog_beat_fn is not None:
+            self._beat_watchdog("prefill", active_work=self._watchdog_active_work() + 1)
+        sess = self.engine.begin_prefill(
+            sid, req.prompt_tokens,
+            tenant_id=req.tenant_id,
+            precomputed_hashes=req.page_hashes or None,
+            vision_spans=req.vision_spans,
+        )
+        cached = max(0, int(getattr(sess, "prefill_pos", 0) or 0))
+        req.cached_tokens = cached
+        req.resumed = bool(
+            cached or getattr(sess, "resumed", False)
+            or getattr(sess, "resumed_from_park", False) or getattr(sess, "prefix_cache_hit", False)
+        )
+        if waiting_peers and len(req.prompt_tokens) - cached > snapshot_threshold:
+            targets = getattr(sess, "snapshot_target_pages", None)
+            if isinstance(targets, frozenset):
+                page = find_peer_shared_prefix_page(
+                    req.prompt_tokens, waiting_peers, own_hashes=req.page_hashes
+                )
+                if page is not None:
+                    sess.snapshot_target_pages = targets | frozenset((page,))
+        return cached
 
     def _record_heavy_deferrals(
         self, pending_list: Sequence[_PendingRequest], admitted_set: set[int], warm_thresh: int,
@@ -1342,34 +1288,10 @@ class AsyncLiveTPUv3Scheduler:
                 req = pending_list[idx]
                 sid = f"sess-{req.req_id}"
                 try:
-                    cached_toks = 0
-                    has_bp = hasattr(self.engine, "begin_prefill")
-                    if has_bp:
-                        if self._watchdog_beat_fn is not None:
-                            self._beat_watchdog(
-                                "prefill", active_work=self._watchdog_active_work() + 1
-                            )
-                        sess = self._call_begin_prefill(sid, req)
-                        cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
-                        req.cached_tokens = max(0, cached_toks)
-                        req.resumed = bool(
-                            cached_toks > 0
-                            or getattr(sess, "resumed", False)
-                            or getattr(sess, "resumed_from_park", False)
-                            or getattr(sess, "prefix_cache_hit", False)
-                        )
-                        if (
-                            waiting_peers
-                            and (len(req.prompt_tokens) - cached_toks) > min(warm_thresh, 2 * BLOCKSPEC_PAGE_SIZE)
-                            and hasattr(sess, "snapshot_target_pages")
-                        ):
-                            peer_p = find_peer_shared_prefix_page(
-                                req.prompt_tokens, waiting_peers, own_hashes=req.page_hashes
-                            )
-                            cur_snaps = getattr(sess, "snapshot_target_pages", None)
-                            if peer_p is not None and isinstance(cur_snaps, frozenset):
-                                sess.snapshot_target_pages = cur_snaps | frozenset((peer_p,))
-                    if not self._check_admitted_deadline(req, sid if has_bp else None):
+                    cached_toks = self._begin_prefill(
+                        sid, req, waiting_peers, min(warm_thresh, 2 * BLOCKSPEC_PAGE_SIZE)
+                    )
+                    if not self._check_admitted_deadline(req, sid):
                         continue
                     self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
                     req.transition_state("prefilling")
@@ -1624,7 +1546,7 @@ class AsyncLiveTPUv3Scheduler:
                         )
                         admitted_idx = [eligible_indices[j] for j in plan.admitted_indices]
 
-        cold_by_idx: dict[int, int] = {
+        cold_by_idx = {
             i: len(pending_list[i].prompt_tokens) for i in range(len(pending_list))
         }
         cur_epoch = self._current_cache_epoch()
@@ -1710,35 +1632,9 @@ class AsyncLiveTPUv3Scheduler:
             req = pending_list[idx]
             sid = f"sess-{req.req_id}"
             try:
-                cached_toks = 0
-                has_bp = hasattr(self.engine, "begin_prefill")
-                if has_bp:
-                    if self._watchdog_beat_fn is not None:
-                        self._beat_watchdog(
-                            "prefill", active_work=self._watchdog_active_work() + 1
-                        )
-                    sess = self._call_begin_prefill(sid, req)
-                    cached_toks = int(getattr(sess, "prefill_pos", 0) or 0)
-                    req.cached_tokens = max(0, cached_toks)
-                    req.resumed = bool(
-                        cached_toks > 0
-                        or getattr(sess, "resumed", False)
-                        or getattr(sess, "resumed_from_park", False)
-                        or getattr(sess, "prefix_cache_hit", False)
-                    )
-                    if (
-                        waiting_peers
-                        and (len(req.prompt_tokens) - cached_toks) > warm_thresh
-                        and hasattr(sess, "snapshot_target_pages")
-                    ):
-                        peer_p = find_peer_shared_prefix_page(
-                            req.prompt_tokens, waiting_peers, own_hashes=req.page_hashes
-                        )
-                        cur_snaps = getattr(sess, "snapshot_target_pages", None)
-                        if peer_p is not None and isinstance(cur_snaps, frozenset):
-                            sess.snapshot_target_pages = cur_snaps | frozenset((peer_p,))
+                cached_toks = self._begin_prefill(sid, req, waiting_peers, warm_thresh)
                 cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
-                if not self._check_admitted_deadline(req, sid if has_bp else None):
+                if not self._check_admitted_deadline(req, sid):
                     continue
                 if not getattr(req, "vtc_prefill_charged", False):
                     self._vtc.charge_tokens(
@@ -2014,15 +1910,14 @@ class AsyncLiveTPUv3Scheduler:
 
             # Coalesced warm-suffix pass (`2..4` jobs each <= 512 remaining tokens -> ONE TPU pass!)
             can_coal_fn = getattr(self.engine, "can_coalesce_prefill_sessions", None)
-            can_coalesce_now = (
+            if (
                 sel.mode == "coalesced_warm"
                 and batched_fn is not None
                 and (
                     not callable(can_coal_fn)
                     or bool(can_coal_fn([self._prefilling[i].session_id for i in sel.indices]))
                 )
-            )
-            if can_coalesce_now:
+            ):
                 chosen_set = set(sel.indices)
                 batch_jobs = [self._prefilling[i] for i in sel.indices]
                 sess_map_b = getattr(self.engine, "sessions", {})
@@ -2170,28 +2065,12 @@ class AsyncLiveTPUv3Scheduler:
             t_pf_slice0 = time.perf_counter()
             try:
                 self._beat_watchdog("prefill")
-                if hasattr(self.engine, "prefill_one_chunk"):
-                    if self._prefill_accepts_max_chunk:
-                        chunk_n, first_tok = self.engine.prefill_one_chunk(
-                            job.session_id,
-                            temperature=job.req.temperature,
-                            top_p=job.req.top_p,
-                            max_chunk_tokens=chunk_cap,
-                        )
-                    else:
-                        chunk_n, first_tok = self.engine.prefill_one_chunk(
-                            job.session_id,
-                            temperature=job.req.temperature,
-                            top_p=job.req.top_p,
-                        )
-                else:
-                    first_tok = self.engine.prefill(
-                        job.session_id,
-                        job.req.prompt_tokens,
-                        temperature=job.req.temperature,
-                        top_p=job.req.top_p,
-                    )
-                    chunk_n = len(job.req.prompt_tokens)
+                chunk_n, first_tok = self.engine.prefill_one_chunk(
+                    job.session_id,
+                    temperature=job.req.temperature,
+                    top_p=job.req.top_p,
+                    max_chunk_tokens=chunk_cap,
+                )
                 self._beat_watchdog("prefill", prefill_step=True)
             except KVPagePoolExhausted as pf_oom:
                 job.consecutive_page_exhaustions = int(
@@ -2731,11 +2610,7 @@ class AsyncLiveTPUv3Scheduler:
         self._drain_inbox()
         while self._pending:
             req = self._pending.popleft()
-            if getattr(req, "prefill_viability_check", None) is not None:
-                try:
-                    req.prefill_viability_check(-1)
-                except Exception:
-                    pass
+            self._notify_unadmitted(req)
             _finish_req_once(req)
 
         for paused in self._preemptor.paused_sessions:
@@ -2844,12 +2719,12 @@ class AsyncLiveTPUv3Scheduler:
                                 self._beat_watchdog("decode")
                                 if sig.mode == "dspark":
                                     prev_h, _ = self._pipeline.enqueue_lookahead(
-                                        lambda nm, _s=sig: self.engine.submit_dspark_step_from_meta(_s, nm),
+                                        partial(self.engine.submit_dspark_step_from_meta, sig),
                                         user_context=acts,
                                     )
                                 else:
                                     prev_h, _ = self._pipeline.enqueue_lookahead(
-                                        lambda nm, _s=sig: self.engine.submit_plain_step_from_meta(_s, nm),
+                                        partial(self.engine.submit_plain_step_from_meta, sig),
                                         user_context=acts,
                                     )
                                 mat = self._pipeline.materialize(prev_h)
@@ -2960,7 +2835,7 @@ class AsyncLiveTPUv3Scheduler:
                                         "temperatures": grp_temps,
                                         "top_ps": grp_tps,
                                     }
-                                    if any(grp_ig) and self._submit_dspark_accepts_ignore_eos:
+                                    if any(grp_ig):
                                         grp_kw["ignore_eos"] = grp_ig
                                     try:
                                         self._beat_watchdog("decode")
@@ -2998,7 +2873,7 @@ class AsyncLiveTPUv3Scheduler:
                                             use_adaptive=sig.use_adaptive,
                                         )):
                                             h0, _ = self._pipeline.enqueue_lookahead(
-                                                lambda nm, _s=sig: self.engine.submit_dspark_step_from_meta(_s, nm),
+                                                partial(self.engine.submit_dspark_step_from_meta, sig),
                                                 user_context=grp_acts_t,
                                             )
                                         mat = self._pipeline.materialize(h0)
@@ -3028,7 +2903,7 @@ class AsyncLiveTPUv3Scheduler:
                                         "temperatures": plain_meta.temperatures,
                                         "top_ps": plain_meta.top_ps,
                                     }
-                                    if any(pl_ig) and self._submit_plain_accepts_ignore_eos:
+                                    if any(pl_ig):
                                         pl_kw["ignore_eos"] = pl_ig
                                     try:
                                         self._beat_watchdog("decode")
@@ -3067,7 +2942,7 @@ class AsyncLiveTPUv3Scheduler:
                                             use_adaptive=False,
                                         )):
                                             h0, _ = self._pipeline.enqueue_lookahead(
-                                                lambda nm, _s=sig: self.engine.submit_plain_step_from_meta(_s, nm),
+                                                partial(self.engine.submit_plain_step_from_meta, sig),
                                                 user_context=pl_acts_t,
                                             )
                                         mat = self._pipeline.materialize(h0)
@@ -3113,7 +2988,7 @@ class AsyncLiveTPUv3Scheduler:
                                             if grp.stochastic_mode != "greedy":
                                                 ds_kw["temperatures"] = list(grp.temperatures)
                                                 ds_kw["top_ps"] = list(grp.top_ps)
-                                            if any(ds_ig) and self._decode_dspark_accepts_ignore_eos:
+                                            if any(ds_ig):
                                                 ds_kw["ignore_eos"] = ds_ig
                                             emitted_lists = self.engine.decode_step_dspark(
                                                 grp_sids,
@@ -3178,7 +3053,7 @@ class AsyncLiveTPUv3Scheduler:
                                             "temperatures": plain_meta.temperatures,
                                             "top_ps": plain_meta.top_ps,
                                         }
-                                        if any(pl_ig_sync) and self._decode_plain_accepts_ignore_eos:
+                                        if any(pl_ig_sync):
                                             pl_sync_kw["ignore_eos"] = pl_ig_sync
                                         next_toks = self.engine.decode_step_plain(
                                             plain_meta.session_ids,

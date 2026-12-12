@@ -919,12 +919,12 @@ def test_scheduler_thinking_force_close_returns_to_dspark_and_ignores_eos_when_r
             self._next_script = [12] + [10] * 110 + [3] + [11] * 24 + [6]
             self._pos = 0
 
-        def begin_prefill(self, sid, toks):
+        def begin_prefill(self, sid, toks, *, tenant_id="default", precomputed_hashes=None, vision_spans=()):
             s = _MiniSession(sid, toks)
             self.sessions[sid] = s
             return s
 
-        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0):
+        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0, max_chunk_tokens=None):
             s = self.sessions[sid]
             n = len(s.prefill_tokens) - s.prefill_pos
             s.prefill_pos = len(s.prefill_tokens)
@@ -959,7 +959,7 @@ def test_scheduler_thinking_force_close_returns_to_dspark_and_ignores_eos_when_r
                 res.append([self._pop_tok(), self._pop_tok()])
             return res
 
-        def close_session(self, sid):
+        def close_session(self, sid, *, commit_turn=True):
             self.sessions.pop(sid, None)
 
     eng = _MiniEngine()
@@ -1090,7 +1090,7 @@ def test_async_lookahead_ignore_eos_mixed_batch_and_missing_stop_vocab_fallback(
             self.first_toks = {}  # prompt0 -> int
             self.committed_lens = {}
 
-        def begin_prefill(self, sid, toks):
+        def begin_prefill(self, sid, toks, *, tenant_id="default", precomputed_hashes=None, vision_spans=()):
             s = _Sess(sid, toks, self._next_slot)
             self._next_slot += 1
             self.sessions[sid] = s
@@ -1106,7 +1106,7 @@ def test_async_lookahead_ignore_eos_mixed_batch_and_missing_stop_vocab_fallback(
                 self.scripts[sid] = [10] * 104 + [3, 12, 12, 12, 12, 6]
             return s
 
-        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0):
+        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0, max_chunk_tokens=None):
             s = self.sessions[sid]
             n = len(s.prefill_tokens) - s.prefill_pos
             s.prefill_pos = len(s.prefill_tokens)
@@ -1319,12 +1319,12 @@ def test_async_lookahead_ignore_eos_mixed_batch_and_missing_stop_vocab_fallback(
             self.sessions = {}
             self._script = [10, 11, 10, 10, 10]
 
-        def begin_prefill(self, sid, toks):
+        def begin_prefill(self, sid, toks, *, tenant_id="default", precomputed_hashes=None, vision_spans=()):
             s = _Sess(sid, toks, 0)
             self.sessions[sid] = s
             return s
 
-        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0):
+        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=1.0, max_chunk_tokens=None):
             s = self.sessions[sid]
             s.prefill_pos = len(s.prefill_tokens)
             return len(s.prefill_tokens), 3

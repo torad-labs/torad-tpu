@@ -48,7 +48,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 
 # ---------------------------------------------------------------------------
 # Constants matching `src/torad_tpu/engine/executor.py`

@@ -109,7 +109,7 @@ class _ScriptedEngine:
         self.slow_decode_ev: Optional[threading.Event] = None
         self.lock = threading.Lock()
 
-    def begin_prefill(self, sid: str, prompt_tokens: list[int]) -> _FakeSession:
+    def begin_prefill(self, sid: str, prompt_tokens: list[int], **_options) -> _FakeSession:
         with self.lock:
             if len(self.sessions) >= self.max_slots:
                 raise RuntimeError("All session slots are occupied")
@@ -120,13 +120,14 @@ class _ScriptedEngine:
             return sess
 
     def prefill_one_chunk(
-        self, sid: str, *, temperature: float = 0.0, top_p: float = 1.0
+        self, sid: str, *, temperature: float = 0.0, top_p: float = 1.0,
+        max_chunk_tokens=None,
     ) -> tuple[int, Optional[int]]:
         del temperature, top_p
         with self.lock:
             sess = self.sessions[sid]
             rem = len(sess.prefill_tokens) - sess.prefill_pos
-            chunk = min(512, rem)
+            chunk = min(512, rem, max_chunk_tokens or 512)
             sess.prefill_pos += chunk
             self.events.append(f"prefill:{sid}:{chunk}")
             if sess.prefill_pos < len(sess.prefill_tokens):
@@ -192,11 +193,48 @@ class _ScriptedEngine:
                 out.append(7)
             return out
 
-    def close_session(self, sid: str) -> None:
+    def close_session(self, sid: str, *, commit_turn=True) -> None:
         with self.lock:
             self.sessions.pop(sid, None)
             self._step_cursor.pop(sid, None)
             self._prompt_tag.pop(sid, None)
+
+
+@pytest.mark.parametrize(("first_token", "should_commit"), [(1, False), (999, True)], ids=["length", "eos"])
+def test_forwarding_engine_receives_request_scope_and_prefill_budget(first_token, should_commit):
+    """A wrapper with **kwargs must not lose tenant isolation, images or slicing."""
+    seen = {}
+
+    class WrappedEngine(_ScriptedEngine):
+        def begin_prefill(self, sid, prompt_tokens, **options):
+            seen["begin"] = options
+            return super().begin_prefill(sid, prompt_tokens, **options)
+
+        def prefill_one_chunk(self, sid, **options):
+            seen["chunk"] = options
+            return super().prefill_one_chunk(sid, **options)
+
+        def close_session(self, sid, **options):
+            seen["close"] = options
+            super().close_session(sid, **options)
+
+    engine = WrappedEngine(first_tok_map={1: first_token})
+    sched = AsyncLiveTPUv3Scheduler(engine, _CountingVocabTokenizer(stop_id=999), use_dspark=False)
+    spans = ((0, 1, object()),)
+    hashes = (b"x" * 32,)
+    try:
+        _, out = sched.submit(
+            [1] * 1024, max_tokens=1, temperature=0.5, top_p=0.8,
+            tenant_id="tenant-a", precomputed_page_hashes=hashes, vision_spans=spans,
+        )
+        while (item := out.get(timeout=3)) is not None:
+            assert "error" not in item
+    finally:
+        sched.stop()
+
+    assert seen["begin"] == dict(tenant_id="tenant-a", precomputed_hashes=hashes, vision_spans=spans)
+    assert seen["chunk"]["max_chunk_tokens"] > 0
+    assert seen["close"]["commit_turn"] is should_commit
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +731,7 @@ def test_srtf_prefill_priority_starvation_guard_and_cached_tokens():
         def __init__(self) -> None:
             super().__init__(max_slots=8, default_burst=[2, 3])
 
-        def begin_prefill(self, sid: str, prompt_tokens: list[int]) -> _FakeSession:
+        def begin_prefill(self, sid: str, prompt_tokens: list[int], **_options) -> _FakeSession:
             sess = super().begin_prefill(sid, prompt_tokens)
             # Simulate a 2048-token prefix cache hit on tagged prompts starting with token 77
             if prompt_tokens and prompt_tokens[0] == 77 and len(prompt_tokens) > 2048:
@@ -765,7 +803,7 @@ def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn():
             self.closed_commits: list[tuple[str, bool]] = []
             self._step_counter: dict[str, int] = {}
 
-        def begin_prefill(self, sid: str, prompt_tokens: list[int]) -> _FakeSession:
+        def begin_prefill(self, sid: str, prompt_tokens: list[int], **_options) -> _FakeSession:
             sess = super().begin_prefill(sid, prompt_tokens)
             sess.page_table = [0, 1]  # 2048 tokens of pre-allocated page headroom
             return sess

@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Callable
 from torad_tpu.scheduler.requests import PackedDecodeStepMeta, PackedDetokEntry, _ActiveDecode
 from torad_tpu.engine.interface import Engine
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.scheduler.admission import decompose_engine_page_pool_v3
 from torad_tpu.engine.compilation.shapes import decode_batch_bucket, decode_sampling_mode
 

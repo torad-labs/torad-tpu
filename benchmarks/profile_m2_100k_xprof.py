@@ -54,7 +54,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # automatically; the runner imports them as `torad_tpu.*`, so each is uploaded at its import path.
 KERNEL_DEPENDENCY_PATHS: tuple[str, ...] = (
     "src/torad_tpu/models/inkling2_small/config.py",
+    "src/torad_tpu/config/context.py",
+    "src/torad_tpu/kernels/attention/common.py",
+    "src/torad_tpu/kernels/attention/far.py",
+    "src/torad_tpu/kernels/attention/long_context.py",
+    "src/torad_tpu/kernels/attention/near.py",
+    "src/torad_tpu/kernels/attention/swa_decode.py",
     "src/torad_tpu/kernels/attention/dispatch.py",
+    "src/torad_tpu/kernels/attention/fwht_int4.py",
     "src/torad_tpu/kernels/attention/paged.py",
     "src/torad_tpu/kernels/attention/sliding_window.py",
     "src/torad_tpu/kernels/attention/quest.py",

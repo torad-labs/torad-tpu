@@ -49,21 +49,7 @@ jobs:
       - name: Install serving and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install \
-            "Cython>=3.0" \
-            setuptools \
-            "jax[cpu]" \
-            ml_dtypes \
-            numpy \
-            "Pillow>=10.4" \
-            "pypdfium2>=4.30" \
-            fastapi \
-            httpx \
-            uvicorn \
-            anyio \
-            tokenizers \
-            pytest \
-            pytest-asyncio
+          python -m pip install -e ".[dev,build]" "jax[cpu]==0.12.1"
 
       - name: Cython compile check on the runtime package shipped in the binary
         run: |
@@ -76,63 +62,16 @@ jobs:
 
       - name: Run concurrent serving soak E2E stress test
         if: ${{ !cancelled() }}
-        env:
-          JAX_PLATFORMS: cpu
-          XLA_FLAGS: "--xla_cpu_max_isa=AVX"
-        run: |
-          python -m pytest -v --capture=sys tests/test_concurrent_serving_soak_e2e.py
+        run: python -m tools.check_cpu soak
 
       - name: Run 4-device CPU TP4/EP4 loader, router, and tree-spec tests
         if: ${{ !cancelled() }}
-        env:
-          JAX_PLATFORMS: cpu
-          MALLOC_ARENA_MAX: "2"
-          # Cap LLVM CPU ISA to AVX: jaxlib 0.12.1 aborts on AVX2-only runners (e.g. AMD EPYC)
-          # with `LLVM ERROR: Cannot select: v8bf16 = X86ISD::VBROADCAST` in bf16 copy_bitcast_fusion.
-          XLA_FLAGS: "--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX"
-        run: |
-          python -m pytest -q --capture=sys \
-            tests/test_k5_expert_chip_balance.py \
-            tests/test_safetensors_stream_loader.py \
-            tests/test_tree_spec_bridge.py
+        run: python -m tools.check_cpu tp4
 
       - name: Run 4-device CPU Odd-INT4 fused kernel & checkpoint tests
         if: ${{ !cancelled() }}
-        env:
-          JAX_PLATFORMS: cpu
-          MALLOC_ARENA_MAX: "2"
-          XLA_FLAGS: "--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX"
-        run: |
-          python -m pytest -q --capture=sys \
-            tests/test_w3a8_odd4_fused.py \
-            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
+        run: python -m tools.check_cpu odd4
 
       - name: Run serving and CPU/interpret unit tests (excluding TPU AOT, lowering & silicon)
         if: ${{ !cancelled() }}
-        env:
-          JAX_PLATFORMS: cpu
-          MALLOC_ARENA_MAX: "2"
-          XLA_FLAGS: "--xla_cpu_max_isa=AVX"
-        run: |
-          mapfile -t test_files < <(
-            find tests -maxdepth 1 -name 'test_*.py' \
-              ! -name 'test_real_silicon_stack.py' \
-              ! -name 'test_concurrent_serving_soak_e2e.py' \
-              ! -name 'test_k5_expert_chip_balance.py' \
-              ! -name 'test_safetensors_stream_loader.py' \
-              ! -name 'test_tree_spec_bridge.py' \
-              ! -name 'test_w3a8_odd4_fused.py' \
-              | LC_ALL=C sort
-          )
-          total=${#test_files[@]}
-          q1=$(( total / 4 ))
-          q2=$(( total / 2 ))
-          q3=$(( (total * 3) / 4 ))
-          python -m pytest -q --capture=sys "${test_files[@]:0:q1}" \
-            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
-          python -m pytest -q --capture=sys "${test_files[@]:q1:q2-q1}" \
-            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
-          python -m pytest -q --capture=sys "${test_files[@]:q2:q3-q2}" \
-            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
-          python -m pytest -q --capture=sys "${test_files[@]:q3}" \
-            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
+        run: python -m tools.check_cpu serving

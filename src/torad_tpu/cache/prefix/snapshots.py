@@ -55,7 +55,7 @@ from torad_tpu.cache.prefix.pages import (
 
 DEFAULT_MAX_AUTOPIN_TOKENS: int = 16_384
 DEFAULT_MAX_TOTAL_PINNED_PAGES: int = 160
-DEFAULT_AUTOPIN_PAGE_SIZE: int = 1024
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE as DEFAULT_AUTOPIN_PAGE_SIZE
 
 __all__ = [
     "CompactBoundarySnapshotV3",

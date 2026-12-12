@@ -32,7 +32,8 @@ from torad_tpu.config.speculation import DEFAULT_DRAFT_DEPTH
 from torad_tpu.config.cache import DEFAULT_IDLE_OFFLOAD_TTL_S, DEFAULT_GLOBAL_KV_PAGES, DEFAULT_KV_DISK_GB
 from torad_tpu.engine.interface import Capacity
 from torad_tpu.engine.sessions import transfers
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE, NEG_INF
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.kernels.attention.common import NEG_INF
 from torad_tpu.kernels.moe.mixed import MixedW3W4TP4ExpertWeights
 from torad_tpu.kernels.moe.w4a8 import W4A8TP4ExpertWeights, choose_moe_max_tiles
 from torad_tpu.models.inkling2_small.loader.gguf_stream_loader import Inkling2WeightsV3, TunedDSparkWeightsV3

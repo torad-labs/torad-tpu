@@ -422,7 +422,7 @@ def test_deadline_viability_checks_expired_at_ingress_and_prefill_cost_after_cac
         prefix_cache = None  # Even before async parker publishes into prefix_cache!
         warm_hit = False
 
-        def begin_prefill(self, session_id, prompt_tokens, tenant_id="default"):
+        def begin_prefill(self, session_id, prompt_tokens, tenant_id="default", **_options):
             cached = max(0, len(prompt_tokens) - 4) if self.warm_hit else 0
             return SimpleNamespace(slot_id=0, prefill_pos=cached, prefill_tokens=list(prompt_tokens))
 
@@ -487,7 +487,7 @@ async def test_stream_admission_cancels_on_disconnect_and_tolerates_closed_loop(
         num_chips = 4
         prefix_cache = None
 
-        def begin_prefill(self, session_id, prompt_tokens, tenant_id="default"):
+        def begin_prefill(self, session_id, prompt_tokens, tenant_id="default", **_options):
             started_sids.append(session_id)
             if len(started_sids) == 1:
                 block_first.set()

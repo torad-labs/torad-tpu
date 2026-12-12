@@ -33,7 +33,7 @@ import time
 from dataclasses import dataclass
 from typing import AbstractSet, Any, Optional, Sequence, Tuple
 
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.scheduler.admission import (
     KVPagePoolExhausted,
     decompose_engine_page_pool_v3,

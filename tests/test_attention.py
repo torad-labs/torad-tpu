@@ -24,10 +24,10 @@ def check_aot(*args, **kwargs):
                 time.sleep(0.5)
                 continue
             raise
+from torad_tpu.kernels.attention.far import _far_splitk_ref
 from torad_tpu.kernels.attention.dispatch import (
     BLOCKSPEC_PAGE_SIZE,
     _compute_rel_bias_fast,
-    _far_splitk_ref,
     blockspec_far_splitk_pallas,
     blockspec_shared_prefix_splitk_pallas,
     chunked_prefill_attention_v3,

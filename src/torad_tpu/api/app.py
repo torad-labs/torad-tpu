@@ -12,7 +12,7 @@ import os
 import time
 from typing import Any, Callable, Optional
 from fastapi import FastAPI
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.api.streaming.coalescing import AdaptiveSSECoalescerPolicyV3
 from torad_tpu.api.loops import AgentToolLoopBreakerV3
 from torad_tpu.api.anthropic.tokens import AnthropicCountTokensPlannerV3

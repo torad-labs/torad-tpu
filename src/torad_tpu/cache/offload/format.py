@@ -29,8 +29,8 @@ except ImportError:  # pragma: no cover - exercised only in jax-less environment
     _HAVE_JAX = False
 
 from torad_tpu.cache.prefix.pages import BoundarySnapshot
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 
-BLOCKSPEC_PAGE_SIZE: int = 1024
 GLOBAL_NUM_LAYERS: int = 8
 GLOBAL_LAYER_IDS: tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41, 47)
 NUM_KV_HEADS: int = 2
