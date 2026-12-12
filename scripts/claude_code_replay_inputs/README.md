@@ -1,7 +1,7 @@
 # Claude-Code-shaped replay inputs from public corpora
 
-`scripts/prepare_claude_code_replay_inputs.py` builds `{"cold": body, "followup": body}` files for
-`scripts/claude_code_workload.py::load_pair` (`serve.py --bench-traces`). Each file is one independent public
+`tools/prepare_claude_code_replay_inputs.py` builds `{"cold": body, "followup": body}` files for
+`benchmarks/claude_code_workload.py::load_pair` (`serve.py --bench-traces`). Each file is one independent public
 coding task: `cold` is a real prefix of its trajectory ending on a tool-result turn, and `followup` is that prefix
 plus the trajectory's own next assistant turn and its tool results. No history is padded, duplicated, or spliced
 to another task. The wire-format conversions are listed below. `MANIFEST.json` has the provenance and the counts actually attained;
@@ -25,14 +25,14 @@ each, roughly two pairs at 280K or above per shard); that was not done to stay c
 ```sh
 # on a Mac, via on-mac; raw dir must be new or empty; python -I because the data is untrusted
 RAW=/tmp/torad-replay-raw-NEW
-python3 -I scripts/prepare_claude_code_replay_inputs.py fetch --raw-dir $RAW --log $RAW.fetch-log.json --tokenizer \
+python3 -I tools/prepare_claude_code_replay_inputs.py fetch --raw-dir $RAW --log $RAW.fetch-log.json --tokenizer \
   --nebius-all \
   --source nvidia:qwen38_flash_next/swe-rebench-v2/train-00005-of-00008.parquet \
   --source nvidia:qwen38_flash_next/scale-swe/train-00000-of-00007.parquet \
   --source nvidia:qwen38_27b/swe-rebench-v2/train-00000-of-00008.parquet
 uv run --no-project --python 3.12 --with fastapi --with httpx --with jax --with numpy --with Pillow \
   --with pypdfium2 --with pyyaml --with scipy --with tokenizers --with ml-dtypes --with pyarrow \
-  python -I scripts/prepare_claude_code_replay_inputs.py build --raw-dir $RAW --tokenizer $RAW/tokenizer.json \
+  python -I tools/prepare_claude_code_replay_inputs.py build --raw-dir $RAW --tokenizer $RAW/tokenizer.json \
   --fetch-log $RAW.fetch-log.json --out-dir /tmp/torad-replay-pairs-NEW
 ```
 
@@ -66,7 +66,7 @@ request by its own count. A tier with fewer lanes than clients has fewer clients
 
 ## Supplement (2026-12-04): more 280K / 380K lanes, reserved set untouched
 
-`scripts/prepare_claude_code_replay_supplement.py` adds pairs without renaming or changing any reserved one.
+`tools/prepare_claude_code_replay_supplement.py` adds pairs without renaming or changing any reserved one.
 Lane numbers continue the reserved ones (`t280000-lane11..22`, `t380000-lane02..09`); no task id, cold history or file
 name is shared with the reserved 36 (checked in the build). Limits used for labelling: max_context 442368, advertised
 409600; no pair exceeds either (largest follow-up 384331 in the supplement, 391308 across both sets).
@@ -94,9 +94,9 @@ How the rows were selected (evidence in `SUPPLEMENT_SURVEY.json`, `SUPPLEMENT_MA
 
 ```sh
 RAW=/tmp/torad-replay-supp-raw-NEW   # new directory
-python3 -I scripts/prepare_claude_code_replay_supplement.py survey --out /tmp/torad-replay-supp-survey-NEW
-python3 -I scripts/prepare_claude_code_replay_supplement.py extract --survey /tmp/torad-replay-supp-survey-NEW/survey.json --raw-dir $RAW --auto 4
+python3 -I tools/prepare_claude_code_replay_supplement.py survey --out /tmp/torad-replay-supp-survey-NEW
+python3 -I tools/prepare_claude_code_replay_supplement.py extract --survey /tmp/torad-replay-supp-survey-NEW/survey.json --raw-dir $RAW --auto 4
 # repeat with --append --auto 5 twice, then build with the same uv environment as above:
-python -I scripts/prepare_claude_code_replay_supplement.py build --raw-dir $RAW --tokenizer TOKENIZER.json \
+python -I tools/prepare_claude_code_replay_supplement.py build --raw-dir $RAW --tokenizer TOKENIZER.json \
   --reserved-dir RESERVED_DIR --out-dir /tmp/torad-replay-supp-pairs-NEW
 ```

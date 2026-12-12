@@ -28,7 +28,7 @@ Thinking Machines recommends non-greedy sampling for Inkling 2 Small:
 
 ## Key CLI Flags (`torad-tpu-serve`)
 
-Every CLI flag supports an equivalent `TORAD_TPU_*` environment variable (see `models/inkling2_small/serving/cli.py` for the full list):
+The CLI supports `TORAD_TPU_*` environment overrides (see `src/torad_tpu/cli.py` for the full list):
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|

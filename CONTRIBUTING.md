@@ -14,47 +14,49 @@ uv pip install -e ".[dev,build]"
 
 ## Running Tests Locally (CPU / Pallas Interpret Mode)
 
-Every serving, loader, and kernel parity test runs without TPU hardware using JAX CPU + Pallas `interpret=True`.
+Run the same seven CPU partitions as [Serving CI](.github/workflows/serving-ci.yml) from the checkout root:
 
 ```bash
-# Permanent fast-path & invariant gate
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" \
-  pytest -q models/inkling2_small/tests/test_permanent_fast_path_invariants.py
-
-# 4-device CPU TP4/EP4 loader & Odd-INT4 tests
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX" \
-  pytest -q models/inkling2_small/tests/test_safetensors_stream_loader.py \
-            models/inkling2_small/tests/test_w3a8_odd4_fused.py \
-            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
-
-# Full CPU suite (matches GitHub Actions Serving CI)
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" \
-  pytest -q models/inkling2_small/tests/ \
-  --ignore=models/inkling2_small/tests/test_real_silicon_stack.py \
-  -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
+python -m tools.check_cpu
 ```
 
-> **Why `--xla_cpu_max_isa=AVX`?** On x86_64 AVX2-only CPUs (including GitHub Actions runners), `jaxlib 0.12.1` LLVM can abort on `v8bf16` broadcasts (`LLVM ERROR: Cannot select: v8bf16 = X86ISD::VBROADCAST`). Passing `--xla_cpu_max_isa=AVX` avoids that LLVM bug without affecting numerical behavior.
+For a focused run, choose one suite:
+
+| Argument | Coverage |
+| --- | --- |
+| `fast` | Permanent serving and kernel invariants |
+| `soak` | Concurrent HTTP serving |
+| `tp4` | Four-device CPU loader, expert routing and tree speculation |
+| `odd4` | Four-device Odd-INT4 fusion and checkpoints |
+| `serving` | Remaining host and interpret tests in four separate processes |
+
+For example, after changing a shape or dispatch path:
+
+```bash
+python -m tools.check_cpu fast
+```
+
+[The runner](tools/check_cpu.py) sets the JAX device count and the x86-only AVX limit before
+starting each interpreter. The limit avoids a BF16 broadcast failure on AVX2-only CPUs in
+jaxlib 0.12.1. TPU AOT, lowering and [physical-device tests](tests/test_real_silicon_stack.py)
+are separate; passing this command does not establish TPU performance.
 
 ### Cython Compile Check
 
-If you touch `models/inkling2_small/` or `scripts/build_binary.py`, confirm Cython compiles cleanly (matching `Serving CI`):
+If you touch `src/torad_tpu/` or `tools/build_binary.py`, confirm Cython compiles cleanly (matching `Serving CI`):
 
 ```bash
-cython -3 -X annotation_typing=False --fast-fail \
-  models/inkling2_small/spec.py \
-  models/inkling2_small/kernels/*.py \
-  models/inkling2_small/vision/*.py \
-  models/inkling2_small/loader/*.py \
-  models/inkling2_small/serving/*.py \
-  scripts/build_binary.py
+stage_dir="$(mktemp -d)"
+cp -R src "$stage_dir/"
+find "$stage_dir/src/torad_tpu" -name '*.py' -print0 |
+  xargs -0 cython -3 -X annotation_typing=False,binding=True,embedsignature=False --fast-fail
 ```
 
 ## Engineering Bar
 
 - **No silent fallbacks to generic XLA** on reachable serving shapes: `test_permanent_fast_path_invariants.py` enforces zero live XLA compilation under `_exec_lock` and fused Pallas dispatch across decode and prefill buckets.
 - **No greedy-only kernel/serving benchmarks**: report real-silicon TPU `v5p-8` numbers at `temperature=1.0, top_p=1.0` with exact hardware, commit SHA, and checkpoint provenance.
-- **Ubuntu 22.04 binary compatibility**: changes to `scripts/build_binary.py` or bundled wheels must preserve `GLIBC <= 2.35` on Linux `x86_64`.
+- **Ubuntu 22.04 binary compatibility**: changes to `tools/build_binary.py` or bundled wheels must preserve `GLIBC <= 2.35` on Linux `x86_64`.
 
 ## Pull Requests
 
