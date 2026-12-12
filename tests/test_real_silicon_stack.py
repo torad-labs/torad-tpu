@@ -393,6 +393,7 @@ def test_v3_scheduler_interleaving_error_recovery_and_sampling_policy():
     class _FakeEngine(NoPrefillReservations):
         def __init__(self):
             self.dspark_weights = object()
+            self.draft_depth = 7
             self.max_slots = 8
             self.max_context = 4096
             self.sessions = {}

@@ -93,6 +93,7 @@ class _ScriptedEngine(NoPrefillReservations):
         default_burst: Optional[list[int]] = None,
     ) -> None:
         self.dspark_weights = object()
+        self.draft_depth = 7
         self.max_slots = max_slots
         self.max_context = max_context
         self.supports_stochastic_dspark = supports_stochastic_dspark
@@ -1163,3 +1164,23 @@ def test_admission_charges_only_uncached_tokens_on_either_engine(paged):
         sched._stop_ev.set()
         gate.set()
         sched.stop()
+
+
+@pytest.mark.parametrize(("depth", "remaining", "speculative"), [(15, 8, False), (15, 16, True), (1, 2, True)])
+def test_decode_respects_configured_verify_window(depth, remaining, speculative):
+    from torad_tpu.scheduler.decode import pack_decode_step
+    from torad_tpu.scheduler.requests import _ActiveDecode, _PendingRequest
+    from torad_tpu.scheduler.stream import _AsyncOutQueue
+
+    engine = _ScriptedEngine(max_context=64)
+    engine.draft_depth = depth
+    session = engine.begin_prefill("sid", [])
+    session.token_ids = [1] * (64 - remaining)
+    request = _PendingRequest(
+        req_id="request", prompt_tokens=[1], max_tokens=32, temperature=0.0, top_p=1.0,
+        stop_strings=(), out_queue=_AsyncOutQueue(), loop=None,
+    )
+    row = _ActiveDecode(req=request, session_id="sid", next_input_token=2, decoder=None, parser=None)
+    _, draft, plain = pack_decode_step(engine, [row], True, pytest.fail, 64, [])
+    assert draft.acts == ([row] if speculative else [])
+    assert plain.acts == ([] if speculative else [row])
