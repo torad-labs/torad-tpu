@@ -161,7 +161,10 @@ class CutAndSelectTests(unittest.TestCase):
         self.assertTrue(prep.screen_task("bug", "acme/pentest-tools"))
         self.assertFalse(prep.screen_task("Fix off-by-one in pagination", "acme/widgets"))
         self.assertTrue(prep.screen_secrets({"m": "key=AKIAABCDEFGHIJKLMNOP"}))
-        self.assertTrue(prep.screen_secrets({"m": "-----BEGIN RSA PRIVATE KEY-----"}))
+        for key_type in ("RSA PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY"):
+            with self.subTest(key_type=key_type):
+                header = f"-----BEGIN {key_type}-----"
+                self.assertTrue(prep.screen_secrets({"m": header}))
         self.assertTrue(prep.screen_secrets({"m": 'password = "hunter2hunter2"'}))
         self.assertFalse(prep.screen_secrets({"m": "def check_password(user): return hash(user)"}))
 
