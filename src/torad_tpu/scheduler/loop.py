@@ -1282,21 +1282,7 @@ class AsyncLiveTPUv3Scheduler:
             if not admitted_idx:
                 _pause_admission()
                 return
-            self._pending = deque(r for i, r in enumerate(pending_list) if i not in admitted_set)
-            waiting_peers = list(self._pending)
-            for idx in admitted_idx:
-                req = pending_list[idx]
-                sid = f"sess-{req.req_id}"
-                try:
-                    cached_toks = self._begin_prefill(
-                        sid, req, waiting_peers, min(warm_thresh, 2 * BLOCKSPEC_PAGE_SIZE)
-                    )
-                    if not self._check_admitted_deadline(req, sid):
-                        continue
-                    self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
-                    req.transition_state("prefilling")
-                except Exception as exc:
-                    self._fail_unstarted_request(req, sid, exc)
+            self._start_prefills(pending_list, admitted_idx, admitted_set, sf_min_cold)
             return
 
         pending_raw = list(self._pending)
@@ -1626,26 +1612,32 @@ class AsyncLiveTPUv3Scheduler:
 
         admitted_set = set(admitted_idx)
         self._record_heavy_deferrals(pending_list, admitted_set, warm_thresh, cold_by_idx)
-        self._pending = deque(r for i, r in enumerate(pending_list) if i not in admitted_set)
+        self._start_prefills(pending_list, admitted_idx, admitted_set, warm_thresh)
+
+    def _start_prefills(
+        self, pending: Sequence[_PendingRequest], indices: Sequence[int],
+        admitted: set[int], snapshot_threshold: int,
+    ) -> None:
+        """Only selection differs for fixed slots and paged engines, not admission effects."""
+        self._pending = deque(req for i, req in enumerate(pending) if i not in admitted)
         waiting_peers = list(self._pending)
-        for idx in admitted_idx:
-            req = pending_list[idx]
+        for idx in indices:
+            req = pending[idx]
             sid = f"sess-{req.req_id}"
             try:
-                cached_toks = self._begin_prefill(sid, req, waiting_peers, warm_thresh)
-                cold_toks = max(0, len(req.prompt_tokens) - cached_toks)
+                cached = self._begin_prefill(sid, req, waiting_peers, snapshot_threshold)
                 if not self._check_admitted_deadline(req, sid):
                     continue
-                if not getattr(req, "vtc_prefill_charged", False):
+                if not req.vtc_prefill_charged:
                     self._vtc.charge_tokens(
-                        req.vtc_key, hbm_cached=cached_toks, cold_prefill=cold_toks
+                        req.vtc_key, hbm_cached=cached,
+                        cold_prefill=max(0, len(req.prompt_tokens) - cached),
                     )
                     req.vtc_prefill_charged = True
-                self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached_toks))
+                self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=cached))
                 req.transition_state("prefilling")
             except Exception as exc:
                 self._fail_unstarted_request(req, sid, exc)
-
 
     def _session_len(self, session_id: str) -> int:
         sess = getattr(self.engine, "sessions", {}).get(session_id)

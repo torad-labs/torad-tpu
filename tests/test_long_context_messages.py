@@ -2,6 +2,7 @@
 
 Set INKLING_TEST_TOKENIZER to a public Inkling 2 Small tokenizer.json to run it.
 """
+from tests.support.engines import NoPrefillReservations
 import asyncio
 from contextlib import contextmanager
 import os
@@ -27,7 +28,7 @@ class LongContextMessagesTests(unittest.TestCase):
             return len(tokenizer.encode(render_inkling2_prompt(msgs, tools=tools, reasoning_effort=effort),
                                         add_special_tokens=False).ids)
 
-        class DeviceStandIn:
+        class DeviceStandIn(NoPrefillReservations):
             max_context, max_slots, global_kv_pages, dspark_weights = 294912, 4, 1280, None
             def __init__(self):
                 self.sessions = {}

@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.engine.compilation import manifest as manifest_mod
 from torad_tpu.engine import executor as engine_mod
 from torad_tpu.models.inkling2_small import forward as forward_mod, numerics as numerics_mod
@@ -193,7 +194,7 @@ def test_fix1_heavy_defaults_age_ordering_and_2x2048_interleave_budget():
             self.token_ids: list[int] = []
             self.snapshot_target_pages = frozenset()
 
-    class _Eng:
+    class _Eng(NoPrefillReservations):
         max_slots = 16
         max_context = 327_680
         dspark_weights = None
@@ -687,7 +688,7 @@ def test_fix6_vision_embd_bypasses_token_embd_norm_and_budget_subtracts_vision_b
     # 2. Scheduler submit -> begin_prefill propagates vision_spans & precomputed_page_hashes
     captured_bp: dict[str, Any] = {}
 
-    class _VisEng:
+    class _VisEng(NoPrefillReservations):
         max_slots = 4
         max_context = 8192
         dspark_weights = None
@@ -911,6 +912,7 @@ def test_cross_review_f3_page_starved_filter_fixed_point_verify_q():
         prefix_cache=None,
         sessions=sessions,
         reserved_prefill_pages=lambda: 2,
+        resolve_warm_decode_bucket=lambda rows, mode, *, plain: len(rows),
         verify_q_for_batch=lambda b: 8 if b <= 4 else 4,
     )
     tok = SimpleNamespace(get_vocab=lambda: {}, decode=lambda ids, **_: "")

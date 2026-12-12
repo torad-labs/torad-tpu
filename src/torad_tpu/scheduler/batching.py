@@ -32,6 +32,7 @@ class SessionPrefillSlicePlan:
     slot_id: int
     pos: int
     n_valid: int
+    padded_chunk: int
     total: int
     completes_prompt: bool
     temperature: float
@@ -205,7 +206,7 @@ def plan_session_prefill_slice(
         if le_page:
             step_buckets = le_page
 
-    n_valid, _ = plan_next_prefill_chunk(
+    n_valid, padded_chunk = plan_next_prefill_chunk(
         pos,
         total,
         page_size=page_size,
@@ -217,6 +218,7 @@ def plan_session_prefill_slice(
         slot_id=slot_id,
         pos=pos,
         n_valid=n_valid,
+        padded_chunk=padded_chunk,
         total=total,
         completes_prompt=(pos + n_valid >= total),
         temperature=float(temperature),

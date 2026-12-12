@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.scheduler.interleave import (
     PrefillStormGuard,
     choose_prefill_pass_indices,
@@ -155,7 +156,7 @@ def test_scheduler_serializes_heavy_restart_burst_one_by_one_and_hints_shared_pr
             self.token_ids: list[int] = []
             self.snapshot_target_pages: frozenset[int] = frozenset({len(tokens) // 1024})
 
-    class _FakeEngine:
+    class _FakeEngine(NoPrefillReservations):
         max_slots = 16
         max_context = 327_680
         dspark_weights = None
@@ -949,7 +950,7 @@ def test_async_pipelined_prefill_shadow_wall_time_attribution_prevents_decode_cl
             self.page_table = [slot_id * 16 + i + 1 for i in range(max(4, (len(toks) + 1023) // 1024 + 2))]
             self.snapshot_target_pages = frozenset()
 
-    class _AsyncPipelinedSimEngine:
+    class _AsyncPipelinedSimEngine(NoPrefillReservations):
         max_slots = 16
         max_context = 327_680
         dspark_weights = None

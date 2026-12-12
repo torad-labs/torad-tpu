@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.kernels.attention.dispatch import (
     BLOCKSPEC_PAGE_SIZE,
     chunked_prefill_attention_v3,
@@ -389,7 +390,7 @@ def test_v3_scheduler_interleaving_error_recovery_and_sampling_policy():
             self.prefill_tokens = []
             self.prefill_pos = 0
 
-    class _FakeEngine:
+    class _FakeEngine(NoPrefillReservations):
         def __init__(self):
             self.dspark_weights = object()
             self.max_slots = 8

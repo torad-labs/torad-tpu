@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 if TYPE_CHECKING:
     import jax
@@ -32,6 +32,8 @@ class SessionEngine(Protocol):
     max_slots: int
     max_context: int
 
+    @property
+    def sessions(self) -> Mapping[str, LiveSession]: ...
     @property
     def compiling(self) -> bool: ...
     @property
@@ -72,6 +74,15 @@ class SessionEngine(Protocol):
 
 
 class DecodeEngine(Protocol):
+    @property
+    def supports_stochastic_dspark(self) -> bool: ...
+
+    def resolve_warm_decode_bucket(
+        self, active_sess: list[LiveSession], stochastic_mode: str, *, plain: bool,
+    ) -> int: ...
+
+    def verify_q_for_batch(self, batch_size: int) -> int: ...
+
     def decode_step_plain(
         self, session_ids: list[str], input_tokens: list[int], *,
         temperatures: list[float] | None = None, top_ps: list[float] | None = None,

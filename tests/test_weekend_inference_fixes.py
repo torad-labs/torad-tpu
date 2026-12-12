@@ -9,6 +9,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 import pytest
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.api import loops as breaker
 from torad_tpu.api import media
 from torad_tpu.api.anthropic.tokens import normalize_count_tokens_body
@@ -343,7 +344,7 @@ class _MockSession:
     page_table: list[int] = field(default_factory=lambda: [1, 2, 3, 4])
 
 
-class _LoopThenAnswerEngine:
+class _LoopThenAnswerEngine(NoPrefillReservations):
     devices: list[Any] = []
     max_slots = 4
     max_context = 8192
@@ -903,7 +904,7 @@ def test_scheduler_thinking_force_close_returns_to_dspark_and_ignores_eos_when_r
             self.max_pages = 8
             self.page_table = [1]
 
-    class _MiniEngine:
+    class _MiniEngine(NoPrefillReservations):
         def __init__(self):
             self.dspark_weights = object()
             self.max_slots = 4
@@ -1072,7 +1073,7 @@ def test_async_lookahead_ignore_eos_mixed_batch_and_missing_stop_vocab_fallback(
             self.max_pages = 8
             self.page_table = [1, 2]
 
-    class _AsyncPipelineEngine:
+    class _AsyncPipelineEngine(NoPrefillReservations):
         def __init__(self):
             self.dspark_weights = object()
             self.max_slots = 4
@@ -1312,7 +1313,7 @@ def test_async_lookahead_ignore_eos_mixed_batch_and_missing_stop_vocab_fallback(
         def decode(self, ids, skip_special_tokens=False):
             return "".join(vocab_no_stop.get(int(i), "") for i in ids)
 
-    class _SyncNoStopEngine:
+    class _SyncNoStopEngine(NoPrefillReservations):
         def __init__(self):
             self.max_slots = 2
             self.max_context = 4096

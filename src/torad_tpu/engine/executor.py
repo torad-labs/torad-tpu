@@ -77,11 +77,14 @@ from torad_tpu.scheduler.admission import (
 from torad_tpu.engine.pipeline import PipelineBatchSignature, dspark_meta_layout, make_batch_signature
 from torad_tpu.cache.paging.chunks import (
     PADDED_PREFILL_BUCKETS,
+    PaddedPrefillBatch,
     build_padded_prefill_batch,
     plan_next_prefill_chunk,
 )
 from torad_tpu.scheduler.batching import (
     COALESCED_BATCH_SIZE,
+    MultiSessionPaddedPrefillBatch,
+    SessionPrefillSlicePlan,
     build_multi_session_padded_prefill_batch,
     plan_session_prefill_slice,
     select_coalesced_prefill_group,
@@ -4159,6 +4162,35 @@ class LiveTPUv3Engine:
             ].astype(jnp.bfloat16)
         return vis_chunk
 
+    def _restore_prefill_prefix(self, sess: LiveSession, max_pages: int | None) -> bool:
+        """Rebind the prompt only once all in-flight Tier-2 pages are ready."""
+        if not sess.pending_tier2_hashes:
+            return True
+        _, complete = self._restore_host_pages_bounded(
+            sess.pending_tier2_hashes, max_restore_pages=max_pages, staged_pins=sess.staged_tier2_pins,
+        )
+        if not complete:
+            return False
+        sess.prefill_pos = sess.dspark_pos = 0
+        self._match_and_bind_prefix_cache(
+            sess, list(sess.prefill_tokens), sess.precomputed_page_hashes or None,
+        )
+        return True
+
+    def _next_prefill_slice(
+        self, sess: LiveSession, temperature: float = 0.0, top_p: float = 0.95,
+        max_chunk_tokens: int | None = None,
+    ) -> SessionPrefillSlicePlan:
+        if sess.prefill_pos >= len(sess.prefill_tokens):
+            raise RuntimeError(f"Session {sess.session_id!r} has no remaining prefill tokens")
+        return plan_session_prefill_slice(
+            sess.session_id, sess.slot_id, sess.prefill_pos, len(sess.prefill_tokens),
+            snapshot_target_pages=sess.snapshot_target_pages,
+            align_to_page_boundary=self.prefix_cache is not None,
+            buckets=self.PREFILL_CHUNKS, page_size=BLOCKSPEC_PAGE_SIZE,
+            max_chunk_tokens=max_chunk_tokens, temperature=temperature, top_p=top_p,
+        )
+
     @_serialize_engine_execution
     def prefill_one_chunk(
         self,
@@ -4174,53 +4206,14 @@ class LiveTPUv3Engine:
         prefill is complete and `sess.token_ids` holds the full prompt.
         """
         sess = self.sessions[session_id]
-        pending_t2 = getattr(sess, "pending_tier2_hashes", ())
-        if pending_t2:
-            _, done_t2 = self._restore_host_pages_bounded(
-                pending_t2,
-                max_restore_pages=H2D_RESTORE_BATCH_PAGES,
-                staged_pins=sess.staged_tier2_pins,
-            )
-            if not done_t2:
-                return 1, None
-            prompt_copy = list(sess.prefill_tokens)
-            pre_hashes = sess.precomputed_page_hashes or None
-            sess.prefill_pos = 0
-            sess.dspark_pos = 0
-            self._match_and_bind_prefix_cache(sess, prompt_copy, pre_hashes)
-        total = len(sess.prefill_tokens)
-        pos = sess.prefill_pos
-        if pos >= total:
-            raise RuntimeError(f"Session {session_id!r} has no remaining prefill tokens")
-
-        step_buckets = self.PREFILL_CHUNKS
-        if max_chunk_tokens is not None and max_chunk_tokens > 0:
-            capped = tuple(b for b in step_buckets if b <= int(max_chunk_tokens))
-            step_buckets = capped if capped else (min(step_buckets),)
-        if self.prefix_cache is not None and sess.snapshot_target_pages:
-            next_targets = [
-                tp * BLOCKSPEC_PAGE_SIZE
-                for tp in sess.snapshot_target_pages
-                if pos < tp * BLOCKSPEC_PAGE_SIZE < total
-            ]
-            if next_targets:
-                dist_to_target = min(next_targets) - pos
-                le_target = tuple(b for b in step_buckets if b <= dist_to_target)
-                if le_target:
-                    step_buckets = le_target
-
-        n_valid, padded_chunk = plan_next_prefill_chunk(
-            pos,
-            total,
-            page_size=BLOCKSPEC_PAGE_SIZE,
-            buckets=step_buckets,
-            align_to_page_boundary=(self.prefix_cache is not None),
-        )
+        if not self._restore_prefill_prefix(sess, H2D_RESTORE_BATCH_PAGES):
+            return 1, None
+        sl = self._next_prefill_slice(sess, temperature, top_p, max_chunk_tokens)
+        pos, n_valid, padded_chunk = sl.pos, sl.n_valid, sl.padded_chunk
         self.ensure_pages(sess, pos + n_valid)
         processed_pages = (pos + n_valid + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
         pb = self._choose_page_bucket([sess], override_pages=processed_pages)
         bt = self._build_bt_array([sess], pb, limit_pages=processed_pages)
-        completes_prompt = pos + n_valid == total
         vspans_sess = getattr(sess, "vision_spans", ())
         has_vis_chunk = bool(
             vspans_sess and any(int(sp[0]) < pos + n_valid and int(sp[1]) > pos for sp in vspans_sess)
@@ -4255,60 +4248,77 @@ class LiveTPUv3Engine:
             padded_chunk,
         )
 
+        return self._execute_prefill(
+            (sl,), batch, slot_ids=np.asarray([sess.slot_id], dtype=np.int32),
+            valid_batch=np.asarray([True], dtype=np.bool_), block_tables=bt, vision_embd=vis_chunk,
+        )[0]
+
+    def _execute_prefill(
+        self,
+        slices: Sequence[SessionPrefillSlicePlan],
+        batch: PaddedPrefillBatch | MultiSessionPaddedPrefillBatch,
+        *,
+        slot_ids: np.ndarray,
+        valid_batch: np.ndarray,
+        block_tables: np.ndarray,
+        vision_embd: Any = None,
+    ) -> list[tuple[int, int | None]]:
+        """Validate the entire pass before publishing any row's progress or snapshots."""
         greedy, tv, ti, taps, _ = self._run_forward_raw(
-            is_prefill=(padded_chunk > 1),
+            is_prefill=batch.tok_ids.shape[1] > 1,
             tok_ids=batch.tok_ids,
             q_positions=batch.q_positions,
-            slot_ids=np.asarray([sess.slot_id], dtype=np.int32),
-            valid_batch=np.asarray([True], dtype=np.bool_),
-            block_tables=bt,
+            slot_ids=slot_ids,
+            valid_batch=valid_batch,
+            block_tables=block_tables,
             seq_lens=batch.seq_lens,
             write_phys=batch.write_phys,
             write_offs=batch.write_offs,
             logits_mode=PREFILL_LOGITS_MODE,
             valid_tok_mask=batch.valid_tok_mask,
             n_valid_tokens=batch.n_valid_arr,
-            vision_embd=vis_chunk,
+            vision_embd=vision_embd,
         )
-        if completes_prompt:
-            last_greedy = int(np.asarray(greedy)[0, -1])
-            last_tv = np.asarray(tv)[0, -1]
-            self._check_live_prefill_logits(last_tv, last_greedy, source="prefill", session_id=session_id)
+        # Intermediate chunks need no readback. Check all final rows before committing taps.
+        completes = any(sl.completes_prompt for sl in slices)
+        if completes:
+            greedy_np, tv_np = np.asarray(greedy), np.asarray(tv)
+            for row, sl in enumerate(slices):
+                if sl.completes_prompt:
+                    self._check_live_prefill_logits(
+                        tv_np[row, -1], int(greedy_np[row, -1]), session_id=sl.session_id,
+                        source="prefill" if len(slices) == 1 else "prefill_batched",
+                    )
 
-        # Commit taps to DSpark KV on EVERY prefill chunk so Layer 2's full-context paged INT8 pool
-        # and the 4 SWA rings are always bit-exact across all pages, snapshots, and parked turns.
-        chunk_end = pos + n_valid
-        if (
-            self.dkv is not None
-            and self._dspark_commit_fn is not None
-            and self._dspark_arrs is not None
-        ):
+        commit_draft = (
+            self.dkv is not None and self._dspark_commit_fn is not None and self._dspark_arrs is not None
+        )
+        if commit_draft:
             self._commit_prefill_taps(
-                taps,
-                batch.q_positions,
-                [sess.slot_id],
-                batch.valid_tok_mask,
-                batch.write_phys,
-                batch.write_offs,
+                taps, batch.q_positions, slot_ids, valid_batch[:, None] & batch.valid_tok_mask,
+                batch.write_phys, batch.write_offs,
             )
-            sess.dspark_pos = chunk_end
+        if completes:
+            ti_np = np.asarray(ti)
 
-        pos += n_valid
-        sess.prefill_pos = pos
-        self.total_prefill_tokens += n_valid
-
-        # Register newly completed full 1024-token pages (`1` or `2` pages when `n_valid == 2048`):
-        # branch-point policy (`<= 2` snapshots/prompt) + non-blocking async D2H DMA!
-        self._register_completed_prefill_pages(sess, pos)
-
-        if pos < total:
-            return n_valid, None
-
-        last_ti = np.asarray(ti)[0, -1]
-        sess.token_ids = sess.prefill_tokens
-        sess.prefill_tokens = []
-        first_tok = self._sample_from_topk(last_tv, last_ti, last_greedy, temperature=temperature, top_p=top_p)
-        return n_valid, first_tok
+        results = []
+        for row, sl in enumerate(slices):
+            sess = self.sessions[sl.session_id]
+            sess.prefill_pos = sl.pos + sl.n_valid
+            if commit_draft:
+                sess.dspark_pos = sess.prefill_pos
+            self.total_prefill_tokens += sl.n_valid
+            # Page hashing must still see the original prompt before ownership passes to decode.
+            self._register_completed_prefill_pages(sess, sess.prefill_pos)
+            first = None
+            if sl.completes_prompt:
+                sess.token_ids, sess.prefill_tokens = sess.prefill_tokens, []
+                first = self._sample_from_topk(
+                    tv_np[row, -1], ti_np[row, -1], int(greedy_np[row, -1]),
+                    temperature=sl.temperature, top_p=sl.top_p,
+                )
+            results.append((sl.n_valid, first))
+        return results
 
     def _register_completed_prefill_pages(self, sess: LiveSession, pos: int) -> None:
         if self.prefix_cache is None or (pos % BLOCKSPEC_PAGE_SIZE != 0):
@@ -4394,16 +4404,7 @@ class LiveTPUv3Engine:
                 or sess.prefill_pos >= len(sess.prefill_tokens)
             ):
                 return False
-            sl = plan_session_prefill_slice(
-                sid,
-                sess.slot_id,
-                sess.prefill_pos,
-                len(sess.prefill_tokens),
-                snapshot_target_pages=sess.snapshot_target_pages,
-                align_to_page_boundary=(self.prefix_cache is not None),
-                buckets=self.PREFILL_CHUNKS,
-                page_size=BLOCKSPEC_PAGE_SIZE,
-            )
+            sl = self._next_prefill_slice(sess)
             if sl.n_valid > max_short_q:
                 return False
             vspans = getattr(sess, "vision_spans", ())
@@ -4456,44 +4457,13 @@ class LiveTPUv3Engine:
                 for sid, t, tp in zip(session_ids, temps, tps)
             ]
 
-        for sid in session_ids:
-            sess_t2 = self.sessions[sid]
-            pending_t2 = getattr(sess_t2, "pending_tier2_hashes", ())
-            if pending_t2:
-                self._restore_host_pages_bounded(
-                    pending_t2,
-                    max_restore_pages=None,
-                    staged_pins=sess_t2.staged_tier2_pins,
-                )
-                prompt_copy = list(sess_t2.prefill_tokens)
-                pre_hashes = sess_t2.precomputed_page_hashes or None
-                sess_t2.prefill_pos = 0
-                sess_t2.dspark_pos = 0
-                self._match_and_bind_prefix_cache(sess_t2, prompt_copy, pre_hashes)
-
         plans = []
         idx_by_sid: dict[str, int] = {}
         for idx, (sid, t, tp) in enumerate(zip(session_ids, temps, tps)):
             sess = self.sessions[sid]
-            total = len(sess.prefill_tokens)
-            pos = sess.prefill_pos
-            if pos >= total:
-                raise RuntimeError(f"Session {sid!r} has no remaining prefill tokens")
+            self._restore_prefill_prefix(sess, max_pages=None)
             idx_by_sid[sid] = idx
-            plans.append(
-                plan_session_prefill_slice(
-                    sid,
-                    sess.slot_id,
-                    pos,
-                    total,
-                    snapshot_target_pages=sess.snapshot_target_pages,
-                    align_to_page_boundary=(self.prefix_cache is not None),
-                    buckets=self.PREFILL_CHUNKS,
-                    page_size=BLOCKSPEC_PAGE_SIZE,
-                    temperature=t,
-                    top_p=tp,
-                )
-            )
+            plans.append(self._next_prefill_slice(sess, t, tp))
 
         eff_q_buckets = coalesced_q_buckets(self.max_context)
         max_short_q = min(max(eff_q_buckets), self.max_context)
@@ -4545,67 +4515,12 @@ class LiveTPUv3Engine:
                 q_buckets=eff_q_buckets,
                 page_size=BLOCKSPEC_PAGE_SIZE,
             )
-            greedy, tv, ti, taps, _ = self._run_forward_raw(
-                is_prefill=(mbatch.padded_chunk > 1),
-                tok_ids=mbatch.tok_ids,
-                q_positions=mbatch.q_positions,
-                slot_ids=mbatch.slot_ids,
-                valid_batch=mbatch.valid_batch,
-                block_tables=mbatch.block_tables,
-                seq_lens=mbatch.seq_lens,
-                write_phys=mbatch.write_phys,
-                write_offs=mbatch.write_offs,
-                logits_mode=PREFILL_LOGITS_MODE,
-                valid_tok_mask=mbatch.valid_tok_mask,
-                n_valid_tokens=mbatch.n_valid_arr,
+            committed = self._execute_prefill(
+                short_group, mbatch, slot_ids=mbatch.slot_ids,
+                valid_batch=mbatch.valid_batch, block_tables=mbatch.block_tables,
             )
-            greedy_np = np.asarray(greedy)
-            tv_np = np.asarray(tv)
-            ti_np = np.asarray(ti)
-            for row_i, sl in enumerate(short_group):
-                if sl.completes_prompt:
-                    self._check_live_prefill_logits(
-                        tv_np[row_i, -1], int(greedy_np[row_i, -1]),
-                        source="prefill_batched", session_id=sl.session_id,
-                    )
-
-            if (
-                self.dkv is not None
-                and self._dspark_commit_fn is not None
-                and self._dspark_arrs is not None
-            ):
-                tok_mask_2d = mbatch.valid_batch[:, None] & mbatch.valid_tok_mask
-                self._commit_prefill_taps(
-                    taps,
-                    mbatch.q_positions,
-                    mbatch.slot_ids,
-                    tok_mask_2d,
-                    mbatch.write_phys,
-                    mbatch.write_offs,
-                )
-
-            for row_i, sl in enumerate(short_group):
-                sess = self.sessions[sl.session_id]
-                new_pos = sl.pos + sl.n_valid
-                sess.prefill_pos = new_pos
-                if self.dkv is not None:
-                    sess.dspark_pos = new_pos
-                self.total_prefill_tokens += sl.n_valid
-                self._register_completed_prefill_pages(sess, new_pos)
-
-                if not sl.completes_prompt:
-                    results[idx_by_sid[sl.session_id]] = (sl.n_valid, None)
-                else:
-                    sess.token_ids = sess.prefill_tokens
-                    sess.prefill_tokens = []
-                    first_tok = self._sample_from_topk(
-                        tv_np[row_i, -1],
-                        ti_np[row_i, -1],
-                        int(greedy_np[row_i, -1]),
-                        temperature=sl.temperature,
-                        top_p=sl.top_p,
-                    )
-                    results[idx_by_sid[sl.session_id]] = (sl.n_valid, first_tok)
+            for sl, result in zip(short_group, committed):
+                results[idx_by_sid[sl.session_id]] = result
             spent_tokens = sum(sl.n_valid for sl in short_group)
         else:
             rest_group = list(short_group) + list(rest_group)

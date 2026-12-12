@@ -8,7 +8,7 @@ from torad_tpu.scheduler.requests import PackedDecodeStepMeta, PackedDetokEntry,
 from torad_tpu.engine.interface import Engine
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.scheduler.admission import decompose_engine_page_pool_v3
-from torad_tpu.engine.compilation.shapes import decode_batch_bucket, decode_sampling_mode
+from torad_tpu.engine.compilation.shapes import decode_sampling_mode
 
 
 def partition_decode_by_page_budget(
@@ -17,19 +17,13 @@ def partition_decode_by_page_budget(
     plain_meta: PackedDecodeStepMeta,
 ) -> tuple[PackedDecodeStepMeta, PackedDecodeStepMeta, list[_ActiveDecode]]:
     """Defer ONLY individual decoders needing a new page blocked by an admitted prefill reservation."""
-    res_fn = getattr(engine, "reserved_prefill_pages", None)
-    if not callable(res_fn):
-        return dspark_meta, plain_meta, []
-    reserved_pf = int(res_fn() or 0)
+    reserved_pf = engine.reserved_prefill_pages()
     if reserved_pf <= 0:
         return dspark_meta, plain_meta, []
 
     free_unpinned, evictable_cached = decompose_engine_page_pool_v3(engine)
     avail_base = free_unpinned + evictable_cached - reserved_pf
-    sessions_map = getattr(engine, "sessions", {})
-    vq_fn = getattr(engine, "verify_q_for_batch", None)
-    rw_fn = getattr(engine, "resolve_warm_decode_bucket", None)
-    buckets = getattr(engine, "BATCH_BUCKETS", None)
+    sessions_map = engine.sessions
     deferred: list[_ActiveDecode] = []
 
     def _slice_meta(meta: PackedDecodeStepMeta, kept_idx: list[int]) -> PackedDecodeStepMeta:
@@ -52,36 +46,18 @@ def partition_decode_by_page_budget(
     if dspark_meta.acts:
         cand_indices = list(range(len(dspark_meta.acts)))
         while cand_indices:
-            if callable(rw_fn):
-                cand_sess = [
-                    sessions_map[dspark_meta.session_ids[i]]
-                    for i in cand_indices
-                    if dspark_meta.session_ids[i] in sessions_map
-                ]
-                cand_mode = decode_sampling_mode(
-                    [dspark_meta.temperatures[i] for i in cand_indices],
-                    [dspark_meta.top_ps[i] for i in cand_indices],
-                )
-                b_pad_ds = (
-                    int(rw_fn(cand_sess, cand_mode, plain=False))
-                    if cand_sess
-                    else (
-                        decode_batch_bucket(len(cand_indices), buckets)
-                        if buckets
-                        else decode_batch_bucket(len(cand_indices))
-                    )
-                )
-            else:
-                b_pad_ds = (
-                    decode_batch_bucket(len(cand_indices), buckets)
-                    if buckets
-                    else decode_batch_bucket(len(cand_indices))
-                )
-            verify_q = (
-                max(1, int(vq_fn(b_pad_ds)))
-                if callable(vq_fn)
-                else max(1, int(getattr(engine, "draft_depth", 7) or 7) + 1)
+            candidates = [
+                sessions_map[dspark_meta.session_ids[i]]
+                for i in cand_indices if dspark_meta.session_ids[i] in sessions_map
+            ]
+            if not candidates:
+                break
+            mode = decode_sampling_mode(
+                [dspark_meta.temperatures[i] for i in cand_indices],
+                [dspark_meta.top_ps[i] for i in cand_indices],
             )
+            bucket = engine.resolve_warm_decode_bucket(candidates, mode, plain=False)
+            verify_q = engine.verify_q_for_batch(bucket)
             trial_avail = avail_base
             next_cands: list[int] = []
             newly_deferred: list[int] = []
@@ -145,8 +121,8 @@ def pack_decode_step(
     detok_entries: list[PackedDetokEntry],
 ) -> tuple[list[_ActiveDecode], PackedDecodeStepMeta, PackedDecodeStepMeta]:
     """Filter finished/cancelled streams and pack DSpark & Plain step metadata in ONE O(B) pass."""
-    supports_stoch = bool(getattr(engine, "supports_stochastic_dspark", False))
-    sessions_map = getattr(engine, "sessions", {})
+    supports_stoch = use_dspark and engine.supports_stochastic_dspark
+    sessions_map = engine.sessions
 
     live_acts: list[_ActiveDecode] = []
     ds_acts: list[_ActiveDecode] = []

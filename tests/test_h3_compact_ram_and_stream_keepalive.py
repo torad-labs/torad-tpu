@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 
 from torad_tpu import cli as cli_mod
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.api import app as http_mod
 from torad_tpu.cache.transcript.continuity import TurnTranscriptTokenCache
 from torad_tpu.models.inkling2_small.chat import END_SAMPLING
@@ -225,7 +226,7 @@ class _BurstColdTokenizer:
         return "".join(chars)
 
 
-class _SingleSlotColdBurstEngine:
+class _SingleSlotColdBurstEngine(NoPrefillReservations):
     """1-slot engine forcing concurrent cold requests to queue in `scheduler._pending`."""
 
     devices: list[Any] = []
