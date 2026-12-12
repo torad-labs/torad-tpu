@@ -1,8 +1,6 @@
 """Native Inkling 2 Small chat template renderer & streaming reasoning/text/tool parser.
 
-Matches `/home/marcos/.local/share/rig/heads/inkling-2-small/assets/chat-template.jinja` 1:1
-for OpenAI `/v1/chat/completions` (used by Splice `dialect = "openai-chat"`) and Anthropic
-`/v1/messages`:
+Shared by OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`:
   - Special tokens:
       `<|message_system|>`, `<|message_user|>`, `<|message_model|>`, `<|message_tool|>`,
       `<|content_text|>`, `<|content_thinking|>`, `<|content_xml|>`,
