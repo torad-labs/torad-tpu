@@ -138,7 +138,9 @@ def pack_decode_step(
     pl_temps: list[float] = []
     pl_top_ps: list[float] = []
     pl_has_stoch = False
-    pl_has_forced_plain_once = False
+    # Packing precedes sampling-group partitioning. The configured maximum is safe
+    # for every reachable bucket, even if removing a row increases its draft depth.
+    verify_window = engine.draft_depth + 1 if use_dspark else 1
 
     for act in active:
         if act.req.cancelled.is_set():
@@ -165,15 +167,11 @@ def pack_decode_step(
             continue
 
         live_acts.append(act)
-        use_plain_once = act.force_plain_step_once
-        if use_plain_once:
-            act.force_plain_step_once = False
-            pl_has_forced_plain_once = True
         if (
             use_dspark
-            and not use_plain_once
+            and not act.force_plain_step_once
             and (supports_stoch or not act.is_stochastic)
-            and (seq_len + 8 <= max_ctx)
+            and (seq_len + verify_window <= max_ctx)
         ):
             ds_acts.append(act)
             ds_sids.append(act.session_id)
@@ -207,6 +205,5 @@ def pack_decode_step(
         temperatures=pl_temps,
         top_ps=pl_top_ps,
         has_stochastic=pl_has_stoch,
-        has_forced_plain_once=pl_has_forced_plain_once,
     )
     return live_acts, dspark_meta, plain_meta

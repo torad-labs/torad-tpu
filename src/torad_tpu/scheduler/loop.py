@@ -2243,6 +2243,8 @@ class AsyncLiveTPUv3Scheduler:
         end_msg_tid = self._end_message_token_id
         max_toks = act.req.max_tokens
         act.req.transition_state("decoding", progressed=True)
+        # A page-starved row may be packed more than once before a token actually arrives.
+        act.force_plain_step_once = False
         kept: list[int] = []
         hit_stop_tid: Optional[int] = None
         prev_think_count = act.thinking_tokens_used
@@ -2915,8 +2917,7 @@ class AsyncLiveTPUv3Scheduler:
                                         self._drain_inbox()
                                         prefill_due = self._is_prefill_interleave_due()
                                         if (
-                                            not (self.use_dspark and plain_meta.has_forced_plain_once)
-                                            and not self._holds_lookahead_for_thinking_guard(pl_acts_t)
+                                            not self._holds_lookahead_for_thinking_guard(pl_acts_t)
                                             and self._pipeline.can_pipeline_step(
                                             mode=sig.mode,
                                             session_ids=sig.session_ids,

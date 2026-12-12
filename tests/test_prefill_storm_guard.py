@@ -634,20 +634,22 @@ def test_scheduler_defers_only_page_blocked_decoder_without_aborting_batch():
 
     act_ok = _mk_act("dec_ok")
     act_blocked = _mk_act("dec_blocked")
-    plain_meta = PackedDecodeStepMeta(
-        acts=[act_ok, act_blocked],
-        session_ids=["dec_ok", "dec_blocked"],
-        input_tokens=[5, 5],
-        temperatures=[0.0, 0.0],
-        top_ps=[1.0, 1.0],
-        has_stochastic=False,
-    )
+    import pytest
+    from torad_tpu.scheduler.decode import pack_decode_step
+
+    sched._end_message_token_id = 2
+    act_ok.force_plain_step_once = act_blocked.force_plain_step_once = True
+    _, _, plain_meta = pack_decode_step(eng, [act_ok, act_blocked], True, pytest.fail, eng.max_context, [])
     ds_kept, pl_kept, deferred = sched._partition_decode_by_page_budget(
         PackedDecodeStepMeta.empty(), plain_meta
     )
     assert ds_kept.acts == []
     assert [a.session_id for a in pl_kept.acts] == ["dec_ok"]
     assert [a.session_id for a in deferred] == ["dec_blocked"]
+    assert sched._holds_lookahead_for_thinking_guard(pl_kept.acts)
+    # The deferred request did not execute: it still needs its one plain refresh.
+    _, draft, plain = pack_decode_step(eng, deferred, True, pytest.fail, eng.max_context, [])
+    assert not draft.acts and plain.acts == [act_blocked]
 
 
 def test_decoder_starved_by_prefill_reservation_at_dispatch_pauses_alone():

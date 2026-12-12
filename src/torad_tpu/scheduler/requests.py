@@ -31,7 +31,7 @@ def _default_request_deadline_s() -> float:
 
 
 def _req_vtc_key(req: Any) -> str:
-    return getattr(req, "vtc_key", None) or getattr(req, "tenant_id", "default")
+    return getattr(req, "vtc_key", "") or getattr(req, "tenant_id", "") or "default"
 
 
 def _finish_req_once(req: Any, payload: Optional[dict[str, Any]] = None) -> bool:
@@ -290,7 +290,6 @@ class PackedDecodeStepMeta:
     temperatures: list[float]
     top_ps: list[float]
     has_stochastic: bool
-    has_forced_plain_once: bool = False
 
     @classmethod
     def empty(cls) -> "PackedDecodeStepMeta":

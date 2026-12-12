@@ -75,6 +75,8 @@ class SessionEngine(Protocol):
 
 class DecodeEngine(Protocol):
     @property
+    def draft_depth(self) -> int: ...
+    @property
     def supports_stochastic_dspark(self) -> bool: ...
 
     def resolve_warm_decode_bucket(
