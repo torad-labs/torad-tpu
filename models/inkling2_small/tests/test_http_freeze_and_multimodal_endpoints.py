@@ -900,6 +900,8 @@ def test_run_v3_gguf_server_loads_mmproj_before_kv_budget_and_passes_batch_draft
     from models.inkling2_small.serving import http_app as http_app_mod
     from models.inkling2_small.serving import prefill_ici
 
+    from models.inkling2_small.serving import scheduler, startup
+
     events: list[tuple[str, Any]] = []
     fake_venc = _FakeVisionEncoder(n_vis=8)
 
@@ -923,13 +925,13 @@ def test_run_v3_gguf_server_loads_mmproj_before_kv_budget_and_passes_batch_draft
         events.append(("load_mmproj", mmproj_source))
         return fake_venc
 
-    monkeypatch.setattr(http_app_mod, "_load_startup_vision_encoder", _fake_load_mmproj, raising=False)
+    monkeypatch.setattr(startup, "_load_startup_vision_encoder", _fake_load_mmproj)
 
     def _fake_recommend_kv_pages(*_a, **_kw):
         events.append(("recommend_kv_pages", None))
         return 640
 
-    monkeypatch.setattr(http_app_mod, "recommend_global_kv_pages", _fake_recommend_kv_pages)
+    monkeypatch.setattr(scheduler, "recommend_global_kv_pages", _fake_recommend_kv_pages)
 
     def _fake_engine(*_args, **kwargs):
         events.append(("engine_init", (kwargs.get("batch_draft_depths"), kwargs.get("vision_encoder"))))
@@ -968,7 +970,7 @@ def test_run_v3_gguf_server_loads_mmproj_before_kv_budget_and_passes_batch_draft
         model_id="test-mm",
         max_context=16384,
         max_batch_size=16,
-        global_kv_pages=1280,
+        global_kv_pages=0,
         kv_mode="int8",
         api_key=None,
         log_level="info",
@@ -994,6 +996,8 @@ def test_cython_translates_all_owned_http_and_multimodal_modules(tmp_path):
 
     serving_dir = Path(__file__).resolve().parents[1] / "serving"
     modules = (
+        "config.py",
+        "startup.py",
         "http_app.py",
         "turn_continuity.py",
         "session_checkpoint_bundle.py",

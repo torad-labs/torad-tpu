@@ -1,8 +1,5 @@
 # cython: annotation_typing=False
-"""Production Direct-GGUF v3 HTTP Server & Continuous-Batching Scheduler for 4-Chip TPU v5p-8.
-
-Used by both `torad-tpu-serve` (source-free ELF binary) when given a `.gguf` file or HTTPS URL
-for `--model` and by `scripts/serve.py`.
+"""HTTP endpoints for the Inkling 2 Small serving runtime.
 
 Endpoints:
   - `GET  /health`              (liveness, HBM usage, model ID, DSpark status)
@@ -18,13 +15,8 @@ import asyncio
 import base64
 import binascii
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
 from functools import partial
 import hashlib
 import hmac
@@ -32,7 +24,6 @@ import inspect
 import json
 import logging
 import os
-from pathlib import Path
 import sys
 import threading
 import time
@@ -97,7 +88,6 @@ from models.inkling2_small.serving.multi_turn_session_affinity_predictor import 
     AgentThinkTimePredictorV3,
 )
 from models.inkling2_small.serving.numerical_canary import (
-    NumericalCanaryConfig,
     NumericalCanaryV3,
     is_numerical_canary_enabled,
 )
@@ -142,8 +132,6 @@ from models.inkling2_small.serving.scheduler import (
     _PendingRequest,
     _PrefillJob,
     aget_stream_item,
-    recommend_global_kv_pages,
-    resolve_stop_token_ids,
 )
 from models.inkling2_small.serving.session_checkpoint_bundle import CrossUpgradeWarmStateBundleV3
 from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
@@ -182,10 +170,15 @@ from models.inkling2_small.serving.turn_continuity import (
 from models.inkling2_small.serving.utf8_byte_piece_and_surrogate_healer import sanitize_utf8_text_strict
 from models.inkling2_small.serving.w3c_traceparent_and_genai_spans import GenAITracePropagatorAndRecorderV3
 
-from models.inkling2_small.serving.cli import KV_MODES as V3_DIRECT_GGUF_KV_MODES
-# Thinking Machines' official recommended sampling for Inkling 2 Small (agentic non-greedy default)
-V3_DEFAULT_TEMPERATURE: float = 1.0
-V3_DEFAULT_TOP_P: float = 1.0
+from .config import (
+    DEFAULT_TEMPERATURE as V3_DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_P as V3_DEFAULT_TOP_P,
+    KV_MODES as V3_DIRECT_GGUF_KV_MODES,
+    ServerConfig,
+    _env_bool,
+    resolve_kv_mode,
+)
+
 DEFAULT_SSE_HEARTBEAT_S: float = 5.0
 DEFAULT_TURN_TOKEN_CACHE_MAX_TOKENS: int = 16_777_216  # 64 MiB ceiling at 4 B/token (array('I'))
 _TURN_CACHE_GIL_CHUNK: int = 4_096
@@ -6380,105 +6373,11 @@ def build_v3_app(
         submit_keywords=frozenset(submit_keywords),
         submit_accepts_kwargs=submit_accepts_kwargs,
         heartbeat_s=sse_heartbeat_s,
-        default_temperature=V3_DEFAULT_TEMPERATURE,
-        default_top_p=V3_DEFAULT_TOP_P,
+        default_temperature=default_temperature,
+        default_top_p=default_top_p,
     )
 
     return app
-
-
-def _build_compile_cache_tag(
-    *,
-    max_context: int,
-    kv_mode: str,
-    draft_depth: int,
-    max_batch_size: int,
-    quest_topk_pages: int = 0,
-    libtpu_init_args: Optional[str] = None,
-) -> str:
-    """Build a deterministic compile-cache tag covering static HLO shapes and XLA flags."""
-    parts = [f"ctx{int(max_context)}", str(kv_mode), f"d{int(draft_depth)}", f"b{int(max_batch_size)}"]
-    if int(quest_topk_pages) > 0:
-        parts.append(f"q{int(quest_topk_pages)}")
-    raw_flags = (
-        os.environ.get("LIBTPU_INIT_ARGS", "")
-        if libtpu_init_args is None
-        else str(libtpu_init_args)
-    ).strip()
-    if raw_flags:
-        flags_sha8 = hashlib.sha256(raw_flags.encode("utf-8")).hexdigest()[:8]
-        parts.append(f"f{flags_sha8}")
-    return "-".join(parts)
-
-
-def _parse_batch_draft_depths(raw: Any) -> Optional[dict[int, int]]:
-    """Parse `batch_draft_depths` from `None`, a `{batch: depth}` mapping, or `'1:7,2:7,8:3'` string."""
-    if raw is None:
-        env_raw = os.environ.get("TORAD_BATCH_DRAFT_DEPTHS", "").strip()
-        if not env_raw:
-            return None
-        raw = env_raw
-    if isinstance(raw, Mapping):
-        out_map: dict[int, int] = {}
-        for k, v in raw.items():
-            b_val = int(k)
-            d_val = int(v)
-            if b_val <= 0 or d_val < 0 or d_val > 15:
-                raise ValueError(f"Invalid batch_draft_depths entry {k!r}:{v!r}")
-            out_map[b_val] = d_val
-        return out_map or None
-    if isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return None
-        out_str: dict[int, int] = {}
-        for item in s.split(","):
-            piece = item.strip()
-            if not piece:
-                continue
-            if ":" not in piece:
-                raise ValueError(f"Invalid --batch-draft-depths entry {piece!r}; expected 'batch:depth'")
-            b_s, d_s = piece.split(":", 1)
-            b_val = int(b_s.strip())
-            d_val = int(d_s.strip())
-            if b_val <= 0 or d_val < 0 or d_val > 15:
-                raise ValueError(f"Out-of-range --batch-draft-depths entry {piece!r}")
-            out_str[b_val] = d_val
-        return out_str or None
-    raise ValueError(f"Unsupported batch_draft_depths value: {raw!r}")
-
-
-def _supports_callable_kw(fn: Any, kw_name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    if kw_name in params:
-        return True
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
-def _load_startup_vision_encoder(
-    mmproj_source: Optional[str],
-    *,
-    cache_dir: Path,
-    mesh: Optional[Any] = None,
-    expected_sha256: Optional[str] = None,
-) -> Optional[Any]:
-    """Load `Inkling2vWeights` + `Inkling2vEncoder` onto `mesh` ahead of HBM KV budget sizing."""
-    from models.inkling2_small.loader.mmproj_loader import (
-        load_inkling2v_weights,
-        resolve_or_download_mmproj_gguf,
-    )
-    from models.inkling2_small.vision.inkling2v import Inkling2vEncoder
-
-    mmproj_path = resolve_or_download_mmproj_gguf(
-        mmproj_source,
-        cache_dir=cache_dir,
-        expected_sha256=expected_sha256,
-    )
-    v_weights = load_inkling2v_weights(mmproj_path, mesh=mesh)
-    return Inkling2vEncoder(v_weights, mesh=mesh)
 
 
 def run_v3_gguf_server(
@@ -6496,415 +6395,49 @@ def run_v3_gguf_server(
     kv_mode: str,
     api_key: Optional[str],
     log_level: str,
-    draft_depth: int = 7,
-    idle_offload_ttl_s: float = 1800.0,
-    host_kv_gb: float = 224.0,
+    draft_depth: int = ServerConfig.draft_depth,
+    idle_offload_ttl_s: float = ServerConfig.idle_offload_ttl_s,
+    host_kv_gb: float = ServerConfig.host_kv_gb,
     kv_disk_cache_dir: Optional[str] = None,
-    kv_disk_gb: float = 256.0,
+    kv_disk_gb: float = ServerConfig.kv_disk_gb,
     system_prefix_file: Optional[str] = None,
     quest_topk_pages: int = 0,
     export_checkpoint: Optional[str] = None,
     mmproj_source: Optional[str] = None,
-    disable_mmproj: bool = False,
+    disable_mmproj: bool = ServerConfig.disable_mmproj,
     batch_draft_depths: Optional[Any] = None,
     compact_snapshots: Optional[bool] = None,
     hicache_write_through: Optional[bool] = None,
     quest_min_context_tokens: Optional[int] = None,
 ) -> int:
-    """Boot the direct-GGUF 4-chip TPU v5p-8 v3 engine directly from a local `.gguf` or HTTPS URL."""
-    if compact_snapshots is not None:
-        os.environ["TORAD_TPU_COMPACT_SNAPSHOTS"] = "1" if compact_snapshots else "0"
-    if hicache_write_through is not None:
-        os.environ["TORAD_TPU_HICACHE_WRITE_THROUGH"] = "1" if hicache_write_through else "0"
-    if quest_min_context_tokens is not None:
-        os.environ["TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS"] = str(int(quest_min_context_tokens))
-    if str(kv_mode).strip().lower() == "auto":
-        from models.inkling2_small.serving.cli import resolve_kv_mode
+    """Compatibility entrypoint for callers using the original keyword API."""
+    from .startup import run_server
+    from .warmup_planner import parse_batch_draft_depths
 
-        kv_mode = resolve_kv_mode(
-            kv_mode,
-            max_batch_size=max_batch_size,
-            max_context=max_context,
-            model=model_source,
-        )
-    if kv_mode not in V3_DIRECT_GGUF_KV_MODES:
-        raise ValueError(
-            f"Unsupported --kv-mode={kv_mode!r} for direct-GGUF v3 serving; "
-            f"supported modes are {V3_DIRECT_GGUF_KV_MODES}."
-        )
-    if draft_depth < 0 or draft_depth > 15:
-        raise ValueError(f"--draft-depth must be in [0, 15], got {draft_depth}")
-    parsed_batch_draft_depths = _parse_batch_draft_depths(batch_draft_depths)
-
-    if (
-        model_source
-        and not model_source.startswith(("http://", "https://", "gs://", "s3://"))
-        and model_source.lower().endswith(".gguf")
-        and Path(model_source).is_file()
-        and os.environ.get("TORAD_TPU_PREBOOT_GGUF_AUDIT", "1") != "0"
-    ):
-        from models.inkling2_small.serving.gguf_checkpoint_integrity import (
-            ModelArtifactIntegrityAuditorV3,
-        )
-
-        audit_rep = ModelArtifactIntegrityAuditorV3().audit_gguf_file(model_source)
-        if not audit_rep.passed:
-            raise ValueError(
-                f"Pre-boot GGUF integrity audit failed for {model_source!r}: "
-                + "; ".join(audit_rep.errors)
-            )
-
-    from models.inkling2_small.serving.prefill_ici import ensure_v5p_libtpu_flags
-
-    ensure_v5p_libtpu_flags()
-
-    import jax
-    import jax.numpy as jnp
-
-    compile_cache_raw = os.environ.get(
-        "TORAD_TPU_COMPILE_CACHE_DIR", str(Path.home() / ".cache" / "torad-tpu-jax-cache")
-    ).strip()
-    compile_cache_path = None
-    compile_cache_lock_fh = None
-    if compile_cache_raw and compile_cache_raw.lower() != "none":
-        base_cache_path = Path(compile_cache_raw).expanduser()
-        base_cache_path.mkdir(parents=True, exist_ok=True)
-        # Claim exclusive per-process ownership of the local JAX compile cache directory so a
-        # second process on the same host can never write partial files concurrently with our
-        # uploader; if another live process owns `base_cache_path`, isolate into a PID-scoped dir.
-        compile_cache_path = base_cache_path
-        if fcntl is not None:
-            lock_path = base_cache_path.parent / f".{base_cache_path.name}.lock"
-            fh = open(lock_path, "a+b")
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                compile_cache_lock_fh = fh
-            except BlockingIOError:
-                fh.close()
-                compile_cache_path = base_cache_path.parent / f"{base_cache_path.name}.pid-{os.getpid()}"
-                compile_cache_path.mkdir(parents=True, exist_ok=True)
-                iso_fh = open(
-                    compile_cache_path.parent / f".{compile_cache_path.name}.lock", "a+b"
-                )
-                fcntl.flock(iso_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                compile_cache_lock_fh = iso_fh
-        jax.config.update("jax_compilation_cache_dir", str(compile_cache_path))
-        jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
-        jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
-
-    from tokenizers import Tokenizer
-    import uvicorn
-
-    from models.inkling2_small.loader.gguf_stream_loader import (
-        TOKENIZER_JSON_URL,
-        download_file_parallel,
-        load_tuned_dspark_v3,
-        stream_load_inkling2_v3,
-    )
-    from models.inkling2_small.loader.sharded_checkpoint import (
-        is_sharded_checkpoint_source,
-        load_sharded_checkpoint,
-        read_checkpoint_mmproj_spec,
-        save_sharded_checkpoint,
-        upload_compile_cache_to_checkpoint,
-    )
-    from models.inkling2_small.serving.engine import LiveTPUv3Engine
-
-    cache_dir = Path(os.environ.get("TORAD_TPU_WEIGHTS_DIR", str(Path.home() / "weights"))).expanduser()
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    compile_cache_tag = _build_compile_cache_tag(
-        max_context=max_context,
-        kv_mode=kv_mode,
-        draft_depth=draft_depth,
-        max_batch_size=max_batch_size,
+    depth_table = parse_batch_draft_depths(batch_draft_depths, max_draft_depth=draft_depth)
+    return run_server(ServerConfig(
+        model=model_source, tokenizer=tokenizer_source, dspark=dspark_source,
+        host=host, port=port, model_id=model_id, api_key=api_key, log_level=log_level,
+        max_context=max_context, max_batch_size=max_batch_size,
+        advertised_context=resolve_advertised_context(max_context, advertised_context),
+        global_kv_pages=global_kv_pages,
+        kv_mode=resolve_kv_mode(kv_mode, max_batch_size=max_batch_size,
+                                max_context=max_context, model=model_source),
+        draft_depth=draft_depth, batch_draft_depths=depth_table,
+        idle_offload_ttl_s=idle_offload_ttl_s, host_kv_gb=host_kv_gb,
+        kv_disk_cache_dir=kv_disk_cache_dir, kv_disk_gb=kv_disk_gb,
+        system_prefix_file=system_prefix_file, export_checkpoint=export_checkpoint,
+        mmproj=mmproj_source,
+        disable_mmproj=disable_mmproj or _env_bool(os.environ, "TORAD_DISABLE_MMPROJ", False),
         quest_topk_pages=quest_topk_pages,
-    )
-    sharded_source = is_sharded_checkpoint_source(model_source)
-    if sharded_source:
-        weights, dspark_w, ckpt_tok_path, _ = load_sharded_checkpoint(
-            model_source,
-            load_dspark=(draft_depth > 0),
-            tokenizer_dst=(None if tokenizer_source else (cache_dir / "tokenizer.json")),
-            compile_cache_dir=compile_cache_path,
-            cache_tag=compile_cache_tag,
-        )
-        if dspark_source and dspark_w is None and draft_depth > 0:
-            dspark_w = load_tuned_dspark_v3(dspark_source, cache_path=cache_dir / "dspark_tuned.gguf")
-        if tokenizer_source:
-            tok_src = tokenizer_source
-            if tok_src.startswith(("http://", "https://", "gs://")):
-                tok_path = download_file_parallel(tok_src, cache_dir / "tokenizer.json", max_workers=8)
-            else:
-                tok_path = Path(tok_src)
-                if not tok_path.is_file():
-                    raise FileNotFoundError(f"Tokenizer file not found: {tok_path}")
-        elif ckpt_tok_path is not None:
-            tok_path = ckpt_tok_path
-        else:
-            tok_path = download_file_parallel(TOKENIZER_JSON_URL, cache_dir / "tokenizer.json", max_workers=8)
-        tokenizer = Tokenizer.from_file(str(tok_path))
-    else:
-        tok_src = tokenizer_source or TOKENIZER_JSON_URL
-        if tok_src.startswith(("http://", "https://", "gs://")):
-            tok_path = download_file_parallel(tok_src, cache_dir / "tokenizer.json", max_workers=8)
-        else:
-            tok_path = Path(tok_src)
-            if not tok_path.is_file():
-                raise FileNotFoundError(f"Tokenizer file not found: {tok_path}")
-        tokenizer = Tokenizer.from_file(str(tok_path))
-
-        weights = stream_load_inkling2_v3(model_source)
-        dspark_w = None
-        if dspark_source:
-            dspark_w = load_tuned_dspark_v3(dspark_source, cache_path=cache_dir / "dspark_tuned.gguf")
-        if export_checkpoint:
-            save_sharded_checkpoint(
-                weights,
-                export_checkpoint,
-                dspark_weights=dspark_w,
-                tokenizer_path=tok_path,
-                source_main=model_source,
-                source_dspark=dspark_source,
-            )
-
-    mmproj_disabled = bool(disable_mmproj) or os.environ.get(
-        "TORAD_DISABLE_MMPROJ", "0"
-    ).strip().lower() in ("1", "true", "yes")
-    vision_encoder = None
-    if not mmproj_disabled and (
-        mmproj_source is not None
-        or bool(os.environ.get("TORAD_MMPROJ_PATH", "").strip())
-        or weights is not None
-    ):
-        eff_mmproj_source = mmproj_source
-        eff_mmproj_sha256: Optional[str] = None
-        if (
-            eff_mmproj_source is None
-            and sharded_source
-            and not any(
-                (os.environ.get(k) or "").strip()
-                for k in ("TORAD_MMPROJ_PATH", "TORAD_TPU_MMPROJ_URL", "TORAD_MMPROJ_URL")
-            )
-        ):
-            ckpt_mm_src, ckpt_mm_sha = read_checkpoint_mmproj_spec(model_source)
-            if ckpt_mm_src is not None:
-                eff_mmproj_source = ckpt_mm_src
-                eff_mmproj_sha256 = ckpt_mm_sha
-        vision_encoder = _load_startup_vision_encoder(
-            eff_mmproj_source,
-            cache_dir=cache_dir,
-            mesh=getattr(weights, "mesh", None),
-            expected_sha256=eff_mmproj_sha256,
-        )
-
-    kv_dt = jnp.int4 if kv_mode in ("int4", "hybrid_int4") else jnp.int8
-    if global_kv_pages <= 0 or global_kv_pages == 1280:
-        import gc
-        gc.collect()
-        global_kv_pages = recommend_global_kv_pages(
-            jax.devices(),
-            max_slots=max_batch_size,
-            has_dspark=(dspark_w is not None),
-            kv_dtype_bytes=(0.5 if kv_mode in ("int4", "hybrid_int4") else 1.0),
-            k_dtype_bytes=(1.0 if kv_mode == "k8v4_for" else None),
-            v_dtype_bytes=(0.5 if kv_mode == "k8v4_for" else None),
-            include_v_means_rot=(kv_mode == "k8v4_for"),
-            reserve_xla_gib=4.5,
-            fallback_pages=max(1280, int(global_kv_pages)),
-            include_hybrid_near_ring=(kv_mode == "hybrid_int4"),
-        )
-    from models.inkling2_small.serving.cli import clamp_host_kv_gb_to_available_ram
-
-    host_kv_gb = clamp_host_kv_gb_to_available_ram(host_kv_gb)
-    engine_kw: dict[str, Any] = {
-        "dspark_weights": dspark_w,
-        "max_context": max_context,
-        "max_slots": max_batch_size,
-        "global_kv_pages": global_kv_pages,
-        "global_kv_dtype": kv_dt,
-        "global_kv_mode": kv_mode,
-        "draft_depth": draft_depth,
-        "idle_offload_ttl_s": (idle_offload_ttl_s if idle_offload_ttl_s > 0 else None),
-        "host_kv_budget_bytes": max(0, int(float(host_kv_gb) * (1024**3))),
-        "kv_disk_cache_dir": kv_disk_cache_dir,
-        "kv_disk_budget_bytes": max(1, int(float(kv_disk_gb) * (1024**3))),
-        "stop_token_ids": tuple(sorted(resolve_stop_token_ids(tokenizer))),
-        "quest_top_k_pages": (quest_topk_pages if quest_topk_pages > 0 else None),
-    }
-    if parsed_batch_draft_depths is not None and _supports_callable_kw(LiveTPUv3Engine, "batch_draft_depths"):
-        engine_kw["batch_draft_depths"] = parsed_batch_draft_depths
-    if vision_encoder is not None and _supports_callable_kw(LiveTPUv3Engine, "vision_encoder"):
-        engine_kw["vision_encoder"] = vision_encoder
-    engine = LiveTPUv3Engine(weights, **engine_kw)
-    if vision_encoder is not None and getattr(engine, "vision_encoder", None) is None:
-        try:
-            engine.vision_encoder = vision_encoder
-        except Exception:
-            pass
-    # The engine derives every reachable shape from its own capacity.
-    warmup = engine.warmup_shapes
-    try:
-        warmup_params = inspect.signature(engine.warmup_shapes).parameters
-    except (TypeError, ValueError):
-        warmup_params = {}
-    keyword_params = {
-        name
-        for name, param in warmup_params.items()
-        if param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    }
-    # Only stage an engine that can compile secondary shapes without dummy execution
-    # on live buffers. For the legacy signature, call once with its original arguments.
-    staged = (
-        os.environ.get("TORAD_TPU_STAGED_WARMUP", "1").strip() != "0"
-        and {"tier", "run_dummy_exec"} <= keyword_params
-    )
-    foreground_engine = partial(warmup, tier="essential" if staged else "all") if "tier" in keyword_params else warmup
-    if "run_dummy_exec" in keyword_params:
-        foreground_engine = partial(foreground_engine, run_dummy_exec=True)
-
-    def foreground() -> Any:
-        res_fg = foreground_engine()
-        warmup_vis = getattr(vision_encoder, "warmup_buckets", None)
-        if callable(warmup_vis):
-            warmup_vis((256, 1024, 4096))
-        return res_fg
-
-    raw_mirrors = os.environ.get("TORAD_TPU_COMPILE_CACHE_MIRRORS", "")
-    mirror_prefixes = [
-        item.strip() for item in raw_mirrors.split(",") if item.strip()
-    ]
-    checkpoint_prefixes = dict.fromkeys(
-        prefix.rstrip("/") or prefix
-        for prefix in (
-            model_source if sharded_source and model_source.startswith("gs://") else None,
-            export_checkpoint,
-            *mirror_prefixes,
-        )
-        if prefix
-    )
-
-    quiesce_fn = getattr(engine, "quiesce_compiles_for_cache_snapshot", None)
-
-    def _upload_one_prefix(prefix: str) -> bool:
-        try:
-            up_kw: dict[str, Any] = {"cache_tag": compile_cache_tag}
-            if callable(quiesce_fn):
-                up_kw["snapshot_quiesce_ctx"] = quiesce_fn
-            res = upload_compile_cache_to_checkpoint(compile_cache_path, prefix, **up_kw)
-            # Empty dict means the compile quiesce barrier timed out while a live compile was running.
-            if isinstance(res, dict) and not res:
-                return False
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Could not upload the JAX compile cache to %s: %s", prefix, exc)
-            return False
-        return True
-
-    def upload_compile_cache() -> int:
-        prefixes = list(checkpoint_prefixes)
-        if len(prefixes) <= 1:
-            return sum(1 for p in prefixes if _upload_one_prefix(p))
-        with ThreadPoolExecutor(max_workers=min(4, len(prefixes)), thread_name_prefix="ckpt-cache-up") as pool:
-            return sum(1 for ok in pool.map(_upload_one_prefix, prefixes) if ok)
-
-    warmer_ref: list[BackgroundShapeWarmer] = []
-
-    def _on_secondary_wave_done() -> None:
-        if warmer_ref:
-            warmer_ref[0].sync_completed_cache()
-
-    if staged:
-        bg_workers_env = os.environ.get("TORAD_TPU_BG_WARMUP_WORKERS", "").strip()
-        bg_workers = max(1, int(bg_workers_env)) if bg_workers_env.isdigit() else 2
-        sec_kw: dict[str, Any] = {
-            "tier": "secondary",
-            "run_dummy_exec": False,
-            "max_compile_workers": bg_workers,
-        }
-        if "on_wave_done" in keyword_params:
-            sec_kw["on_wave_done"] = _on_secondary_wave_done
-        secondary = partial(warmup, **sec_kw)
-    else:
-        secondary = None
-
-    background_warmer = BackgroundShapeWarmer(
-        secondary_fn=secondary,
-        compile_cache_dir=compile_cache_path,
-        on_cache_dirty_fn=upload_compile_cache if checkpoint_prefixes and compile_cache_path is not None else None,
-        expected_uploads=(len(checkpoint_prefixes) if checkpoint_prefixes else None),
-    )
-    warmer_ref.append(background_warmer)
-    background_warmer.warm_essential(foreground)
-    if system_prefix_file:
-        sys_txt = Path(system_prefix_file).read_text(encoding="utf-8")
-        if sys_txt:
-            sys_prompt_str = render_inkling2_prompt([{"role": "system", "content": sys_txt}])
-            sys_toks = list(tokenizer.encode(sys_prompt_str, add_special_tokens=False).ids)
-            if sys_toks:
-                engine.pin_system_prompt_tokens(sys_toks, name="system")
-
-    canary_cfg = NumericalCanaryConfig.from_env()
-    numerical_canary = None
-    probe_fn = getattr(engine, "run_numerical_canary_probe", None)
-    if canary_cfg.enabled and callable(probe_fn):
-        numerical_canary = NumericalCanaryV3(probe_fn, tokenizer=tokenizer, config=canary_cfg)
-        set_canary_hook = getattr(engine, "set_numerical_canary_hook", None)
-        if callable(set_canary_hook):
-            set_canary_hook(numerical_canary.record_live_nan)
-        boot_res = numerical_canary.run_boot_probe()
-        if not boot_res.ok:
-            print(
-                f"[torad-tpu-serve] Numerical canary boot failed ({boot_res.reason}): "
-                f"{boot_res.detail}; serving unhealthy for replacement.",
-                file=sys.stderr,
-                flush=True,
-            )
-    elif not canary_cfg.enabled:
-        numerical_canary = NumericalCanaryV3(tokenizer=tokenizer, config=canary_cfg)
-
-    scheduler = LiveTPUv3Scheduler(
-        engine,
-        tokenizer,
-        use_dspark=(dspark_w is not None and draft_depth > 0),
-        max_batch_size=max_batch_size,
-    )
-    hang_watchdog = SchedulerHangWatchdogV3(scheduler)
-    app = build_v3_app(
-        scheduler,
-        tokenizer,
-        model_id=model_id,
-        max_context=max_context,
-        advertised_context=advertised_context,
-        api_key=api_key,
-        background_warmer=background_warmer,
-        hang_watchdog=hang_watchdog,
-        numerical_canary=numerical_canary,
-        vision_encoder=vision_encoder,
-    )
-    print(
-        f"[torad-tpu-serve] Direct-GGUF v3 listening on http://{host}:{port} "
-        f"(model_id={model_id}, kv_mode={kv_mode}, dspark={dspark_w is not None and draft_depth > 0}, "
-        f"draft_depth={draft_depth}, default_temp={V3_DEFAULT_TEMPERATURE}, default_top_p={V3_DEFAULT_TOP_P})",
-        flush=True,
-    )
-    background_warmer.start()
-    try:
-        hang_watchdog.start()
-        if numerical_canary is not None:
-            numerical_canary.start()
-        uvicorn.run(app, host=host, port=port, log_level=log_level)
-    finally:
-        if numerical_canary is not None:
-            numerical_canary.stop()
-        hang_watchdog.stop()
-        if compile_cache_lock_fh is not None:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(compile_cache_lock_fh.fileno(), fcntl.LOCK_UN)
-                compile_cache_lock_fh.close()
-            except OSError:
-                pass
-    return 0
+        quest_min_context_tokens=(ServerConfig.quest_min_context_tokens
+                                  if quest_min_context_tokens is None else quest_min_context_tokens),
+        compact_snapshots=compact_snapshots if compact_snapshots is not None else _env_bool(
+            os.environ, "TORAD_TPU_COMPACT_SNAPSHOTS", ServerConfig.compact_snapshots),
+        hicache_write_through=hicache_write_through if hicache_write_through is not None else _env_bool(
+            os.environ, "TORAD_TPU_HICACHE_WRITE_THROUGH", ServerConfig.hicache_write_through),
+        compile_cache_dir=os.environ.get("TORAD_TPU_COMPILE_CACHE_DIR", ServerConfig.compile_cache_dir),
+    ))
 
 
 __all__ = [

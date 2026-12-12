@@ -58,32 +58,30 @@ def parse_batch_draft_depths(
     *,
     max_draft_depth: int = 7,
 ) -> dict[int, int]:
-    """Parse or normalize a padded-batch -> `draft_k` map clamped to `[1, max_draft_depth]`."""
+    """Normalize explicit bucket depths; the global depth caps each bucket."""
     max_k = int(max_draft_depth)
     if max_k <= 0:
         return {}
-    if isinstance(spec, Mapping):
-        raw_items = [(int(b), int(k)) for b, k in spec.items()]
+    if spec is None:
+        spec = (os.environ.get("TORAD_TPU_BATCH_DRAFT_DEPTHS")
+                or os.environ.get("TORAD_BATCH_DRAFT_DEPTHS") or DEFAULT_BATCH_DRAFT_DEPTHS)
+    if isinstance(spec, str) and not spec.strip(" ,\t\n\r"):
+        spec = DEFAULT_BATCH_DRAFT_DEPTHS
+    if isinstance(spec, str):
+        entries = (part.strip() for part in spec.split(","))
+        items = (entry.split(":", 1) for entry in entries if entry)
     else:
-        raw_str = (
-            spec.strip()
-            if isinstance(spec, str)
-            else os.environ.get("TORAD_TPU_BATCH_DRAFT_DEPTHS", "").strip()
-        )
-        if raw_str:
-            raw_items = []
-            for part in raw_str.split(","):
-                part = part.strip()
-                if not part or ":" not in part:
-                    continue
-                b_s, k_s = part.split(":", 1)
-                raw_items.append((int(b_s.strip()), int(k_s.strip())))
-        else:
-            raw_items = list(DEFAULT_BATCH_DRAFT_DEPTHS.items())
+        items = spec.items()
     out: dict[int, int] = {}
-    for b_key, k_val in sorted(raw_items):
-        if b_key >= 1:
-            out[int(b_key)] = max(1, min(int(k_val), max_k))
+    for item in items:
+        try:
+            raw_batch, raw_depth = item
+            batch, depth = int(raw_batch), int(raw_depth)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid --batch-draft-depths entry; expected batch:depth") from exc
+        if batch < 1 or not 1 <= depth <= 15:
+            raise ValueError(f"Out-of-range --batch-draft-depths entry {batch}:{depth}")
+        out[batch] = min(depth, max_k)
     return out
 
 

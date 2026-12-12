@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from models.inkling2_small.loader import sharded_checkpoint
-from models.inkling2_small.serving import http_app
+from models.inkling2_small.serving import http_app, startup
 from models.inkling2_small.serving import prefill_ici
 from models.inkling2_small.serving import engine as engine_module
 
@@ -355,13 +355,13 @@ def test_background_warmer_ignores_atime_and_retains_watermark_on_partial_mirror
 
 def test_compile_cache_tag_and_cross_region_mirrors(server, monkeypatch):
     run, cache, _main_thread = server
-    tag_a = http_app._build_compile_cache_tag(
+    tag_a = startup._build_compile_cache_tag(
         max_context=327680, kv_mode="int8", draft_depth=7, max_batch_size=32, libtpu_init_args="--flag=1"
     )
-    tag_b = http_app._build_compile_cache_tag(
+    tag_b = startup._build_compile_cache_tag(
         max_context=327680, kv_mode="int8", draft_depth=7, max_batch_size=16, libtpu_init_args="--flag=1"
     )
-    tag_c = http_app._build_compile_cache_tag(
+    tag_c = startup._build_compile_cache_tag(
         max_context=327680, kv_mode="int8", draft_depth=7, max_batch_size=32, libtpu_init_args="--flag=2"
     )
     assert tag_a != tag_b and tag_a != tag_c

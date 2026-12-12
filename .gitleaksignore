@@ -1,0 +1,14 @@
+# Historical false positives only. These commit-scoped fingerprints do not
+# exempt any file, value, rule, or future commit from scanning.
+
+# Synthetic AWS ID with a consecutive alphabet suffix, used to test screen_secrets.
+27ee777ed1fef4ce8dbc9b8aacd658f86bdc6f12:models/inkling2_small/tests/test_claude_code_replay_inputs.py:aws-access-token:163
+
+# Public tokenizer integrity digest and the same SHA-256 in two replay manifests.
+27ee777ed1fef4ce8dbc9b8aacd658f86bdc6f12:scripts/prepare_claude_code_replay_inputs.py:generic-api-key:43
+27ee777ed1fef4ce8dbc9b8aacd658f86bdc6f12:scripts/claude_code_replay_inputs/MANIFEST.json:generic-api-key:25
+27ee777ed1fef4ce8dbc9b8aacd658f86bdc6f12:scripts/claude_code_replay_inputs/SUPPLEMENT_MANIFEST.json:generic-api-key:198
+
+# A tuning variant name and a tensor .size expression in retired TPU kernels.
+96dd67df427a27645d60b4804bc126220a397b46:models/inkling2_small/kernels/tuned_block_sizes.py:generic-api-key:393
+96dd67df427a27645d60b4804bc126220a397b46:models/inkling2_small/kernels/v3_sparsecore_moe.py:generic-api-key:748

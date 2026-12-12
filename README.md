@@ -122,12 +122,11 @@ uv pip install -e ".[dev,build]"
 JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" pytest -q models/inkling2_small/tests/ \
   --ignore=models/inkling2_small/tests/test_real_silicon_stack.py
 
-# Serve directly from source
+# Serve directly from source with the same flags and defaults as torad-tpu-serve
 python -u scripts/serve.py \
   --host 127.0.0.1 --port 8090 \
-  --checkpoint-url "https://models.torad.ai/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261210" \
-  --max-context 442368 --max-batch-size 32 --host-kv-gb 224 --kv-dtype k8v4_for \
-  --default-temperature 1.0 --default-top-p 1.0 --draft-depth 7 --no-bench
+  --model "https://models.torad.ai/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261210" \
+  --kv-mode k8v4_for --max-context 442368 --max-batch-size 32 --draft-depth 7
 
 # Build source-free Linux x86_64 bundle (0 .py / .c / .pyc files; build on Ubuntu 22.04 for GLIBC <= 2.35)
 JAX_PLATFORMS=cpu python scripts/build_binary.py --out-dir dist --jobs 8

@@ -888,6 +888,7 @@ def _target_forward_core(
     shared_prefix_pages: int | jax.Array = 0,
     ici_wire_mode: str = "bf16",
     quest_top_k_pages: int | None = None,
+    quest_min_context_tokens: int = 0,
     vision_embd: jax.Array | None = None,
     collect_moe_calib: bool = False,
 ):
@@ -1952,6 +1953,7 @@ def _target_forward_core(
                     block_tables,
                     q_positions,
                     top_k_pages=quest_top_k_pages,
+                    min_context_tokens=quest_min_context_tokens,
                     page_size=BLOCKSPEC_PAGE_SIZE,
                 )
                 sp_far: int | jax.Array = 0
@@ -2783,6 +2785,7 @@ def _make_plain_decode_step_fn(
     ici_wire_mode: str = "bf16",
     stop_token_ids: tuple[int, ...] = (),
     quest_top_k_pages: int | None = None,
+    quest_min_context_tokens: int = 0,
 ):
     """Single-dispatch compiled 4-chip plain decode step: target Q=1 (+ fused DSpark commit + sampling).
 
@@ -2883,6 +2886,7 @@ def _make_plain_decode_step_fn(
             shared_prefix_pages=shared_prefix_pages,
             ici_wire_mode=ici_wire_mode,
             quest_top_k_pages=quest_top_k_pages,
+            quest_min_context_tokens=quest_min_context_tokens,
         )
 
         if stochastic_mode == "greedy":
@@ -3295,6 +3299,7 @@ def _make_fused_dspark_step_fn(
     draft_depth: int = 7,
     stop_token_ids: tuple[int, ...] = (),
     quest_top_k_pages: int | None = None,
+    quest_min_context_tokens: int = 0,
 ):
     """Single compiled 4-chip TPU step: draft K -> verify K+1 -> accept -> post-accept scatter -> DSpark commit."""
     if stochastic_mode not in ("greedy", "full_vocab", "top_p"):
@@ -3471,6 +3476,7 @@ def _make_fused_dspark_step_fn(
             shared_prefix_pages=shared_prefix_pages if enable_shared_prefix else 0,
             ici_wire_mode=ici_wire_mode,
             quest_top_k_pages=quest_top_k_pages,
+            quest_min_context_tokens=quest_min_context_tokens,
         )
 
         # 4. On-device exact verification (greedy OR zero-top_k full_vocab OR top-256 top_p Leviathan!)
@@ -3952,6 +3958,9 @@ class LiveTPUv3Engine:
         batch_draft_depths: dict[int, int] | None = None,
         stop_token_ids: Sequence[int] = (),
         quest_top_k_pages: int | None = None,
+        quest_min_context_tokens: int = 0,
+        compact_snapshots: bool | None = None,
+        hicache_write_through: bool | None = None,
         vision_encoder: Any = None,
     ) -> None:
         self._exec_lock = RLock()
@@ -3964,6 +3973,7 @@ class LiveTPUv3Engine:
         self._numerical_canary_probe_sid: str | None = None
         self.live_nan_events: int = 0
         self.stop_token_ids: tuple[int, ...] = tuple(int(x) for x in stop_token_ids)
+        self.quest_min_context_tokens = int(quest_min_context_tokens)
         self.quest_top_k_pages: int | None = (
             int(quest_top_k_pages) if (quest_top_k_pages is not None and int(quest_top_k_pages) > 0) else None
         )
@@ -4279,12 +4289,6 @@ class LiveTPUv3Engine:
             else None
         )
         self._prefix_snapshot_stride = max(1, int(prefix_snapshot_stride_pages))
-        # Default compact_snapshots=True & enable_radix_subpage=True (escape hatches:
-        # TORAD_TPU_COMPACT_SNAPSHOTS=0 / TORAD_TPU_RADIX_SUBPAGE=0).
-        raw_compact_env = os.environ.get("TORAD_TPU_COMPACT_SNAPSHOTS", "").strip().lower()
-        compact_snaps = raw_compact_env not in ("0", "false", "no", "off")
-        raw_radix_env = os.environ.get("TORAD_TPU_RADIX_SUBPAGE", "").strip().lower()
-        enable_radix = raw_radix_env not in ("0", "false", "no", "off")
         self.think_time_predictor = AgentThinkTimePredictorV3()
         self._pending_turn_think_meta: dict[int, tuple[str, float]] = {}
         self._tool_invoke_token_id_cache: int | None = None
@@ -4296,8 +4300,7 @@ class LiveTPUv3Engine:
                 max_snapshots=prefix_cache_max_snapshots,
                 max_snapshot_bytes=prefix_cache_max_snapshot_bytes,
                 park_ttl_s=self.idle_offload_ttl_s,
-                compact_snapshots=compact_snaps,
-                enable_radix_subpage=enable_radix,
+                compact_snapshots=compact_snapshots,
                 think_time_predictor=self.think_time_predictor,
             )
             if enable_prefix_cache
@@ -4437,7 +4440,9 @@ class LiveTPUv3Engine:
             if (self.enable_turn_parking and isinstance(self.prefix_cache, TurnAwarePrefixCacheV3) and async_turn_parking)
             else None
         )
-        if self.tiered_kv is not None and self._hicache_write_through_enabled():
+        if hicache_write_through is None:
+            hicache_write_through = self._hicache_write_through_enabled()
+        if self.tiered_kv is not None and hicache_write_through:
             try:
                 wt_depth = max(1, int(os.environ.get("TORAD_TPU_HICACHE_WRITE_THROUGH_QUEUE_DEPTH", "32")))
             except ValueError:
@@ -6176,6 +6181,7 @@ class LiveTPUv3Engine:
                     ici_wire_mode=self.ici_wire_mode,
                     stop_token_ids=self.stop_token_ids,
                     quest_top_k_pages=self.quest_top_k_pages,
+                    quest_min_context_tokens=self.quest_min_context_tokens if self.quest_top_k_pages else 0,
                 )
         return self._plain_decode_fns[key]
 
@@ -6230,6 +6236,7 @@ class LiveTPUv3Engine:
                     draft_depth=dk,
                     stop_token_ids=self.stop_token_ids,
                     quest_top_k_pages=self.quest_top_k_pages,
+                    quest_min_context_tokens=self.quest_min_context_tokens if self.quest_top_k_pages else 0,
                 )
         return self._fused_dspark_fns[key]
 
@@ -7523,10 +7530,6 @@ class LiveTPUv3Engine:
 
         if executor is None and jax.config.jax_disable_jit:
             return get_fn(), False
-        if executor is None and sys.platform == "darwin" and self.devices and self.devices[0].platform == "cpu":
-            fn = get_fn()
-            self._prefill_compiled[key] = fn
-            return fn, False
         shape_desc = XLAShapeDescriptor(
             program_kind="prefill",
             batch_bucket=max(1, int(key[1])),
@@ -7597,10 +7600,6 @@ class LiveTPUv3Engine:
 
         if executor is None and jax.config.jax_disable_jit:
             return get_fn(), False
-        if executor is None and sys.platform == "darwin" and self.devices and self.devices[0].platform == "cpu":
-            fn = get_fn()
-            cache[key] = fn
-            return fn, False
         return self._compile_once(
             cache, key, lambda: get_fn().lower(*args), executor, shape_desc=shape_desc
         )

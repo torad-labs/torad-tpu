@@ -63,6 +63,8 @@ def test_binary_builder_targets_exist_and_xla_flags_stay_in_sync():
     assert len(targets) >= 25
     dotted_names = {t.dotted_name for t in targets}
     assert "models.inkling2_small.serving.cli" in dotted_names
+    assert "models.inkling2_small.serving.config" in dotted_names
+    assert "models.inkling2_small.serving.startup" in dotted_names
     assert "models.inkling2_small.serving.engine" in dotted_names
     assert "models.inkling2_small.serving.tiered_kv_manager" in dotted_names
     assert "models.inkling2_small.loader.gguf_stream_loader" in dotted_names
