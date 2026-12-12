@@ -15,7 +15,8 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 
-from torad_tpu.kernels.attention.dispatch import LOG2E, NEG_INF, quantize_kv_tokens
+from torad_tpu.kernels.attention.common import LOG2E, NEG_INF
+from torad_tpu.kernels.quantization.kv_tokens import quantize_kv_tokens
 from torad_tpu.kernels.moe.w4a8 import w8a8_dense_pallas_v3
 from torad_tpu.kernels.primitives.fused import (
     dspark_paged_two_way_attn_v3,

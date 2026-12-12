@@ -26,18 +26,13 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.kernels.attention.common import NEG_INF, _has_abstract_tpu_mesh, _is_tpu_interpret_active
 from torad_tpu.kernels.attention.dispatch import (
-    BLOCKSPEC_PAGE_SIZE,
-    NEG_INF,
-    _has_abstract_tpu_mesh,
-    _is_tpu_interpret_active,
-    chunked_prefill_attention_v3,
-    global_paged_attention_v3,
-    quantize_kv_tokens,
-    swa_fused_m1_pallas_v3,
-    swa_ring_attention_v3,
-    swa_ring_m1_pallas_v3,
+    chunked_prefill_attention_v3, global_paged_attention_v3, swa_ring_attention_v3,
 )
+from torad_tpu.kernels.attention.swa_decode import swa_fused_m1_pallas_v3, swa_ring_m1_pallas_v3
+from torad_tpu.kernels.quantization.kv_tokens import quantize_kv_tokens
 from torad_tpu.kernels.attention.sliding_window import build_swa_q8_ring_mask_v3, swa_fused_q8_pallas_v3
 from torad_tpu.kernels.moe.mixed import MixedW3W4TP4ExpertWeights, moe_tp4_mixed_w3w4_stacked_forward
 from torad_tpu.kernels.moe.w4a8 import (

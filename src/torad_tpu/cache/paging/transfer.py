@@ -25,7 +25,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 import numpy as np
 
-from torad_tpu.kernels.attention.dispatch import global_num_far_pages_v3
+from torad_tpu.kernels.attention.common import global_num_far_pages_v3
 from torad_tpu.kernels.attention.quest import (
     QuestPageBoundsV3,
     alloc_quest_page_bounds_v3,

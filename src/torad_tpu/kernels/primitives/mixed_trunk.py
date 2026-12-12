@@ -24,7 +24,7 @@ from typing import Any, Sequence
 import jax
 import jax.numpy as jnp
 
-from torad_tpu.kernels.attention.dispatch import LOG2E, NEG_INF, _compute_rel_bias_fast
+from torad_tpu.kernels.attention.common import LOG2E, NEG_INF, _compute_rel_bias_fast
 from torad_tpu.kernels.moe.w4a8 import (
     W4A8_DEFAULT_GROUP_SIZE,
     W4A8ExpertWeights,

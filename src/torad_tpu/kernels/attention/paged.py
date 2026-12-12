@@ -17,15 +17,10 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.kernels.attention.common import LOG2E, NEG_INF, global_num_far_pages_v3
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
-
-HEAD_DIM = 128
-D_REL = 16
-REL_EXTENT = 1024
-SLIDING_WINDOW_SIZE = 1024
-BLOCKSPEC_PAGE_SIZE = 1024
-LOG2E = 1.4426950408889634
-NEG_INF = -1e30
+from torad_tpu.models.inkling2_small.config import D_REL, HEAD_DIM, REL_EXTENT, SLIDING_WINDOW_SIZE
 
 # Eight packed + eight unpacked pages cost 2.25 + 4.50 MiB. A 48-row
 # physical subtile also allows the odd tail without padding to 96 rows.
@@ -73,12 +68,6 @@ def _should_use_pallas(use_pallas: bool | None) -> bool:
     if use_pallas is not None:
         return bool(use_pallas)
     return _is_tpu_backend() or _has_abstract_tpu_mesh() or _is_tpu_interpret_active()
-
-
-def global_num_far_pages_v3(q_pos_min: jax.Array, *, page_size: int = BLOCKSPEC_PAGE_SIZE) -> jax.Array:
-    """Computes number of full logical Far pages strictly beyond `REL_EXTENT - 1` behind `q_pos_min`."""
-    far_tok_limit = jnp.maximum(q_pos_min.astype(jnp.int32) - REL_EXTENT + 1, 0)  # Shape: (B,) int32
-    return far_tok_limit // page_size  # Shape: (B,) int32
 
 
 def _start_far_page_dma_5d(

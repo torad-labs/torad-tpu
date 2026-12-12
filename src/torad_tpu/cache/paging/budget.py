@@ -20,7 +20,7 @@ DEFAULT_HISPARSE_OVERLAP_THRESHOLD: float = 0.75
 DEFAULT_ITL_SQUEEZE_MIN_BATCH: int = 12
 DEFAULT_ITL_SQUEEZE_MIN_CONTEXT_TOKENS: int = 131_072
 DEFAULT_ITL_SQUEEZE_FACTOR: float = 0.50
-DEFAULT_PAGE_SIZE: int = 1024
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE as DEFAULT_PAGE_SIZE
 # Peak retrieval sensitivity global layers in Inkling 2 Small (0-indexed among the 8 global layers).
 DEFAULT_CRITICAL_RETRIEVAL_GLOBAL_LAYERS: tuple[int, ...] = (2, 3, 4)
 

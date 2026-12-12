@@ -10,7 +10,8 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE, LOG2E, NEG_INF
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.kernels.attention.common import LOG2E, NEG_INF
 from torad_tpu.kernels.primitives.router import update_swa_ring_v3
 from torad_tpu.models.inkling2_small.verification import (
     apply_trimmed_verify_rejection,

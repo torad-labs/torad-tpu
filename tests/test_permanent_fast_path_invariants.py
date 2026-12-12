@@ -677,7 +677,7 @@ def test_permanent_winners_default_on_and_short_prefill_fast_path():
     partial prefill chunks MUST preserve fine-grained `n_valid_tokens` skipping and conflict-free
     MoE gather indices.
     """
-    from torad_tpu.kernels.attention import dispatch as attn_mod
+    from torad_tpu.kernels.attention.long_context import _choose_long_ctx_far_tiling
 
     # 1. Prologue-quant MoE kernel is ON by default (opt-out only via 0/false/off/no).
     assert moe_mod._prologue_quant_opt_in_from_env({}) is True
@@ -685,9 +685,9 @@ def test_permanent_winners_default_on_and_short_prefill_fast_path():
 
     # 2. Long-ctx far prefill preserves bq <= 512 for Q <= 1024 (<2K prompts) and uses 4096 at Q >= 2048.
     for q_tok in (128, 256, 512, 1024):
-        _, bq, _, _ = attn_mod._choose_long_ctx_far_tiling(2, q_tok * 6, 1024)
+        _, bq, _, _ = _choose_long_ctx_far_tiling(2, q_tok * 6, 1024)
         assert bq <= 512, f"Q={q_tok} must keep bq<=512 for n_valid tail skipping, got {bq}"
-    _, bq_2048, _, _ = attn_mod._choose_long_ctx_far_tiling(2, 2048 * 6, 1024)
+    _, bq_2048, _, _ = _choose_long_ctx_far_tiling(2, 2048 * 6, 1024)
     assert bq_2048 == 4096
 
     # 3. fast_pack_tp4_tiles_with_inv spreads invalid tok_slot_idx (no slot-0 HBM bank conflicts).

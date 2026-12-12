@@ -23,11 +23,11 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from benchmarks.harness.local_check import check_interpret
+from torad_tpu.kernels.attention.far import _far_splitk_ref
 from torad_tpu.kernels.attention.dispatch import (
     BLOCKSPEC_PAGE_SIZE,
     blockspec_far_splitk_pallas,
     quantize_kv_tokens,
-    _far_splitk_ref,
 )
 from torad_tpu.cache.paging.transfer import (
     _outward_round_bounds,

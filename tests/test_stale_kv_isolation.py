@@ -22,12 +22,12 @@ from jax.experimental.pallas import tpu as pltpu
 import numpy as np
 import pytest
 
+from torad_tpu.kernels.attention.swa_decode import swa_fused_m1_pallas_v3
 from torad_tpu.kernels.attention.dispatch import (
     BLOCKSPEC_PAGE_SIZE,
     chunked_prefill_attention_v3,
     global_num_far_pages_v3,
     global_paged_attention_v3,
-    swa_fused_m1_pallas_v3,
     swa_ring_attention_v3,
     swa_ring_m1_pallas_v3,
 )

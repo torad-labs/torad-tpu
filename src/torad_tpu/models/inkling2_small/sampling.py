@@ -10,7 +10,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from torad_tpu.kernels.attention.dispatch import LOG2E, NEG_INF
+from torad_tpu.kernels.attention.common import LOG2E, NEG_INF
 from torad_tpu.kernels.collectives.gather import all_gather_f32_i32_tp, all_gather_mixed_f32_i32_tp
 
 

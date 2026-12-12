@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence, runtime_checkable
 
 if TYPE_CHECKING:
     import jax
@@ -85,6 +85,7 @@ class DecodeEngine(Protocol):
     ) -> list[list[int]]: ...
 
 
+@runtime_checkable
 class PipelinedDecode(Protocol):
     """Submit before materializing the previous step; commit in session order."""
 

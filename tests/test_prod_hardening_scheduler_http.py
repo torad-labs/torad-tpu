@@ -277,7 +277,7 @@ def test_scheduler_admits_parked_warm_turn_with_heavy_lane_occupied():
             _entries={}, estimate_parked_match_tokens=lambda tokens: 218_200 if tokens[0] == 20 else 0,
         )
 
-        def begin_prefill(self, sid, tokens):
+        def begin_prefill(self, sid, tokens, *, tenant_id="default", precomputed_hashes=None, vision_spans=()):
             begin_order.append(tokens[0])
             sess = SimpleNamespace(
                 prefill_tokens=tokens, prefill_pos=self.prefix_cache.estimate_parked_match_tokens(tokens),
@@ -547,7 +547,21 @@ def test_scheduler_admits_after_capacity_changes(scenario):
             gate.wait(5)
             super()._run_loop()
 
-    engine = SimpleNamespace(free_unpinned_page_count=32, max_slots=2)
+    class AdmissionEngine:
+        free_unpinned_page_count = 32
+        max_slots = 2
+
+        def __init__(self):
+            self.opened = {}
+
+        def begin_prefill(self, session_id, prompt_tokens, *, tenant_id, precomputed_hashes, vision_spans):
+            self.opened[session_id] = prompt_tokens
+            return SimpleNamespace(prefill_pos=0)
+
+        def close_session(self, session_id, *, commit_turn):
+            self.opened.pop(session_id)
+
+    engine = AdmissionEngine()
     tokenizer = SimpleNamespace(get_vocab=lambda: {})
     sched = GatedScheduler(engine, tokenizer, use_dspark=False, max_batch_size=2)
 
@@ -576,6 +590,7 @@ def test_scheduler_admits_after_capacity_changes(scenario):
                 sched._preemptor.suspend_active_decode = lambda *args, **kwargs: None
             sched._admit_pending()
         assert warm_id in [job.req.req_id for job in sched._prefilling]
+        assert [1] * 5 in engine.opened.values()
     finally:
         sched._active.clear()
         sched._stop_ev.set()

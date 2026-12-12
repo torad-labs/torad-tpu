@@ -6,7 +6,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from typing import TYPE_CHECKING, NamedTuple, Sequence
 
-from torad_tpu.kernels.quantization.kv_layout import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 
 if TYPE_CHECKING:
     import numpy as np

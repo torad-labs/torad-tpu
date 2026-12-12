@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Any, Callable, Iterable, Optional, Sequence
 from torad_tpu.engine.interface import Engine
 from torad_tpu.scheduler.prefill import is_heavy_prefill_job
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.scheduler.requests import _PendingRequest, _PrefillJob
 
 

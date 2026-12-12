@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from typing import Any, Callable, Optional, Tuple
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.observability.flight import ServingFlightRecorderV3
 from torad_tpu.scheduler.policy.quota import TenantCostLedgerV3
 from torad_tpu.observability.savings import PromptCacheSavingsLedgerV3, compute_prompt_cache_attribution

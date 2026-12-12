@@ -170,7 +170,7 @@ def test_scheduler_serializes_heavy_restart_burst_one_by_one_and_hints_shared_pr
             self.active_backlog_chunk_caps: list[int] = []
             self.decode_steps: dict[str, int] = {}
 
-        def begin_prefill(self, sid: str, prompt_tokens: list[int]):
+        def begin_prefill(self, sid: str, prompt_tokens: list[int], **_options):
             sess = _FakeSess(sid, prompt_tokens)
             self.sessions[sid] = sess
             return sess

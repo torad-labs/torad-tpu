@@ -516,6 +516,7 @@ class _PagedHBMAndTier2Engine:
         *,
         tenant_id: str = "default",
         precomputed_hashes: Optional[Sequence[bytes]] = None,
+        vision_spans=(),
     ) -> _SimLiveSession:
         if len(prompt_tokens) > self.max_context:
             raise ValueError("Exceeds max_context")

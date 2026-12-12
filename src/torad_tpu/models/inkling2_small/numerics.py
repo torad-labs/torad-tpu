@@ -12,7 +12,7 @@ import math
 import jax
 import jax.numpy as jnp
 
-from torad_tpu.kernels.attention.dispatch import NEG_INF
+from torad_tpu.kernels.attention.common import NEG_INF
 from torad_tpu.kernels.moe.w4a8 import dynamic_quantize_activations_i8
 from torad_tpu.models.inkling2_small.config import RMS_NORM_EPS
 

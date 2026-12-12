@@ -8,7 +8,7 @@ from functools import partial
 import json
 import sys
 from typing import Any, Optional, Sequence, Tuple
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.models.inkling2_small.chat import render_inkling2_prompt
 from torad_tpu.config.context import fit_compaction_messages_to_budget, is_compaction_request
 from torad_tpu.cache.prefix.pages import compute_page_hashes

@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Iterable
 from torad_tpu.scheduler.requests import _PrefillJob
 from torad_tpu.engine.interface import Engine
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.scheduler.interleave import (
     DEFAULT_FAST_COLD_TOKENS_THRESHOLD,
     DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD,

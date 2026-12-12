@@ -122,8 +122,8 @@ Fleet operations now run from the checkout with `python -m tools.fleet`, not the
 # Install editable with dev & build tools
 uv pip install -e ".[dev,build]"
 
-# Run the CPU fast-path tests (omit the AVX flag on Arm)
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" pytest -q tests/test_permanent_fast_path_invariants.py
+# Run the fast-path tests, or omit "fast" for the CPU suite used in CI
+python -m tools.check_cpu fast
 
 # Serve directly from source with the same flags and defaults as torad-tpu-serve
 python -u scripts/serve.py \

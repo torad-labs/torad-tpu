@@ -24,7 +24,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from torad_tpu.kernels.attention.dispatch import LOG2E, NEG_INF, _compute_rel_bias_fast
+from torad_tpu.kernels.attention.common import LOG2E, NEG_INF, _compute_rel_bias_fast
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
 from torad_tpu.kernels.quantization.kv_fwht_int4 import dequant_unpack_int4_v3
 from torad_tpu.kernels.quantization.kv_layout import V3_PACKED_HEAD_DIM, V3_PAGE_SIZE

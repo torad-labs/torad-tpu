@@ -404,13 +404,13 @@ def test_v3_scheduler_interleaving_error_recovery_and_sampling_policy():
             self.slow_decode_ev: threading.Event | None = None
             self.lock = threading.Lock()
 
-        def begin_prefill(self, sid, prompt_tokens):
+        def begin_prefill(self, sid, prompt_tokens, **_options):
             s = _FakeSess(sid)
             s.prefill_tokens = list(prompt_tokens)
             self.sessions[sid] = s
             return s
 
-        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=0.95):
+        def prefill_one_chunk(self, sid, *, temperature=0.0, top_p=0.95, max_chunk_tokens=None):
             s = self.sessions[sid]
             rem = len(s.prefill_tokens) - s.prefill_pos
             chunk = min(512, rem)
@@ -447,7 +447,7 @@ def test_v3_scheduler_interleaving_error_recovery_and_sampling_policy():
                 self.sessions[sid].token_ids.append(a)
             return [4 for _ in sids]
 
-        def close_session(self, sid):
+        def close_session(self, sid, *, commit_turn=True):
             self.sessions.pop(sid, None)
 
     eng = _FakeEngine()

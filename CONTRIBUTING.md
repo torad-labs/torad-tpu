@@ -14,27 +14,32 @@ uv pip install -e ".[dev,build]"
 
 ## Running Tests Locally (CPU / Pallas Interpret Mode)
 
-Serving, loader, and interpret-mode checks run on the CPU. TPU lowering, AOT compilation, and real-silicon tests need their own backend. The flags below target x86-64; omit the AVX option on Arm.
+Run the same seven CPU partitions as [Serving CI](.github/workflows/serving-ci.yml) from the checkout root:
 
 ```bash
-# Permanent fast-path & invariant gate
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_cpu_max_isa=AVX" \
-  pytest -q tests/test_permanent_fast_path_invariants.py
-
-# 4-device CPU TP4/EP4 loader & Odd-INT4 tests
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX" \
-  pytest -q tests/test_safetensors_stream_loader.py \
-            tests/test_w3a8_odd4_fused.py \
-            -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
-
-# CPU suite (CI splits this by device count and runs the soak separately)
-JAX_PLATFORMS=cpu XLA_FLAGS="--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX" \
-  pytest -q tests/ \
-  --ignore=tests/test_real_silicon_stack.py \
-  -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
+python -m tools.check_cpu
 ```
 
-> **Why `--xla_cpu_max_isa=AVX`?** On x86_64 AVX2-only CPUs (including GitHub Actions runners), `jaxlib 0.12.1` LLVM can abort on `v8bf16` broadcasts (`LLVM ERROR: Cannot select: v8bf16 = X86ISD::VBROADCAST`). Passing `--xla_cpu_max_isa=AVX` avoids that LLVM bug without affecting numerical behavior.
+For a focused run, choose one suite:
+
+| Argument | Coverage |
+| --- | --- |
+| `fast` | Permanent serving and kernel invariants |
+| `soak` | Concurrent HTTP serving |
+| `tp4` | Four-device CPU loader, expert routing and tree speculation |
+| `odd4` | Four-device Odd-INT4 fusion and checkpoints |
+| `serving` | Remaining host and interpret tests in four separate processes |
+
+For example, after changing a shape or dispatch path:
+
+```bash
+python -m tools.check_cpu fast
+```
+
+[The runner](tools/check_cpu.py) sets the JAX device count and the x86-only AVX limit before
+starting each interpreter. The limit avoids a BF16 broadcast failure on AVX2-only CPUs in
+jaxlib 0.12.1. TPU AOT, lowering and [physical-device tests](tests/test_real_silicon_stack.py)
+are separate; passing this command does not establish TPU performance.
 
 ### Cython Compile Check
 

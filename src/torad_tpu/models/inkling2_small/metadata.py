@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Optional, Tuple
 import jax
 import jax.numpy as jnp
-from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 
 
 PLAIN_META_HDR: int = 11

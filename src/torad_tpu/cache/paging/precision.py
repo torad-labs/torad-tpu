@@ -13,7 +13,7 @@ from typing import Any
 KV_PRECISION_MODES: tuple[str, ...] = ("int8", "int4", "hybrid_int4")
 DEFAULT_NUM_GLOBAL_LAYERS: int = 8
 DEFAULT_KV_HEADS_PER_CHIP: int = 2
-DEFAULT_PAGE_SIZE: int = 1024
+from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE as DEFAULT_PAGE_SIZE
 DEFAULT_HEAD_DIM: int = 128
 DEFAULT_HYBRID_NEAR_RING_SIZE: int = 2048
 DEFAULT_MAX_SLOTS: int = 32

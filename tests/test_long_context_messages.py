@@ -37,7 +37,7 @@ class LongContextMessagesTests(unittest.TestCase):
                 self.cached, self.hits = None, 0
             def prefix_cache_stats(self):
                 return {"matched_tokens": self.hits}
-            def begin_prefill(self, sid, prompt):
+            def begin_prefill(self, sid, prompt, **_options):
                 n = 0
                 for a, b in zip(self.cached or [], prompt):
                     if a != b:
@@ -46,13 +46,13 @@ class LongContextMessagesTests(unittest.TestCase):
                 self.hits += n // 1024 * 1024
                 self.sessions[sid] = SimpleNamespace(token_ids=list(prompt))
                 self.peak_resident = len(self.sessions)
-            def prefill_one_chunk(self, sid, *, temperature, top_p):
+            def prefill_one_chunk(self, sid, *, temperature, top_p, max_chunk_tokens=None):
                 assert temperature == top_p == 1.0
                 self.cached = self.sessions[sid].token_ids
                 return len(self.cached), output_id
             def decode_step_plain(self, sids, anchors, *, temperatures, top_ps):
                 return [output_id] * len(sids)
-            def close_session(self, sid):
+            def close_session(self, sid, *, commit_turn=True):
                 self.sessions.pop(sid, None)
 
         engine = DeviceStandIn()
