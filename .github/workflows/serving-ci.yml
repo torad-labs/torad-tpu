@@ -5,13 +5,23 @@ on:
     branches:
       - main
     paths:
-      - "models/inkling2_small/**"
-      - "scripts/build_binary.py"
+      - "src/**"
+      - "scripts/serve.py"
+      - "tests/**"
+      - "tools/**"
+      - "benchmarks/**"
+      - "deploy/**"
+      - "pyproject.toml"
       - ".github/workflows/serving-ci.yml"
   pull_request:
     paths:
-      - "models/inkling2_small/**"
-      - "scripts/build_binary.py"
+      - "src/**"
+      - "scripts/serve.py"
+      - "tests/**"
+      - "tools/**"
+      - "benchmarks/**"
+      - "deploy/**"
+      - "pyproject.toml"
       - ".github/workflows/serving-ci.yml"
 
 permissions:
@@ -55,18 +65,14 @@ jobs:
             pytest \
             pytest-asyncio
 
-      - name: Cython compile check on core serving, kernel, and vision modules
+      - name: Cython compile check on the runtime package shipped in the binary
         run: |
+          # Same set and directives as tools/build_binary.py: every module under src/torad_tpu.
           stage_dir="$(mktemp -d)"
           trap 'rm -rf "$stage_dir"' EXIT
-          cp -R models scripts "$stage_dir/"
-          cython -3 -X annotation_typing=False --fast-fail \
-            "$stage_dir"/models/inkling2_small/spec.py \
-            "$stage_dir"/models/inkling2_small/kernels/*.py \
-            "$stage_dir"/models/inkling2_small/vision/*.py \
-            "$stage_dir"/models/inkling2_small/loader/*.py \
-            "$stage_dir"/models/inkling2_small/serving/*.py \
-            "$stage_dir"/scripts/build_binary.py
+          cp -R src "$stage_dir/"
+          find "$stage_dir/src/torad_tpu" -name '*.py' -print0 \
+            | xargs -0 cython -3 -X annotation_typing=False,binding=True,embedsignature=False --fast-fail
 
       - name: Run concurrent serving soak E2E stress test
         if: ${{ !cancelled() }}
@@ -74,7 +80,7 @@ jobs:
           JAX_PLATFORMS: cpu
           XLA_FLAGS: "--xla_cpu_max_isa=AVX"
         run: |
-          python -m pytest -v --capture=sys models/inkling2_small/tests/test_concurrent_serving_soak_e2e.py
+          python -m pytest -v --capture=sys tests/test_concurrent_serving_soak_e2e.py
 
       - name: Run 4-device CPU TP4/EP4 loader, router, and tree-spec tests
         if: ${{ !cancelled() }}
@@ -86,9 +92,9 @@ jobs:
           XLA_FLAGS: "--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX"
         run: |
           python -m pytest -q --capture=sys \
-            models/inkling2_small/tests/test_k5_expert_chip_balance.py \
-            models/inkling2_small/tests/test_safetensors_stream_loader.py \
-            models/inkling2_small/tests/test_tree_spec_bridge.py
+            tests/test_k5_expert_chip_balance.py \
+            tests/test_safetensors_stream_loader.py \
+            tests/test_tree_spec_bridge.py
 
       - name: Run 4-device CPU Odd-INT4 fused kernel & checkpoint tests
         if: ${{ !cancelled() }}
@@ -98,7 +104,7 @@ jobs:
           XLA_FLAGS: "--xla_force_host_platform_device_count=4 --xla_cpu_max_isa=AVX"
         run: |
           python -m pytest -q --capture=sys \
-            models/inkling2_small/tests/test_w3a8_odd4_fused.py \
+            tests/test_w3a8_odd4_fused.py \
             -k "not aot and not 4chip_v5p_hlo and not tpu_lowering"
 
       - name: Run serving and CPU/interpret unit tests (excluding TPU AOT, lowering & silicon)
@@ -109,7 +115,7 @@ jobs:
           XLA_FLAGS: "--xla_cpu_max_isa=AVX"
         run: |
           mapfile -t test_files < <(
-            find models/inkling2_small/tests -maxdepth 1 -name 'test_*.py' \
+            find tests -maxdepth 1 -name 'test_*.py' \
               ! -name 'test_real_silicon_stack.py' \
               ! -name 'test_concurrent_serving_soak_e2e.py' \
               ! -name 'test_k5_expert_chip_balance.py' \
