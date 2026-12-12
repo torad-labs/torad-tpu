@@ -564,25 +564,31 @@ def test_full_inkling2v_encoder_matches_numpy_reference_and_bucket_masking(tmp_p
     assert bucketed_part.embeddings.dtype == ml_dtypes.bfloat16
     assert len(bucketed_part.token_ids) == 6
 
-    # Both unpadded (N=24) and bucketed (N=64) run identical masked math, but different
-    # CPU GEMM tilings (e.g. AVX vs AVX-512) can nudge an fp32 sum by ~1e-7 across a
-    # bf16 half-ULP midpoint (~0.01% of elements). Enforce <=1 bf16 ULP everywhere and
-    # >99.9% bitwise identity so any real padding leak still fails loudly.
-    unp_f32 = unpadded_part.embeddings.astype(np.float32)
-    bkt_f32 = bucketed_part.embeddings.astype(np.float32)
-    unp_u16 = unpadded_part.embeddings.view(np.uint16).astype(np.int32)
-    bkt_u16 = bucketed_part.embeddings.view(np.uint16).astype(np.int32)
-    ulp_diff = np.where((unp_f32 == 0.0) & (bkt_f32 == 0.0), 0, np.abs(unp_u16 - bkt_u16))
-    assert int(np.max(ulp_diff)) <= 1
-    assert float(np.mean(ulp_diff == 0)) > 0.999
-    # Exact bfloat16 rounding bound: |bf16(x_jax) - ref_f32| <= 2^-8 * |ref_f32| + f32_eps (~2e-5)
-    np.testing.assert_allclose(
-        bucketed_part.embeddings.astype(np.float32),
-        ref_f32,
-        rtol=4.5e-3,
-        atol=2e-5,
-    )
-    assert float(np.mean(bucketed_part.embeddings == ref_bf16)) > 0.995
+    # Compare the two shapes to the independent FP32 reference. Different GEMM
+    # tilings can round differently, especially near zero where a BF16 ULP shrinks.
+    unpadded = unpadded_part.embeddings
+    bucketed = bucketed_part.embeddings
+    for actual in (unpadded, bucketed):
+        np.testing.assert_allclose(actual.astype(np.float32), ref_f32, rtol=4.5e-3, atol=2e-5)
+        assert float(np.mean(actual == ref_bf16)) > 0.995
+    assert float(np.mean(unpadded == bucketed)) > 0.999
+
+    # Hold the shape fixed so any difference can only come from the padded keys.
+    # A positive control exposes the same rows to prove the perturbation matters.
+    inputs = encoder._build_host_inputs(prep.canvas, prep.p_y, prep.p_x, 64)
+    patches, positions, pos_w, pos_h, valid_len, merge_idx = inputs
+    tail = slice(prep.n_patches, None)
+    patches[tail] = rng.standard_normal(patches[tail].shape)
+    positions[tail] = rng.standard_normal(positions[tail].shape)
+    forward = encoder._get_or_create_bucket_fn(64)
+
+    def encode_tail(length: np.int32) -> np.ndarray:
+        arrays = (patches, positions, pos_w, pos_h, length, merge_idx)
+        result = forward(encoder._device_weights, *(encoder._put_replicated(x) for x in arrays))
+        return np.asarray(result)[:prep.n_vis]
+
+    np.testing.assert_array_equal(encode_tail(valid_len).view(np.uint16), bucketed.view(np.uint16))
+    assert not np.array_equal(encode_tail(np.int32(len(patches) + 1)), bucketed)
 
     # Thread-safe concurrent LRU cache hit check
     with ThreadPoolExecutor(max_workers=6) as pool:
