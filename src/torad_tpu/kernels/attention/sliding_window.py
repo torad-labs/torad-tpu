@@ -38,6 +38,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from torad_tpu.kernels.attention.common import _is_tpu_interpret_active, _mosaic_cparams, _should_use_pallas
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
 from torad_tpu.models.inkling2_small.config import D_REL, HEAD_DIM, REL_EXTENT, SLIDING_WINDOW_SIZE
 
@@ -53,52 +54,6 @@ __all__ = [
     "swa_fused_q8_pallas_v3",
     "swa_ring_verify_flash_pallas_v3",
 ]
-
-
-def _is_tpu_backend() -> bool:
-    try:
-        return jax.default_backend() == "tpu"
-    except Exception:
-        return False
-
-
-def _is_tpu_interpret_active() -> bool:
-    getter = getattr(pltpu, "get_tpu_interpret_mode_state", None)
-    if callable(getter):
-        try:
-            return getter() is not None
-        except Exception:
-            pass
-    try:
-        from jax._src import config as jax_config
-
-        if jax_config.pallas_tpu_interpret_mode_context_manager.value is not None:
-            return True
-    except Exception:
-        pass
-    state = getattr(pltpu, "_INTERPRET_MODE_STATE", None)
-    if state is not None:
-        return getattr(state, "params", None) is not None
-    return False
-
-
-def _mosaic_cparams(
-    dimension_semantics: tuple[str, ...],
-    *,
-    interpret: bool = False,
-    vmem_limit_bytes: int | None = None,
-) -> pltpu.CompilerParams:
-    is_interp = bool(interpret) or _is_tpu_interpret_active()
-    kw: dict[str, Any] = {"dimension_semantics": dimension_semantics}
-    if vmem_limit_bytes is not None:
-        kw["vmem_limit_bytes"] = int(vmem_limit_bytes)
-    try:
-        return pltpu.CompilerParams(
-            **kw,
-            disable_bounds_checks=(not is_interp),
-        )
-    except TypeError:
-        return pltpu.CompilerParams(dimension_semantics=dimension_semantics)
 
 
 # ===========================================================================
@@ -1220,10 +1175,7 @@ def gather_global_kv_pages_pallas_v3(
         (is_5d and k_scales.ndim == 5 and int(k_scales.shape[-2]) == 8)
         or ((not is_5d) and k_scales.ndim == 4 and int(k_scales.shape[-2]) == 8)
     )
-    eff_pallas = (
-        (bool(use_pallas) if use_pallas is not None else _is_tpu_backend())
-        or interpret
-    ) and has_8row_scales and (page_size % 64 == 0) and (head_dim % 128 == 0) and (
+    eff_pallas = _should_use_pallas(use_pallas, interpret=interpret) and has_8row_scales and (page_size % 64 == 0) and (head_dim % 128 == 0) and (
         k_pages.dtype in (jnp.int8, jnp.int4, jnp.bfloat16)
     )
 

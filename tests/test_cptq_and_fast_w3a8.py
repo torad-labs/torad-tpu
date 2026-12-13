@@ -347,6 +347,26 @@ def test_cptq_routed_row_gathering_is_exact_and_archive_compatible_with_converte
     np.testing.assert_allclose(h_mid_c[2][1], np.eye(64) * 2.5, atol=1e-6)
 
 
+@pytest.mark.parametrize("module", ["bitplane", "odd4", "w3_layout", "new_operator"])
+def test_benchmark_cache_tracks_uncommitted_runtime_code(tmp_path: Path, module: str) -> None:
+    from benchmarks.bench_real_world_k8v4_w3w4_tpu import compute_run_cache_fingerprint
+
+    def key():
+        return compute_run_cache_fingerprint(
+            ckpt_uri="local", ckpt_manifest_bytes=b"{}", expert_permutation_sha256="identity",
+            config={}, parity_prompts={}, needle_prompts={}, coding_prompts={}, repo_root=tmp_path,
+        )
+
+    operator = tmp_path / "src" / "torad_tpu" / "kernels" / "moe" / f"{module}.py"
+    operator.parent.mkdir(parents=True)
+    operator.write_text("limit = 8\n")
+    original = key()
+    operator.write_text("limit = 16\n")
+    assert key() != original
+    operator.write_text("limit = 8\n")
+    assert key() == original
+
+
 def test_native_int8_router_and_needle_final_answer_stripping() -> None:
     """Verifies INT8 router parity and that needle scoring ignores thinking scratchpads."""
     from benchmarks.bench_real_world_k8v4_w3w4_tpu import score_needle_bindings

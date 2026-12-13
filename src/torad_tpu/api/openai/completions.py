@@ -6,12 +6,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any, AsyncIterator, Optional, Sequence
+from collections.abc import AsyncGenerator, Sequence
+from typing import Any, Optional
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-from starlette.requests import ClientDisconnect
+from fastapi.responses import JSONResponse, Response
 from torad_tpu.scheduler.policy.entropy import parse_request_sampling_params
+from torad_tpu.api.streaming.backpressure import merge_stream_delta_dicts
 from torad_tpu.api.streaming.utf8 import sanitize_utf8_text_strict
+from torad_tpu.scheduler.interface import OutputQueue
 from torad_tpu.api.middleware.http import _invalid_request
 from torad_tpu.api.streaming.response import _GenerationStream
 from torad_tpu.api.services import ApiServices
@@ -24,10 +26,34 @@ from torad_tpu.api.admission import (
     _scheduler_error_response,
     _scheduler_is_alive,
 )
-from torad_tpu.api.generation import _GenerationCall, _maybe_coalesce_ready_backlog, handle_generation
+from torad_tpu.api.generation import GenerationCall, GenerationResult, handle_generation
 
 
-async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall) -> Any:
+def _merge_ready_text(
+    services: ApiServices, output: OutputQueue, first: dict[str, Any], carried: list[dict[str, Any] | None],
+) -> dict[str, Any]:
+    """Only the consumer drains this FIFO. Carry a non-mergeable frame into the next iteration."""
+    ready = output.qsize()
+    if ready < 2:
+        return first
+    merged = first
+    for _ in range(min(7, ready)):
+        if "\n" in (merged.get("content") or ""):
+            break
+        following = output.get_nowait()
+        if following is None or following.get("tool_calls"):
+            carried.append(following)
+            break
+        try:
+            merged = merge_stream_delta_dicts(merged, following)
+        except ValueError:
+            carried.append(following)
+            break
+        services.counters.sse_coalesces += 1
+    return merged
+
+
+async def _generate_legacy(body_l: dict[str, Any], call: GenerationCall) -> GenerationResult:
     services = call.services
     try:
         deadline_l = _extract_request_deadline(services, call.headers)
@@ -147,7 +173,7 @@ async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall) -> Any
         stream_deadline_err_l = await _await_stream_admission(services, call, deadline_l, admitted_fut_l)
         if stream_deadline_err_l is not None:
             return stream_deadline_err_l
-        async def _legacy_sse_gen() -> AsyncIterator[bytes]:
+        async def _legacy_sse_gen() -> AsyncGenerator[bytes, None]:
             pending_get_l: Optional[asyncio.Task[Any]] = None
             text_offset = len(echo_text_l)
             try:
@@ -161,20 +187,24 @@ async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall) -> Any
                     )
                 else:
                     yield b": keepalive\n\n"
-                seen_first_l = [False]
+                seen_first = False
+                carried: list[dict[str, Any] | None] = []
                 while True:
-                    if pending_get_l is None:
-                        pending_get_l = asyncio.ensure_future(services.stream_item(out_q_l, loop_l))
-                    done_set_l, _ = await asyncio.wait({pending_get_l}, timeout=services.config.sse_heartbeat_s)
-                    if not done_set_l:
-                        if not _scheduler_is_alive(services):
-                            call.record_error("scheduler_stopped")
-                            yield f"data: {json.dumps({'error': {'message': 'Scheduler thread stopped unexpectedly'}})}\n\n".encode("utf-8")
-                            return
-                        yield b": keepalive\n\n"
-                        continue
-                    item_l = pending_get_l.result()
-                    pending_get_l = None
+                    if carried:
+                        item_l = carried.pop()
+                    else:
+                        if pending_get_l is None:
+                            pending_get_l = asyncio.ensure_future(services.stream_item(out_q_l, loop_l))
+                        done_set_l, _ = await asyncio.wait({pending_get_l}, timeout=services.config.sse_heartbeat_s)
+                        if not done_set_l:
+                            if not _scheduler_is_alive(services):
+                                call.record_error("scheduler_stopped")
+                                yield b'data: {"error": {"message": "Scheduler thread stopped unexpectedly"}}\n\n'
+                                return
+                            yield b": keepalive\n\n"
+                            continue
+                        item_l = pending_get_l.result()
+                        pending_get_l = None
                     if item_l is None or "error" in item_l:
                         err_code_l = (
                             "generation_incomplete"
@@ -185,8 +215,10 @@ async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall) -> Any
                         err_l = "Generation ended without a terminal result." if item_l is None else item_l["error"]
                         yield f"data: {json.dumps({'error': {'message': err_l}})}\n\n".encode("utf-8")
                         return
-                    if empty_lp_l is None:
-                        item_l = _maybe_coalesce_ready_backlog(services, item_l, out_q_l, seen_first_l)
+                    if empty_lp_l is None and not item_l.get("done") and not item_l.get("tool_calls"):
+                        if seen_first:
+                            item_l = _merge_ready_text(services, out_q_l, item_l, carried)
+                        seen_first = True
                     if item_l.get("done"):
                         fin_l = str(item_l.get("finish_reason") or "stop")
                         p_tok_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
@@ -230,14 +262,9 @@ async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall) -> Any
                         )
                         text_offset += len(piece_l)
                 yield b"data: [DONE]\n\n"
-            except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
-                if not call._accounting_recorded:
-                    call.record_error("client_disconnected")
-                raise
             finally:
                 if pending_get_l is not None and not pending_get_l.done():
                     pending_get_l.cancel()
-                call.close()
 
         return _GenerationStream(_legacy_sse_gen(), call)
 
@@ -303,5 +330,5 @@ async def _generate_legacy(body_l: dict[str, Any], call: _GenerationCall) -> Any
 
 def register_completions(app: FastAPI, services: ApiServices) -> None:
     @app.post("/v1/completions")
-    async def legacy_completions(request: Request):
+    async def legacy_completions(request: Request) -> Response:
         return await handle_generation(services, request, _generate_legacy, require_alive=True)

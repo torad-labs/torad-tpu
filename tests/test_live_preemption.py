@@ -42,7 +42,7 @@ from torad_tpu.scheduler.loop import (
     _AsyncOutQueue,
     _PendingRequest,
 )
-from torad_tpu.engine.sessions.parking import SubPageTailSnapshot
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
 from torad_tpu.cache.offload.tiers import (
     KVPage,
     TieredKVManagerV3,
@@ -382,10 +382,13 @@ def test_detokenizer_writes_after_pause_survive_resume():
     coord = LivePreemptionCoordinatorV3()
     act = fresh_stream(eng, "s-late", "t1")
     run_decode(eng, act, 8)
-    act._stop_hold_buf = "held-at-pause"
+    from torad_tpu.scheduler.tokens import StreamingStopSequenceHoldbackV3
+
+    act._stop_matcher = StreamingStopSequenceHoldbackV3(("STOP",))
+    assert act._stop_matcher.push("text S").safe_to_emit == "text "
     coord.suspend_active_decode(eng, act, now=50.0)
 
-    act._stop_hold_buf = "held-after-late-step"
+    assert act._stop_matcher.push("TO").safe_to_emit == ""
     act.emitted_tokens += 3
     act._matched_stop_sequence = "STOP"
     act._detok_stopped = True
@@ -393,7 +396,7 @@ def test_detokenizer_writes_after_pause_survive_resume():
 
     resumed = coord.pop_and_resume_next(eng, now=50.1)
     assert resumed is act
-    assert resumed._stop_hold_buf == "held-after-late-step"
+    assert resumed._stop_matcher.push("P").matched_stop_sequence == "STOP"
     assert resumed._matched_stop_sequence == "STOP"
     assert resumed._detok_stopped and resumed.async_stopped
 
@@ -476,6 +479,30 @@ def test_resume_restores_boundary_and_tail():
     act2 = coord.pop_and_resume_next(eng, now=1.1)
     assert eng.boundary_restores[0][1] == 12
     assert len(eng.tail_restores) == 1
+
+
+def test_resumed_tool_call_has_the_same_retention_deadline_as_uninterrupted():
+    from torad_tpu.engine.sessions.affinity import AgentThinkTimePredictorV3
+
+    tokenizer = SimpleNamespace(get_vocab=lambda: {CONTENT_TOOL_JSON: 102}, decode=lambda _: "Bash")
+
+    def finish(preempt):
+        engine = FakeEngine()
+        act = fresh_stream(engine, "tool", "tenant")
+        session = engine.sessions[act.session_id]
+        session.prompt_token_count = len(session.token_ids)
+        session.token_ids.extend([301, 102])
+        engine.ensure_pages(session, len(session.token_ids))
+        if preempt:
+            coord = LivePreemptionCoordinatorV3()
+            coord.suspend_active_decode(engine, act, now=1.0)
+            coord.pop_and_resume_next(engine, now=1.1)
+        predictor = AgentThinkTimePredictorV3(clock=lambda: 100.0)
+        return predictor.observe_session_close(engine.sessions["tool"], tokenizer, page_hashes=())
+
+    reason, deadline = finish(False)
+    assert reason == "tool_calls" and deadline > 100.0
+    assert finish(True) == (reason, deadline)
 
 
 def test_tool_call_stream_survives_preemption():
@@ -668,6 +695,57 @@ def test_pruning_cancelled_paused_requests_releases_their_swap_and_capacity():
     assert engine.tiered_kv.stats()["swaps_outstanding"] == 1
     assert coord.prune_cancelled(engine) == 0
     assert coord.pop_and_resume_next(engine).session_id == "ready"
+    assert engine.tiered_kv.stats()["swaps_outstanding"] == 0
+
+
+def test_preemption_does_not_repeat_a_failed_close_as_a_committed_turn():
+    class FailedClose(FakeEngine):
+        def close_session(self, session_id, *, commit_turn=True):
+            super().close_session(session_id, commit_turn=commit_turn)
+            if not commit_turn:
+                raise TypeError("engine failed after releasing the slot")
+
+    engine = FailedClose()
+    coord = LivePreemptionCoordinatorV3()
+    act = fresh_stream(engine, "failed", "bulk")
+    run_decode(engine, act, 10)
+    with pytest.raises(TypeError, match="after releasing"):
+        coord.suspend_active_decode(engine, act)
+    assert engine.closed == [("failed", False)]
+    assert not coord.paused_sessions
+    assert engine.tiered_kv.stats()["swaps_outstanding"] == 0
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_failed_restore_never_exposes_a_partial_session_to_other_engine_users(use_cache):
+    from contextlib import contextmanager
+
+    engine = FakeEngine(max_slots=1, use_cache=use_cache)
+    coord = LivePreemptionCoordinatorV3()
+    act = fresh_stream(engine, "retry", "bulk")
+    run_decode(engine, act, 10)
+    coord.suspend_active_decode(engine, act)
+    visible = []
+
+    @contextmanager
+    def transaction():
+        try:
+            yield
+        finally:
+            visible.extend(engine.sessions)
+
+    def fail_boundary(slot, snapshot):
+        raise OSError("boundary transfer failed")
+
+    engine.session_transaction = transaction
+    restore = engine.restore_slot_boundary
+    engine.restore_slot_boundary = fail_boundary
+    with pytest.raises(OSError, match="boundary transfer"):
+        coord.pop_and_resume_next(engine)
+    assert not visible and not engine.sessions
+    assert engine.tiered_kv.stats()["swaps_outstanding"] == 1
+    engine.restore_slot_boundary = restore
+    assert coord.pop_and_resume_next(engine) is act
     assert engine.tiered_kv.stats()["swaps_outstanding"] == 0
 
 

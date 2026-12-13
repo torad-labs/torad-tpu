@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.engine import executor as runtime
 from torad_tpu.models.inkling2_small import decode as decode_mod, forward as forward_mod, sampling as sampling_mod
 
@@ -42,7 +43,7 @@ def engine():
     engine._w_common = ()
     engine.gkv = engine.slots = object()
     engine._prefill_compiled = {}
-    engine.warmup_auditor = SimpleNamespace(check_before_dispatch=lambda shape: None)
+    engine._compiler = runtime.CompileCoordinator()
     engine._put_replicated = lambda *metadata: metadata
     engine.total_prefill_tokens = engine.total_decode_tokens = 0
     return engine
@@ -64,7 +65,7 @@ def test_probe_reuses_smallest_warmed_bucket_and_reclaims_slot_and_pages(engine,
 
     engine.dkv = object()
     engine._reset_dkv_slot_fn = unexpected
-    engine.prefix_cache = runtime.TurnAwarePrefixCacheV3(page_size=runtime.BLOCKSPEC_PAGE_SIZE)
+    engine.prefix_cache = TurnAwarePrefixCacheV3(page_size=runtime.BLOCKSPEC_PAGE_SIZE)
     engine.prefix_cache.drain_reclaimed_pages = unexpected
     engine.prefix_cache.evict_pages = unexpected
     def warmed(gkv, slots, tokens, positions, slot_ids, valid, table, seq, phys, offs, mask, count):
@@ -344,7 +345,9 @@ def test_corrupt_decode_row_cannot_chain_or_commit_speculative_state(monkeypatch
         step = decode_mod._make_plain_decode_step_fn(mesh, **common, has_dspark=True)
 
     weights = (jnp.zeros((1, 1)),) * 9
-    hdr = 4 + 2 * q_len + 5 if dspark else decode_mod._PLAIN_META_HDR
+    from torad_tpu.models.inkling2_small.metadata import PLAIN_META_HDR, dspark_meta_layout
+
+    hdr = dspark_meta_layout(q_len)[1] if dspark else PLAIN_META_HDR
     meta = np.zeros((3, hdr + 1), np.int32)
     meta[:, 2] = [0, 1, 2]
     meta[:, 3] = [1, 1, 0]

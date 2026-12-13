@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-import os
 import time
 from typing import Any
 from fastapi import FastAPI, Request
@@ -29,15 +28,13 @@ def register_handoff(app: FastAPI, services: ApiServices) -> None:
         eng = getattr(services.runtime.scheduler, "engine", None)
         hashes: set[Any] = set()
         pc = getattr(eng, "prefix_cache", None) if eng is not None else None
-        if pc is not None and hasattr(pc, "_lock") and hasattr(pc, "_entries"):
-            with pc._lock:
-                hashes.update(pc._entries.keys())
+        if pc is not None:
+            hashes.update(pc.resident_hashes())
         tkv = getattr(eng, "tiered_kv", None) if eng is not None else None
-        if tkv is not None and hasattr(tkv, "_lock") and hasattr(tkv, "_entries"):
-            with tkv._lock:
-                hashes.update(tkv._entries.keys())
+        if tkv is not None:
+            hashes.update(tkv.resident_hashes())
         services.counters.kv_digest_epoch += 1
-        rep_id = os.environ.get("TORAD_TPU_REPLICA_ID", services.config.model_id or "replica-0")
+        rep_id = services.config.replica_id
         digest = ReplicaKVDigestV3.from_page_hashes(
             rep_id,
             hashes,

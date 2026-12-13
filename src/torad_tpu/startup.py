@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 import hashlib
@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from torad_tpu.engine.compilation.warmer import BackgroundShapeWarmer
 from torad_tpu.config.cache import DEFAULT_GLOBAL_KV_PAGES, clamp_host_kv_gb_to_available_ram
-from torad_tpu.config.server import ServerConfig
+from torad_tpu.config.server import ServerConfig, StartupEnvironment
 from torad_tpu.config import platform as prefill_ici
 from torad_tpu.engine.interface import Engine
 
@@ -209,24 +209,18 @@ def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, token
 
     kv_mode = config.kv_mode
     global_kv_pages = config.global_kv_pages
+    env = StartupEnvironment(os.environ)
     mmproj_source = config.mmproj
     mmproj_disabled = config.disable_mmproj
     vision_encoder = None
     if not mmproj_disabled and (
         mmproj_source is not None
-        or bool(os.environ.get("TORAD_MMPROJ_PATH", "").strip())
+        or env.mmproj_path_set
         or weights is not None
     ):
         eff_mmproj_source = mmproj_source
         eff_mmproj_sha256: Optional[str] = None
-        if (
-            eff_mmproj_source is None
-            and sharded_source
-            and not any(
-                (os.environ.get(k) or "").strip()
-                for k in ("TORAD_MMPROJ_PATH", "TORAD_TPU_MMPROJ_URL", "TORAD_MMPROJ_URL")
-            )
-        ):
+        if eff_mmproj_source is None and sharded_source and not env.mmproj_source_set:
             ckpt_mm_src, ckpt_mm_sha = read_checkpoint_mmproj_spec(config.model)
             if ckpt_mm_src is not None:
                 eff_mmproj_source = ckpt_mm_src
@@ -266,7 +260,7 @@ def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, token
         global_kv_mode=kv_mode,
         draft_depth=config.draft_depth,
         batch_draft_depths=config.effective_draft_depths,
-        idle_offload_ttl_s=config.idle_offload_ttl_s if config.idle_offload_ttl_s > 0 else None,
+        idle_offload_ttl_s=config.idle_offload_ttl_s,
         host_kv_budget_bytes=int(host_kv_gb * 1024**3),
         kv_disk_cache_dir=config.kv_disk_cache_dir,
         kv_disk_budget_bytes=max(1, int(config.kv_disk_gb * 1024**3)),
@@ -300,9 +294,10 @@ def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2v
     }
     # Only stage an engine that can compile secondary shapes without dummy execution
     # on live buffers. For the legacy signature, call once with its original arguments.
+    env = StartupEnvironment(os.environ)
     staged = (
         mode == "serve"
-        and os.environ.get("TORAD_TPU_STAGED_WARMUP", "1").strip() != "0"
+        and env.staged_warmup
         and {"tier", "run_dummy_exec"} <= keyword_params
     )
     foreground_engine = partial(warmup, tier="essential" if staged else "all") if "tier" in keyword_params else warmup
@@ -316,16 +311,12 @@ def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2v
             warmup_vis((256, 1024, 4096))
         return res_fg
 
-    raw_mirrors = os.environ.get("TORAD_TPU_COMPILE_CACHE_MIRRORS", "")
-    mirror_prefixes = [
-        item.strip() for item in raw_mirrors.split(",") if item.strip()
-    ]
     checkpoint_prefixes = dict.fromkeys(
         prefix.rstrip("/") or prefix
         for prefix in (
             model_source if sharded_source and model_source.startswith("gs://") else None,
             export_checkpoint,
-            *mirror_prefixes,
+            *env.compile_cache_mirrors,
         )
         if prefix
     )
@@ -360,12 +351,10 @@ def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2v
             warmer_ref[0].sync_completed_cache()
 
     if staged:
-        bg_workers_env = os.environ.get("TORAD_TPU_BG_WARMUP_WORKERS", "").strip()
-        bg_workers = max(1, int(bg_workers_env)) if bg_workers_env.isdigit() else 2
         sec_kw: dict[str, Any] = {
             "tier": "secondary",
             "run_dummy_exec": False,
-            "max_compile_workers": bg_workers,
+            "max_compile_workers": env.background_warmup_workers,
         }
         if "on_wave_done" in keyword_params:
             sec_kw["on_wave_done"] = _on_secondary_wave_done
@@ -390,13 +379,14 @@ def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Ite
     if not config.model:
         raise ValueError("--model (or TORAD_TPU_MODEL) is required to start torad-tpu-serve.")
     prefill_ici.ensure_v5p_libtpu_flags()
+    env = StartupEnvironment(os.environ)
     model_source = config.model
     if (
         model_source
         and not model_source.startswith(("http://", "https://", "gs://", "s3://"))
         and model_source.lower().endswith(".gguf")
         and Path(model_source).is_file()
-        and os.environ.get("TORAD_TPU_PREBOOT_GGUF_AUDIT", "1") != "0"
+        and env.preboot_gguf_audit
     ):
         from torad_tpu.models.inkling2_small.loader.integrity import (
             ModelArtifactIntegrityAuditorV3,
@@ -408,18 +398,20 @@ def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Ite
                 f"Pre-boot GGUF integrity audit failed for {model_source!r}: "
                 + "; ".join(audit_rep.errors)
             )
-    cache_dir = Path(os.environ.get("TORAD_TPU_WEIGHTS_DIR", str(Path.home() / "weights"))).expanduser()
+    cache_dir = env.weights_dir
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_tag = _build_compile_cache_tag(
         max_context=config.max_context, kv_mode=config.kv_mode, draft_depth=config.draft_depth,
         max_batch_size=config.max_batch_size, quest_topk_pages=config.quest_topk_pages,
         quest_min_context_tokens=config.quest_min_context_tokens,
     )
-    with _compile_cache(config.compile_cache_dir) as cache_path:
+    with _compile_cache(config.compile_cache_dir) as cache_path, ExitStack() as lifetime:
         weights, dspark_w, tokenizer, sharded = _load_model(config, cache_dir, cache_path, cache_tag)
         engine, vision = _make_engine(config, cache_dir, weights, dspark_w, tokenizer, sharded)
+        lifetime.callback(engine.close)
         del weights, dspark_w
         warmer = _warm_engine(config, engine, vision, sharded, cache_path, cache_tag, mode=warmup)
+        lifetime.callback(warmer.stop)
         if config.system_prefix_file:
             from torad_tpu.models.inkling2_small.chat import render_inkling2_prompt
             sys_txt = Path(config.system_prefix_file).read_text(encoding="utf-8")
@@ -428,10 +420,7 @@ def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Ite
                 tokens = list(tokenizer.encode(prompt, add_special_tokens=False).ids)
                 if tokens:
                     engine.pin_system_prompt_tokens(tokens, name="system")
-        try:
-            yield ServingRuntime(config, engine, tokenizer, vision, warmer)
-        finally:
-            warmer.stop()
+        yield ServingRuntime(config, engine, tokenizer, vision, warmer)
 
 
 def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = None) -> int:
@@ -466,32 +455,26 @@ def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = N
     scheduler = AsyncLiveTPUv3Scheduler(
         engine, tokenizer, use_dspark=use_dspark, max_batch_size=config.max_batch_size,
     )
-    hang_watchdog = SchedulerHangWatchdogV3(scheduler)
-    app = build_v3_app(
-        scheduler, tokenizer,
-        model_id=config.model_id, max_context=config.max_context,
-        advertised_context=config.advertised_context, api_key=config.api_key,
-        default_temperature=config.default_temperature, default_top_p=config.default_top_p,
-        boot_bench=boot_bench, background_warmer=runtime.warmer,
-        hang_watchdog=hang_watchdog, numerical_canary=numerical_canary,
-        vision_encoder=runtime.vision_encoder,
-    )
-    print(
-        f"[torad-tpu-serve] Listening on http://{config.host}:{config.port} "
-        f"(model_id={config.model_id}, kv_mode={config.kv_mode}, dspark={use_dspark}, "
-        f"draft_depth={config.draft_depth}, default_temp={config.default_temperature}, "
-        f"default_top_p={config.default_top_p})", flush=True,
-    )
-    runtime.warmer.start()
-    try:
-        hang_watchdog.start()
-        if numerical_canary is not None:
-            numerical_canary.start()
+    with ExitStack() as workers:
+        workers.callback(scheduler.stop, timeout=30.0)
+        hang_watchdog = SchedulerHangWatchdogV3(scheduler)
+        app = build_v3_app(
+            scheduler, tokenizer, owns_runtime=False,
+            model_id=config.model_id, max_context=config.max_context,
+            advertised_context=config.advertised_context, api_key=config.api_key,
+            default_temperature=config.default_temperature, default_top_p=config.default_top_p,
+            boot_bench=boot_bench, background_warmer=runtime.warmer,
+            hang_watchdog=hang_watchdog, numerical_canary=numerical_canary,
+            vision_encoder=runtime.vision_encoder,
+        )
+        print(
+            f"[torad-tpu-serve] Listening on http://{config.host}:{config.port} "
+            f"(model_id={config.model_id}, kv_mode={config.kv_mode}, dspark={use_dspark}, "
+            f"draft_depth={config.draft_depth}, default_temp={config.default_temperature}, "
+            f"default_top_p={config.default_top_p})", flush=True,
+        )
+        runtime.warmer.start()
         uvicorn.run(app, host=config.host, port=config.port, log_level=config.log_level)
-    finally:
-        if numerical_canary is not None:
-            numerical_canary.stop()
-        hang_watchdog.stop()
     return 0
 
 

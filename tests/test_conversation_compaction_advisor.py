@@ -209,7 +209,6 @@ def test_thread_safe_stats_keep_only_aggregate_counts():
 def test_translates_with_project_cython_directives(tmp_path):
     pytest.importorskip("Cython", minversion="3.3.2")
     source = Path(compaction.__file__)
-    assert source.read_text(encoding="utf-8").splitlines()[0] == "# cython: annotation_typing=False"
     output = tmp_path / "conversation_compaction_advisor.c"
     subprocess.run([
         sys.executable, "-m", "cython", "-3", "-X",

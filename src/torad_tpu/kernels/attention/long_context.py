@@ -13,7 +13,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from torad_tpu.kernels.attention.common import (
-    LOG2E, NEG_INF, _is_tpu_backend, _is_tpu_interpret_active, _mosaic_cparams,
+    LOG2E, NEG_INF, _is_tpu_interpret_active, _mosaic_cparams, _should_use_pallas,
 )
 from torad_tpu.kernels.attention.far import _far_splitk_ref
 from torad_tpu.models.inkling2_small.config import HEAD_DIM
@@ -338,7 +338,7 @@ def long_ctx_far_prefill_pallas(
     max_pages = int(block_table.shape[0])
     nfar_clamped = jnp.clip(jnp.asarray(num_far_pages, dtype=jnp.int32).reshape(()), 0, max_pages)
 
-    eff_pallas = bool(use_pallas) if use_pallas is not None else (_is_tpu_backend() or interpret)
+    eff_pallas = _should_use_pallas(use_pallas, interpret=interpret)
     if not eff_pallas:
         kp = k_pages[layer_idx] if is_5d else k_pages
         vp = v_pages[layer_idx] if is_5d else v_pages

@@ -57,7 +57,7 @@ from torad_tpu.kernels.moe.mixed import (
     MixedW3W4TP4ExpertWeights,
     W3A8TP4ColdExpertWeights,
 )
-from torad_tpu.kernels.moe.w4a8 import (
+from torad_tpu.kernels.moe.w4a8_layout import (
     W4A8ExpertWeights,
     W4A8TP4ExpertWeights,
 )
@@ -855,7 +855,7 @@ def _reconstruct_pytrees(
     moe_sharding = str(manifest["moe_sharding"])
     if moe_sharding == "mixed_w3w4_tp4":
         if "main.moe.w3_cold.w_gu_u32" in arrays_by_name:
-            from torad_tpu.kernels.moe.odd4 import W3A8TP4Odd4ColdExpertWeights
+            from torad_tpu.kernels.moe.w3_layout import W3A8TP4Odd4ColdExpertWeights
 
             w3_cold_obj: Any = W3A8TP4Odd4ColdExpertWeights(
                 **{f: arrays_by_name[f"main.moe.w3_cold.{f}"] for f in W3A8TP4Odd4ColdExpertWeights._fields}

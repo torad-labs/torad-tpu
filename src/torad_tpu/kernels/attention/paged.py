@@ -18,7 +18,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
-from torad_tpu.kernels.attention.common import LOG2E, NEG_INF, global_num_far_pages_v3
+from torad_tpu.kernels.attention.common import (
+    LOG2E, NEG_INF, _is_tpu_interpret_active, _should_use_pallas, global_num_far_pages_v3,
+)
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
 from torad_tpu.models.inkling2_small.config import D_REL, HEAD_DIM, REL_EXTENT, SLIDING_WINDOW_SIZE
 
@@ -40,34 +42,6 @@ _PR_PIPELINED_MAX_Q_ROWS = 48
 _PR_SEQ_MAX_Q_ROWS = 64
 _NEAR_SUB_PAGE_CHUNK = 256
 _FAR_SMEM_MAX_BT_BYTES = 524288
-
-
-def _is_tpu_backend() -> bool:
-    return jax.default_backend() == "tpu"
-
-
-def _is_tpu_interpret_active() -> bool:
-    ctx = getattr(jax.config, "pallas_tpu_interpret_mode_context_manager", None)
-    if ctx is not None and getattr(ctx, "value", None) is not None:
-        return True
-    state = getattr(pltpu, "_INTERPRET_MODE_STATE", None)
-    if state is not None and getattr(state, "params", None) is not None:
-        return True
-    return False
-
-
-def _has_abstract_tpu_mesh() -> bool:
-    mesh = jax.sharding.get_abstract_mesh()
-    if mesh.abstract_device is None:
-        return False
-    kind = getattr(mesh.abstract_device, "device_kind", "")
-    return "TPU" in str(kind).upper()
-
-
-def _should_use_pallas(use_pallas: bool | None) -> bool:
-    if use_pallas is not None:
-        return bool(use_pallas)
-    return _is_tpu_backend() or _has_abstract_tpu_mesh() or _is_tpu_interpret_active()
 
 
 def _start_far_page_dma_5d(

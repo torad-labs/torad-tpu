@@ -13,7 +13,12 @@ import math
 import re
 from threading import Lock
 import time
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
+
+from torad_tpu.models.inkling2_small.chat import CONTENT_TOOL_JSON
+
+if TYPE_CHECKING:
+    from torad_tpu.engine.executor import LiveSession
 
 
 _Delays = tuple[float, float, float]
@@ -93,10 +98,12 @@ def _blend(prior: _Delays, history: Sequence[float], warmup_samples: int) -> _De
         return prior
     ordered = sorted(history)
     weight = min(1.0, len(ordered) / warmup_samples)
-    return tuple(
-        baseline * (1.0 - weight) + _quantile(ordered, q) * weight
-        for baseline, q in zip(prior, (0.25, 0.50, 0.90))
-    )
+    p25, p50, p90 = prior
+
+    def blend(baseline: float, q: float) -> float:
+        return baseline * (1.0 - weight) + _quantile(ordered, q) * weight
+
+    return blend(p25, 0.25), blend(p50, 0.50), blend(p90, 0.90)
 
 
 def _summary(delays: _Delays, samples: int) -> dict[str, float | int]:
@@ -132,6 +139,8 @@ class AgentThinkTimePredictorV3:
             raise ValueError("max_tool_ttl_s must be finite and nonnegative")
 
         self._clock = clock
+        self._tool_invoke_token_id_cache: int | None = None
+        self._tool_invoke_token_id_resolved = False
         self._lead_time = lead_time_s
         self._default_tool_ttl_s = float(default_tool_ttl_s)
         self._max_tool_ttl_s = float(max_tool_ttl_s)
@@ -155,6 +164,93 @@ class AgentThinkTimePredictorV3:
         self._tool_call_turns = 0
         self._terminal_stop_turns = 0
         self._soft_ttl_windows_granted = 0
+
+    def _resolve_tool_invoke_token_id(self, tok: Any) -> int | None:
+        if self._tool_invoke_token_id_resolved:
+            return self._tool_invoke_token_id_cache
+        if tok is None:
+            return None
+        tid: int | None = None
+        gv = getattr(tok, "get_vocab", None)
+        if callable(gv):
+            try:
+                voc = gv()
+                if isinstance(voc, dict) and CONTENT_TOOL_JSON in voc:
+                    tid = int(voc[CONTENT_TOOL_JSON])
+            except Exception:
+                tid = None
+        self._tool_invoke_token_id_cache = tid
+        self._tool_invoke_token_id_resolved = True
+        return tid
+
+    def _infer_turn_completion_signal(
+        self,
+        sess: LiveSession,
+        tok: Any,
+        *,
+        finish_reason: str | None = None,
+        assistant_tool_names: Sequence[str] = (),
+    ) -> tuple[str, tuple[str, ...]]:
+        names = tuple(str(n) for n in assistant_tool_names if n)
+        if finish_reason is not None and str(finish_reason).strip():
+            return str(finish_reason).strip().lower(), names
+        if names:
+            return "tool_calls", names
+        prompt_n = int(getattr(sess, "prompt_token_count", 0) or 0)
+        if prompt_n <= 0 or len(sess.token_ids) <= prompt_n:
+            return "stop", ()
+        tool_tid = self._resolve_tool_invoke_token_id(tok)
+        if tool_tid is None:
+            return "stop", ()
+        gen = sess.token_ids[prompt_n:]
+        if tool_tid not in gen:
+            return "stop", ()
+        inferred_names: list[str] = []
+        dec_fn = getattr(tok, "decode", None) if tok is not None else None
+        if callable(dec_fn):
+            try:
+                for idx, t in enumerate(gen):
+                    if t == tool_tid:
+                        win = gen[max(0, idx - 6) : idx]
+                        if win:
+                            txt = str(dec_fn(win)).strip()
+                            for sep in ("<|message_model|>", "|>"):
+                                if sep in txt:
+                                    txt = txt.rsplit(sep, 1)[-1].strip()
+                            if txt:
+                                inferred_names.append(txt)
+            except Exception:
+                pass
+        return "tool_calls", tuple(inferred_names)
+
+    def observe_session_close(
+        self,
+        sess: LiveSession,
+        tok: Any,
+        *,
+        page_hashes: Sequence[bytes],
+        finish_reason: str | None = None,
+        assistant_tool_names: Sequence[str] = (),
+    ) -> tuple[str, float]:
+        eff_finish, eff_tools = self._infer_turn_completion_signal(
+            sess, tok, finish_reason=finish_reason, assistant_tool_names=assistant_tool_names
+        )
+        try:
+            s_key = (
+                f"prefix:{page_hashes[-1].hex()[:16]}"
+                if page_hashes
+                else f"sess:{sess.session_id}"
+            )
+            _, _, deadline = self.observe_completed_turn_and_deadline(
+                s_key,
+                tenant_id=getattr(sess, "tenant_id", "default") or "default",
+                assistant_tool_names=eff_tools,
+                finish_reason=eff_finish,
+                page_hashes=page_hashes,
+            )
+            return eff_finish, float(deadline)
+        except Exception:
+            return eff_finish, 0.0
 
     def _drop_watch_index_locked(self, watch: _Watch | None) -> None:
         if watch is None:

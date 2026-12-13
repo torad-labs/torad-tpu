@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from torad_tpu.api.middleware.http import _check_api_key, _parse_json_body
 from torad_tpu.api.services import ApiServices
 from torad_tpu.api.admission import _available_inference_capacity
-from torad_tpu.api.generation import _GenerationCall
+from torad_tpu.api.generation import GenerationCall
 from torad_tpu.api.openai.chat import _generate_chat
 
 
@@ -95,7 +95,7 @@ async def _execute_offline_batches(services: ApiServices) -> None:
                     batch_id, item = leased[0]
                     # Its own tenant: batch decode must not raise the fair-share
                     # counter of unlabeled interactive clients ("default").
-                    call = _GenerationCall(services,
+                    call = GenerationCall(services,
                         "offline-batch",
                         "background",
                         large_body=item.estimated_prompt_tokens > 8 * 1024,
@@ -103,9 +103,10 @@ async def _execute_offline_batches(services: ApiServices) -> None:
                         enforce_rate_limits=False,
                     )
                     try:
+                        call.configure_seed(item.body.get("seed"))
                         result = await _generate_chat({**item.body, "stream": False}, call)
                         if isinstance(result, Response):
-                            parsed_body = await asyncio.to_thread(json.loads, result.body)
+                            parsed_body = await asyncio.to_thread(json.loads, bytes(result.body))
                             if result.status_code >= 400:
                                 err_obj = parsed_body.get("error", {})
                                 err_msg = (

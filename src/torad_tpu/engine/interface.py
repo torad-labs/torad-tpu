@@ -7,8 +7,11 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence, ru
 
 if TYPE_CHECKING:
     import jax
-    from torad_tpu.engine.executor import LiveSession
     from torad_tpu.engine.pipeline import PipelineBatchSignature
+
+
+class SessionSlotUnavailable(RuntimeError):
+    """A logical slot is free but its previous owner has not released the physical state."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +28,29 @@ class Capacity:
         return self.free_pages + self.evictable_pages
 
 
+class SessionView(Protocol):
+    """Read-only progress needed for prefill planning, page budgets and delivery."""
+
+    @property
+    def token_ids(self) -> Sequence[int]: ...
+    @property
+    def page_table(self) -> Sequence[int]: ...
+    @property
+    def prefill_tokens(self) -> Sequence[int]: ...
+    @property
+    def prefill_pos(self) -> int: ...
+    @property
+    def last_snapshot_committed_page(self) -> int: ...
+    @property
+    def pending_tier2_hashes(self) -> Sequence[bytes]: ...
+
+
+class PrefillSession(SessionView, Protocol):
+    """The scheduler may request a branch-point snapshot before the first chunk."""
+
+    snapshot_target_pages: frozenset[int]
+
+
 class SessionEngine(Protocol):
     """Only the scheduler thread may allocate, reclaim and close device state."""
 
@@ -33,7 +59,7 @@ class SessionEngine(Protocol):
     max_context: int
 
     @property
-    def sessions(self) -> Mapping[str, LiveSession]: ...
+    def sessions(self) -> Mapping[str, SessionView]: ...
     @property
     def compiling(self) -> bool: ...
     @property
@@ -42,6 +68,8 @@ class SessionEngine(Protocol):
     def free_unpinned_page_count(self) -> int: ...
     def capacity(self) -> Capacity: ...
     def cache_progress(self) -> tuple[int, int]: ...
+    @property
+    def has_pending_snapshots(self) -> bool: ...
     def snapshot_pending(self, page_hash: bytes) -> bool: ...
     def close(self) -> None: ...
     @property
@@ -55,12 +83,16 @@ class SessionEngine(Protocol):
         self, session_id: str, prompt_tokens: list[int], *, tenant_id: str = "default",
         precomputed_hashes: Sequence[bytes] | None = None,
         vision_spans: tuple[tuple[int, int, Any], ...] = (),
-    ) -> LiveSession: ...
+    ) -> PrefillSession: ...
 
     def prefill_one_chunk(
         self, session_id: str, *, temperature: float = 0.0, top_p: float = 0.95,
         max_chunk_tokens: int | None = None,
     ) -> tuple[int, int | None]: ...
+
+    def prefill_batched_chunks(
+        self, session_ids: list[str], *, temperatures: list[float], top_ps: list[float],
+    ) -> list[tuple[int, int | None]]: ...
 
     def prefill(
         self, session_id: str, prompt_tokens: list[int], *,
@@ -80,10 +112,12 @@ class DecodeEngine(Protocol):
     def supports_stochastic_dspark(self) -> bool: ...
 
     def resolve_warm_decode_bucket(
-        self, active_sess: list[LiveSession], stochastic_mode: str, *, plain: bool,
+        self, active_sess: Sequence[SessionView], stochastic_mode: str, *, plain: bool,
     ) -> int: ...
 
     def verify_q_for_batch(self, batch_size: int) -> int: ...
+    def draft_k_for_batch(self, batch_size: int) -> int: ...
+    def uses_adaptive_verify(self) -> bool: ...
 
     def decode_step_plain(
         self, session_ids: list[str], input_tokens: list[int], *,
@@ -136,6 +170,10 @@ class PipelinedDecode(Protocol):
 
 
 class Engine(SessionEngine, DecodeEngine, PipelinedDecode, Protocol):
+    def maybe_refresh_cached_hbm(self) -> float: ...
+    def maybe_enforce_memory_pressure(self) -> object: ...
+    def can_coalesce_prefill_sessions(self, session_ids: Sequence[str]) -> bool: ...
+
     def warmup_shapes(
         self, *, tier: str = "all", max_compile_workers: int | None = None,
         run_dummy_exec: bool = True, on_wave_done: Callable[[], None] | None = None,

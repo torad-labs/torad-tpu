@@ -30,7 +30,7 @@ from torad_tpu.engine.executor import (
     MIRRORED_FREE_PAGE_CUSHION,
     LiveTPUv3Engine,
 )
-from torad_tpu.scheduler.pressure import (
+from torad_tpu.cache.pressure import (
     UnifiedMemoryPressureGovernorV3,
 )
 from torad_tpu.cache.prefix.pages import (
@@ -38,7 +38,7 @@ from torad_tpu.cache.prefix.pages import (
     V3PagePrefixCache,
     compute_page_hashes,
 )
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from tests.test_flash_swa_and_optimizations import (
     _make_tiny_4chip_v3_bundle,
 )
@@ -431,6 +431,16 @@ def test_always_paced_single_session_tier2_restore_and_batched_drain(monkeypatch
         eng.PREFILL_CHUNKS = (16, 64, 256, 512, 1024, 2048)
         eng.PAGE_BUCKETS = (4, 8, 16, 32, 64)
 
+        # The six remaining pages fit, but no slot for the suffix is free.
+        # Pressure recovery must leave a resumable restore, not an unbound
+        # session with a zero position and 22 attached prefix pages.
+        busy = eng._free_pages[6:]
+        del eng._free_pages[6:]
+        with pytest.raises(KVPagePoolExhausted):
+            eng.prefill_one_chunk("solo-22p", temperature=0.0)
+        assert sess.pending_tier2_hashes == tuple(hashes)
+        assert not sess.page_table and not sess.cached_page_hashes
+        eng._free_pages.extend(busy)
         cn, ftok = eng.prefill_one_chunk("solo-22p", temperature=0.0)
         assert restored_batches == [16, 6]
         assert sess.pending_tier2_hashes == ()

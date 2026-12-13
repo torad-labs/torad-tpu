@@ -6,10 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.engine.compilation.warmer import BackgroundShapeWarmer
 from torad_tpu.engine.executor import LiveTPUv3Engine
+from torad_tpu.engine.sessions.swap import hash_full_pages
 from torad_tpu.engine.watchdog import SchedulerHangWatchdogV3
-from torad_tpu.scheduler.preemption import _hash_full_pages
 
 
 def test_metrics_can_read_with_pending_worker_without_flushing():
@@ -36,8 +37,8 @@ def test_idle_canary_skips_with_no_slot_or_pending_snapshot(free_slots, pending)
 
 
 def test_preemption_hash_preserves_high_bits_and_preceding_context():
-    assert _hash_full_pages([1, 2], 1, 2) != _hash_full_pages([257, 2], 1, 2)
-    assert _hash_full_pages([1, 2], 2, 1)[1] != _hash_full_pages([3, 2], 2, 1)[1]
+    assert hash_full_pages([1, 2], 1, 2) != hash_full_pages([257, 2], 1, 2)
+    assert hash_full_pages([1, 2], 2, 1)[1] != hash_full_pages([3, 2], 2, 1)[1]
 
 
 def test_watchdog_diagnoses_dead_detokenizer_without_stderr(monkeypatch):
@@ -59,18 +60,13 @@ def test_failed_compile_cache_upload_leaves_entries_dirty(tmp_path):
 
 
 def test_post_commit_mirror_failure_cannot_free_cache_page_or_leak_slot(monkeypatch):
+    from tests.test_tiered_kv_manager import make_manager
     from torad_tpu.engine import executor as runtime
 
     page_size = runtime.BLOCKSPEC_PAGE_SIZE
-    engine = LiveTPUv3Engine.__new__(LiveTPUv3Engine)
-    engine._exec_lock = RLock()
-    engine._numerical_canary_probe_sid = None
-    engine._async_turn_parker = engine._async_snapshotter = None
-    engine.enable_turn_parking = True
-    cache = engine.prefix_cache = runtime.TurnAwarePrefixCacheV3(page_size=page_size)
-    engine.tiered_kv = object()
-    engine._free_slots = []
-    engine._free_pages = []
+    tier = make_manager(use_pinned_host=False)
+    engine = _engine_for_close(runtime, tier)
+    cache = engine.prefix_cache
     tokens = list(range(page_size))
     h, = cache.compute_page_hashes(tokens)
     snap = runtime.BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=page_size)
@@ -84,7 +80,8 @@ def test_post_commit_mirror_failure_cannot_free_cache_page_or_leak_slot(monkeypa
         raise OSError("offload failed")
 
     monkeypatch.setattr(engine, "mirror_page_to_host_tier", broken_mirror)
-    engine.close_session("s")
+    with tier:
+        engine.close_session("s")
     assert engine.sessions == {}
     assert engine._free_slots == [2]
     assert engine._free_pages == [19]
@@ -92,9 +89,113 @@ def test_post_commit_mirror_failure_cannot_free_cache_page_or_leak_slot(monkeypa
     assert cache.estimate_parked_match_tokens(tokens + [9]) == page_size
 
 
-def test_failed_park_leaves_new_page_owned_by_caller(monkeypatch):
-    from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+@pytest.mark.parametrize("failure", ["capture", "enqueue", "attach", "store"])
+def test_mirror_failure_cannot_reclaim_an_asynchronously_parked_page_twice(monkeypatch, failure):
+    from tests.test_tiered_kv_manager import make_manager
+    from torad_tpu.engine import executor as runtime
+    from torad_tpu.engine.sessions.parking import AsyncTurnParker
 
+    batch = "1" if failure in {"capture", "store"} else "0"
+    monkeypatch.setenv("TORAD_TPU_MAX_MIRROR_PAGES_PER_CLOSE", batch)
+    with make_manager(use_pinned_host=False) as tier:
+        engine = _engine_for_close(runtime, tier)
+        engine._snap_extract_fn = lambda *args: ((), (), None)
+        engine._extract_gkv_page_fn = lambda *args: ()
+        tokens = list(range(runtime.BLOCKSPEC_PAGE_SIZE))
+        key, = engine.prefix_cache.compute_page_hashes(tokens)
+        engine.sessions["turn"] = runtime.LiveSession(
+            session_id="turn", slot_id=2, token_ids=tokens, page_table=[17, 19],
+        )
+        attempted = []
+
+        def fail(*args, **kwargs):
+            attempted.append(failure)
+            raise OSError("mirror is unavailable")
+
+        if failure == "capture":
+            monkeypatch.setattr(tier, "refresh_resident_page", fail)
+        elif failure == "store":
+            monkeypatch.setattr(engine, "_store_host_mirror", fail)
+        engine._write_through_worker = SimpleNamespace(
+            submit_page=fail if failure == "enqueue" else lambda *args, **kwargs: False,
+            attach_snapshot_if_inflight=fail if failure == "attach" else lambda *args, **kwargs: False,
+        )
+        parker = engine._async_turn_parker = AsyncTurnParker(engine._turn_committer())
+        try:
+            engine.close_session("turn", finish_reason="tool_calls")
+            assert parker.flush(timeout=5)
+            engine.drain_async_reclaims()
+            assert attempted == [failure]
+            assert engine._free_slots == [2]
+            assert engine._free_pages == [19]
+            assert engine.prefix_cache.get_entry(key).phys_page == 17
+            assert engine.prefix_cache.estimate_parked_match_tokens(tokens + [5]) == len(tokens)
+        finally:
+            parker.close()
+
+
+@pytest.mark.parametrize("failure", ["refresh", "submit"])
+def test_pressure_eviction_returns_pages_even_if_mirroring_fails(monkeypatch, failure):
+    from tests.test_tiered_kv_manager import make_manager
+    from torad_tpu.engine import executor as runtime
+
+    def unavailable(*args, **kwargs):
+        raise OSError("backup failed")
+
+    with make_manager(use_pinned_host=False) as tier:
+        engine = _engine_for_close(runtime, tier)
+        engine._reset_quest_page_fn = None
+        engine._extract_gkv_page_fn = lambda *args: ()
+        engine.max_pages_per_seq = 2
+        engine.max_context = 2 * runtime.BLOCKSPEC_PAGE_SIZE
+        if failure == "refresh":
+            monkeypatch.setattr(tier, "refresh_resident_page", unavailable)
+        else:
+            engine._write_through_worker = SimpleNamespace(
+                mark_evicted_if_inflight=lambda *args, **kwargs: False, submit_page=unavailable,
+            )
+        cache = engine.prefix_cache
+        cache.insert_or_pin_page(None, b"root", 17)
+        cache.insert_or_pin_page(b"root", b"leaf", 19)
+        cache.release_pages([b"root", b"leaf"])
+        session = runtime.LiveSession(session_id="next", slot_id=1)
+        engine.ensure_pages(session, engine.max_context, mirror_budget_ref=[2])
+        assert sorted(session.page_table) == [17, 19]
+        assert not engine._free_pages
+        assert cache.get_entry(b"root") is cache.get_entry(b"leaf") is None
+
+
+@pytest.mark.parametrize("deduplicate", [False, True])
+def test_failed_snapshot_admission_does_not_publish_a_page_or_take_a_pin(deduplicate):
+    class UnreadableSnapshot:
+        boundary_tokens = 4
+
+        @property
+        def nbytes(self):
+            raise OSError("snapshot storage failed")
+
+    cache = TurnAwarePrefixCacheV3(page_size=2, compact_snapshots=False)
+    tokens = [4, 5, 6, 7]
+    root, leaf = cache.compute_page_hashes(tokens)
+    cache.insert_or_pin_page(None, root, 11)
+    if deduplicate:
+        cache.insert_or_pin_page(root, leaf, 12)
+        cache.release_pages([leaf])
+    with pytest.raises(OSError, match="snapshot storage failed"):
+        cache.commit_completed_turn(
+            tokens, [11, 13], already_cached_hashes=[root],
+            boundary_snapshot=UnreadableSnapshot(), release_caller_pins=True,
+        )
+    assert cache.get_entry(root).refcount == 1
+    if deduplicate:
+        assert cache.get_entry(leaf).refcount == 0
+        assert cache.evict_pages(1) == [12]
+    else:
+        assert cache.get_entry(leaf) is None
+    assert cache.insert_or_pin_page(root, b"other", 13) == (13, False)
+
+
+def test_failed_park_leaves_new_page_owned_by_caller(monkeypatch):
     cache = TurnAwarePrefixCacheV3(page_size=2)
     tokens = [4, 5, 6, 7]
     h0, h1 = cache.compute_page_hashes(tokens)
@@ -180,7 +281,7 @@ def test_materialization_protects_existing_pages_and_accounts_for_allocated_page
 
     engine = LiveTPUv3Engine.__new__(LiveTPUv3Engine)
     engine._exec_lock = RLock()
-    engine.prefix_cache = runtime.TurnAwarePrefixCacheV3(page_size=2)
+    engine.prefix_cache = TurnAwarePrefixCacheV3(page_size=2)
     h0, h1 = engine.prefix_cache.compute_page_hashes([5, 6, 7, 8])
     other, = engine.prefix_cache.compute_page_hashes([9, 10])
     for h, phys in ((h0, 17), (other, 23)):
@@ -212,6 +313,41 @@ def test_materialization_protects_existing_pages_and_accounts_for_allocated_page
         assert engine.prefix_cache.evict_pages(2) == []
         engine.prefix_cache.release_pages(hashes)
     assert engine.prefix_cache.evict_pages(2) == [23, 17]
+
+
+def test_handoff_failure_returns_unpublished_pages_and_releases_all_attempted_pins(monkeypatch):
+    import numpy as np
+
+    from torad_tpu.engine import executor as runtime
+
+    engine = LiveTPUv3Engine.__new__(LiveTPUv3Engine)
+    engine._exec_lock = RLock()
+    engine.prefix_cache = TurnAwarePrefixCacheV3(page_size=1)
+    count = runtime.H2D_RESTORE_BATCH_PAGES + 2
+    hashes = engine.prefix_cache.compute_page_hashes(list(range(count)))
+    engine.prefix_cache.insert_or_pin_page(None, hashes[0], 1)
+    engine.prefix_cache.release_pages(hashes[:1])
+    engine._free_pages = list(range(2, count + 1))
+    engine.tiered_kv = SimpleNamespace(get_restore_page=lambda _: (object(), None))
+    engine.global_kv_mode = "int8"
+    engine.gkv = {}
+    engine._sharding_rep = None
+    engine._put_sharded_np_tree = lambda tree: tree
+
+    def transfer(gkv, indices, pages):
+        if gkv:
+            raise OSError("second transfer failed")
+        return dict(zip(map(int, indices), pages, strict=True))
+
+    engine._batch_restore_gkv_pages_fn = transfer
+    monkeypatch.setattr(runtime, "pack_host_pages_for_batch_restore", lambda pages, phys, **kw: (np.asarray(phys), pages))
+    with pytest.raises(OSError, match="second transfer"):
+        engine.materialize_handoff_pages(hashes, pin_for_session=True)
+
+    assert engine.prefix_cache.get_entry(hashes[-1]) is None
+    assert len(engine._free_pages) == 1
+    evicted = engine.prefix_cache.evict_pages(count)
+    assert sorted(evicted + engine._free_pages) == list(range(1, count + 1))
 
 
 def test_tier_demotion_does_not_reissue_an_occupied_virtual_page():
@@ -271,7 +407,6 @@ def test_watchdog_detokenizer_health_agrees_and_probe_errors_are_unknown():
 
 
 def test_pinned_subpage_estimate_does_not_record_a_hit():
-    from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
     from tests.test_session_parking import _tail_snapshot
 
     cache = TurnAwarePrefixCacheV3(page_size=4)
@@ -286,7 +421,7 @@ def test_pinned_subpage_estimate_does_not_record_a_hit():
 def test_idle_turn_parker_releases_completed_job_device_arrays():
     from weakref import ref
 
-    from torad_tpu.cache.transcript.continuity import AsyncTurnParker, PendingTurnParkJob
+    from torad_tpu.engine.sessions.parking import AsyncTurnParker, PendingTurnParkJob
 
     class DeviceArray:
         pass
@@ -380,7 +515,6 @@ def test_preemption_captures_and_restores_state_under_engine_lock(monkeypatch):
 
 
 def test_system_pin_releases_temp_session_under_one_execution_lock():
-    from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
 
     engine = LiveTPUv3Engine.__new__(LiveTPUv3Engine)
     engine._exec_lock = RLock()
@@ -409,7 +543,7 @@ def _engine_for_close(runtime, tier):
     engine._numerical_canary_probe_sid = None
     engine._async_turn_parker = engine._async_snapshotter = None
     engine.enable_turn_parking = True
-    engine.prefix_cache = runtime.TurnAwarePrefixCacheV3(page_size=runtime.BLOCKSPEC_PAGE_SIZE)
+    engine.prefix_cache = TurnAwarePrefixCacheV3(page_size=runtime.BLOCKSPEC_PAGE_SIZE)
     engine._free_slots = []
     engine._free_pages = []
     engine.slots = engine.dkv = engine.gkv = object()
@@ -418,13 +552,50 @@ def _engine_for_close(runtime, tier):
     return engine
 
 
+def test_invalid_kv_layout_is_rejected_before_device_weight_preparation():
+    class UnopenedWeights:
+        @property
+        def swa(self):
+            pytest.fail("validation must precede weight sharding and destructive repacking")
+
+    with pytest.raises(ValueError, match="global_kv_mode"):
+        LiveTPUv3Engine(UnopenedWeights(), global_kv_mode="not-a-kv-layout")
+
+
+def test_page_shortage_does_not_start_device_resets_or_publish_partial_growth():
+    from torad_tpu.engine import executor as runtime
+
+    engine = _engine_for_close(runtime, None)
+    size = runtime.BLOCKSPEC_PAGE_SIZE
+    engine.max_context = 4 * size
+    engine.max_pages_per_seq = 4
+    engine._free_pages = [13]
+    session = runtime.LiveSession(session_id="grow", slot_id=1, page_table=[7])
+    seen = []
+
+    def reset(state, page):
+        seen.append((int(page), tuple(session.page_table)))
+        return state
+
+    engine._reset_quest_page_fn = reset
+    with pytest.raises(runtime.KVPagePoolExhausted):
+        engine.ensure_pages(session, 3 * size)
+    assert seen == []
+    assert session.page_table == [7] and engine._free_pages == [13]
+    engine._free_pages.append(14)
+    engine.ensure_pages(session, 3 * size)
+    assert seen == [(14, (7,)), (13, (7,))]
+    assert session.page_table == [7, 14, 13] and engine._free_pages == []
+
+
 def test_queued_closes_bound_live_device_copies_and_preserve_the_full_prefix(monkeypatch):
     from threading import Event
     from weakref import WeakSet
 
-    from torad_tpu.engine import executor as runtime
-    from torad_tpu.cache.transcript.continuity import AsyncTurnParker
     from tests.test_tiered_kv_manager import make_manager, make_page
+    from torad_tpu.engine import executor as runtime
+    from torad_tpu.engine.sessions.affinity import AgentThinkTimePredictorV3
+    from torad_tpu.engine.sessions.parking import AsyncTurnParker
 
     monkeypatch.setenv("TORAD_TPU_MAX_MIRROR_PAGES_PER_CLOSE", "2")
     live = WeakSet()
@@ -454,13 +625,16 @@ def test_queued_closes_bound_live_device_copies_and_preserve_the_full_prefix(mon
         engine = _engine_for_close(runtime, tier)
         engine._snap_extract_fn = lambda *args: ((), (), None)
         engine._extract_gkv_page_fn = extract
+        engine.think_time_predictor = AgentThinkTimePredictorV3()
         hashes = []
+
+        commit_turn = engine._turn_committer()
 
         def commit(job):
             started.set()
             if not unblock.wait(5):
                 raise TimeoutError("test did not release the parker")
-            return engine._materialize_and_commit_turn_park(job)
+            return commit_turn(job)
 
         parker = engine._async_turn_parker = AsyncTurnParker(commit)
         try:
@@ -472,13 +646,18 @@ def test_queued_closes_bound_live_device_copies_and_preserve_the_full_prefix(mon
                 )
                 hashes.append(engine.prefix_cache.compute_page_hashes(tokens))
                 engine.sessions[sess.session_id] = sess
-                engine.close_session(sess.session_id)
+                if i == 0:
+                    engine.close_session(sess.session_id, finish_reason="tool_calls", assistant_tool_names=("Bash",))
+                else:
+                    engine.close_session(sess.session_id, finish_reason="stop")
                 assert started.wait(5)
             assert parker.pending_count == 2
             assert peak <= 2
             assert not live
             unblock.set()
             assert parker.flush(timeout=5)
+            assert engine.prefix_cache.get_entry(hashes[0][-1]).effective_think_deadline > 0
+            assert engine.prefix_cache.get_entry(hashes[1][-1]).effective_think_deadline == 0
             assert engine.prefix_cache.evict_pages(10)
             for chain in hashes:
                 assert all(engine.prefix_cache.get_entry(h) is None for h in chain)

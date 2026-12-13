@@ -44,7 +44,7 @@ import jax.numpy as jnp  # noqa: E402
 from jax.experimental import pallas as pl  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 
-from torad_tpu.kernels.moe import w4a8 as moe_mod
+from torad_tpu.kernels.moe import w4a8_pallas as moe_mod
 from torad_tpu.kernels.moe.w4a8 import (  # noqa: E402
     W4A8_DEFAULT_GROUP_SIZE,
     W4A8TP4ExpertWeights,

@@ -213,6 +213,14 @@ class WarmupCoverageAuditorV3:
             self._warm[digest] = (classified, float(elapsed))
         return digest
 
+    def record_live_lookup(self, *, hit: bool) -> None:
+        """Count actual executable reuse and cold compilations independently of restored metadata."""
+        with self._lock:
+            if hit:
+                self._warm_dispatch_hits += 1
+            else:
+                self._unexpected_compile_misses += 1
+
     def check_before_dispatch(self, shape: XLAShapeDescriptor) -> ShapeDispatchCheck:
         digest = shape._digest(self._abi_digest)
         with self._lock:

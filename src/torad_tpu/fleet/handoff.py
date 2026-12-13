@@ -36,11 +36,8 @@ from torad_tpu.cache.prefix.pages import (
     compute_page_hashes,
     estimate_payload_nbytes,
 )
-from torad_tpu.engine.sessions.parking import (
-    SubPageTailSnapshot,
-    TurnAwarePrefixCacheV3,
-    _token_hash,
-)
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3, _token_hash
 from torad_tpu.cache.offload.tiers import (
     KVPage,
     KV_MODE_K8V4_FOR,

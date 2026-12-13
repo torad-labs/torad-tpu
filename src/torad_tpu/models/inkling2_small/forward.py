@@ -715,7 +715,7 @@ def _target_forward_core(
             rc_cal = jnp.bincount(safe_ids_cal, length=e_tot_cal + 1)[:e_tot_cal].astype(jnp.int32)
             # Collect shard-local down-projection intermediate Gram (I_loc, I_loc) per chip (#19).
             if isinstance(moe_w, W4A8TP4ExpertWeights):
-                from torad_tpu.kernels.moe.mixed import _unpack_tp4_gu_cols_ref
+                from torad_tpu.kernels.moe.w3_reference import _unpack_tp4_gu_cols_ref
                 from torad_tpu.kernels.moe.w4a8 import situ_activation
 
                 i_loc_cal = int(moe_w.w_dn_i4.shape[2])

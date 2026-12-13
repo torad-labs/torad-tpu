@@ -40,9 +40,9 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
-from torad_tpu.kernels.moe.w4a8 import (
+from torad_tpu.kernels.moe.w3_layout import MixedW3W4TP4ExpertWeights
+from torad_tpu.kernels.moe.w4a8_layout import (
     W4A8_DEFAULT_GROUP_SIZE,
-    W4A8_G128,
     W4A8ExpertWeights,
     W4A8TP4ExpertWeights,
     pack_tp4_gu_weights_jax,
@@ -769,7 +769,7 @@ class Inkling2WeightsV3(NamedTuple):
     lm_head_sc: jax.Array          # (C, V_loc=50256) bf16
     swa: StackedSWADenseV3
     glob: StackedGlobalDenseV3
-    moe: W4A8ExpertWeights | W4A8TP4ExpertWeights  # EP=4 (C, 48, 96, ...) or TP=4 (C, 48, 384, ...)
+    moe: W4A8ExpertWeights | W4A8TP4ExpertWeights | MixedW3W4TP4ExpertWeights
     group_size: int
     log_scale_floor: int
     log_scale_alpha: float

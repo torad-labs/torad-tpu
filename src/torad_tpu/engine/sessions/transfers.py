@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh, PartitionSpec as P
+from jax.sharding import Mesh
+from jax.sharding import PartitionSpec as P
+
 from torad_tpu.cache.paging.transfer import (
     QuestPageBoundsV3,
     reset_quest_page_bounds_v3,
@@ -51,34 +56,6 @@ def build_reset_dkv_slot_fn(mesh: Mesh):
     )
 
 
-def build_extract_slot_fn(mesh: Mesh):
-    def _body(slots, slot_id):
-        s = jax.tree.map(lambda a: a[0], slots)
-        swa = (
-            s.swa_k_ring[:, slot_id],
-            s.swa_v_ring[:, slot_id],
-            s.swa_k_sc[:, slot_id],
-            s.swa_v_sc[:, slot_id],
-            s.swa_ring_pos[slot_id],
-        )
-        conv = (
-            s.conv_k[:, slot_id],
-            s.conv_v[:, slot_id],
-            s.conv_attn_post[:, slot_id],
-            s.conv_ffn_post[:, slot_id],
-        )
-        return (
-            jax.tree.map(lambda a: a[None, ...], swa),
-            jax.tree.map(lambda a: a[None, ...], conv),
-        )
-
-    return jax.jit(
-        jax.shard_map(
-            _body, mesh=mesh, in_specs=(P("tp"), P()), out_specs=(P("tp"), P("tp")), check_vma=False
-        )
-    )
-
-
 def build_restore_slot_fn(mesh: Mesh):
     def _body(slots, slot_id, swa, conv):
         s = jax.tree.map(lambda a: a[0], slots)
@@ -106,22 +83,6 @@ def build_restore_slot_fn(mesh: Mesh):
             check_vma=False,
         ),
         donate_argnums=(0,),
-    )
-
-
-def build_extract_dkv_slot_fn(mesh: Mesh):
-    def _body(dkv, slot_id):
-        d = jax.tree.map(lambda a: a[0], dkv)
-        out = (
-            d.k_ctx_swa[:, slot_id],
-            d.v_ctx_swa[:, slot_id],
-            d.ctx_pos_swa[slot_id],
-            d.last_f_rnn[slot_id],
-        )
-        return jax.tree.map(lambda a: a[None, ...], out)
-
-    return jax.jit(
-        jax.shard_map(_body, mesh=mesh, in_specs=(P("tp"), P()), out_specs=P("tp"), check_vma=False)
     )
 
 
@@ -410,3 +371,239 @@ def build_restore_dkv_page_fn(mesh: Mesh):
         ),
         donate_argnums=(0,),
     )
+
+
+def _slice_slot_states_core(slots: Any, slot_id: jax.Array) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+    """Slice `swa_state` (5 tensors) and `conv_state` (4 tensors) for `slot_id` without transposes."""
+    sid = jnp.asarray(slot_id, dtype=jnp.int32)
+    has_chip_axis = slots.swa_ring_pos.ndim == 3
+    ax_layered = 2 if has_chip_axis else 1
+    ax_flat = 1 if has_chip_axis else 0
+
+    swa = (
+        jax.lax.dynamic_index_in_dim(slots.swa_k_ring, sid, axis=ax_layered, keepdims=False),
+        jax.lax.dynamic_index_in_dim(slots.swa_v_ring, sid, axis=ax_layered, keepdims=False),
+        jax.lax.dynamic_index_in_dim(slots.swa_k_sc, sid, axis=ax_layered, keepdims=False),
+        jax.lax.dynamic_index_in_dim(slots.swa_v_sc, sid, axis=ax_layered, keepdims=False),
+        jax.lax.dynamic_index_in_dim(slots.swa_ring_pos, sid, axis=ax_flat, keepdims=False),
+    )
+    conv = (
+        jax.lax.dynamic_index_in_dim(slots.conv_k, sid, axis=ax_layered, keepdims=False),
+        jax.lax.dynamic_index_in_dim(slots.conv_v, sid, axis=ax_layered, keepdims=False),
+        jax.lax.dynamic_index_in_dim(slots.conv_attn_post, sid, axis=ax_layered, keepdims=False),
+        jax.lax.dynamic_index_in_dim(slots.conv_ffn_post, sid, axis=ax_layered, keepdims=False),
+    )
+    return swa, conv
+
+
+def _slice_dkv_states_core(dkv: Any, slot_id: jax.Array) -> tuple[jax.Array, ...] | None:
+    """Slice per-slot DSpark state for `slot_id` (4-field paged Layer-2 `DSparkSlotKVStateV3` or legacy 7/4-field)."""
+    if dkv is None:
+        return None
+    sid = jnp.asarray(slot_id, dtype=jnp.int32)
+    has_chip_axis = dkv.last_f_rnn.ndim == 3
+    ax_layered = 2 if has_chip_axis else 1
+    ax_flat = 1 if has_chip_axis else 0
+
+    if hasattr(dkv, "k_ctx_swa"):
+        if hasattr(dkv, "k_ctx_glob"):
+            return (
+                jax.lax.dynamic_index_in_dim(dkv.k_ctx_swa, sid, axis=ax_layered, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.v_ctx_swa, sid, axis=ax_layered, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.ctx_pos_swa, sid, axis=ax_flat, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.k_ctx_glob, sid, axis=ax_flat, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.v_ctx_glob, sid, axis=ax_flat, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.ctx_pos_glob, sid, axis=ax_flat, keepdims=False),
+                jax.lax.dynamic_index_in_dim(dkv.last_f_rnn, sid, axis=ax_flat, keepdims=False),
+            )
+        return (
+            jax.lax.dynamic_index_in_dim(dkv.k_ctx_swa, sid, axis=ax_layered, keepdims=False),
+            jax.lax.dynamic_index_in_dim(dkv.v_ctx_swa, sid, axis=ax_layered, keepdims=False),
+            jax.lax.dynamic_index_in_dim(dkv.ctx_pos_swa, sid, axis=ax_flat, keepdims=False),
+            jax.lax.dynamic_index_in_dim(dkv.last_f_rnn, sid, axis=ax_flat, keepdims=False),
+        )
+    if hasattr(dkv, "k_ctx"):
+        ax_k = 2 if (has_chip_axis and dkv.k_ctx.ndim == 6) else (1 if has_chip_axis else 0)
+        if not has_chip_axis and dkv.k_ctx.ndim == 5:
+            ax_k = 1
+        return (
+            jax.lax.dynamic_index_in_dim(dkv.k_ctx, sid, axis=ax_k, keepdims=False),
+            jax.lax.dynamic_index_in_dim(dkv.v_ctx, sid, axis=ax_k, keepdims=False),
+            jax.lax.dynamic_index_in_dim(dkv.ctx_pos, sid, axis=ax_flat, keepdims=False),
+            jax.lax.dynamic_index_in_dim(dkv.last_f_rnn, sid, axis=ax_flat, keepdims=False),
+        )
+    raise TypeError(f"Unsupported dkv container type {type(dkv)!r}")
+
+
+@jax.jit
+def extract_slot_boundary_tuple_fn(
+    slots: Any,
+    dkv: Any,
+    slot_id: jax.Array,
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...] | None]:
+    """Single `@jax.jit` device slice returning compact per-slot `(swa_dev, conv_dev, dkv_dev)`.
+
+    Allocates independent per-slot output buffers on device in program order so the caller can
+    immediately mutate or donate `slots` and `dkv` on the next prefill/decode step without races.
+    Works seamlessly on both `NamedSharding(mesh, P("tp"))` multi-chip arrays and 1-device arrays.
+    """
+    swa, conv = _slice_slot_states_core(slots, slot_id)
+    dkv_out = _slice_dkv_states_core(dkv, slot_id)
+    return swa, conv, dkv_out
+
+
+def build_extract_slot_boundary_tuple_fn(
+    mesh: Mesh | None = None,
+) -> Callable[[Any, Any, jax.Array], tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...] | None]]:
+    """Build an explicit `shard_map` + `jax.jit` fused slot boundary extractor when `mesh` is given."""
+    if mesh is None:
+        return extract_slot_boundary_tuple_fn
+
+    def _body_no_dkv(slots: Any, slot_id: jax.Array):
+        s_loc = jax.tree.map(lambda a: a[0], slots)
+        swa, conv = _slice_slot_states_core(s_loc, slot_id)
+        return (
+            jax.tree.map(lambda a: a[None, ...], swa),
+            jax.tree.map(lambda a: a[None, ...], conv),
+        )
+
+    def _body_with_dkv(slots: Any, dkv: Any, slot_id: jax.Array):
+        s_loc = jax.tree.map(lambda a: a[0], slots)
+        d_loc = jax.tree.map(lambda a: a[0], dkv)
+        swa, conv = _slice_slot_states_core(s_loc, slot_id)
+        dkv_out = _slice_dkv_states_core(d_loc, slot_id)
+        return (
+            jax.tree.map(lambda a: a[None, ...], swa),
+            jax.tree.map(lambda a: a[None, ...], conv),
+            jax.tree.map(lambda a: a[None, ...], dkv_out),
+        )
+
+    jit_no_dkv = jax.jit(
+        jax.shard_map(
+            _body_no_dkv,
+            mesh=mesh,
+            in_specs=(P("tp"), P()),
+            out_specs=(P("tp"), P("tp")),
+            check_vma=False,
+        )
+    )
+    jit_with_dkv = jax.jit(
+        jax.shard_map(
+            _body_with_dkv,
+            mesh=mesh,
+            in_specs=(P("tp"), P("tp"), P()),
+            out_specs=(P("tp"), P("tp"), P("tp")),
+            check_vma=False,
+        )
+    )
+
+    def _fused_extract(slots: Any, dkv: Any, slot_id: jax.Array):
+        sid = jnp.asarray(slot_id, dtype=jnp.int32)
+        if dkv is None:
+            swa, conv = jit_no_dkv(slots, sid)
+            return swa, conv, None
+        return jit_with_dkv(slots, dkv, sid)
+
+    return _fused_extract
+
+
+def _slice_near_core(gkv: Any, slot_id: jax.Array) -> tuple[jax.Array, ...]:
+    if getattr(gkv, "near_k_ring", None) is None:
+        raise ValueError("GlobalKVPoolV3 has no near_* tensors; not a hybrid_int4 pool")
+    sid = jnp.asarray(slot_id, dtype=jnp.int32)
+    has_chip_axis = gkv.near_k_ring.ndim >= 6
+    ax = 2 if has_chip_axis else 1
+    pos_ax = 1 if has_chip_axis else 0
+    return (
+        jax.lax.dynamic_index_in_dim(gkv.near_k_ring, sid, axis=ax, keepdims=False),
+        jax.lax.dynamic_index_in_dim(gkv.near_v_ring, sid, axis=ax, keepdims=False),
+        jax.lax.dynamic_index_in_dim(gkv.near_k_sc, sid, axis=ax, keepdims=False),
+        jax.lax.dynamic_index_in_dim(gkv.near_v_sc, sid, axis=ax, keepdims=False),
+        jax.lax.dynamic_index_in_dim(gkv.near_ring_pos, sid, axis=pos_ax, keepdims=False),
+    )
+
+
+def build_hybrid_extract_slot_boundary_tuple_fn(
+    mesh: Mesh | None = None,
+    *,
+    gkv: Any | None = None,
+) -> Callable[..., Any]:
+    """Like `build_extract_slot_boundary_tuple_fn`, but also slices the 5 `hybrid_int4` near-ring tensors.
+
+    Returns `extract(slots, dkv, slot_id, *, gkv=None)`:
+      - when the pool (`gkv` arg or the `gkv` passed at build time) exposes `near_k_ring`,
+        a single fused `jax.jit(jax.shard_map(...))` dispatch slices `(swa_5 + near_5, conv_4,
+        dspark_7)` together;
+      - otherwise it transparently falls back to the base extractor.
+
+    Usable as the `extract_fn` for `AsyncBoundarySnapshotter` via a small closure:
+    ``AsyncBoundarySnapshotter(cache, extract_fn=lambda s, d, sid: extract(s, d, sid, gkv=self.gkv))``.
+    """
+    base = build_extract_slot_boundary_tuple_fn(mesh)
+
+    if mesh is None:
+
+        @jax.jit
+        def _fused(slots, dkv, g, slot_id):
+            swa, conv = _slice_slot_states_core(slots, slot_id)
+            dkv_out = _slice_dkv_states_core(dkv, slot_id)
+            near = _slice_near_core(g, slot_id)
+            return swa + near, conv, dkv_out
+
+        def extract(slots, dkv, slot_id, *, gkv: Any | None = None):
+            g = gkv if gkv is not None else gkv_default
+            if g is None or getattr(g, "near_k_ring", None) is None:
+                return base(slots, dkv, slot_id)
+            return _fused(slots, dkv, g, jnp.asarray(slot_id, dtype=jnp.int32))
+
+    else:
+
+        def restore_chip_axis(tree):
+            return jax.tree.map(lambda a: a[None, ...], tree)
+
+        def _body_with_dkv(slots, dkv, g, slot_id):
+            s = jax.tree.map(lambda a: a[0], slots)
+            d = jax.tree.map(lambda a: a[0], dkv)
+            gg = jax.tree.map(lambda a: a[0], g)
+            swa, conv = _slice_slot_states_core(s, slot_id)
+            dkv_out = _slice_dkv_states_core(d, slot_id)
+            near = _slice_near_core(gg, slot_id)
+            return restore_chip_axis(swa + near), restore_chip_axis(conv), restore_chip_axis(dkv_out)
+
+        def _body_no_dkv(slots, g, slot_id):
+            s = jax.tree.map(lambda a: a[0], slots)
+            gg = jax.tree.map(lambda a: a[0], g)
+            swa, conv = _slice_slot_states_core(s, slot_id)
+            near = _slice_near_core(gg, slot_id)
+            return restore_chip_axis(swa + near), restore_chip_axis(conv), None
+
+        jit_with = jax.jit(
+            jax.shard_map(
+                _body_with_dkv,
+                mesh=mesh,
+                in_specs=(P("tp"), P("tp"), P("tp"), P()),
+                out_specs=(P("tp"), P("tp"), P("tp")),
+                check_vma=False,
+            )
+        )
+        jit_without = jax.jit(
+            jax.shard_map(
+                _body_no_dkv,
+                mesh=mesh,
+                in_specs=(P("tp"), P("tp"), P()),
+                out_specs=(P("tp"), P("tp"), P()),
+                check_vma=False,
+            )
+        )
+
+        def extract(slots, dkv, slot_id, *, gkv: Any | None = None):
+            g = gkv if gkv is not None else gkv_default
+            if g is None or getattr(g, "near_k_ring", None) is None:
+                return base(slots, dkv, slot_id)
+            sid = jnp.asarray(slot_id, dtype=jnp.int32)
+            if dkv is not None:
+                return jit_with(slots, dkv, g, sid)
+            return jit_without(slots, g, sid)
+
+    gkv_default = gkv
+    return extract

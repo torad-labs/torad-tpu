@@ -741,6 +741,7 @@ def mount_qgre_backend_contract_v1(
     is_canary_healthy: Callable[[], bool],
     submit_keywords: frozenset[str],
     submit_accepts_kwargs: bool,
+    supports_request_seed: bool = False,
     heartbeat_s: float = 15.0,
     default_temperature: float = 0.0,
     default_top_p: float = 1.0,
@@ -751,6 +752,7 @@ def mount_qgre_backend_contract_v1(
     stream_headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
+        "X-Torad-Seed-Supported": str(supports_request_seed).lower(),
     }
 
     @app.post("/v1/qgre/cancel/{request_id}")
@@ -884,7 +886,7 @@ def mount_qgre_backend_contract_v1(
         }
         if cmd.top_k is not None and (submit_accepts_kwargs or "top_k" in submit_keywords):
             submit_opts["top_k"] = cmd.top_k
-        if cmd.seed is not None and (submit_accepts_kwargs or "seed" in submit_keywords):
+        if cmd.seed is not None and supports_request_seed:
             submit_opts["seed"] = cmd.seed
         if vision_spans and (submit_accepts_kwargs or "vision_spans" in submit_keywords):
             submit_opts["vision_spans"] = tuple(vision_spans)

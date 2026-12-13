@@ -8,13 +8,16 @@ import hmac
 import inspect
 import json
 import logging
-import os
 import sys
-from typing import Any, Callable, Optional, Tuple
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers, MutableHeaders
 from torad_tpu.observability.tracing import GenAITracePropagatorAndRecorderV3
+
+if TYPE_CHECKING:
+    from torad_tpu.api.generation import GenerationCall, GenerationResult
 
 
 async def _wait_client_disconnect(receive: Callable[[], Any]) -> None:
@@ -23,11 +26,10 @@ async def _wait_client_disconnect(receive: Callable[[], Any]) -> None:
         pass
 
 
-_CLIENT_GONE = object()
-
-
-async def _run_until_client_disconnect(work: Any, request: Any) -> Any:
-    """Await `work`, or cancel it and return `_CLIENT_GONE` if the client disconnects first.
+async def _run_until_client_disconnect(
+    work: Awaitable[GenerationResult], request: Request,
+) -> GenerationResult | None:
+    """Await the handler, or cancel it and return None if the client disconnects first.
 
     Only for responses that are sent whole at the end: a streaming response owns
     `receive` once it starts and watches for the disconnect itself.
@@ -41,7 +43,7 @@ async def _run_until_client_disconnect(work: Any, request: Any) -> Any:
         done, _ = await asyncio.wait({work_task, gone_task}, return_when=asyncio.FIRST_COMPLETED)
         if work_task in done:
             return work_task.result()
-        return _CLIENT_GONE
+        return None
     finally:
         for task in (work_task, gone_task):
             if not task.done():
@@ -92,11 +94,7 @@ def _invalid_request(message: str, *, anthropic: bool = False) -> JSONResponse:
 _REQUEST_LOG = logging.getLogger("torad_tpu.requests")
 
 
-def _request_log_enabled() -> bool:
-    return os.environ.get("TORAD_TPU_REQUEST_LOG", "1").strip().lower() not in ("0", "false", "off", "no")
-
-
-def _log_request(call: Any) -> None:
+def _log_request(call: GenerationCall) -> None:
     usage = getattr(call.span, "usage", None) if call.span is not None else None
     if not isinstance(usage, dict) or not usage:
         e2e_fallback = round(call.elapsed_ms(), 3)
@@ -109,11 +107,7 @@ def _log_request(call: Any) -> None:
             "e2e_ms": e2e_fallback,
             "finish_reason": None,
         }
-    request_id = (
-        getattr(call.span, "request_id", "")
-        if call.span is not None and getattr(call.span, "request_id", "")
-        else getattr(call, "request_id", "")
-    )
+    request_id = (call.span.request_id if call.span is not None else "") or call.request_id
     p_toks = int(usage.get("prompt_tokens", 0) or 0)
     c_toks = int(usage.get("cached_tokens", 0) or 0)
     comp_toks = int(usage.get("completion_tokens", 0) or 0)
@@ -132,7 +126,7 @@ def _log_request(call: Any) -> None:
         "decode_ms": decode_ms,
         "e2e_ms": e2e_ms,
         "finish_reason": finish_reason,
-        "error": call._error_code,
+        "error": call.error_code,
     }
     acct = getattr(call, "accounting", None)
     if not isinstance(acct, dict):
@@ -177,7 +171,7 @@ def _log_request(call: Any) -> None:
         "adaptive_verify": adaptive_verify,
         "padded_batch_size": padded_batch_size,
         "finish_reason": finish_reason,
-        "error_code": call._error_code,
+        "error_code": call.error_code,
     }
     try:
         _REQUEST_LOG.info(json.dumps(payload, separators=(",", ":"), default=str))
@@ -191,16 +185,6 @@ def _log_request(call: Any) -> None:
         )
     except Exception:
         pass
-
-
-_DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
-
-
-def _max_body_bytes() -> int:
-    try:
-        return max(1, int(os.environ.get("TORAD_TPU_MAX_BODY_BYTES", str(_DEFAULT_MAX_BODY_BYTES))))
-    except ValueError:
-        return _DEFAULT_MAX_BODY_BYTES
 
 
 def _request_body_too_large(size: int, limit: int, *, anthropic: bool) -> JSONResponse:
@@ -325,7 +309,7 @@ def _supports_keyword(fn: Any, name: str) -> bool:
 async def _parse_json_body(
     request: Request, *, anthropic: bool = False
 ) -> Tuple[Optional[dict[str, Any]], Optional[JSONResponse]]:
-    limit = _max_body_bytes()
+    limit = request.app.state.max_body_bytes
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:

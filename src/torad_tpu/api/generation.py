@@ -11,15 +11,13 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 from torad_tpu.api.middleware.idempotency import IdempotencyAcquireResultV3
 from torad_tpu.observability.slo import resolve_client_tag
-from torad_tpu.api.streaming.backpressure import merge_stream_delta_dicts
+from torad_tpu.scheduler.interface import OutputQueue
 from torad_tpu.scheduler.policy.shaping import classify_qos_tier
 from torad_tpu.api.middleware.http import (
-    _CLIENT_GONE,
     _check_api_key,
     _invalid_request,
     _log_request,
     _parse_json_body,
-    _request_log_enabled,
     _run_until_client_disconnect,
 )
 from torad_tpu.api.streaming.response import _GenerationStream
@@ -28,40 +26,7 @@ from torad_tpu.api.services import ApiServices
 from torad_tpu.api.diagnostics import _observe_dspark_window
 
 
-def _maybe_coalesce_ready_backlog(services: ApiServices,
-    first_item: dict[str, Any],
-    out_q: Any,
-    seen_first_box: list[bool],
-) -> dict[str, Any]:
-    if first_item.get("done") or "error" in first_item or first_item.get("tool_calls"):
-        return first_item
-    if not seen_first_box[0]:
-        seen_first_box[0] = True
-        return first_item
-    aq = getattr(out_q, "_aq", None)
-    raw_dq = getattr(aq, "_queue", None) if (aq is not None and getattr(out_q, "_async_active", False)) else None
-    if raw_dq is None or len(raw_dq) < 2:
-        return first_item
-    merged = first_item
-    for _ in range(7):
-        if not raw_dq:
-            break
-        nxt = raw_dq[0]
-        if not isinstance(nxt, dict) or nxt.get("done") or "error" in nxt or nxt.get("tool_calls"):
-            break
-        if "\n" in (merged.get("content") or ""):
-            break
-        try:
-            cand = merge_stream_delta_dicts(merged, nxt)
-        except ValueError:
-            break
-        aq.get_nowait()
-        merged = cand
-        services.counters.sse_coalesces += 1
-    return merged
-
-
-class _GenerationCall:
+class GenerationCall:
     """Own one request's cancellation, quota reservation, coalescer, and replay lease."""
 
     def __init__(
@@ -89,9 +54,10 @@ class _GenerationCall:
         self._clock = self.services.runtime.clock_fn
         self.t0 = float(self.services.runtime.clock_fn())
         self.cancelled = threading.Event()
-        self._error_code: Optional[str] = None
+        self.error_code: Optional[str] = None
         self.reservation_id: Optional[str] = None
         self.response_headers: dict[str, str] = {}
+        self.request_seed: int | None = None
         self.idem_lease: Optional[IdempotencyAcquireResultV3] = None
         self.sse_stream_buf: Optional[Any] = None
         self.request_id: str = ""
@@ -100,6 +66,9 @@ class _GenerationCall:
         self.device_prefilled_tokens: int = 0
         self.decoded_tokens: int = 0
         self.output_tokens: int = 0
+        self._branch_request_id = ""
+        self._previous_output_tokens = 0
+        self._previous_prefill_tokens = 0
         self.accounting: Optional[dict[str, Any]] = None
         self.span: Optional[_SLOSpan] = None
         self.activity_entered: bool = False
@@ -112,8 +81,8 @@ class _GenerationCall:
         return max(0.0, (float(self._clock()) - self.t0) * 1000.0)
 
     def record_error(self, code: str, *, item: Optional[dict[str, Any]] = None) -> None:
-        if self._error_code is None:
-            self._error_code = code
+        if self.error_code is None:
+            self.error_code = code
         if self.request_state is not None:
             self.request_state.inference_error = code
         if isinstance(item, dict):
@@ -124,27 +93,23 @@ class _GenerationCall:
                 self.prompt_tokens = max(self.prompt_tokens, max(0, int(item["prompt_tokens"])))
             if item.get("cached_tokens") is not None:
                 self.cached_tokens = max(self.cached_tokens, max(0, int(item["cached_tokens"])))
-            if item.get("completion_tokens") is not None:
-                self.output_tokens = max(self.output_tokens, max(0, int(item["completion_tokens"])))
+            decoded = max(int(item.get("decoded_tokens") or 0), int(item.get("completion_tokens") or 0))
+            self.output_tokens = max(self.output_tokens, self._previous_output_tokens + decoded)
             if item.get("device_prefilled_tokens") is not None:
                 self.device_prefilled_tokens = max(
-                    self.device_prefilled_tokens, max(0, int(item["device_prefilled_tokens"]))
+                    self.device_prefilled_tokens, self._previous_prefill_tokens + int(item["device_prefilled_tokens"])
                 )
             elif item.get("done"):
                 self.device_prefilled_tokens = max(
-                    self.device_prefilled_tokens, max(0, self.prompt_tokens - self.cached_tokens)
+                    self.device_prefilled_tokens, self._previous_prefill_tokens + max(0, self.prompt_tokens - self.cached_tokens)
                 )
 
     def reserve(
         self, prompt_tokens_count: int, max_output_tokens: int, *, anthropic: bool = False
     ) -> Optional[JSONResponse]:
-        has_ovr_fn = getattr(self.services.policy.rate_limiter, "has_override", None)
-        has_ovr = (
-            bool(has_ovr_fn(self.tenant_id))
-            if callable(has_ovr_fn)
-            else (self.tenant_id in getattr(self.services.policy.rate_limiter, "_overrides", ()))
-        )
-        if not self.enforce_rate_limits or not (self.services.config.enforce_rate_limits or has_ovr):
+        if not self.enforce_rate_limits or not (
+            self.services.config.enforce_rate_limits or self.services.policy.rate_limiter.has_override(self.tenant_id)
+        ):
             return None
         decision = self.services.policy.rate_limiter.check_and_reserve(
             self.tenant_id,
@@ -194,6 +159,14 @@ class _GenerationCall:
             self._ever_entered_activity = True
         return self.span
 
+    def configure_seed(self, seed: Any) -> None:
+        if seed is None:
+            return
+        if type(seed) is not int:
+            raise ValueError("seed must be an integer")
+        self.request_seed = seed
+        self.response_headers["X-Torad-Seed-Supported"] = str(self.services.policy.supports_request_seed).lower()
+
     def bind_request(self, request_id: str, prompt_len: int) -> None:
         self.request_id = str(request_id)
         self.prompt_tokens = max(0, int(prompt_len))
@@ -204,11 +177,17 @@ class _GenerationCall:
         self,
         prompt_tokens: list[int],
         *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        loop: asyncio.AbstractEventLoop,
         vision_spans: Sequence[Any] = (),
         precomputed_page_hashes: Optional[Tuple[bytes, ...]] = None,
         **kwargs: Any,
-    ) -> Tuple[str, Any]:
+    ) -> tuple[str, OutputQueue]:
         self.begin_execution()
+        if self.request_seed is not None and self.services.policy.supports_request_seed:
+            kwargs.setdefault("seed", self.request_seed)
         if self.services.policy.submit_accepts_kwargs or "background" in self.services.policy.submit_keywords:
             kwargs["background"] = self.qos_tier == "background"
         if vision_spans and (self.services.policy.submit_accepts_kwargs or "vision_spans" in self.services.policy.submit_keywords):
@@ -218,10 +197,34 @@ class _GenerationCall:
         ):
             kwargs["precomputed_page_hashes"] = precomputed_page_hashes
         request_id, out_q = self.services.runtime.scheduler.submit(
-            prompt_tokens, tenant_id=self.tenant_id, cancelled=self.cancelled, **kwargs,
+            prompt_tokens, max_tokens=max_tokens, temperature=temperature, top_p=top_p, loop=loop,
+            tenant_id=self.tenant_id, cancelled=self.cancelled, **kwargs,
         )
-        self.bind_request(request_id, len(prompt_tokens))
+        # On interrupted forks, charge completed branches plus the current physical request.
+        self._branch_request_id = request_id
+        self.accounting = None
+        self._previous_output_tokens = self.output_tokens
+        self._previous_prefill_tokens = self.device_prefilled_tokens
+        # For a fork, the first branch owns the HTTP request and its trace.
+        if not self.request_id:
+            self.bind_request(request_id, len(prompt_tokens))
         return request_id, out_q
+
+    def record_branch(self, terminal: dict[str, Any]) -> dict[str, Any]:
+        """Resolve each physical branch before the next submission changes its request ID."""
+        accounting = terminal.get("request_accounting") or self._fetch_scheduler_accounting() or {}
+        prefilled = accounting.get("device_prefilled_tokens", terminal.get("device_prefilled_tokens"))
+        if prefilled is None:
+            prefilled = int(terminal["prompt_tokens"]) - int(terminal.get("cached_tokens") or 0)
+        prefilled = max(0, int(prefilled))
+        completed = max(0, int(terminal["completion_tokens"]))
+        self.device_prefilled_tokens = self._previous_prefill_tokens + prefilled
+        self.output_tokens = self._previous_output_tokens + completed
+        return {
+            **accounting,
+            "device_prefilled_tokens": prefilled,
+            "decoded_tokens": max(completed, int(accounting.get("decoded_tokens") or 0)),
+        }
 
     def open_sse_coalescer(self) -> Any:
         buf = self.services.policy.sse_coalescer_policy.open_stream()
@@ -241,7 +244,7 @@ class _GenerationCall:
         pop_fn = getattr(self.services.runtime.scheduler, "pop_request_accounting", None)
         if callable(pop_fn):
             try:
-                acct = pop_fn(self.request_id)
+                acct = pop_fn(self._branch_request_id or self.request_id)
                 if isinstance(acct, dict):
                     self.accounting = acct
                     return acct
@@ -316,15 +319,21 @@ class _GenerationCall:
         acct = self._fetch_scheduler_accounting() or {}
         p_toks = max(0, int(acct.get("prompt_tokens", self.prompt_tokens) or 0))
         c_toks = max(0, int(acct.get("cached_tokens", self.cached_tokens) or 0))
-        dev_pf = max(0, int(acct.get("device_prefilled_tokens", self.device_prefilled_tokens) or 0))
-        dec_toks = max(0, int(acct.get("decoded_tokens", self.output_tokens) or 0))
+        dev_pf = max(
+            self.device_prefilled_tokens,
+            self._previous_prefill_tokens + int(acct.get("device_prefilled_tokens") or 0),
+        )
+        # SSE frames are not token boundaries. The scheduler knows how many tokens
+        # were produced even if the transport closed before the usage frame.
+        dec_toks = max(self.output_tokens, self._previous_output_tokens + int(acct.get("decoded_tokens") or 0))
+        self.output_tokens = dec_toks
         err_code = (
-            self._error_code
+            self.error_code
             or (str(acct["error_code"]) if acct.get("error_code") else None)
             or ("client_disconnected" if self.cancelled.is_set() else "error")
         )
-        if self._error_code is None:
-            self._error_code = err_code
+        if self.error_code is None:
+            self.record_error(err_code)
         self.prompt_tokens = p_toks
         self.cached_tokens = c_toks
         self.device_prefilled_tokens = dev_pf
@@ -406,7 +415,7 @@ class _GenerationCall:
                 self.services.telemetry.activity.exit()
             except Exception:
                 log.exception("Could not release the activity counter")
-        if _request_log_enabled() and not self._idempotency_replayed:
+        if self.services.config.request_log_enabled and not self._idempotency_replayed:
             _log_request(self)
 
 
@@ -420,15 +429,20 @@ async def _await_leader_lease(services: ApiServices, scoped_key_hash: str) -> Op
     return await asyncio.to_thread(services.policy.idempotency_registry.wait_for_leader, scoped_key_hash)
 
 
-async def _dispatch_generation(services: ApiServices,
+GenerationResult = dict[str, Any] | Response
+GenerationHandler = Callable[[dict[str, Any], GenerationCall], Awaitable[GenerationResult]]
+
+
+async def _dispatch_generation(
+    services: ApiServices,
     request: Request,
     body: dict[str, Any],
-    generate: Callable[[dict[str, Any], _GenerationCall], Any],
+    generate: GenerationHandler,
     *,
     anthropic: bool = False,
-) -> Any:
+) -> Response:
     tenant, qos = classify_qos_tier(request.headers, body)
-    call = _GenerationCall(services,
+    call = GenerationCall(services,
         tenant,
         qos,
         headers=request.headers,
@@ -442,31 +456,19 @@ async def _dispatch_generation(services: ApiServices,
         error: dict[str, Any] = {"error": {"type": "idempotency_error", "message": message}}
         if anthropic:
             error["type"] = "error"
-        return JSONResponse(status_code=status, content=error)
+        return JSONResponse(status_code=status, content=error, headers=call.response_headers)
 
     try:
         try:
+            call.configure_seed(body.get("seed"))
             key = services.policy.idempotency_registry.extract_idempotency_key(request.headers)
         except ValueError as exc:
             return _invalid_request(str(exc), anthropic=anthropic)
         if key is not None:
-            if call.large_body:
-                acquisition = await asyncio.to_thread(
-                    services.policy.idempotency_registry.begin,
-                    tenant,
-                    key,
-                    endpoint=request.url.path,
-                    body=body,
-                    is_stream=bool(body.get("stream")),
-                )
-            else:
-                acquisition = services.policy.idempotency_registry.begin(
-                    tenant,
-                    key,
-                    endpoint=request.url.path,
-                    body=body,
-                    is_stream=bool(body.get("stream")),
-                )
+            acquisition = await services.policy.idempotency_registry.begin_async(
+                tenant, key, endpoint=request.url.path, body=body,
+                is_stream=bool(body.get("stream")), large_body=call.large_body,
+            )
             if acquisition.action == "conflict_payload_mismatch":
                 return idem_error(422, "Idempotency-Key reused with different request payload")
             if acquisition.action == "conflict_stream_in_flight":
@@ -477,44 +479,43 @@ async def _dispatch_generation(services: ApiServices,
                 if acquisition.action == "follower_await":
                     # Preserve the exact _AcquiredKey handle so followers wait on the
                     # observed leader generation rather than a later replacement.
-                    acquisition = await _await_leader_lease(services, acquisition.scoped_key_hash)
-                if acquisition is not None and acquisition.cached_response_bytes is not None:
+                    replay = await _await_leader_lease(services, acquisition.scoped_key_hash)
+                else:
+                    replay = acquisition
+                if replay is not None and replay.cached_response_bytes is not None:
                     call._idempotency_replayed = True
                     return Response(
-                        content=acquisition.cached_response_bytes,
-                        status_code=acquisition.cached_status_code or 200,
-                        headers=acquisition.cached_headers,
+                        content=replay.cached_response_bytes,
+                        status_code=replay.cached_status_code or 200,
+                        headers={**(replay.cached_headers or {}), **call.response_headers},
                     )
                 return idem_error(409, "Concurrent leader execution aborted; retry request")
 
+        result: GenerationResult | None
         if body.get("stream"):
             result = await generate(body, call)
         else:
             # A whole-body response would otherwise keep generating to max_tokens,
             # holding a slot, KV pages and the reservation for a client that left.
             result = await _run_until_client_disconnect(generate(body, call), request)
-            if result is _CLIENT_GONE:
+            if result is None:
                 call.record_error("client_disconnected")
                 return Response(status_code=499)
         if isinstance(result, _GenerationStream):
             streaming = True
             return result
-        if isinstance(result, Response) and result.status_code >= 400 and call._error_code is None:
+        if isinstance(result, Response):
+            for name, value in call.response_headers.items():
+                result.headers.setdefault(name, value)
+        else:
+            result = JSONResponse(content=result, headers=call.response_headers)
+        if result.status_code >= 400 and call.error_code is None:
             call.record_error(f"http_{result.status_code}")
-        if call.idem_lease is not None or call.response_headers:
-            if not isinstance(result, Response):
-                result = JSONResponse(content=result, headers=call.response_headers)
-            if (
-                call.idem_lease is not None
-                and result.status_code < 400
-                and not call.cancelled.is_set()
-            ):
-                services.policy.idempotency_registry.complete_success(
-                    call.idem_lease.scoped_key_hash,
-                    status_code=result.status_code,
-                    response_bytes=result.body,
-                )
-                call.idem_lease = None
+        if call.idem_lease is not None and result.status_code < 400 and not call.cancelled.is_set():
+            services.policy.idempotency_registry.complete_success(
+                call.idem_lease.scoped_key_hash, status_code=result.status_code, response_bytes=bytes(result.body),
+            )
+            call.idem_lease = None
         return result
     finally:
         if not streaming:
@@ -524,11 +525,11 @@ async def _dispatch_generation(services: ApiServices,
 async def handle_generation(
     services: ApiServices,
     request: Request,
-    generate: Callable[[dict[str, Any], _GenerationCall], Awaitable[Any]],
+    generate: GenerationHandler,
     *,
     anthropic: bool = False,
     require_alive: bool = False,
-) -> Any:
+) -> Response:
     auth_err = _check_api_key(request, services.config.api_key)
     if auth_err is not None:
         return auth_err
@@ -544,8 +545,9 @@ async def handle_generation(
         message = "Scheduler thread is not running"
     else:
         body, error = await _parse_json_body(request, anthropic=anthropic)
-        if error is not None or body is None:
+        if error is not None:
             return error
+        assert body is not None
         return await _dispatch_generation(services, request, body, generate, anthropic=anthropic)
 
     if anthropic:

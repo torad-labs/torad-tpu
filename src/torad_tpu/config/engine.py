@@ -8,7 +8,12 @@ import math
 from types import MappingProxyType
 from typing import Mapping
 from torad_tpu.config.context import DEFAULT_PHYSICAL_MAX_CONTEXT
-from torad_tpu.config.speculation import DEFAULT_BATCH_DRAFT_DEPTHS, DEFAULT_DRAFT_DEPTH, parse_batch_draft_depths
+from torad_tpu.config.speculation import (
+    DEFAULT_BATCH_DRAFT_DEPTHS,
+    DEFAULT_DRAFT_DEPTH,
+    parse_batch_draft_depths,
+    validate_draft_depth,
+)
 
 
 DEFAULT_MAX_CONTEXT = DEFAULT_PHYSICAL_MAX_CONTEXT  # 432 * 1024 = 442,368 (+32K compaction headroom above 400K)
@@ -32,8 +37,7 @@ class EngineConfig:
             raise ValueError(f"--max-context must be positive, got {self.max_context}")
         if self.max_batch_size <= 0:
             raise ValueError(f"--max-batch-size must be positive, got {self.max_batch_size}")
-        if not 0 <= self.draft_depth <= 15:
-            raise ValueError(f"--draft-depth must be in [0, 15], got {self.draft_depth}")
+        validate_draft_depth(self.draft_depth)
         if self.batch_draft_depths is not None:
             depths = parse_batch_draft_depths(self.batch_draft_depths, max_draft_depth=self.draft_depth)
             object.__setattr__(self, "batch_draft_depths", MappingProxyType(depths))

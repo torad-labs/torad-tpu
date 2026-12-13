@@ -59,7 +59,7 @@ def advance_plain_meta_on_device(
 ) -> jax.Array:
     """Advance packed Plain decode metadata `(B, meta_hdr + pb) int32` by 1 token on device.
 
-    Plain `meta` column layout (`engine.py`, `_PLAIN_META_HDR = 11`):
+    Plain `meta` column layout (`PLAIN_META_HDR` in this module):
       - `col 0`:  `tok` (input token ID)
       - `col 1`:  `qpos` (`p = len(sess.token_ids)`)
       - `col 2`:  `slot_id` (preserved)
@@ -145,7 +145,7 @@ def advance_dspark_meta_on_device(
     """Advance packed DSpark decode metadata `(B, meta_hdr + pb) int32` on device.
 
     Automatically derives `c_base = 4 + 2 * verify_q` and `meta_hdr = c_base + 5` matching
-    `engine.py` for any configurable `draft_depth` in `1..15` (`verify_q = draft_depth + 1`):
+    `engine/decode_batch.py` for any configurable `draft_depth` in `1..15` (`verify_q = draft_depth + 1`):
       - `col 0`:                          `anchor_tokens` (`emitted[row, n_acc - 1]`)
       - `col 1`:                          `anchor_pos` (`p0_next = p0 + n_acc`)
       - `col 2`:                          `slot_ids` (preserved)

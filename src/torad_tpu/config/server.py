@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Mapping, Optional
+from pathlib import Path
+from typing import Optional
 
 from torad_tpu.config.cache import (
     DEFAULT_COMPACT_SNAPSHOTS,
@@ -14,10 +15,12 @@ from torad_tpu.config.cache import (
     DEFAULT_IDLE_OFFLOAD_TTL_S,
     DEFAULT_KV_DISK_GB,
     DEFAULT_QUEST_MIN_CONTEXT_TOKENS,
+    CacheEnvironment,
     resolve_kv_mode,
 )
 from torad_tpu.config.context import resolve_advertised_context
 from torad_tpu.config.engine import EngineConfig
+from torad_tpu.config.environment import env_text
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
@@ -81,13 +84,69 @@ class ServerConfig(EngineConfig):
             raise ValueError("--verify-export requires --export-checkpoint")
 
 
-def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
-    raw = env.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    norm = raw.strip().lower()
-    if norm in ("1", "true", "yes", "on"):
-        return True
-    if norm in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{name} must be a boolean value (0/1/true/false/yes/no/on/off), got {raw!r}")
+@dataclass(frozen=True, repr=False)
+class LaunchEnvironment(CacheEnvironment):
+    """Resolve only the defaults the source, installed and keyword launchers share."""
+
+    @property
+    def mmproj(self) -> str | None:
+        return self.env.get("TORAD_MMPROJ_PATH") or self.env.get("TORAD_TPU_MMPROJ") or None
+
+    @property
+    def disable_mmproj(self) -> bool:
+        return self.boolean("TORAD_DISABLE_MMPROJ", ServerConfig.disable_mmproj)
+
+    @property
+    def batch_draft_depths(self) -> str | None:
+        return self.env.get("TORAD_TPU_BATCH_DRAFT_DEPTHS") or self.env.get("TORAD_BATCH_DRAFT_DEPTHS") or None
+
+    @property
+    def compile_cache_dir(self) -> str:
+        return self.env.get("TORAD_TPU_COMPILE_CACHE_DIR", ServerConfig.compile_cache_dir)
+
+
+# Environment variables that name a projector source. Any of them replaces the checkpoint's own.
+MMPROJ_SOURCE_ENV = ("TORAD_MMPROJ_PATH", "TORAD_TPU_MMPROJ_URL", "TORAD_MMPROJ_URL")
+
+
+@dataclass(frozen=True, repr=False)
+class StartupEnvironment(LaunchEnvironment):
+    """Environment-owned settings read while booting, each parsed only when asked for."""
+
+    @property
+    def mmproj_path_set(self) -> bool:
+        return env_text(self.env, "TORAD_MMPROJ_PATH") is not None
+
+    @property
+    def mmproj_source(self) -> str | None:
+        for name in MMPROJ_SOURCE_ENV:
+            if source := env_text(self.env, name):
+                return source
+        return None
+
+    @property
+    def mmproj_source_set(self) -> bool:
+        return self.mmproj_source is not None
+
+    @property
+    def weights_dir(self) -> Path:
+        raw = env_text(self.env, "TORAD_TPU_WEIGHTS_DIR")
+        return Path(raw if raw is not None else Path.home() / "weights").expanduser()
+
+    @property
+    def preboot_gguf_audit(self) -> bool:
+        return env_text(self.env, "TORAD_TPU_PREBOOT_GGUF_AUDIT") != "0"
+
+    @property
+    def staged_warmup(self) -> bool:
+        return env_text(self.env, "TORAD_TPU_STAGED_WARMUP") != "0"
+
+    @property
+    def background_warmup_workers(self) -> int:
+        raw = env_text(self.env, "TORAD_TPU_BG_WARMUP_WORKERS")
+        return max(1, int(raw)) if raw is not None and raw.isdigit() else 2
+
+    @property
+    def compile_cache_mirrors(self) -> tuple[str, ...]:
+        raw = self.env.get("TORAD_TPU_COMPILE_CACHE_MIRRORS", "")
+        return tuple(item.strip() for item in raw.split(",") if item.strip())

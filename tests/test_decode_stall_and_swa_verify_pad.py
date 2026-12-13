@@ -36,14 +36,14 @@ from torad_tpu.kernels.primitives.fused import (
 )
 from torad_tpu.engine import executor as engine_mod
 from torad_tpu.scheduler import loop as sched_mod
-from torad_tpu.engine.executor import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.cache.prefix.pages import (
     BoundarySnapshot,
     compute_page_hashes,
 )
 from torad_tpu.models.inkling2_small import numerics as numerics_mod
-from torad_tpu.models.inkling2_small.scan import AsyncBoundarySnapshotter
-from torad_tpu.cache.transcript.continuity import AsyncTurnParker, PendingTurnParkJob
+from torad_tpu.engine.sessions.boundary import AsyncBoundarySnapshotter
+from torad_tpu.engine.sessions.parking import AsyncTurnParker, PendingTurnParkJob
 from torad_tpu.models.inkling2_small.config import D_REL, HEAD_DIM, RMS_NORM_EPS, SLIDING_WINDOW_SIZE
 
 
@@ -504,7 +504,7 @@ def test_p1d_swa_verify_q3_q4_q5_pallas_vs_pure_jax_ref_interpret_zero_nan(q_len
 # ---------------------------------------------------------------------------
 # 3. P1-F: `_step_prefill_chunk` skips redundant `wait_until_idle()` on pipelined decode
 # ---------------------------------------------------------------------------
-def test_p1f_step_prefill_chunk_skips_wait_until_idle_on_pipelined_engine():
+def test_p1f_step_prefill_chunk_skips_wait_until_idle_on_pipelined_engine(stepped_scheduler):
     """Verify `_step_prefill_chunk` NEVER calls `engine.wait_until_idle()` when the engine
     supports async pipelined decode (`LiveTPUv3Engine` contract), eliminating full-device
     interleave stalls on both incomplete and completed prefill slices.
@@ -573,8 +573,7 @@ def test_p1f_step_prefill_chunk_skips_wait_until_idle_on_pipelined_engine():
 
     tok = SimpleNamespace(get_vocab=lambda: {"<eos>": 2}, decode=lambda ids, **_: "x")
     eng = _PipelinedEng()
-    sched = sched_mod.AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=16)
-    sched.stop()
+    sched = stepped_scheduler(eng, tok, use_dspark=False, max_batch_size=16)
     assert sched._supports_async_pipeline is True
 
     # Seed one active decoder and one 3072-token prefill job (runs incomplete slices + final slice).
@@ -619,8 +618,9 @@ def test_p1f_step_prefill_chunk_skips_wait_until_idle_on_pipelined_engine():
     assert len(sched._prefilling) == 1
 
     # Remaining slices through completion (`first_tok == 10`): still 0 `wait_until_idle` calls!
-    while sched._prefilling:
+    for _ in range(2):
         sched._step_prefill_chunk(1024)
+    assert not sched._prefilling
     assert eng.wait_idle_calls == 0
 
     # Also verify that even on a non-pipelined engine, a COMPLETED slice (`first_tok is not None`,
@@ -662,8 +662,7 @@ def test_p1f_step_prefill_chunk_skips_wait_until_idle_on_pipelined_engine():
             self.sessions.pop(sid, None)
 
     sync_eng = _SyncOnlyEng()
-    sync_sched = sched_mod.AsyncLiveTPUv3Scheduler(sync_eng, tok, use_dspark=False, max_batch_size=16)
-    sync_sched.stop()
+    sync_sched = stepped_scheduler(sync_eng, tok, use_dspark=False, max_batch_size=16)
     assert sync_sched._supports_async_pipeline is False
 
     sync_eng.begin_prefill("dec-s0", [1] * 32)

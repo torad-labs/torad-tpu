@@ -547,7 +547,9 @@ def test_scheduler_admits_after_capacity_changes(scenario):
             gate.wait(5)
             super()._run_loop()
 
-    class AdmissionEngine:
+    from tests.support.engines import NoPrefillReservations
+
+    class AdmissionEngine(NoPrefillReservations):
         free_unpinned_page_count = 32
         max_slots = 2
 
@@ -598,21 +600,78 @@ def test_scheduler_admits_after_capacity_changes(scenario):
         sched.stop()
 
 
+@pytest.mark.parametrize("blocked", ["parker", "snapshotter", "mirror"])
+def test_stalled_producer_bounds_shutdown_without_closing_storage_under_a_writer(blocked):
+    from torad_tpu.engine.executor import LiveTPUv3Engine
+    from torad_tpu.engine.sessions.shutdown import SessionShutdown
+
+    release = threading.Event()
+    reached = threading.Event()
+    drained = threading.Event()
+    stopped = []
+
+    def component(name):
+        def close():
+            if name == blocked:
+                reached.set()
+                release.wait(3)
+            stopped.append(name)
+            if name == "storage":
+                drained.set()
+        return SimpleNamespace(close=close)
+
+    engine = LiveTPUv3Engine.__new__(LiveTPUv3Engine)
+    engine.session_shutdown = SessionShutdown(
+        parker=component("parker"), snapshots=component("snapshotter"),
+        mirror=component("mirror"), storage=component("storage"),
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            engine.close(timeout=0.05)
+        assert reached.wait(1)
+        assert not drained.is_set()
+    finally:
+        release.set()
+    assert drained.wait(1)
+    engine.close()
+    assert stopped == ["parker", "snapshotter", "mirror", "storage"]
+
+
+def test_shutdown_surfaces_transfer_failure_after_releasing_storage():
+    from torad_tpu.engine.sessions.shutdown import SessionShutdown
+
+    storage_closed = threading.Event()
+
+    def fail_transfer():
+        raise RuntimeError("device transfer failed")
+
+    shutdown = SessionShutdown(
+        parker=None, snapshots=SimpleNamespace(close=fail_transfer), mirror=None,
+        storage=SimpleNamespace(close=storage_closed.set),
+    )
+    with pytest.raises(RuntimeError, match="device transfer failed"):
+        shutdown.close(timeout=1)
+    assert storage_closed.is_set()
+
+
 def test_lifespan_bounds_scheduler_join_and_still_closes_storage(http_app):
     from fastapi.testclient import TestClient
+
+    from torad_tpu.engine.executor import LiveTPUv3Engine
+    from torad_tpu.engine.sessions.shutdown import SessionShutdown
 
     app, state = http_app
     observed = []
     state.scheduler.stop = lambda timeout=None: observed.append(("scheduler", timeout))
-    from torad_tpu.engine.executor import LiveTPUv3Engine
-
     state.engine.close = lambda: LiveTPUv3Engine.close(state.engine)
-    state.engine._async_turn_parker = None
-    state.engine._async_snapshotter = SimpleNamespace(
-        close=lambda *, wait, timeout: observed.append(("snapshotter", wait, timeout))
+
+    def component(name):
+        return SimpleNamespace(close=lambda: observed.append(name))
+
+    state.engine.session_shutdown = SessionShutdown(
+        parker=component("parker"), snapshots=component("snapshotter"),
+        mirror=component("mirror"), storage=component("storage"),
     )
-    state.engine._write_through_worker = SimpleNamespace(close=lambda: observed.append(("mirror", None)))
-    state.engine.tiered_kv = SimpleNamespace(close=lambda: observed.append(("storage", None)))
     with TestClient(app):
         pass
-    assert observed == [("scheduler", 30.0), ("snapshotter", False, 5.0), ("mirror", None), ("storage", None)]
+    assert observed == [("scheduler", 30.0), "parker", "snapshotter", "mirror", "storage"]

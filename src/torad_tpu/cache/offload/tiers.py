@@ -28,11 +28,12 @@ inverse is :func:`unpack_kv_scales_8x`. KV with ``kv_dtype="int4"`` is stored ni
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Container, Sequence
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -71,7 +72,7 @@ from torad_tpu.cache.offload.format import (
     unpack_int4_nibbles as unpack_int4_nibbles,
     unpack_kv_scales_8x as unpack_kv_scales_8x,
 )
-from torad_tpu.cache.prefix.pages import BoundarySnapshot
+from torad_tpu.cache.prefix.pages import BoundarySnapshot, StoredBoundarySnapshot
 
 __all__ = [
     "BF16",
@@ -485,7 +486,7 @@ class _PageEntry:
     refcount: int = 0
     pinned: bool = False
     last_access: float = 0.0
-    snapshot: BoundarySnapshot | None = None
+    snapshot: StoredBoundarySnapshot | None = None
     boundary_tokens: int = 0
 
     @property
@@ -555,7 +556,7 @@ class TieredKVManagerV3:
         max_hbm_pages: int = 1024,
         max_host_pages: int | None = None,
         max_host_bytes: int = DEFAULT_MAX_HOST_BYTES,
-        ttl_hot_s: float = 90.0,
+        ttl_hot_s: float | None = 90.0,
         ttl_warm_s: float = 3600.0,
         auto_sweep_interval_s: float = 0.0,
         on_hbm_page_demoted: Any = None,
@@ -588,7 +589,7 @@ class TieredKVManagerV3:
         self.k_dtype = "int8" if is_k8v4 else kv_dtype
         self.v_dtype = "int4" if is_k8v4 else kv_dtype
         self.include_v_means_rot = is_k8v4
-        self.ttl_hot_s = float(ttl_hot_s)
+        self.ttl_hot_s = None if ttl_hot_s is None else float(ttl_hot_s)
         self.ttl_warm_s = float(ttl_warm_s)
         self._on_hbm_page_demoted = on_hbm_page_demoted
         self._nvme_spills: int = 0
@@ -938,7 +939,7 @@ class TieredKVManagerV3:
         page_hash: bytes,
         page: KVPage,
         *,
-        snapshot: BoundarySnapshot | None = None,
+        snapshot: StoredBoundarySnapshot | None = None,
         boundary_tokens: int = 0,
         refcount: int = 0,
         pinned: bool = False,
@@ -999,6 +1000,43 @@ class TieredKVManagerV3:
                     touched += 1
         return touched
 
+    @property
+    def has_resident_pages(self) -> bool:
+        with self._lock:
+            return bool(self._entries)
+
+    @property
+    def has_restore_source(self) -> bool:
+        return self._nvme_tier is not None or self.has_resident_pages
+
+    def resident_hashes(self) -> tuple[bytes, ...]:
+        """Return the keys advertised in the fleet digest (HBM and host, not NVMe)."""
+        with self._lock:
+            return tuple(self._entries)
+
+    def disk_usage(self) -> tuple[int, int]:
+        tier = self._nvme_tier
+        if tier is None:
+            return 0, 0
+        return int(tier.stats()["disk_bytes_used"]), int(tier.max_disk_bytes)
+
+    def deepest_restore(
+        self, candidates: Sequence[bytes], *, cached: Container[bytes], pinned_tail_pages: set[int],
+    ) -> tuple[tuple[bytes, ...], int]:
+        """Stop at the first hole; a restore needs a state boundary as well as KV bytes."""
+        nvme = self._nvme_tier
+        depth = missing = missing_at_depth = 0
+        for count, key in enumerate(candidates, start=1):
+            if key in cached:
+                continue
+            host, hbm, snapshot, _ = self.get_entry_metadata(key)
+            if not (host or hbm or (nvme is not None and nvme.has_page(key))):
+                break
+            missing += 1
+            if snapshot is not None or count in pinned_tail_pages or (nvme is not None and nvme.has_snapshot(key)):
+                depth, missing_at_depth = count, missing
+        return tuple(candidates[:depth]), missing_at_depth
+
     def has_page(self, page_hash: bytes) -> bool:
         """Thread-safe residency check (HBM or host tier)."""
         with self._lock:
@@ -1007,7 +1045,7 @@ class TieredKVManagerV3:
 
     def get_entry_metadata(
         self, page_hash: bytes
-    ) -> tuple[bool, bool, BoundarySnapshot | None, int]:
+    ) -> tuple[bool, bool, StoredBoundarySnapshot | None, int]:
         """Thread-safe metadata lookup: `(has_host_slot, has_phys_page, snapshot, boundary_tokens)`."""
         with self._lock:
             e = self._entries.get(page_hash)
@@ -1043,7 +1081,7 @@ class TieredKVManagerV3:
             return self._nvme_promotions
 
     def refresh_resident_page(
-        self, page_hash: bytes, *, snapshot: BoundarySnapshot | None,
+        self, page_hash: bytes, *, snapshot: StoredBoundarySnapshot | None,
         boundary_tokens: int, pinned: bool = False,
     ) -> bool:
         """Refresh metadata without fetching an already mirrored page from the device."""
@@ -1080,7 +1118,7 @@ class TieredKVManagerV3:
 
     def get_restore_page(
         self, page_hash: bytes, *, record_promotion: bool = True,
-    ) -> tuple[KVPage, BoundarySnapshot | None] | None:
+    ) -> tuple[KVPage, StoredBoundarySnapshot | None] | None:
         """Return payload and matching snapshot from one residency lookup."""
         with self._lock:
             entry = self._entries.get(page_hash)
@@ -1174,6 +1212,24 @@ class TieredKVManagerV3:
                 with self._cond:
                     self._mirror_completed += 1
                     self._cond.notify_all()
+
+    def can_back_eviction(self, page_hash: bytes) -> bool:
+        """The device can drop this leaf if the tier has a copy or room to back it."""
+        with self._lock:
+            entry = self._entries.get(page_hash)
+            return entry is not None and (
+                entry.host_slot is not None or (entry.phys_page is not None and self.host_pool.num_free > 0)
+            )
+
+    def release_mirrored_hbm(self, page_hash: bytes) -> bool:
+        """Drop an idle virtual HBM copy, keeping the host copy and its prefix pin."""
+        with self._lock:
+            entry = self._entries.get(page_hash)
+            if entry is None or entry.refcount or entry.phys_page is None:
+                return False
+            if entry.host_slot is None and not self.host_pool.num_free:
+                return False
+            return self._demote_locked(entry)
 
     def demote_to_host(self, page_hash: bytes) -> bool:
         """Move a page HBM -> host (O(1) if already mirrored). Refuses pinned/referenced pages."""
@@ -1290,7 +1346,7 @@ class TieredKVManagerV3:
     def sweep_ttls(self, now: float | None = None) -> dict[str, int]:
         """Apply the dual TTL policy.
 
-        Tier-1: unpinned, unreferenced HBM pages idle >= ``ttl_hot_s`` are demoted to Tier-2.
+        Tier-1: unpinned, unreferenced HBM pages idle >= ``ttl_hot_s`` are demoted to Tier-2. None disables this demotion.
         Tier-2: unpinned, unreferenced host pages (and their BoundarySnapshots) idle >=
         ``ttl_warm_s`` are evicted, freeing host slots. Returns counters.
         """
@@ -1301,7 +1357,7 @@ class TieredKVManagerV3:
                 if entry.refcount != 0 or entry.pinned:
                     continue
                 age = now - entry.last_access
-                if entry.phys_page is not None and age >= self.ttl_hot_s:
+                if entry.phys_page is not None and self.ttl_hot_s is not None and age >= self.ttl_hot_s:
                     self._demote_locked(entry)
                     demoted += 1
                 if entry.phys_page is None and entry.host_slot is not None and age >= self.ttl_warm_s:
@@ -1397,6 +1453,18 @@ class TieredKVManagerV3:
             self._swaps[session_id] = record
         return record
 
+    def validate_swap(self, record: SessionSwapRecord, missing: Sequence[bytes]) -> None:
+        """A paused stream owns this exact swap, not a later one with the same ID."""
+        with self._lock:
+            if self._swaps.get(record.session_id) is not record:
+                raise RuntimeError("paused decode KV swap record is missing")
+            for key in missing:
+                entry = self._entries.get(key)
+                if entry is not None and entry.host_slot is not None:
+                    continue
+                if self._nvme_tier is None or not self._nvme_tier.has_page(key):
+                    raise RuntimeError("paused decode KV swap page is missing")
+
     def complete_swap(self, record: SessionSwapRecord) -> None:
         """Release the paused session's Tier-2 pins after successful materialization."""
         with self._lock:
@@ -1410,10 +1478,19 @@ class TieredKVManagerV3:
 
     def swap_in_session(self, session_id: str | SessionSwapRecord) -> SessionSwapRecord:
         """Restore a swapped-out session into freshly allocated HBM pages (bit-identical)."""
-        record = session_id if isinstance(session_id, SessionSwapRecord) else self._swaps.get(session_id)
-        if record is None:
-            raise KeyError(f"no swapped session {session_id!r}")
         with self._lock:
+            record = session_id if isinstance(session_id, SessionSwapRecord) else self._swaps.get(session_id)
+            if record is None:
+                raise KeyError(f"no swapped session {session_id!r}")
+            self.materialize_swap(record)
+            self.complete_swap(record)
+            return record
+
+    def materialize_swap(self, record: SessionSwapRecord) -> dict[bytes, int]:
+        """Keep swap ownership until the caller has restored the tail and recurrent state."""
+        with self._lock:
+            if self._swaps.get(record.session_id) is not record:
+                raise RuntimeError("paused decode KV swap record is missing")
             phys_map: dict[bytes, int] = {}
             for h in record.page_hashes:
                 entry = self._entry(h)
@@ -1430,8 +1507,7 @@ class TieredKVManagerV3:
                 entry.last_access = self._now()
                 phys_map[h] = phys
             record.phys_pages = phys_map
-            self.complete_swap(record)
-        return record
+            return phys_map
 
     # --------------------------------------------------------------
     # stats & shutdown

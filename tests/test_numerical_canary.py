@@ -333,7 +333,8 @@ def test_numerical_canary_probe_exception_is_reported_and_latched(capsys):
 
 
 def _canary_http_scheduler(engine):
-    return SimpleNamespace(engine=engine, use_dspark=False, status=lambda: SchedulerStatus(alive=True))
+    return SimpleNamespace(engine=engine, use_dspark=False, status=lambda: SchedulerStatus(alive=True),
+                           stop=lambda timeout: None)
 
 
 def _assert_canary_rejects_generation(client):
@@ -421,6 +422,7 @@ def test_gguf_server_runs_numerical_canary_before_listening(
         num_chips=4,
         devices=[],
         warmup_shapes=lambda **_: events.append("warmup"),
+        close=lambda: None,
         pin_system_prompt_tokens=lambda *_, **_kw: events.append("pin"),
     )
     if fault != "legacy":

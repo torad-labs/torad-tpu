@@ -16,7 +16,8 @@ from torad_tpu.kernels.moe.w3_layout import (
     block_fwht_64_last,
     unpack_w3_bitplane_i8,
 )
-from torad_tpu.kernels.moe.w4a8 import dynamic_quantize_activations_i8, situ_activation
+from torad_tpu.kernels.moe.w4a8_layout import dynamic_quantize_activations_i8
+from torad_tpu.kernels.moe.w4a8_reference import situ_activation
 from torad_tpu.models.inkling2_small.config import (
     MLP_GATE_SOFTCAP,
     MLP_UP_SOFTCAP,

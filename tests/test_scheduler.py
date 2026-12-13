@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Optional, Sequence
 
 import pytest
@@ -202,6 +203,133 @@ class _ScriptedEngine(NoPrefillReservations):
             self._prompt_tag.pop(sid, None)
 
 
+def test_accounting_remains_available_as_live_decode_finishes():
+    decoding = threading.Event()
+    release = threading.Event()
+
+    class LastStep(_ScriptedEngine):
+        def decode_step_plain(self, *args, **kwargs):
+            decoding.set()
+            assert release.wait(3)
+            return super().decode_step_plain(*args, **kwargs)
+
+    scheduler = AsyncLiveTPUv3Scheduler(LastStep(), _CountingVocabTokenizer(stop_id=999), use_dspark=False)
+    try:
+        rid, stream = scheduler.submit([42], max_tokens=2, temperature=0, top_p=1)
+        assert decoding.wait(3)
+        assert scheduler.pop_request_accounting(rid)["decoded_tokens"] == 1
+        release.set()
+        snapshot = scheduler.pop_request_accounting(rid)
+        assert snapshot is not None and snapshot["decoded_tokens"] in (1, 2)
+        while (item := stream.get(timeout=3)) is not None:
+            assert "error" not in item
+        final = scheduler.pop_request_accounting(rid)
+        # A lookup that straddled retirement may already have taken the final record.
+        assert (final or snapshot)["decoded_tokens"] == 2
+        assert scheduler.pop_request_accounting(rid) is None
+    finally:
+        release.set()
+        scheduler.stop()
+
+
+@pytest.mark.parametrize("stop_during", ["open", "chunk"])
+def test_stop_finishes_only_the_inflight_prefill_work(stop_during):
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking(stage):
+        if stage == stop_during:
+            started.set()
+            assert release.wait(3)
+
+    class BusyEngine(_ScriptedEngine):
+        def begin_prefill(self, *args, **kwargs):
+            session = super().begin_prefill(*args, **kwargs)
+            blocking("open")
+            return session
+
+        def prefill_one_chunk(self, *args, **kwargs):
+            result = super().prefill_one_chunk(*args, **kwargs)
+            blocking("chunk")
+            return result
+
+    engine = BusyEngine()
+    scheduler = AsyncLiveTPUv3Scheduler(engine, _CountingVocabTokenizer(), use_dspark=False)
+    try:
+        rid, stream = scheduler.submit([42] * 1024, max_tokens=2, temperature=0, top_p=1)
+        assert started.wait(3)
+        scheduler.stop(timeout=0)
+    finally:
+        release.set()
+        scheduler.stop(timeout=None)
+
+    completed = 0 if stop_during == "open" else 512
+    assert not scheduler.status().alive
+    assert engine.events == ([] if not completed else [f"prefill:sess-{rid}:512"])
+    assert not engine.sessions
+    assert stream.get(timeout=1) is None
+    assert scheduler.pop_request_accounting(rid)["device_prefilled_tokens"] == completed
+
+
+def test_stop_during_admission_releases_followers_without_opening_more_sessions():
+    opened = []
+    notifications = []
+    first_opened = threading.Event()
+    release = threading.Event()
+
+    class PausedOpen(_ScriptedEngine):
+        def begin_prefill(self, sid, prompt_tokens, **options):
+            opened.append(sid)
+            first_opened.set()
+            assert release.wait(3)
+            return super().begin_prefill(sid, prompt_tokens, **options)
+
+    engine = PausedOpen()
+    with _manual_admission(engine) as scheduler:
+        for tag in (1, 2):
+            scheduler.submit(
+                [tag], max_tokens=2, temperature=0, top_p=1, tenant_id="one",
+                prefill_viability_check=lambda count, tag=tag: notifications.append((tag, count)),
+            )
+        worker = threading.Thread(target=scheduler._admit_pending)
+        worker.start()
+        try:
+            assert first_opened.wait(3)
+            scheduler.stop(timeout=0)
+        finally:
+            release.set()
+            worker.join()
+    assert len(opened) == 1
+    assert not engine.sessions
+    assert (2, -1) in notifications and (2, 0) not in notifications
+
+
+def test_fatal_engine_error_ends_admitted_stream_and_refuses_new_work():
+    class FailedDevice(_ScriptedEngine):
+        def maybe_refresh_cached_hbm(self):
+            raise RuntimeError("device unavailable")
+
+    engine = FailedDevice()
+    scheduler = AsyncLiveTPUv3Scheduler(engine, _CountingVocabTokenizer(stop_id=999), use_dspark=False)
+    try:
+        _, stream = scheduler.submit([42], max_tokens=1, temperature=0, top_p=1)
+        error = stream.get(timeout=3)
+        assert error["error_code"] == "scheduler_failed"
+        assert stream.get(timeout=3) is None
+        assert scheduler.status().stopping
+        rejected = []
+        _, late = scheduler.submit(
+            [43], max_tokens=1, temperature=0, top_p=1, prefill_viability_check=rejected.append,
+        )
+        assert rejected == [-1]
+        assert late.get(timeout=3)["error_code"] == "scheduler_stopped"
+        assert late.get(timeout=3) is None
+    finally:
+        scheduler.stop()
+    assert not scheduler.status().alive and not scheduler.status().detokenizer_alive
+    assert not engine.sessions
+
+
 @pytest.mark.parametrize(("first_token", "should_commit"), [(1, False), (999, True)], ids=["length", "eos"])
 def test_forwarding_engine_receives_request_scope_and_prefill_budget(first_token, should_commit):
     """A wrapper with **kwargs must not lose tenant isolation, images or slicing."""
@@ -242,6 +370,23 @@ def test_forwarding_engine_receives_request_scope_and_prefill_budget(first_token
 # ---------------------------------------------------------------------------
 # 1. 64 Concurrent Async SSE Consumers (< 1s, ZERO `run_in_executor` Threads!)
 # ---------------------------------------------------------------------------
+def test_async_reader_can_drain_ready_items_without_skipping_the_terminal_result():
+    from torad_tpu.scheduler.stream import AsyncTokenStream
+
+    async def consume():
+        output = AsyncTokenStream()
+        for delta in ({"content": "first"}, {"content": "second"}, {"done": True}, None):
+            output.put(delta)
+        assert await output.aget() == {"content": "first"}
+        assert output.qsize() == 3
+        assert output.get_nowait() == {"content": "second"}
+        assert await output.aget() == {"done": True}
+        assert output.get_nowait() is None
+        assert output.empty()
+
+    asyncio.run(consume())
+
+
 def test_64_concurrent_async_sse_consumers_zero_executor_threads():
     """64 concurrent SSE streams complete in < 1s with `loop.run_in_executor` strictly forbidden."""
     tok = _CountingVocabTokenizer(
@@ -313,7 +458,7 @@ def test_64_concurrent_async_sse_consumers_zero_executor_threads():
     try:
         asyncio.run(_run_all())
         assert len(eng.sessions) == 0
-        assert len(sched._active) == 0
+        assert sched.status().active == 0
         # Also verify synchronous `.get()` / `.get_nowait()` fallback compatibility on DualAsyncQueue
         dq = DualAsyncQueue()
         dq.put({"content": "sync-1"})
@@ -551,7 +696,8 @@ def test_adaptive_prefill_budget_coalescing_and_error_recovery():
         while (it := q_err.get(timeout=2.0)) is not None:
             err_items.append(it)
         assert any("error" in x for x in err_items)
-        assert sched._thread.is_alive() and sched._detok_thread.is_alive()
+        status = sched.status()
+        assert status.alive and status.detokenizer_alive
 
         # 2. Active decode interleaving: 2048-tok prefill runs 512-tok chunks interleaved with decode!
         eng.events.clear()
@@ -628,7 +774,7 @@ def test_one_page_starved_session_does_not_fail_its_batch():
         assert any("error" in x for x in items_a)
         assert not any("error" in x for x in items_b)
         assert any(x.get("done") for x in items_b)
-        assert sched._thread.is_alive()
+        assert sched.status().alive
     finally:
         sched.stop()
 
@@ -786,7 +932,8 @@ def test_srtf_prefill_priority_starvation_guard_and_cached_tokens():
         sched.stop()
 
 
-def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn():
+@pytest.mark.parametrize("scenario", ["masked-eos", "failed-commit", "stop-in-flight"])
+def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn(scenario):
     """Scheduler pipelines 1 step ahead via submit_dspark_step_from_meta and preserves commit_turn on device EOS."""
     import numpy as np
     from torad_tpu.engine.pipeline import (
@@ -848,13 +995,19 @@ def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn():
                 verify_q=8,
             )
             em, na, nm = self._make_step_outputs(session_ids)
+            if scenario == "stop-in-flight":
+                dispatched.set()
+                assert release.wait(3)
             return sig, em, na, nm
 
         def submit_dspark_step_from_meta(self, sig, meta_dev):
             self.chained_calls += 1
             return self._make_step_outputs(sig.session_ids)
 
-        def commit_dspark_materialized(self, session_ids, anchor_tokens, emitted_tokens):
+        def commit_dspark_materialized(self, session_ids, anchor_tokens, emitted_tokens, *, b_pad=None):
+            if scenario == "failed-commit":
+                committed.extend(anchor_tokens)
+                raise TypeError("commit failed after consuming anchors")
             for i, sid in enumerate(session_ids):
                 em = emitted_tokens[i]
                 if not em:
@@ -892,6 +1045,8 @@ def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn():
                 if s is not None:
                     s.token_ids.append(int(input_tokens[i]))
 
+    committed = []
+    dispatched, release = threading.Event(), threading.Event()
     eng = _AsyncPipelinedEngine(stop_tid=99)
     tok = _CountingVocabTokenizer(
         pieces={
@@ -904,8 +1059,25 @@ def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn():
     )
     sched = AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=True, max_batch_size=8)
     try:
-        assert sched._supports_async_pipeline is True
         _, q = sched.submit([1, 2], max_tokens=64, temperature=1.0, top_p=1.0)
+        if scenario == "stop-in-flight":
+            try:
+                assert dispatched.wait(3)
+                sched.stop(timeout=0)
+            finally:
+                release.set()
+                sched.stop(timeout=None)
+            assert eng.initial_calls == 1 and eng.chained_calls == 0
+            assert not sched.status().in_flight and not eng.sessions
+            assert [kept for _, kept in eng.closed_commits] == [False]
+            return
+        if scenario == "failed-commit":
+            responses = list(iter(lambda: q.get(timeout=3.0), None))
+            assert any(r.get("error") == "commit failed after consuming anchors" for r in responses)
+            assert len(committed) == 1
+            assert [kept for _, kept in eng.closed_commits] == [False]
+            assert not eng.sessions
+            return
         chunks: list[str] = []
         done_item = None
         while True:
@@ -920,15 +1092,15 @@ def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn():
         assert done_item["finish_reason"] == "stop"
         assert "".join(chunks) == "hi ok hi ok hi ok hi "
         # Must have chained multiple steps via submit_dspark_step_from_meta!
-        assert eng.initial_calls == 1, f"pipeline stats={sched._pipeline.stats()} chained={eng.chained_calls}"
-        assert eng.chained_calls >= 3, f"pipeline stats={sched._pipeline.stats()}"
+        assert eng.initial_calls == 1
+        assert eng.chained_calls >= 3
         # Give scheduler thread a beat to flush deferred close after EOS
         deadline = time.monotonic() + 2.0
         while not eng.closed_commits and time.monotonic() < deadline:
             time.sleep(0.01)
         assert len(eng.closed_commits) == 1
         assert eng.closed_commits[0][1] is True  # on-device masked EOS keeps commit_turn=True!
-        assert sched._pipeline.has_in_flight is False
+        assert not sched.status().in_flight
     finally:
         sched.stop()
 
@@ -1135,6 +1307,189 @@ def test_http_self_heals_compaction_overflow_and_advertises_landing_strip():
 
 
 
+@contextmanager
+def _manual_admission(engine):
+    """Drive individual scheduling ticks without competing with the live loop."""
+    gate = threading.Event()
+
+    class GatedScheduler(AsyncLiveTPUv3Scheduler):
+        def _run_loop(self):
+            gate.wait()
+            super()._run_loop()
+
+    sched = GatedScheduler(engine, _CountingVocabTokenizer(), use_dspark=False)
+    try:
+        yield sched
+    finally:
+        sched._stop_ev.set()
+        gate.set()
+        sched.stop()
+
+
+def test_pending_snapshot_does_not_spend_the_last_slot_after_leader_leaves_prefill():
+    engine = _ScriptedEngine(max_slots=1)
+    engine.free_unpinned_page_count = 32
+    engine.has_pending_snapshots = True
+    engine.snapshot_pending = lambda h: h == b"copying"
+    with _manual_admission(engine) as sched:
+        for token, hashes in [(3, (b"first", b"copying")), (4, (b"other", b"ready"))]:
+            sched.submit(
+                [token] * 2300, max_tokens=1, temperature=0.0, top_p=1.0,
+                precomputed_page_hashes=hashes, tenant_id="same",
+            )
+        sched._admit_pending()
+        started, = engine.sessions.values()
+        assert started.prefill_tokens[0] == 4
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_synchronous_cache_fill_promotes_waiting_request_without_async_progress(paged, monkeypatch):
+    from torad_tpu.cache.prefix.pages import BoundarySnapshot, V3PagePrefixCache
+
+    monkeypatch.setenv("TORAD_TPU_MAX_CONCURRENT_HEAVY_PREFILLS", "1")
+    engine = _ScriptedEngine(max_slots=2, max_context=100_000)
+    cache = engine.prefix_cache = V3PagePrefixCache(page_size=1024)
+    engine.cache_progress = lambda: (0, 0)
+    if paged:
+        engine.free_unpinned_page_count = 256
+    prompt = [8] * (64 * 1024 + 1)
+    hashes = cache.compute_page_hashes(prompt)
+    with _manual_admission(engine) as sched:
+        sched.submit([9] * 73_728, max_tokens=1, temperature=0.0, top_p=1.0)
+        sched._admit_pending()
+        sched.submit(prompt, max_tokens=1, temperature=0.0, top_p=1.0)
+        sched._admit_pending()
+        assert len(engine.sessions) == 1
+        for i, h in enumerate(hashes):
+            cache.insert_or_pin_page(hashes[i - 1] if i else None, h, i)
+        cache.set_snapshot(hashes[-1], BoundarySnapshot(boundary_tokens=64 * 1024))
+        sched._note_capacity_wake()
+        sched._admit_pending()
+        assert len(engine.sessions) == 2
+
+
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("shared_pages, tail", [(2, 1), (2, 1024), (5, 17)])
+def test_admission_saves_the_last_page_shared_with_a_waiting_follower(paged, shared_pages, tail):
+    class SnapshotEngine(_ScriptedEngine):
+        def begin_prefill(self, sid, prompt_tokens, **options):
+            session = super().begin_prefill(sid, prompt_tokens, **options)
+            session.snapshot_target_pages = frozenset()
+            return session
+
+    engine = SnapshotEngine(max_slots=2)
+    if paged:
+        engine.free_unpinned_page_count = 32
+    with _manual_admission(engine) as sched:
+        for last in (3, 4):
+            tokens = [2] * (shared_pages * 1024) + [last] * tail
+            sched.submit(tokens, max_tokens=1, temperature=0.0, top_p=1.0)
+        sched._admit_pending()
+        leader, = engine.sessions.values()
+        assert leader.snapshot_target_pages == {shared_pages}
+
+
+def test_failed_decoder_setup_finishes_only_its_row_and_releases_the_slot(monkeypatch):
+    from torad_tpu.scheduler import loop
+
+    class BatchEngine(_ScriptedEngine):
+        def prefill_batched_chunks(self, sids, **options):
+            return [self.prefill_one_chunk(sid) for sid in sids]
+
+    engine = BatchEngine(max_slots=2)
+    decoder = loop.IncrementalTokenizerDecoder
+
+    def fail_once(*args, **kwargs):
+        monkeypatch.setattr(loop, "IncrementalTokenizerDecoder", decoder)
+        raise ValueError("decoder unavailable")
+
+    with _manual_admission(engine) as sched:
+        monkeypatch.setattr(loop, "IncrementalTokenizerDecoder", fail_once)
+        outputs = [sched.submit([i], max_tokens=1, temperature=0.0, top_p=1.0)[1] for i in (3, 4)]
+        sched._admit_pending()
+        sched._step_prefill_chunk(512)
+        assert not engine.sessions
+        failed, healthy = [list(iter(lambda q=q: q.get(timeout=2), None)) for q in outputs]
+        assert failed[-1]["error"] == "decoder unavailable"
+        assert healthy[-1]["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize("coalesced", [False, True], ids=["single", "coalesced"])
+def test_new_prefix_boundary_unblocks_follower_before_leader_finishes(coalesced):
+    from torad_tpu.cache.prefix.pages import BoundarySnapshot, V3PagePrefixCache
+
+    class BoundaryEngine(_ScriptedEngine):
+        def begin_prefill(self, sid, prompt_tokens, **options):
+            sess = super().begin_prefill(sid, prompt_tokens, **options)
+            sess.snapshot_target_pages = frozenset()
+            hashes = self.prefix_cache.compute_page_hashes(prompt_tokens)
+            boundary = self.prefix_cache.get_entry(hashes[1])
+            if boundary and boundary.snapshot:
+                sess.prefill_pos = boundary.snapshot.boundary_tokens
+            return sess
+
+        def prefill_one_chunk(self, sid, **options):
+            sess = self.sessions[sid]
+            hashes = self.prefix_cache.compute_page_hashes(sess.prefill_tokens)
+            for i, h in enumerate(hashes):
+                self.prefix_cache.insert_or_pin_page(hashes[i - 1] if i else None, h, sess.slot_id * 2 + i)
+            self.prefix_cache.set_snapshot(hashes[1], BoundarySnapshot(boundary_tokens=2048))
+            sess.last_snapshot_committed_page = 2
+            sess.prefill_pos = 2048
+            return 64, None
+
+        def prefill_batched_chunks(self, sids, **options):
+            return [self.prefill_one_chunk(sid) for sid in sids]
+
+    engine = BoundaryEngine(max_slots=4)
+    engine.prefix_cache = V3PagePrefixCache(page_size=1024)
+    with _manual_admission(engine) as sched:
+        for token in ([2, 7] if coalesced else [2]):
+            sched.submit([token] * 2048 + [3], max_tokens=2, temperature=0.0, top_p=1.0)
+        sched._admit_pending()
+        for slot, session in enumerate(engine.sessions.values()):
+            session.slot_id = slot
+            session.prefill_pos = 1984
+        sched.submit([2] * 2048 + [4], max_tokens=2, temperature=0.0, top_p=1.0)
+        sched._admit_pending()
+        assert sched.status().pending == 1
+        sched._step_prefill_chunk(64)
+        sched._admit_pending()
+        follower, = [s for s in engine.sessions.values() if s.prefill_tokens[-1] == 4]
+        assert follower.prefill_pos == 2048
+        assert sched.status().prefilling == (3 if coalesced else 2)
+
+
+@pytest.mark.parametrize("restored", [0, 1024, 2048])
+def test_restore_bills_only_the_final_cache_match(restored):
+    class Tiered(_ScriptedEngine):
+        def begin_prefill(self, sid, prompt_tokens, **options):
+            session = super().begin_prefill(sid, prompt_tokens, **options)
+            session.prefill_pos = 2048
+            session.pending_tier2_hashes = (b"first", b"second")
+            return session
+
+        def prefill_one_chunk(self, sid, **kwargs):
+            session = self.sessions[sid]
+            if session.pending_tier2_hashes:
+                session.pending_tier2_hashes = ()
+                session.prefill_pos = restored
+            return super().prefill_one_chunk(sid, **kwargs)
+
+    engine = Tiered()
+    with _manual_admission(engine) as sched:
+        rid, stream = sched.submit([2] * 2050, max_tokens=1, temperature=0, top_p=1, tenant_id="restore")
+        sched._admit_pending()
+        job, = sched._prefilling
+        sched._step_prefill_chunk(4096)
+        terminal = next(item for item in iter(lambda: stream.get(timeout=2), None) if item.get("done"))
+        assert terminal["cached_tokens"] == restored
+        acct = sched.pop_request_accounting(rid)
+        assert acct["device_prefilled_tokens"] == 2050 - restored
+        assert acct["resumed"] == bool(restored)
+        assert sched._vtc.virtual_time(job.req.vtc_key) == 2050 - restored
+
+
 @pytest.mark.parametrize("paged", [False, True])
 def test_admission_charges_only_uncached_tokens_on_either_engine(paged):
     class PartiallyCachedEngine(_ScriptedEngine):
@@ -1143,27 +1498,15 @@ def test_admission_charges_only_uncached_tokens_on_either_engine(paged):
             session.prefill_pos = 5
             return session
 
-    gate = threading.Event()
-
-    class GatedScheduler(AsyncLiveTPUv3Scheduler):
-        def _run_loop(self):
-            gate.wait()
-            super()._run_loop()
-
     engine = PartiallyCachedEngine()
     if paged:
         engine.free_unpinned_page_count = 32
-    sched = GatedScheduler(engine, _CountingVocabTokenizer(), use_dspark=False)
-    try:
+    with _manual_admission(engine) as sched:
         sched.submit([2] * 12, max_tokens=1, temperature=0.0, top_p=1.0, tenant_id="tenant-b")
         sched._admit_pending()
         job, = sched._prefilling
         assert job.cached_tokens == 5
         assert sched._vtc.virtual_time(job.req.vtc_key) == 7
-    finally:
-        sched._stop_ev.set()
-        gate.set()
-        sched.stop()
 
 
 @pytest.mark.parametrize(("depth", "remaining", "speculative"), [(15, 8, False), (15, 16, True), (1, 2, True)])
@@ -1184,3 +1527,15 @@ def test_decode_respects_configured_verify_window(depth, remaining, speculative)
     _, draft, plain = pack_decode_step(engine, [row], True, pytest.fail, 64, [])
     assert draft.acts == ([row] if speculative else [])
     assert plain.acts == ([] if speculative else [row])
+
+
+def test_read_only_session_map_counts_unallocated_pages_not_remaining_tokens():
+    from types import MappingProxyType, SimpleNamespace
+
+    from torad_tpu.scheduler.prefill import inflight_prefill_pages
+
+    prompt = [1] * 3072
+    session = SimpleNamespace(prefill_tokens=prompt, prefill_pos=0, page_table=[0, 1])
+    engine = SimpleNamespace(sessions=MappingProxyType({"a": session}))
+    job = SimpleNamespace(session_id="a", req=SimpleNamespace(prompt_tokens=prompt))
+    assert inflight_prefill_pages(engine, [job]) == 1

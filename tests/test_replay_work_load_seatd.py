@@ -106,34 +106,21 @@ def test_write_seeded_claude_transcript_schema_and_sizing(tmp_path: Path) -> Non
     assert rw._count_completed_assistant_turns(tpath) == 0
 
 
-def test_prepare_sandbox_corpus_and_concise_prompts(tmp_path: Path) -> None:
-    chunks = rw.stdlib_chunks()
-    corpus = rw.prepare_sandbox_corpus(tmp_path, chunks)
-    assert len(corpus["small_files"]) == 24
-    assert corpus["parked_diff"].is_file()
-    assert corpus["cold_9k"].is_file()
-    assert len(corpus["cold_heavy_parts"]) == 4
-    assert len(corpus["cold_9k"].read_text(encoding="utf-8").splitlines()) < 2000
-    for part in corpus["cold_heavy_parts"]:
-        assert len(part.read_text(encoding="utf-8").splitlines()) < 2000
+@pytest.mark.parametrize("count", [1, 31, 32])
+def test_real_client_plan_starts_every_session_at_long_context(count):
+    lanes = rw.build_lane_specs(concurrency=count)
+    assert len(lanes) == len({lane.seat_name for lane in lanes}) == count
+    for lane in lanes:
+        assert lane.seeded_history_tokens >= 200_000
+        assert lane.turns >= 2
+        assert "Read" in rw.coding_prompt(lane, 0)
 
-    for mode in ("quick", "full", "chaos"):
-        specs = rw.build_lane_specs(mode, with_disconnect=True, with_cold_heavy=True)
-        for idx, spec in enumerate(specs):
-            prompt = rw._prompt_for_lane(spec, 0, corpus, idx + 1)
-            assert 40 <= len(prompt) <= 1_000
-            if spec.role not in ("disconnect", "compaction"):
-                assert "Read" in prompt
 
-    chaos_specs = rw.build_lane_specs("chaos")
-    roles = [s.role for s in chaos_specs]
-    assert roles.count("steady_gen") == 3
-    assert roles.count("compaction") == 4
-    assert roles.count("cold_resume_200k") == 1
-    assert roles.count("subagent") == 5
-    resume_spec = next(s for s in chaos_specs if s.role == "cold_resume_200k")
-    assert resume_spec.warmup_needed is False
-    assert resume_spec.target_total_tokens >= 200_000
+@pytest.mark.parametrize("mode", ["quick", "full", "chaos", "soak16"])
+def test_mixed_context_profiles_cannot_launch(mode):
+    with pytest.raises(SystemExit) as rejected:
+        rw.parse_args(["--model", "inkling", "--mode", mode])
+    assert rejected.value.code == 2
 
 
 def test_build_seatd_commands_seeded_vs_cold(tmp_path: Path) -> None:
@@ -178,21 +165,14 @@ def test_build_seatd_commands_seeded_vs_cold(tmp_path: Path) -> None:
     assert f"CLAUDE_CODE_MAX_CONTEXT_TOKENS={rw.TARGET_CONTEXT_WINDOW_TOKENS}" in l_cold
 
 
-def test_confirm_startup_dialog_selects_yes(monkeypatch: pytest.MonkeyPatch) -> None:
-    sent: list[list[str]] = []
+def test_benchmark_never_approves_a_trust_dialog(monkeypatch):
+    def run(cmd, **_kwargs):
+        assert cmd[1] in ("status", "read-screen")
+        return subprocess.CompletedProcess(cmd, 0, "Yes, I trust this folder", "")
 
-    def fake_run(cmd: list[str], **_kwargs):
-        sent.append(cmd)
-        return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-
-    monkeypatch.setattr(rw, "_run_cmd", fake_run)
-    assert rw._confirm_startup_dialog_if_present("seat-a", " ❯ No, exit\n   Yes, I trust this folder\n") is True
-    assert sent[-1] == ["seatd", "send-keys", "seat-a", "Down", "Enter"]
-
-    assert rw._confirm_startup_dialog_if_present("seat-a", "   No, exit\n ❯ Yes, I trust this folder\n") is True
-    assert sent[-1] == ["seatd", "send-keys", "seat-a", "Enter"]
-
-    assert rw._confirm_startup_dialog_if_present("seat-a", "❯ Try fixing lint") is False
+    monkeypatch.setattr(rw, "_run_cmd", run)
+    ok, _ = rw._wait_seat_ready("seat-a")
+    assert not ok
 
 
 def test_split_jsonl_dedup_nonterminal_and_marker_isolation(tmp_path: Path) -> None:
@@ -455,7 +435,7 @@ def test_cleanup_isolates_timeout_and_refuses_prefix_collision(monkeypatch: pyte
     # Collision refusal without --force-clean-prefix
     monkeypatch.setattr(rw, "_http_get_json", lambda *_a, **_k: (200, 5.0, {"status": "ok", "ready": True}))
     monkeypatch.setattr(rw, "_find_conflicting_seats", lambda names: [names[0]])
-    rc = rw.main(["--mode", "quick", "--work-dir", str(tmp_path)])
+    rc = rw.main(["--model", "inkling", "--work-dir", str(tmp_path)])
     assert rc == 2
 
 
@@ -633,7 +613,5 @@ def test_chaos_scorecard_enforces_real_compact_cold_uncached_overlap_and_server_
 
 
 def test_dry_run_exits_cleanly() -> None:
-    rc = rw.main(["--mode", "full", "--with-disconnect", "--dry-run"])
+    rc = rw.main(["--model", "inkling", "--dry-run"])
     assert rc == 0
-    rc_chaos = rw.main(["--mode", "chaos", "--dry-run"])
-    assert rc_chaos == 0

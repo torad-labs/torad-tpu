@@ -105,7 +105,6 @@ def test_markdown_escapes_cells_and_includes_per_phase_duration():
 def test_cython_translates_with_binary_build_directives(tmp_path):
     cython = pytest.importorskip("Cython")
     source = Path(e2e.__file__)
-    assert source.read_text(encoding="utf-8").splitlines()[0] == "# cython: annotation_typing=False"
     output = tmp_path / "waves_26_e2e_harness.c"
     completed = subprocess.run(
         [sys.executable, "-m", "cython", "-3",

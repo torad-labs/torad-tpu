@@ -620,7 +620,7 @@ class TestRollingWindowPrefillPageReservation:
 
 
 # ---------------------------------------------------------------------------
-# 5. Cython Directive & Production Translation Verification (All 4 Owned Modules)
+# 5. Production Cython translation
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "module",
@@ -632,10 +632,8 @@ class TestRollingWindowPrefillPageReservation:
         "fair_batch_prefill",
     ],
 )
-def test_owned_modules_have_cython_directive_and_translate_cleanly(module, tmp_path):
+def test_prefill_modules_translate_with_build_directives(module, tmp_path):
     src_path = Path(module.__file__)
-    first_line = src_path.read_text(encoding="utf-8").splitlines()[0]
-    assert first_line == "# cython: annotation_typing=False"
 
     pytest.importorskip("Cython")
     from Cython.Build import cythonize

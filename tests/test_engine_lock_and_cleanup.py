@@ -19,7 +19,7 @@ import pytest
 from torad_tpu.kernels.primitives import router as router_mod
 from torad_tpu.engine import executor as engine_mod
 from torad_tpu.engine.speculation import arbitration as arb_mod
-from torad_tpu.models.inkling2_small.scan import AsyncBoundarySnapshotter
+from torad_tpu.engine.sessions.boundary import AsyncBoundarySnapshotter
 from torad_tpu.models.inkling2_small.config import ROUTE_SCALE
 
 

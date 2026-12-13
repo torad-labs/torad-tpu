@@ -501,7 +501,7 @@ def test_stream_close_accounts_for_final_usage_line_without_newline():
 
 
 def test_closed_loop_canary_weight_routes_live_and_failure_rolls_back():
-    from torad_tpu.fleet.rollout import (
+    from tools.fleet_ops.rollout import (
         CanaryRampStageSpecV3, ClosedLoopCanaryRolloutControllerV3,
     )
 

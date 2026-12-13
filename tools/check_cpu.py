@@ -11,7 +11,15 @@ from zlib import crc32
 
 ROOT = Path(__file__).resolve().parents[1]
 SOAK = ("test_concurrent_serving_soak_e2e.py",)
-TP4 = ("test_k5_expert_chip_balance.py", "test_safetensors_stream_loader.py", "test_tree_spec_bridge.py")
+FAST = ("test_permanent_fast_path_invariants.py",)
+TP4 = (*FAST, "test_k5_expert_chip_balance.py", "test_safetensors_stream_loader.py", "test_tree_spec_bridge.py")
+TP4_EXECUTION = (
+    "test_engine_k8v4_and_mixed_w3w4.py",
+    "test_flash_swa_and_optimizations.py",
+    "test_h2_hbm_unstarve_and_pin_bounds.py",
+    "test_k6_plain_fold_and_c7_guards.py",
+    "test_shared_decode_programs.py",
+)
 ODD4 = ("test_w3a8_odd4_fused.py",)
 CPU_ONLY = "not aot and not 4chip_v5p_hlo and not tpu_lowering"
 
@@ -37,15 +45,16 @@ def main() -> None:
                         nargs="?", default="all")
     suite = parser.parse_args().suite
     if suite == "fast":
-        run(("test_permanent_fast_path_invariants.py",))
+        run(FAST, devices=4)
     if suite in ("all", "soak"):
         run(SOAK)
     if suite in ("all", "tp4"):
         run(TP4, devices=4)
+        run(TP4_EXECUTION, devices=4, selection=CPU_ONLY)
     if suite in ("all", "odd4"):
         run(ODD4, devices=4, selection=CPU_ONLY)
     if suite in ("all", "serving"):
-        separate = {*SOAK, *TP4, *ODD4, "test_real_silicon_stack.py"}
+        separate = {*SOAK, *TP4, *TP4_EXECUTION, *ODD4, "test_real_silicon_stack.py"}
         # Release cached executables between shards. Adding a test file need not move its peers.
         shards: list[list[str]] = [[], [], [], []]
         for path in sorted((ROOT / "tests").rglob("test_*.py")):

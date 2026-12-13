@@ -166,3 +166,43 @@ class ServingBenchmarkTests(unittest.TestCase):
         self.assertEqual(row["output_tokens"], 4)
         self.assertIsNone(row["ttft_p95_ms"])  # no visible delta, not a zero-latency response
         self.assertEqual(len(row["requests"]), 4)
+
+
+def test_matrix_releases_each_trial_without_closing_the_shared_engine(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from benchmarks import startup
+    from tests.test_http_app_stabilization_e2e import Scheduler, Tokenizer
+
+    monkeypatch.setenv("TORAD_TPU_BATCH_SPOOL_DIR", str(tmp_path / "spool"))
+    scheduler = Scheduler()
+    stopped = []
+    scheduler.stop = lambda: stopped.append(True)
+    engine = scheduler.engine
+    engine.max_context = 4096
+    engine.close = lambda: stopped.append(False)
+    monkeypatch.setattr(startup, "timed_scheduler", lambda *a, **kw: scheduler)
+    monkeypatch.setattr(startup, "stdlib_chunks", list)
+    trials = []
+
+    async def run(engine, open_app, *args, **kwargs):
+        for _ in range(2):
+            async with open_app("plain") as app:
+                trials.append(app)
+                assert app.state.batch_executor is not None
+            assert app.state.batch_executor.done()
+        return {"cases": [{}], "skipped": [], "failures": []}
+
+    monkeypatch.setattr(startup, "run_serving_matrix", run)
+    config = SimpleNamespace(
+        max_context=4096, max_batch_size=1, kv_mode="int8", advertised_context=4096,
+        default_temperature=1.0, default_top_p=1.0, model_id="test",
+    )
+    runtime = SimpleNamespace(engine=engine, config=config, vision_encoder=None, tokenizer=Tokenizer())
+    args = SimpleNamespace(
+        bench_traces=None, bench_lengths=[16], bench_batches=[1], bench_output_tokens=2,
+        bench_modes=["plain"], bench_out=tmp_path / "report.json",
+    )
+    assert startup.run_matrix(runtime, args) == 0
+    assert len(trials) == 2 and stopped == [True, True]
+    assert not (tmp_path / "spool").exists()

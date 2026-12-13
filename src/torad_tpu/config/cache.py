@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
 import sys
 from typing import Mapping, Optional, Tuple
 from torad_tpu.config.engine import DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_CONTEXT
+from torad_tpu.config.environment import env_int
 
 
 KV_MODE_INT8 = "int8"
@@ -29,6 +31,56 @@ _MIN_CLAMPED_HOST_KV_GB = 8.0
 _MIN_HOST_RAM_FOR_AUTO_CLAMP_GIB = 64.0
 _AUTO_HYBRID_MIN_BATCH = 12
 _AUTO_HYBRID_MIN_CONTEXT = 131_072
+
+
+@dataclass(frozen=True, repr=False)
+class CacheEnvironment:
+    """Lazy cache defaults shared by direct engines and launchers."""
+
+    env: Mapping[str, str]
+
+    @property
+    def quest_min_context_tokens(self) -> int:
+        return env_int(self.env, "TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS", DEFAULT_QUEST_MIN_CONTEXT_TOKENS)
+
+    @property
+    def compact_snapshots(self) -> bool:
+        return self.boolean("TORAD_TPU_COMPACT_SNAPSHOTS", DEFAULT_COMPACT_SNAPSHOTS)
+
+    @property
+    def hicache_write_through(self) -> bool:
+        return self.boolean("TORAD_TPU_HICACHE_WRITE_THROUGH", DEFAULT_HICACHE_WRITE_THROUGH)
+
+    def _mirror_limit(self, name: str, default: int) -> int:
+        # These tuning knobs historically ignore malformed overrides.
+        try:
+            return max(0, env_int(self.env, name, default))
+        except ValueError:
+            return default
+
+    @property
+    def mirror_queue_depth(self) -> int:
+        return max(1, self._mirror_limit("TORAD_TPU_HICACHE_WRITE_THROUGH_QUEUE_DEPTH", 32))
+
+    @property
+    def mirror_pages_per_close(self) -> int:
+        """Zero leaves the device copy in place until eviction rather than delaying decode."""
+        return self._mirror_limit("TORAD_TPU_MAX_MIRROR_PAGES_PER_CLOSE", 0)
+
+    @property
+    def mirror_pages_per_evict(self) -> int:
+        return self._mirror_limit("TORAD_TPU_MAX_MIRROR_PAGES_PER_EVICT", 64)
+
+    def boolean(self, name: str, default: bool) -> bool:
+        raw = self.env.get(name)
+        if raw is None or raw.strip() == "":
+            return default
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"{name} must be a boolean value (0/1/true/false/yes/no/on/off), got {raw!r}")
 
 
 def _read_linux_mem_available_bytes(meminfo_path: str = "/proc/meminfo") -> Optional[int]:

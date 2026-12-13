@@ -19,7 +19,7 @@ from anyio import CancelScope
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
-from torad_tpu.fleet.rollout import ClosedLoopCanaryRolloutControllerV3
+from tools.fleet_ops.rollout import ClosedLoopCanaryRolloutControllerV3
 from torad_tpu.fleet.shadow import CanaryShadowGateV3, ShadowComparisonSample
 from tools.fleet_ops.routing import KVAwareSpilloverCoordinatorV3
 from torad_tpu.fleet.directory import FleetKVPageDirectoryV3, ReplicaKVDigestV3

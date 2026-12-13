@@ -7,8 +7,8 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from torad_tpu.scheduler import pressure as pressure
-from torad_tpu.scheduler.pressure import (
+from torad_tpu.cache import pressure
+from torad_tpu.cache.pressure import (
     PRESSURE_STATES,
     MemoryTelemetrySample,
     UnifiedMemoryPressureGovernorV3,

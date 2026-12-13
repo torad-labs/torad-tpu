@@ -13,15 +13,15 @@ Covers:
          distribution `p_0` rather than the rejection residual `max(0, p_0 - q_0)`).
   3. K6 — End-to-end `LiveTPUv3Engine` folded plain decode, async chaining, & DSpark state sync:
        - With `dspark_weights` active, `decode_step_plain`, `submit_plain_step`, and
-         `submit_plain_step_from_meta` dispatch through `_fused_dspark_fns` (`anchor_only=True`)
-         and compile ZERO `_plain_decode_fns` / `_plain_decode_compiled` programs.
+         `submit_plain_step_from_meta` dispatch through `_fused_dspark_compiled` (`anchor_only=True`)
+         and compile ZERO `_plain_decode_compiled` programs.
        - Interleaving `decode_step_plain` -> `decode_step_dspark` -> `decode_step_plain` keeps
          DSpark state (`dkv`) 100% synchronized and matches a standalone `dspark_weights=None`
          engine bit-for-bit.
        - Near-`max_context` (`len(token_ids) == max_context - 1`) plain fallback succeeds with
-         only 1 token of headroom and zero `_plain_decode_fns`.
-       - Without DSpark (`dspark_weights=None`), `_plain_decode_fns` still handles plain decode
-         cleanly with `_fused_dspark_fns == {}`.
+         only 1 token of headroom and zero `_plain_decode_compiled`.
+       - Without DSpark (`dspark_weights=None`), `_plain_decode_compiled` still handles plain decode
+         cleanly with `_fused_dspark_compiled == {}`.
   4. C7 — `LiveTPUv3Engine.__init__` rejects `shard_post_conv=True` with `ici_wire_mode != "bf16"`:
        - Fails fast with a clear `ValueError` for `"int8"`, `"fp8_e4m3"`, `"auto"`, and mixed-case
          variants; accepts `(shard_post_conv=True, ici_wire_mode="bf16")` and
@@ -295,10 +295,10 @@ def test_k6_fused_dspark_anchor_only_forces_single_token_and_exact_target_dist(
 def test_k6_live_engine_folded_plain_sync_and_no_dspark_fallback():
     """End-to-end 4-chip LiveTPUv3Engine verification:
     - DSpark engine: `decode_step_plain`, `submit_plain_step`, `submit_plain_step_from_meta`, and
-      near-`max_context` fallback compile ZERO `_plain_decode_fns` / `_plain_decode_compiled`.
+      near-`max_context` fallback compile ZERO `_plain_decode_compiled`.
     - Interleaving plain (`anchor_only=True`) and DSpark (`anchor_only=False`) steps keeps `dkv`
       synchronized and produces bit-exact continuation matching a `dspark_weights=None` engine.
-    - Non-DSpark engine (`dspark_weights=None`) still runs `_plain_decode_fns` cleanly.
+    - Non-DSpark engine (`dspark_weights=None`) still runs `_plain_decode_compiled` cleanly.
     """
     weights, dspark_w, _ = _make_tiny_4chip_v3_bundle(seed=61)
     prompt = [3, 7, 11, 15, 19]
@@ -322,14 +322,14 @@ def test_k6_live_engine_folded_plain_sync_and_no_dspark_fallback():
         enable_prefix_cache=False,
     )
 
-    # 1) Ground-truth standalone plain decode (`dspark_weights=None` uses `_plain_decode_fns`)
+    # 1) Ground-truth standalone plain decode (`dspark_weights=None` uses `_plain_decode_compiled`)
     t_ref = eng_nodspark.prefill("ref", prompt, temperature=0.0)
     ref_seq = [t_ref]
     for _ in range(10):
         t_ref = eng_nodspark.decode_step_plain(["ref"], [t_ref])[0]
         ref_seq.append(t_ref)
-    assert eng_nodspark._fused_dspark_fns == {}
-    assert len(eng_nodspark._plain_decode_fns) == 1
+    assert eng_nodspark._fused_dspark_compiled == {}
+    assert len(eng_nodspark._plain_decode_compiled) == 1
     eng_nodspark.close_session("ref")
 
     # 2) Interleaved plain -> dspark -> plain -> chained async plain on DSpark engine
@@ -339,14 +339,13 @@ def test_k6_live_engine_folded_plain_sync_and_no_dspark_fallback():
     t_mix = eng_dspark.decode_step_plain(["mix"], [t_mix])[0]
     mix_seq.append(t_mix)
     assert eng_dspark.sessions["mix"].dspark_pos == len(prompt) + 1
-    assert eng_dspark._plain_decode_fns == {}
     assert eng_dspark._plain_decode_compiled == {}
 
     # Step 2: switch back to speculative DSpark (`anchor_only=False`) on the same session!
     em_ds = eng_dspark.decode_step_dspark(["mix"], [t_mix])[0]
     mix_seq.extend(em_ds)
     t_mix = em_ds[-1]
-    assert eng_dspark._plain_decode_fns == {}
+    assert eng_dspark._plain_decode_compiled == {}
 
     # Step 3: async `submit_plain_step` + chained `submit_plain_step_from_meta` until `max_context - 1`
     if len(eng_dspark.sessions["mix"].token_ids) + 2 <= eng_dspark.max_context:
@@ -372,10 +371,9 @@ def test_k6_live_engine_folded_plain_sync_and_no_dspark_fallback():
     assert len(em_last) == 1
     mix_seq.append(em_last[0])
 
-    # ZERO `_plain_decode_fns` or `_plain_decode_compiled` created across every path!
-    assert eng_dspark._plain_decode_fns == {}
+    # No standalone plain executables, even at the context limit.
     assert eng_dspark._plain_decode_compiled == {}
-    assert len(eng_dspark._fused_dspark_fns) == 1
+    assert len(eng_dspark._fused_dspark_compiled) == 1
     assert mix_seq[: len(ref_seq)] == ref_seq
     eng_dspark.close_session("mix")
 

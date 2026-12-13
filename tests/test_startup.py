@@ -12,6 +12,43 @@ import pytest
 from torad_tpu import cli
 
 
+@pytest.mark.parametrize(("name", "bad"), [
+    ("TORAD_TPU_COMPACT_SNAPSHOTS", "maybe"),
+    ("TORAD_TPU_HICACHE_WRITE_THROUGH", "maybe"),
+    ("TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS", "-1"),
+])
+def test_direct_engine_rejects_invalid_cache_settings_before_allocating(monkeypatch, name, bad):
+    from torad_tpu.engine.executor import LiveTPUv3Engine
+
+    monkeypatch.setenv(name, bad)
+    with pytest.raises(ValueError, match="(TORAD_TPU|quest-min-context)"):
+        LiveTPUv3Engine(None)
+
+
+@pytest.mark.parametrize(("name", "option", "field", "value"), [
+    ("TORAD_TPU_COMPACT_SNAPSHOTS", "--no-compact-snapshots", "compact_snapshots", False),
+    ("TORAD_TPU_HICACHE_WRITE_THROUGH", "--hicache-write-through", "hicache_write_through", True),
+    ("TORAD_DISABLE_MMPROJ", "--no-mmproj", "disable_mmproj", True),
+])
+def test_explicit_boolean_options_ignore_only_the_overridden_default(name, option, field, value):
+    env = {name: "malformed"}
+    cfg = cli.parse_server_args([option], environ=env)
+    assert getattr(cfg, field) is value
+    with pytest.raises(ValueError, match=name):
+        cli.parse_server_args([], environ=env)
+
+
+def test_explicit_numeric_options_override_even_malformed_environment_defaults():
+    env = {
+        "TORAD_TPU_PORT": "bad-port", "TORAD_TPU_HOST_KV_GB": "bad-budget",
+        "TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS": "bad-threshold",
+    }
+    cfg = cli.parse_server_args(
+        ["--port", "9090", "--host-kv-gb=0", "--quest-min-context-tokens", "512"], environ=env,
+    )
+    assert (cfg.port, cfg.host_kv_gb, cfg.quest_min_context_tokens) == (9090, 0.0, 512)
+
+
 def test_legacy_source_options_use_production_defaults():
     source = cli.parse_server_args(
         ["--checkpoint-url", "gs://test/model-odd4", "--kv-dtype", "k8v4_for",
@@ -28,6 +65,11 @@ def test_legacy_source_options_use_production_defaults():
     assert cli.parse_server_args(
         ["--main-url", "m.gguf", "--no-dspark"], environ={"TORAD_TPU_DRAFT_DEPTH": "7"},
     ).draft_depth == 0
+
+
+def test_no_dspark_skips_the_disabled_drafters_environment_depth():
+    cfg = cli.parse_server_args(["--no-dspark"], environ={"TORAD_TPU_DRAFT_DEPTH": "malformed"})
+    assert cfg.draft_depth == 0 and cfg.dspark is None
 
 
 def test_explicit_kv_dtype_beats_model_detection_and_environment():
@@ -89,10 +131,13 @@ def boot(monkeypatch, tmp_path):
             if tier != "secondary":
                 events.append(("warmup", tier, run_dummy_exec))
 
-        return SimpleNamespace(warmup_shapes=warmup, dspark_weights=kwargs["dspark_weights"])
+        return SimpleNamespace(warmup_shapes=warmup, dspark_weights=kwargs["dspark_weights"],
+                               close=lambda: events.append(("engine_closed",)))
 
     monkeypatch.setattr(engine, "LiveTPUv3Engine", device)
-    monkeypatch.setattr(scheduler_loop, "AsyncLiveTPUv3Scheduler", lambda *a, **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(scheduler_loop, "AsyncLiveTPUv3Scheduler", lambda *a, **kw: SimpleNamespace(
+        stop=lambda timeout: events.append(("scheduler_stopped", timeout)), **kw,
+    ))
     monkeypatch.setattr(http_app, "build_v3_app", lambda sched, tok, **kw: (sched, kw))
 
     def listen(app, **kwargs):
@@ -102,6 +147,27 @@ def boot(monkeypatch, tmp_path):
 
     monkeypatch.setattr(uvicorn, "run", listen)
     return events
+
+
+@pytest.mark.parametrize("mode", ["benchmark", "warmup_failure", "http"])
+def test_engine_lifetime_tracks_its_owner_even_without_http(boot, monkeypatch, mode):
+    from torad_tpu import startup
+
+    config = cli.parse_server_args(["--model", "gs://test/weights", "--no-mmproj", "--global-kv-pages", "64"])
+    if mode == "warmup_failure":
+        def fail_warmup(*args, **kwargs):
+            raise RuntimeError("failed to warm")
+        monkeypatch.setattr(startup, "_warm_engine", fail_warmup)
+        with pytest.raises(RuntimeError, match="failed to warm"), startup.prepare_server(config):
+            pytest.fail("a failed engine must not escape startup")
+    else:
+        with startup.prepare_server(config, warmup="none") as runtime:
+            if mode == "http":
+                startup.serve_http(runtime)
+                assert ("scheduler_stopped", 30.0) in boot
+            assert ("engine_closed",) not in boot
+    assert boot.count(("engine_closed",)) == 1
+    assert boot[-1] == ("engine_closed",)
 
 
 def test_source_and_packaged_launch_have_identical_effects(boot):
@@ -143,23 +209,14 @@ def test_engine_receives_one_clamped_budget_and_cli_settings(boot, monkeypatch):
     assert ("listen", 8090, False, 1.0, 1.0, 409_600) in boot
 
 
-def test_source_benchmarks_use_shared_boot_and_matrix_does_not_listen(boot, monkeypatch):
+@pytest.mark.parametrize("option", ["--bench", "--bench-matrix", "--no-warmup"])
+def test_server_cannot_start_a_synthetic_benchmark(boot, option):
     from scripts import serve
 
-    seen = []
-    from benchmarks import startup as experiments
-    monkeypatch.setattr(experiments, "run_matrix", lambda runtime, args: seen.append(runtime.config.kv_mode) or 0)
-    options = ["--model", "gs://test/odd4", "--no-mmproj", "--global-kv-pages", "64"]
-    assert serve.main([*options, "--bench-matrix", "--no-warmup"]) == 0
-    assert seen == ["k8v4_for"]
-    assert not any(e[0] in ("warmup", "listen") for e in boot)
-    assert serve.main([*options, "--bench-matrix"]) == 0
-    assert ("warmup", "all", True) in boot
-    assert not any(e[0] == "listen" for e in boot)
-    monkeypatch.setattr(experiments, "run_startup_coherence_and_bench", lambda *a, **kw: seen.append("bench") or {})
-    assert serve.main([*options, "--bench"]) == 0
-    assert seen[-1] == "bench"
-    assert any(e[0] == "listen" for e in boot)
+    with pytest.raises(SystemExit) as rejected:
+        serve.main(["--model", "gs://test/odd4", option])
+    assert rejected.value.code == 2
+    assert not boot
 
 
 def test_verify_export_round_trips_before_serving(boot, tmp_path, monkeypatch):
@@ -218,12 +275,33 @@ def test_keyword_api_honors_vision_opt_out(boot, monkeypatch):
     from torad_tpu import startup
 
     monkeypatch.setenv("TORAD_DISABLE_MMPROJ", "1")
+    monkeypatch.setenv("TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS", "49152")
     monkeypatch.setattr(startup, "_load_startup_vision_encoder", lambda *a, **kw: pytest.fail("vision enabled"))
     assert http_app.run_v3_gguf_server(
         model_source="gs://test/model", tokenizer_source=None, dspark_source=None, host="localhost",
         port=8090, model_id="test", max_context=4096, max_batch_size=1, global_kv_pages=64,
         kv_mode="int8", api_key=None, log_level="info", mmproj_source="projector.gguf",
     ) == 0
+    settings, = [e for e in boot if e[0] == "settings"]
+    assert settings[-1] == cli.parse_server_args([]).quest_min_context_tokens == 49152
+
+
+def test_compatibility_launch_reads_only_shared_defaults_and_honors_explicit_settings(monkeypatch):
+    from torad_tpu import startup
+    from torad_tpu.api.app import run_v3_gguf_server
+
+    monkeypatch.setenv("TORAD_TPU_PORT", "not-a-port")
+    monkeypatch.delenv("TORAD_MMPROJ_PATH", raising=False)
+    monkeypatch.setenv("TORAD_TPU_MMPROJ", "projector.gguf")
+    seen = []
+    monkeypatch.setattr(startup, "run_server", lambda config: seen.append(config) or 0)
+    run_v3_gguf_server(
+        model_source="model.gguf", tokenizer_source=None, dspark_source=None, host="localhost",
+        port=8090, model_id="test", max_context=4096, max_batch_size=1, global_kv_pages=64,
+        kv_mode="int8", api_key=None, log_level="info",
+    )
+    assert seen[0].port == 8090
+    assert seen[0].mmproj == "projector.gguf"
 
 
 def test_invalid_tokenizer_fails_before_gguf_load(boot, monkeypatch):
@@ -275,3 +353,124 @@ def test_invalid_python_settings_fail_before_startup(kwargs):
 
     with pytest.raises(ValueError):
         ServerConfig(**kwargs)
+
+
+def test_http_settings_resolve_once_with_argument_over_environment_and_hidden_secrets():
+    from torad_tpu.config.http import DEFAULT_SSE_HEARTBEAT_S, resolve_http_settings
+
+    env = {
+        "TORAD_TPU_SSE_HEARTBEAT_S": "2.5", "TORAD_TPU_INTERNAL_ADMIN_KEY": "admin-secret",
+        "TORAD_TPU_KV_HANDOFF_SECRET": "sign-secret", "TORAD_TPU_REPLICA_ID": "  ",
+        "TORAD_TPU_DEDUP_BLOCKS": "1", "TORAD_TPU_ENFORCE_RATE_LIMITS": " 1 ",
+        "TORAD_TPU_TURN_TOKEN_CACHE_MAX_TOKENS": "0", "TORAD_TPU_AUTOPIN_MAX_PINS": "2",
+        "TORAD_TPU_BATCH_SPOOL_DIR": "/tmp/spool",
+    }
+    settings = resolve_http_settings(env, model_id="served", api_key="user-key")
+    assert (settings.sse_heartbeat_s, settings.admin_api_key, settings.signing_secret) == (
+        2.5, "admin-secret", "sign-secret")
+    assert (settings.replica_id, settings.dedup_blocks, settings.enforce_rate_limits) == ("served", True, True)
+    assert (settings.turn_token_cache_max_tokens, settings.autopin_max_pins, settings.autopin_min_tokens) == (1, 2, 512)
+    assert settings.batch_spool_dir == "/tmp/spool"
+    for secret in ("user-key", "admin-secret", "sign-secret"):
+        assert secret not in repr(settings)
+
+    explicit = resolve_http_settings(
+        {**env, "TORAD_TPU_SSE_HEARTBEAT_S": "not-a-number"}, model_id="served",
+        admin_api_key="", sse_heartbeat_s=1,
+    )
+    assert explicit.sse_heartbeat_s == 1.0 and explicit.admin_api_key == ""
+    with pytest.raises(ValueError, match="TORAD_TPU_SSE_HEARTBEAT_S"):
+        resolve_http_settings({"TORAD_TPU_SSE_HEARTBEAT_S": "not-a-number"}, model_id="served")
+    with pytest.raises(ValueError, match="sse_heartbeat_s"):
+        resolve_http_settings({"TORAD_TPU_SSE_HEARTBEAT_S": "0"}, model_id="served")
+    with pytest.raises(ValueError, match="batch_poll_interval_s"):
+        resolve_http_settings({}, model_id="served", batch_poll_interval_s=float("nan"))
+
+    bare = resolve_http_settings({}, model_id="", api_key="user-key")
+    assert bare.signing_secret == "user-key" and bare.replica_id == "replica-0"
+    assert bare.sse_heartbeat_s == DEFAULT_SSE_HEARTBEAT_S and bare.turn_token_cache_max_tokens is None
+    assert resolve_http_settings({}, model_id="m").signing_secret is None
+    # One credential cannot hold two trust levels.
+    assert resolve_http_settings(
+        {"TORAD_TPU_INTERNAL_ADMIN_KEY": "same"}, model_id="m", api_key="same",
+    ).admin_api_key is None
+
+
+def test_environment_settings_are_parsed_only_when_asked_for():
+    from torad_tpu.config.http import HttpEnvironment
+    from torad_tpu.config.server import StartupEnvironment
+
+    broken = {name: "x" for name in (
+        "TORAD_TPU_SSE_HEARTBEAT_S", "TORAD_TPU_AUTOPIN_MIN_TOKENS", "TORAD_TPU_TURN_TOKEN_CACHE_MAX_TOKENS",
+        "TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS",
+    )}
+    assert HttpEnvironment(broken).dedup_blocks is False
+    startup = StartupEnvironment({**broken, "TORAD_TPU_BG_WARMUP_WORKERS": "x"})
+    assert startup.staged_warmup is True and startup.background_warmup_workers == 2
+    with pytest.raises(ValueError, match="TORAD_TPU_AUTOPIN_MIN_TOKENS"):
+        _ = HttpEnvironment(broken).autopin_min_tokens
+
+
+def test_startup_environment_has_one_reading_of_projector_and_warmup_settings(tmp_path):
+    from torad_tpu.config.server import StartupEnvironment
+
+    empty = StartupEnvironment({})
+    assert not empty.mmproj_path_set and not empty.mmproj_source_set and empty.mmproj is None
+    assert empty.staged_warmup and empty.preboot_gguf_audit and empty.compile_cache_mirrors == ()
+    assert empty.weights_dir.name == "weights"
+
+    for name in ("TORAD_MMPROJ_PATH", "TORAD_TPU_MMPROJ_URL", "TORAD_MMPROJ_URL"):
+        assert StartupEnvironment({name: "  "}).mmproj_source_set is False
+        assert StartupEnvironment({name: "projector.gguf"}).mmproj_source_set is True
+    assert StartupEnvironment({"TORAD_MMPROJ_PATH": "p.gguf"}).mmproj_path_set
+    assert StartupEnvironment({"TORAD_TPU_MMPROJ": "p.gguf"}).mmproj == "p.gguf"
+    assert not StartupEnvironment({"TORAD_TPU_MMPROJ_URL": "u"}).mmproj_path_set
+
+    configured = StartupEnvironment({
+        "TORAD_TPU_WEIGHTS_DIR": str(tmp_path), "TORAD_TPU_STAGED_WARMUP": " 0 ",
+        "TORAD_TPU_PREBOOT_GGUF_AUDIT": "0", "TORAD_TPU_BG_WARMUP_WORKERS": "0",
+        "TORAD_TPU_COMPILE_CACHE_MIRRORS": "gs://a, ,gs://b/",
+    })
+    assert configured.weights_dir == tmp_path
+    assert not configured.staged_warmup and not configured.preboot_gguf_audit
+    assert configured.background_warmup_workers == 1
+    assert configured.compile_cache_mirrors == ("gs://a", "gs://b/")
+
+
+def test_app_resolves_http_settings_at_build_and_keeps_programmatic_opt_outs(monkeypatch):
+    from torad_tpu.api.anthropic.signatures import ThinkingBlockSignatureCodecV3
+    from torad_tpu.api.app import build_v3_app
+    from torad_tpu.scheduler.interface import SchedulerStatus
+
+    class Scheduler:
+        engine = SimpleNamespace(devices=[], max_slots=8, num_chips=4)
+        use_dspark = False
+
+        def status(self):
+            return SchedulerStatus(alive=True, active=0, prefilling=0, pending=0)
+
+        def stop(self):
+            pass
+
+    def build(**kwargs):
+        return build_v3_app(Scheduler(), SimpleNamespace(get_vocab=dict), model_id="m",
+                            max_context=4096, enable_preemption_watcher=False, **kwargs)
+
+    def signature(app):
+        return app.state.thinking_signature_codec.sign_thinking("t", model_id="m")
+
+    expected = ThinkingBlockSignatureCodecV3(secret_key="handoff").sign_thinking("t", model_id="m")
+    monkeypatch.setenv("TORAD_TPU_KV_HANDOFF_SECRET", "handoff")
+    monkeypatch.setenv("TORAD_TPU_SSE_HEARTBEAT_S", "not-a-number")
+    app = build(api_key="user-key", sse_heartbeat_s=3)
+    assert signature(app) == expected and app.state.sse_heartbeat_s == 3.0
+
+    monkeypatch.delenv("TORAD_TPU_KV_HANDOFF_SECRET")
+    monkeypatch.setenv("TORAD_TPU_SSE_HEARTBEAT_S", "7")
+    app = build(api_key="user-key")
+    assert signature(app) == ThinkingBlockSignatureCodecV3(secret_key="user-key").sign_thinking("t", model_id="m")
+    assert app.state.sse_heartbeat_s == 7.0
+
+    monkeypatch.setenv("TORAD_TPU_SSE_HEARTBEAT_S", "inf")
+    with pytest.raises(ValueError, match="sse_heartbeat_s"):
+        build()

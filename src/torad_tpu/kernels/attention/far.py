@@ -11,7 +11,13 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from torad_tpu.kernels.attention.common import LOG2E, NEG_INF, _mosaic_cparams, _should_use_pallas
+from torad_tpu.kernels.attention.common import (
+    LOG2E,
+    NEG_INF,
+    _is_tpu_interpret_active,
+    _mosaic_cparams,
+    _should_use_pallas,
+)
 from torad_tpu.models.inkling2_small.config import HEAD_DIM
 
 
@@ -1224,6 +1230,12 @@ def _far_splitk_kernel(
         l_out_ref[0, 0, 0] = l_cat
 
 
+def _far_interpretation(interpret: bool) -> pltpu.InterpretParams | bool:
+    if interpret and not _is_tpu_interpret_active():
+        return pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")
+    return False
+
+
 def _far_nosplit_pallas(
     q_padded: jax.Array,
     k_pages: jax.Array,
@@ -1236,6 +1248,7 @@ def _far_nosplit_pallas(
     layer_idx: jax.Array | int | None = None,
     scale: float = 1.0 / math.sqrt(HEAD_DIM),
     n_valid_q_rows: jax.Array | int | None = None,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Launches `_far_nosplit_kernel` directly emitting `(out, m_full, l_full)` for `num_splits == 1`."""
     is_5d = k_pages.ndim == 5
@@ -1259,6 +1272,7 @@ def _far_nosplit_pallas(
             layer_idx=layer_idx,
             scale=scale,
             n_valid_q_rows=n_valid_q_rows,
+            interpret=interpret,
         )
         return out8[:, :, :q_rows, :], m8[:, :, :q_rows], l8[:, :, :q_rows]
     q_pad = q_rows
@@ -1291,6 +1305,7 @@ def _far_nosplit_pallas(
         out_t, m_t, l_t = _far_nosplit_pallas(
             q_tiled, k_pages, v_pages, k_scales, v_scales, bt_tiled, nfar_tiled,
             layer_idx=layer_idx, scale=scale,
+            interpret=interpret,
         )
         out = out_t.reshape(bsz, n_qg, h_kv, _FAR_MAX_Q_GROUP, head_dim).transpose(0, 2, 1, 3, 4).reshape(
             bsz, h_kv, q_aligned, head_dim
@@ -1325,6 +1340,7 @@ def _far_nosplit_pallas(
                 layer_idx=layer_idx,
                 scale=scale,
                 n_valid_q_rows=(nv_arr[b_start:b_end] if nv_arr is not None else None),
+                interpret=interpret,
             )
             outs.append(o_c)
             ms.append(m_c)
@@ -1337,6 +1353,7 @@ def _far_nosplit_pallas(
         out_a, m_a, l_a = _far_nosplit_pallas(
             q_in, k_pages, v_pages, k_scales, v_scales, block_tables, num_far_pages,
             layer_idx=layer_idx, scale=scale, n_valid_q_rows=n_valid_q_rows,
+            interpret=interpret,
         )
         return out_a[:, :, :q_pad, :], m_a[:, :, :q_pad], l_a[:, :, :q_pad]
 
@@ -1406,7 +1423,8 @@ def _far_nosplit_pallas(
             ),
             scratch_shapes=scratch_list,
         ),
-        compiler_params=_mosaic_cparams(("parallel", "parallel"), disable_semaphore_checks=True),
+        interpret=_far_interpretation(interpret),
+        compiler_params=_mosaic_cparams(("parallel", "parallel"), interpret=interpret, disable_semaphore_checks=True),
         cost_estimate=_build_far_cost_estimate(
             bsz, h_kv, q_pad, head_dim, page_size, max_pages, 1, k_pages.dtype
         ),
@@ -1577,6 +1595,7 @@ def blockspec_far_splitk_pallas(
     scale: float = 1.0 / math.sqrt(HEAD_DIM),
     use_pallas: bool | None = None,
     n_valid_q_rows: jax.Array | int | None = None,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Strided Split-K paged attention returning `(acc_s, m_s, l_s)` with `num_splits` at axis 1.
 
@@ -1620,6 +1639,7 @@ def blockspec_far_splitk_pallas(
         acc_t, m_t, l_t = blockspec_far_splitk_pallas(
             q_tiled, k_pages, v_pages, k_scales, v_scales, bt_tiled, nfar_tiled,
             layer_idx=layer_idx, num_splits=num_splits, scale=scale, use_pallas=use_pallas,
+            interpret=interpret,
         )
         acc_s = acc_t.reshape(bsz, n_qg, num_splits, h_kv, _FAR_MAX_Q_GROUP, head_dim).transpose(0, 2, 3, 1, 4, 5).reshape(
             bsz, num_splits, h_kv, q_aligned, head_dim
@@ -1633,7 +1653,7 @@ def blockspec_far_splitk_pallas(
         return acc_s, m_s, l_s
 
     page_size = int(k_pages.shape[-2])
-    eff_pallas = _should_use_pallas(use_pallas) and _can_use_far_pallas(head_dim, page_size, k_scales)
+    eff_pallas = _should_use_pallas(use_pallas, interpret=interpret) and _can_use_far_pallas(head_dim, page_size, k_scales)
 
     if not eff_pallas:
         if n_valid_q_rows is not None:
@@ -1664,6 +1684,7 @@ def blockspec_far_splitk_pallas(
             scale=scale,
             use_pallas=True,
             n_valid_q_rows=n_valid_q_rows,
+            interpret=interpret,
         )
         return acc8[:, :, :, :q_rows, :], m8[:, :, :, :q_rows], l8[:, :, :, :q_rows]
     q_pad = q_rows
@@ -1680,6 +1701,7 @@ def blockspec_far_splitk_pallas(
             layer_idx=layer_idx,
             scale=scale,
             n_valid_q_rows=n_valid_q_rows,
+            interpret=interpret,
         )
         return out_1[:, None, :, :, :], m_1[:, None, :, :], l_1[:, None, :, :]
 
@@ -1707,6 +1729,7 @@ def blockspec_far_splitk_pallas(
                 scale=scale,
                 use_pallas=True,
                 n_valid_q_rows=(nv_arr[b_start:b_end] if nv_arr is not None else None),
+                interpret=interpret,
             )
             accs.append(a_c)
             ms.append(m_c)
@@ -1744,6 +1767,7 @@ def blockspec_far_splitk_pallas(
             scale=scale,
             use_pallas=True,
             n_valid_q_rows=n_valid_q_rows,
+            interpret=interpret,
         )
         return acc_a[:, :, :, :q_pad, :], m_a[:, :, :, :q_pad], l_a[:, :, :, :q_pad]
 
@@ -1834,7 +1858,8 @@ def blockspec_far_splitk_pallas(
             ),
             scratch_shapes=scratch_list,
         ),
-        compiler_params=_mosaic_cparams(("parallel", "parallel", "parallel"), disable_semaphore_checks=True),
+        interpret=_far_interpretation(interpret),
+        compiler_params=_mosaic_cparams(("parallel", "parallel", "parallel"), interpret=interpret, disable_semaphore_checks=True),
         cost_estimate=_build_far_cost_estimate(
             bsz, h_kv, q_pad, head_dim, page_size, max_pages, num_splits, k_pages.dtype
         ),

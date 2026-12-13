@@ -5,7 +5,7 @@ from threading import Event
 
 import pytest
 
-from torad_tpu.scheduler import pressure as pressure
+from torad_tpu.cache import pressure
 from torad_tpu.cache.prefix.snapshots import CompactBoundarySnapshotV3
 from torad_tpu.cache.prefix import radix as radix
 from torad_tpu.api import estimation as admission

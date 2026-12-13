@@ -35,13 +35,12 @@ from torad_tpu.cache.prefix.pages import (
     V3PagePrefixCache,
     hash_page,
 )
+from torad_tpu.engine.sessions.boundary import AsyncBoundarySnapshotter, capture_slot_boundary_batched
+from torad_tpu.engine.sessions.transfers import build_extract_slot_boundary_tuple_fn
 from torad_tpu.models.inkling2_small.scan import (
     OUTER_UNROLL_ENV_VAR,
     SWA_UNROLL_ENV_VAR,
     VALID_OUTER_UNROLL_SWEEP,
-    AsyncBoundarySnapshotter,
-    build_extract_slot_boundary_tuple_fn,
-    capture_slot_boundary_batched,
     choose_v3_scan_unroll,
     estimate_hlo_icache_footprint,
     estimate_scan_delta_bytes_v3,
@@ -1009,6 +1008,42 @@ def _poison_dkv_in_place(dkv: DSparkSlotKVStateV3, slot_id: jax.Array) -> DSpark
 
 
 class TestAsyncBoundarySnapshotter:
+    def test_close_reports_transfer_error_after_stopping_worker(self) -> None:
+        workers = []
+
+        def fail_transfer():
+            workers.append(threading.current_thread())
+            raise OSError("transfer failed")
+
+        snapshotter = AsyncBoundarySnapshotter(
+            extract_fn=lambda *_: ((), (), None),
+            before_device_get_hook=fail_transfer,
+        )
+        try:
+            pending = snapshotter.submit_boundary_snapshot(b"page", None, None, 0, 1024)
+            with pytest.raises(OSError, match="transfer failed"):
+                snapshotter.close()
+            assert pending.done()
+            assert not workers[0].is_alive()
+        finally:
+            snapshotter.close(wait=False)
+
+    @pytest.mark.parametrize("timeout_s", [None, 0.0])
+    @pytest.mark.parametrize("failure", ["closed", "extraction"])
+    def test_rejected_snapshot_never_pins_a_page(self, failure, timeout_s) -> None:
+        def fail_extract(*_):
+            raise ValueError("extraction failed")
+
+        cache = V3PagePrefixCache(page_size=1024)
+        with AsyncBoundarySnapshotter(cache, extract_fn=fail_extract) as snapshotter:
+            if failure == "closed":
+                snapshotter.close()
+            with pytest.raises(RuntimeError if failure == "closed" else ValueError, match=failure):
+                snapshotter.submit_boundary_snapshot(
+                    b"page", None, None, 0, 1024, phys_page=7, timeout_s=timeout_s,
+                )
+            assert cache.get_entry(b"page") is None
+
     @pytest.mark.parametrize("use_shard_map_mesh", [False, True])
     def test_immediate_donated_mutation_before_worker_d2h_preserves_exact_snapshot(
         self, use_shard_map_mesh: bool

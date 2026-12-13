@@ -50,35 +50,6 @@ import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Runtime modules uploaded to the isolated :8300 runner. Package `__init__.py` files are added
-# automatically; the runner imports them as `torad_tpu.*`, so each is uploaded at its import path.
-KERNEL_DEPENDENCY_PATHS: tuple[str, ...] = (
-    "src/torad_tpu/models/inkling2_small/config.py",
-    "src/torad_tpu/config/context.py",
-    "src/torad_tpu/kernels/attention/common.py",
-    "src/torad_tpu/kernels/attention/far.py",
-    "src/torad_tpu/kernels/attention/long_context.py",
-    "src/torad_tpu/kernels/attention/near.py",
-    "src/torad_tpu/kernels/attention/swa_decode.py",
-    "src/torad_tpu/kernels/attention/dispatch.py",
-    "src/torad_tpu/kernels/attention/fwht_int4.py",
-    "src/torad_tpu/kernels/attention/paged.py",
-    "src/torad_tpu/kernels/attention/sliding_window.py",
-    "src/torad_tpu/kernels/attention/quest.py",
-    "src/torad_tpu/kernels/primitives/fused.py",
-    "src/torad_tpu/kernels/primitives/router.py",
-    "src/torad_tpu/kernels/quantization/kv_layout.py",
-    "src/torad_tpu/kernels/quantization/kv_tokens.py",
-    "src/torad_tpu/kernels/quantization/fwht.py",
-    "src/torad_tpu/kernels/quantization/kv.py",
-    "src/torad_tpu/kernels/quantization/kv_fwht_int4.py",
-    "src/torad_tpu/kernels/attention/fwht_int4.py",
-    "src/torad_tpu/kernels/primitives/mixed_trunk.py",
-    "src/torad_tpu/kernels/collectives/overlap.py",
-    "src/torad_tpu/kernels/moe/w4a8.py",
-    "src/torad_tpu/kernels/moe/sparsecore.py",
-)
-
 M2_MIXED_NFAR: tuple[int, ...] = (0, 12, 0, 45, 97, 8, 64, 0, 31, 97, 4, 50)
 M2_START_POS_100K: int = 99716
 M2_NFAR_100K: int = 97
@@ -88,7 +59,7 @@ M2_N_VALID_SHORT: int = 636
 
 def collect_repo_dependencies(
     repo_root: Path = REPO_ROOT,
-    rel_paths: tuple[str, ...] = KERNEL_DEPENDENCY_PATHS,
+    rel_paths: tuple[str, ...] | None = None,
 ) -> dict[str, str]:
     """Load exact source files as a `{import_path: text}` map for `:8300` submission.
 
@@ -96,6 +67,18 @@ def collect_repo_dependencies(
     imports as `torad_tpu.x` on the runner, with every parent package `__init__.py` included.
     """
     src_root = repo_root / "src"
+    if rel_paths is None:
+        # Follow the profiled operator families, not the current internal file split.
+        kernels = src_root / "torad_tpu" / "kernels"
+        rel_paths = (
+            "src/torad_tpu/models/inkling2_small/config.py",
+            "src/torad_tpu/config/context.py",
+            "src/torad_tpu/kernels/moe/sparsecore.py",
+            *(path.relative_to(repo_root).as_posix()
+              for pattern in ("attention/**/*.py", "primitives/**/*.py", "collectives/**/*.py",
+                              "quantization/kv*.py", "quantization/fwht.py", "moe/w4a8*.py")
+              for path in kernels.glob(pattern)),
+        )
     files: dict[str, Path] = {}
     for rel in rel_paths:
         fpath = repo_root / rel

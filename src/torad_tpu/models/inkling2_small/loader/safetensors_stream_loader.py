@@ -50,10 +50,8 @@ from torad_tpu.kernels.primitives.fused import (
     pack_glob_qgrs_np,
     pack_swa_qkvgrs_np,
 )
-from torad_tpu.kernels.moe.w4a8 import (
+from torad_tpu.kernels.moe.w4a8_layout import (
     W4A8_DEFAULT_GROUP_SIZE,
-    W4A8ExpertWeights,
-    W4A8TP4ExpertWeights,
     pack_tp4_gu_weights_jax,
     pad_w4a8_scales_to_8,
     quantize_w4a8_jax,

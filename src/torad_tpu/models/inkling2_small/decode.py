@@ -1,7 +1,7 @@
 # cython: annotation_typing=False
 """Compiled decode programs: the plain single-token step and the fused target-verify + DSpark draft step.
 
-The packed host->TPU `meta` header widths live here because these programs unpack them.
+The host packer, warmup and these programs use the same metadata layout.
 """
 
 from __future__ import annotations
@@ -18,7 +18,12 @@ from torad_tpu.models.inkling2_small.verification import (
     build_in_graph_verify_mask,
     is_residual_rejection_v3,
 )
-from torad_tpu.models.inkling2_small.metadata import advance_dspark_meta_on_device, advance_plain_meta_on_device
+from torad_tpu.models.inkling2_small.metadata import (
+    PLAIN_META_HDR,
+    advance_dspark_meta_on_device,
+    advance_plain_meta_on_device,
+    dspark_meta_layout,
+)
 from torad_tpu.kernels.collectives.gather import all_gather_f32_i32_tp
 from torad_tpu.kernels.primitives.prefill import scatter_swa_ring_masked
 from torad_tpu.models.inkling2_small.scan import select_accepted_conv_window_v3
@@ -33,11 +38,6 @@ from torad_tpu.models.inkling2_small.forward import _target_forward_core
 from torad_tpu.models.inkling2_small.dspark import _dspark_commit_core, _dspark_draft7_core
 
 
-# Packed single-array host->TPU decode metadata layouts (1 PCIe transfer instead of 11!)
-# Plain decode:  [tok, qpos, sid, valid, sl, wp, wo, temp_bits, top_p_bits, rng_seed, shared_p, bt...]
-_PLAIN_META_HDR = 11
-# DSpark decode: [anc, anc_pos, sid, valid, wp8(8), wo8(8), temp_bits, top_p_bits, rng_seed, min_surv_bits, shared_p, bt...]
-_DSPARK_META_HDR = 25
 
 
 def _make_plain_decode_step_fn(
@@ -114,7 +114,7 @@ def _make_plain_decode_step_fn(
         top_ps = jax.lax.bitcast_convert_type(packed_meta[:, 8], jnp.float32)
         rng_seed = jax.lax.bitcast_convert_type(packed_meta[0, 9], jnp.uint32)
         shared_prefix_pages = packed_meta[0, 10] if enable_shared_prefix else 0
-        block_tables = packed_meta[:, _PLAIN_META_HDR:]
+        block_tables = packed_meta[:, PLAIN_META_HDR:]
 
         (
             new_gkv, new_slots, greedy_ids, top_vals, top_ids,
@@ -205,7 +205,7 @@ def _make_plain_decode_step_fn(
             packed_meta,
             next_tokens,
             page_size=BLOCKSPEC_PAGE_SIZE,
-            meta_hdr=_PLAIN_META_HDR,
+            meta_hdr=PLAIN_META_HDR,
             hit_stop=plain_hit_stop,
         )
 
@@ -309,8 +309,7 @@ def _make_fused_dspark_step_fn(
     if draft_k < 1 or draft_k > 15:
         raise ValueError(f"draft_depth must be in [1, 15], got {draft_k}")
     verify_q = draft_k + 1
-    meta_c_base = 4 + 2 * verify_q
-    meta_hdr = meta_c_base + 5
+    meta_c_base, meta_hdr = dspark_meta_layout(verify_q)
     num_blocks = num_layers // N_LAYERS_PER_ATTN_RES_BLOCK
 
     def _run_fused(

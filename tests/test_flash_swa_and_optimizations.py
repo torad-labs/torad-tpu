@@ -829,6 +829,9 @@ def test_multi_tenant_turn_parking_pinning_and_host_offload_roundtrip():
     parked_history = list(eng.sessions["u1-t1"].token_ids)
     eng.close_session("u1-t1")
     eng_cold.close_session("c1-t1")
+    # The round trip starts with a published turn. A live arrival can outrun
+    # asynchronous parking and legitimately match only the pinned system text.
+    eng.flush_prefix_snapshots()
 
     # 2. User turn 2 resumes from exact `parked_history` + 12 new tool-result tokens (0 assistant re-prefill!)
     turn2_prompt = parked_history + [101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112]
@@ -862,7 +865,8 @@ def test_multi_tenant_turn_parking_pinning_and_host_offload_roundtrip():
     assert tok_resumed == tok_resumed_cold
     eng.close_session("idle-u-resumed")
     eng_cold.close_session("c-resumed")
-    eng.tiered_kv.close()
+    eng.close()
+    eng_cold.close()
 
 
 def test_gather_global_kv_pages_pallas_int8_and_int4_interpret_parity():

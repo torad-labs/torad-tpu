@@ -74,11 +74,14 @@ class ApiSettings:
     advertised_context: int
     api_key: Optional[str]
     admin_api_key: Optional[str]
+    handoff_key: bytes | None
+    replica_id: str
     default_temperature: float
     default_top_p: float
     sse_heartbeat_s: float
     batch_poll_interval_s: float
     enforce_rate_limits: bool
+    request_log_enabled: bool
 
 
 @dataclass(frozen=True, slots=True, repr=False, kw_only=True)
@@ -124,6 +127,7 @@ class RequestPolicy:
     response_format_coordinator: ResponseFormatAndJSONCoordinatorV3
     tool_call_healer: DeterministicToolCallHealerV3
     sse_coalescer_policy: AdaptiveSSECoalescerPolicyV3
+    supports_request_seed: bool
     submit_keywords: frozenset[str]
     submit_accepts_kwargs: bool
 

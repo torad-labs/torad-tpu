@@ -25,7 +25,7 @@ from torad_tpu.cache.prefix.snapshots import AutoSystemPrefixDetectorV3, build_p
 from torad_tpu.fleet.handoff import DisaggKVHandoffEndpointV3
 from torad_tpu.cache.prefix.pages import BoundarySnapshot, compute_page_hashes
 from torad_tpu.engine.sessions.checkpoint import CrossUpgradeWarmStateBundleV3
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.fleet.evacuation import EvacuableSessionCandidate, SpotPreemptionEvacuatorV3
 from torad_tpu.api.streaming.stops import StopHoldbackResult, StreamingStopSequenceHoldbackV3
 from torad_tpu.cache.offload.tiers import KVPage, TieredKVManagerV3

@@ -12,7 +12,7 @@ from typing import Any
 
 from torad_tpu.cache.paging.adaptive import LayerAdaptiveQuestControllerV3
 from torad_tpu.engine.speculation.calibration import DSparkNetSpeedupGuardV3
-from torad_tpu.scheduler.pressure import (
+from torad_tpu.cache.pressure import (
     MemoryTelemetrySample,
     UnifiedMemoryPressureGovernorV3,
 )

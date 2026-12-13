@@ -164,7 +164,7 @@ async def run_serving_matrix(engine, open_app, workloads, count_tokens, batches,
                 for trial in (1, 2):
                     engine.clear_idle_prefix_cache()
                     compiled = False
-                    with open_app(mode) as app:
+                    async with open_app(mode) as app:
                         for idx, phase in enumerate(("cold", "followup")):
                             engine.peak_resident = 0
                             if delivery is not None:

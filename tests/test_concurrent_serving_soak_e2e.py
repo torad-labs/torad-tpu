@@ -56,7 +56,6 @@ from torad_tpu.models.inkling2_small.chat import (
     MSG_MODEL,
 )
 from torad_tpu.api.app import build_v3_app
-from torad_tpu.scheduler.interleave import PrefillStormGuard
 from torad_tpu.cache.prefix.pages import BoundarySnapshot, hash_page
 from torad_tpu.observability.prometheus import (
     merge_prometheus_text_blocks,
@@ -65,10 +64,8 @@ from torad_tpu.scheduler.loop import (
     AsyncLiveTPUv3Scheduler,
     resolve_stop_token_ids,
 )
-from torad_tpu.engine.sessions.parking import (
-    SubPageTailSnapshot,
-    TurnAwarePrefixCacheV3,
-)
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.api.middleware.rate_limit import (
     TenantRateLimitQuotaV3,
 )
@@ -892,10 +889,9 @@ def _assert_zero_engine_and_scheduler_leaks(
     """Assert 100% conservation of slots, physical KV pages, and scheduler queues."""
     engine.tiered_kv.flush_d2h(timeout=5.0)
     assert len(engine.sessions) == 0, f"Leaked engine sessions: {list(engine.sessions)}"
-    assert len(scheduler._active) == 0, f"Leaked active decodes: {len(scheduler._active)}"
-    assert len(scheduler._prefilling) == 0, f"Leaked prefilling jobs: {len(scheduler._prefilling)}"
-    assert len(scheduler._pending) == 0, f"Leaked pending requests: {len(scheduler._pending)}"
-    assert not scheduler._pipeline.has_in_flight
+    status = scheduler.status()
+    assert status.active == status.prefilling == status.pending == status.paused == 0, status
+    assert not status.in_flight
 
     # Exact slot conservation
     assert len(engine._free_slots) == engine.max_slots
@@ -963,7 +959,6 @@ def test_mixed_traffic_anti_starvation_cold_8192_warm_bursts_and_parked_continua
         idle_prefill_token_budget=2048,
         active_decode_steps_per_prefill=4,
     )
-    assert isinstance(scheduler._storm_guard, PrefillStormGuard)
 
     app = build_v3_app(
         scheduler,

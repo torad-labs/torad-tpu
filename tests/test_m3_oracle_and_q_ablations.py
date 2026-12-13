@@ -278,15 +278,26 @@ def test_q3_hbm_capacity_and_mixed_kv_precision_ordering() -> None:
 # ---------------------------------------------------------------------------
 # 3. Remote :8300 Script Hygiene & Sanitizer Compatibility
 # ---------------------------------------------------------------------------
+def test_remote_profile_imports_with_only_the_submitted_sources(tmp_path) -> None:
+    import subprocess
+    import sys
+
+    for name, source in collect_repo_dependencies().items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    probe = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from torad_tpu.kernels.attention.dispatch import chunked_prefill_attention_v3, quantize_kv_tokens
+import torad_tpu.kernels.attention.quest
+from torad_tpu.kernels.moe.w4a8 import quantize_w4a8_jax
+from torad_tpu.kernels.quantization.kv import fwht_rotate_128
+"""
+    subprocess.run([sys.executable, "-I", "-c", probe, str(tmp_path)], cwd=tmp_path, check=True)
+
+
 def test_remote_tpu_scripts_compile_and_pass_server_sanitizer() -> None:
-    deps = collect_repo_dependencies()
-    assert "torad_tpu/kernels/attention/dispatch.py" in deps
-    assert "torad_tpu/kernels/moe/w4a8.py" in deps
-    assert "torad_tpu/kernels/attention/quest.py" in deps
-
-    assert "torad_tpu/kernels/quantization/fwht.py" in deps
-    assert "torad_tpu/kernels/quantization/kv_tokens.py" in deps
-
     forbidden = (r"os\.system\s*\(", r"subprocess\.", r"os\.popen\s*\(")
     scripts_to_check = [
         ("m2_b1", _build_remote_m2_script("b1_verify8_100k")),

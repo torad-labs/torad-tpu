@@ -15,6 +15,28 @@ except OSError:
     _MALLOC_TRIM = None
 
 
+@pytest.fixture
+def stepped_scheduler():
+    """Let a test drive dispatch on its own thread; stop only after the last slice."""
+    from torad_tpu.scheduler.loop import AsyncLiveTPUv3Scheduler
+
+    class Stepped(AsyncLiveTPUv3Scheduler):
+        def _run_loop(self):
+            self._stop_ev.wait()
+            self._detok_queue.put(None)
+
+    schedulers = []
+
+    def make(*args, **kwargs):
+        scheduler = Stepped(*args, **kwargs)
+        schedulers.append(scheduler)
+        return scheduler
+
+    yield make
+    for scheduler in schedulers:
+        scheduler.stop(timeout=None)
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _release_jax_cpu_caches_after_module():
     """Evict accumulated XLA CPU executables between test modules so CI stays within 7 GiB RAM."""

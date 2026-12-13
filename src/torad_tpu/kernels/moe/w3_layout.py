@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from torad_tpu.kernels.moe.w4a8 import W4A8TP4ExpertWeights
+from torad_tpu.kernels.moe.w4a8_layout import W4A8TP4ExpertWeights
 
 W3_BLOCK_HADAMARD: int = 64
 W3_GROUP_SIZE: int = 64
@@ -33,6 +33,7 @@ __all__ = [
     "MixedW3W4TP4ExpertWeights",
     "MixedW3W4TP4LayerWeights",
     "W3A8TP4ColdExpertWeights",
+    "W3A8TP4Odd4ColdExpertWeights",
     "W3_BLOCK_HADAMARD",
     "W3_GROUP_SIZE",
     "W3_INV_SQRT_64",
@@ -43,6 +44,9 @@ __all__ = [
     "get_h64_sign_bf16",
     "pack_w3_bitplane_jax",
     "pack_w3_bitplane_np",
+    "pack_w3_odd4_k256_jax",
+    "pack_w3_odd4_n512_jax",
+    "transcode_w3_bitplane_to_odd4_u32_jax",
     "unpack_w3_bitplane_block64_i8",
     "unpack_w3_bitplane_i8",
 ]
@@ -276,6 +280,23 @@ class W3A8TP4ColdExpertWeights(NamedTuple):
     w_dn_sc: jax.Array  # ([L,] E_cold, pad8(I_loc // 64), D) bf16
 
 
+class W3A8TP4Odd4ColdExpertWeights(NamedTuple):
+    """3-to-4 native Odd-INT4 packed cold expert weights (`0.375 B/weight`, zero padding).
+
+    - `w_gu_u32`: `(..., K * 3 // 32, 2*I_loc) uint32` — packs 4 consecutive 64-row groups (256 rows)
+      into 24 `uint32` rows (`3 x 8` sublanes) along axis -2.
+    - `w_gu_sc`:  `(..., pad8(K // 64), 2*I_loc) bfloat16`
+    - `w_dn_u32`: `(..., I_loc // 8, D * 3 // 4) uint32` — packs 4 consecutive 128-col blocks (512 cols)
+      into 384 `uint32` cols (`3 x 128` lanes) along axis -1.
+    - `w_dn_sc`:  `(..., pad8(I_loc // 64), D) bfloat16`
+    """
+
+    w_gu_u32: jax.Array
+    w_gu_sc: jax.Array
+    w_dn_u32: jax.Array
+    w_dn_sc: jax.Array
+
+
 class MixedW3W4TP4LayerWeights(NamedTuple):
     """Per-layer Mixed W3/W4 TP=4 MoE weights: `0..e_hot-1` in `W4`, `e_hot..E-1` in `W3`."""
 
@@ -299,6 +320,82 @@ class MixedW3W4TP4ExpertWeights(NamedTuple):
 
     w4_boundary: W4A8TP4ExpertWeights
     w4_hot: W4A8TP4ExpertWeights
-    w3_cold: W3A8TP4ColdExpertWeights
+    w3_cold: W3A8TP4ColdExpertWeights | W3A8TP4Odd4ColdExpertWeights
     layer_is_boundary: jax.Array
     layer_bank_idx: jax.Array
+
+
+_ODD4_LSB_MASK_U32: int = 0x11111111
+_ODD4_HI3_MASK_U32: int = 0xEEEEEEEE
+
+
+# ---------------------------------------------------------------------------
+# Exact 3-to-4 Odd-INT4 packing
+# ---------------------------------------------------------------------------
+def _odd_i8_to_vreg_words_jax(w_i8: jax.Array) -> jax.Array:
+    """Pack `(..., K, N)` odd signed int8 `{-7,-5,-3,-1,+1,+3,+5,+7}` into `(..., K // 8, N) uint32`."""
+    k_dim = int(w_i8.shape[-2])
+    n_dim = int(w_i8.shape[-1])
+    if k_dim % 8 != 0:
+        raise ValueError(f"Expected K % 8 == 0, got {w_i8.shape}")
+    nib = (w_i8.astype(jnp.int32) & jnp.int32(0xF)).astype(jnp.uint32)
+    lead = w_i8.shape[:-2]
+    nb = nib.reshape(*lead, k_dim // 8, 8, n_dim)
+    out = jnp.zeros((*lead, k_dim // 8, n_dim), dtype=jnp.uint32)
+    for k in range(8):
+        out = out | (nb[..., k, :] << jnp.uint32(4 * k))
+    return out
+
+
+def pack_w3_odd4_k256_jax(w_i8: jax.Array) -> jax.Array:
+    """Pack `(..., K, N)` odd signed int8 (`K % 256 == 0`) into `(..., K * 3 // 32, N) uint32`."""
+    k_dim = int(w_i8.shape[-2])
+    n_dim = int(w_i8.shape[-1])
+    if k_dim % 256 != 0:
+        raise ValueError(f"pack_w3_odd4_k256_jax requires K % 256 == 0, got {w_i8.shape}")
+    words = _odd_i8_to_vreg_words_jax(w_i8)  # (..., K // 8, N) u32
+    lead = w_i8.shape[:-2]
+    n_sb = k_dim // 256
+    wb = words.reshape(*lead, n_sb, 4, 8, n_dim)
+    u, v, w, z = wb[..., 0, :, :], wb[..., 1, :, :], wb[..., 2, :, :], wb[..., 3, :, :]
+    m = jnp.uint32(_ODD4_LSB_MASK_U32)
+    hi3 = jnp.uint32(_ODD4_HI3_MASK_U32)
+    a = (u & hi3) | ((z >> jnp.uint32(1)) & m)
+    b = (v & hi3) | ((z >> jnp.uint32(2)) & m)
+    c = (w & hi3) | ((z >> jnp.uint32(3)) & m)
+    packed = jnp.concatenate([a, b, c], axis=-2)  # (..., n_sb, 24, N)
+    return packed.reshape(*lead, n_sb * 24, n_dim)
+
+
+def pack_w3_odd4_n512_jax(w_i8: jax.Array) -> jax.Array:
+    """Pack `(..., K, N)` odd signed int8 (`K % 64 == 0, N % 512 == 0`) into `(..., K // 8, N * 3 // 4) uint32`."""
+    k_dim = int(w_i8.shape[-2])
+    n_dim = int(w_i8.shape[-1])
+    if k_dim % 64 != 0 or n_dim % 512 != 0:
+        raise ValueError(f"pack_w3_odd4_n512_jax requires K % 64 == 0 and N % 512 == 0, got {w_i8.shape}")
+    words = _odd_i8_to_vreg_words_jax(w_i8)  # (..., K // 8, N) u32
+    lead = w_i8.shape[:-2]
+    n_sb = n_dim // 512
+    wb = words.reshape(*lead, k_dim // 8, n_sb, 4, 128)
+    u, v, w, z = wb[..., 0, :], wb[..., 1, :], wb[..., 2, :], wb[..., 3, :]
+    m = jnp.uint32(_ODD4_LSB_MASK_U32)
+    hi3 = jnp.uint32(_ODD4_HI3_MASK_U32)
+    a = (u & hi3) | ((z >> jnp.uint32(1)) & m)
+    b = (v & hi3) | ((z >> jnp.uint32(2)) & m)
+    c = (w & hi3) | ((z >> jnp.uint32(3)) & m)
+    packed = jnp.concatenate([a, b, c], axis=-1)  # (..., K // 8, n_sb, 384)
+    return packed.reshape(*lead, k_dim // 8, n_sb * 384)
+
+
+def transcode_w3_bitplane_to_odd4_u32_jax(
+    w3_cold: W3A8TP4ColdExpertWeights,
+) -> W3A8TP4Odd4ColdExpertWeights:
+    """Losslessly transcode legacy `bitplane_u8` cold bank into `odd4_u32` (exact bit identity!)."""
+    w_gu_i8 = unpack_w3_bitplane_i8(w3_cold.w_gu_u8)
+    w_dn_i8 = unpack_w3_bitplane_i8(w3_cold.w_dn_u8)
+    return W3A8TP4Odd4ColdExpertWeights(
+        w_gu_u32=pack_w3_odd4_k256_jax(w_gu_i8),
+        w_gu_sc=w3_cold.w_gu_sc,
+        w_dn_u32=pack_w3_odd4_n512_jax(w_dn_i8),
+        w_dn_sc=w3_cold.w_dn_sc,
+    )

@@ -211,13 +211,34 @@ class IdempotencySingleflightRegistryV3:
         body: Mapping[str, Any],
         is_stream: bool = False,
     ) -> IdempotencyAcquireResultV3:
+        identity = self._identify(tenant_id, idempotency_key, endpoint, body)
+        return self._acquire(identity, is_stream)
+
+    async def begin_async(
+        self, tenant_id: str, idempotency_key: str, *, endpoint: str, body: Mapping[str, Any],
+        is_stream: bool, large_body: bool,
+    ) -> IdempotencyAcquireResultV3:
+        """Only hashing can outlive cancellation. Lease publication stays on the caller's task."""
+        if not large_body:
+            return self.begin(tenant_id, idempotency_key, endpoint=endpoint, body=body, is_stream=is_stream)
+        identity = await asyncio.to_thread(self._identify, tenant_id, idempotency_key, endpoint, body)
+        return self._acquire(identity, is_stream)
+
+    def _identify(
+        self, tenant_id: str, idempotency_key: str | None, endpoint: str, body: Mapping[str, Any],
+    ) -> tuple[str, bytes] | None:
         if not isinstance(tenant_id, str) or not tenant_id.strip():
             raise ValueError("tenant_id must be a nonempty string")
         key = None if idempotency_key is None else _normalize_key(idempotency_key)
         if key is None:
-            return IdempotencyAcquireResultV3("bypass_no_key", "")
+            return None
         scope = _keyed_digest((tenant_id, key), b"torad-idem-key").hex()
-        fingerprint = self.compute_request_fingerprint(endpoint, body)
+        return scope, self.compute_request_fingerprint(endpoint, body)
+
+    def _acquire(self, identity: tuple[str, bytes] | None, is_stream: bool) -> IdempotencyAcquireResultV3:
+        if identity is None:
+            return IdempotencyAcquireResultV3("bypass_no_key", "")
+        scope, fingerprint = identity
         with self._lock:
             now = self._clock()
             self._expire(now)

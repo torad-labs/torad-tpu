@@ -145,6 +145,8 @@ def test_body_cap_rejects_oversize_as_soon_as_known(headers, monkeypatch):
     monkeypatch.setenv("TORAD_TPU_MAX_BODY_BYTES", "64")
     scheduler = Scheduler()
     app = make_app(scheduler)
+    # A later app's settings must not relax this app's request limit.
+    monkeypatch.setenv("TORAD_TPU_MAX_BODY_BYTES", "1024")
     sent = []
     reads = 0
 
@@ -183,12 +185,14 @@ def test_background_submissions_and_single_structured_request_log(caplog, monkey
     monkeypatch.delenv("TORAD_TPU_REQUEST_LOG", raising=False)
     caplog.set_level(logging.INFO, logger="torad_tpu.requests")
     scheduler = Scheduler()
-    with TestClient(make_app(scheduler)) as client:
+    app = make_app(scheduler)
+    monkeypatch.setenv("TORAD_TPU_REQUEST_LOG", "0")
+    with TestClient(app) as client:
         response = client.post("/v1/chat/completions", json={**CHAT, "stream": True},
                                headers={"x-qos-tier": "background", "x-tenant-id": "tenant"})
         assert response.status_code == 200
-        monkeypatch.setenv("TORAD_TPU_REQUEST_LOG", "0")
-        assert client.post("/v1/chat/completions", json=CHAT).status_code == 200
+    with TestClient(make_app(scheduler)) as quiet:
+        assert quiet.post("/v1/chat/completions", json=CHAT).status_code == 200
     assert [opts["background"] for _, opts in scheduler.submissions] == [True, False]
     [record] = [json.loads(r.message) for r in caplog.records if r.name == "torad_tpu.requests"]
     assert record == {

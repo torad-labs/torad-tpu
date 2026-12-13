@@ -42,7 +42,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from torad_tpu.kernels.moe.mixed import W3_MSE_CLIP_FACTORS
+from torad_tpu.kernels.quantization.mixed_moe import W3_MSE_CLIP_FACTORS
 from torad_tpu.kernels.moe.w3_layout import (
     W3_BLOCK_HADAMARD,
     W3_GROUP_SIZE,
@@ -54,11 +54,10 @@ from torad_tpu.kernels.moe.w3_layout import (
     get_h64_sign_bf16,
     unpack_w3_bitplane_i8,
 )
-from torad_tpu.kernels.moe.w4a8 import (
-    W4A8_DEFAULT_GROUP_SIZE,
+from torad_tpu.kernels.moe.w4a8_layout import (
     pad_w4a8_scales_to_8,
-    situ_activation,
 )
+from torad_tpu.kernels.moe.w4a8_reference import situ_activation
 from torad_tpu.kernels.moe.placement import (
     IDENTITY_EXPERT_PERMUTATION_SHA256,
     compute_expert_permutation_sha256,

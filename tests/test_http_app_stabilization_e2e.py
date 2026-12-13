@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 import pytest
 
+from tests.support.engines import NoPrefillReservations
 from torad_tpu.api.app import build_v3_app
 
 
@@ -79,6 +80,23 @@ def test_admin_routes_fail_closed_and_do_not_accept_the_inference_key(monkeypatc
         assert client.request(method, path, headers={"x-api-key": "public-fixture"}).status_code in (401, 403)
 
 
+def test_replica_identity_and_warm_state_signing_are_fixed_for_the_app_lifetime(monkeypatch):
+    monkeypatch.setenv("TORAD_TPU_KV_HANDOFF_SECRET", "fixture-first")
+    monkeypatch.setenv("TORAD_TPU_REPLICA_ID", "replica-a")
+    headers = {"x-api-key": "fixture-admin"}
+    with TestClient(make_app(admin_api_key="fixture-admin")) as client:
+        bundle = client.get("/internal/warm-state/export", headers=headers)
+        assert bundle.status_code == 200
+        monkeypatch.setenv("TORAD_TPU_KV_HANDOFF_SECRET", "fixture-second")
+        monkeypatch.setenv("TORAD_TPU_REPLICA_ID", "replica-b")
+        restore = client.post("/internal/warm-state/import", content=bundle.content, headers=headers)
+        assert restore.status_code == 200, restore.text
+        assert client.get("/internal/alerts").json()["replica_id"] == "replica-a"
+        assert client.get("/internal/kv-directory/digest").json()["replica_id"] == "replica-a"
+    with TestClient(make_app(admin_api_key="fixture-admin")) as other:
+        assert other.post("/internal/warm-state/import", content=bundle.content, headers=headers).status_code == 403
+
+
 def test_nonascii_invalid_api_key_returns_401():
     with TestClient(make_app(api_key="valid-fixture")) as client:
         assert client.get("/v1/models", headers=[(b"x-api-key", b"\xe9")]).status_code == 401
@@ -104,9 +122,23 @@ def test_invalid_inputs_never_reach_scheduler(path, body):
     assert not scheduler.submissions
 
 
-@pytest.mark.parametrize("path, body", [
-    ("/v1/chat/completions", _CHAT), ("/v1/completions", {"prompt": "work", "max_tokens": 8}),
-])
+_GENERATION_ROUTES = [
+    ("/v1/chat/completions", _CHAT), ("/v1/completions", {"prompt": "hello", "max_tokens": 8}),
+    ("/v1/responses", {"input": "hello"}), ("/v1/messages", _CHAT),
+]
+
+
+@pytest.mark.parametrize("path, body", _GENERATION_ROUTES)
+def test_seed_disclosure_reaches_protocol_validation_errors(path, body):
+    scheduler = Scheduler()
+    with TestClient(make_app(scheduler)) as client:
+        response = client.post(path, json={**body, "seed": 0, "temperature": "invalid"})
+    assert response.status_code == 400
+    assert response.headers.get("X-Torad-Seed-Supported") == "false"
+    assert not scheduler.submissions
+
+
+@pytest.mark.parametrize("path, body", _GENERATION_ROUTES)
 def test_eof_without_done_releases_idempotency_and_quota(monkeypatch, path, body):
     monkeypatch.setenv("TORAD_TPU_ENFORCE_RATE_LIMITS", "1")
     scheduler = Scheduler([{"content": "partial"}])
@@ -116,12 +148,10 @@ def test_eof_without_done_releases_idempotency_and_quota(monkeypatch, path, body
             assert client.post(path, json=body, headers={"Idempotency-Key": "retry"}).status_code == 503
         assert len(scheduler.submissions) == 2
         assert app.state.idempotency_registry.stats()["inflight_entries"] == 0
-        assert not app.state.rate_limiter._reservations
+        assert app.state.rate_limiter.stats()["active_reservations"] == 0
 
 
-@pytest.mark.parametrize("path, body", [
-    ("/v1/chat/completions", _CHAT), ("/v1/completions", {"prompt": "work", "max_tokens": 8}),
-])
+@pytest.mark.parametrize("path, body", _GENERATION_ROUTES)
 def test_replays_and_conflicts_never_reserve_again(monkeypatch, path, body):
     monkeypatch.setenv("TORAD_TPU_ENFORCE_RATE_LIMITS", "1")
     scheduler = Scheduler()
@@ -135,7 +165,7 @@ def test_replays_and_conflicts_never_reserve_again(monkeypatch, path, body):
         assert client.post(path, json={**body, "max_tokens": 9}, headers=headers).status_code == 422
         assert len(scheduler.submissions) == 1
         assert app.state.rate_limiter.stats()["reconciled"] == 1
-        assert not app.state.rate_limiter._reservations
+        assert app.state.rate_limiter.stats()["active_reservations"] == 0
 
 
 def test_forks_return_every_requested_choice_and_bill_physical_work():
@@ -149,6 +179,69 @@ def test_forks_return_every_requested_choice_and_bill_physical_work():
         assert greedy.status_code == 200
         assert len(greedy.json()["choices"]) == 3
         assert len(scheduler.submissions) == 4
+
+
+@pytest.mark.parametrize("source", ["terminal", "scheduler", "mixed"])
+def test_successful_fork_charges_each_physical_prefill_once(source):
+    class ForkScheduler(Scheduler):
+        def submit(self, tokens, **params):
+            branch = len(self.submissions)
+            done = {
+                "done": True, "finish_reason": "stop", "prompt_tokens": len(tokens),
+                "cached_tokens": len(tokens) - (9, 5)[branch], "completion_tokens": 2,
+            }
+            if source == "mixed" and branch == 0:
+                done["request_accounting"] = {"device_prefilled_tokens": 7, "decoded_tokens": 2}
+            self.items = [{"content": "ok"}, done]
+            return super().submit(tokens, **params)
+
+        def pop_request_accounting(self, request_id):
+            if source == "scheduler":
+                return {"device_prefilled_tokens": 7 if request_id == "request-1" else 4}
+
+    app = make_app(ForkScheduler())
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json={**_CHAT, "n": 2, "temperature": 1})
+        assert response.status_code == 200, response.text
+        assert response.json()["usage"]["completion_tokens"] == 4
+        counts = app.state.client_counters.totals()
+        assert counts["device_prefilled_tokens"] == {"terminal": 14, "scheduler": 11, "mixed": 12}[source]
+        assert counts["decoded_tokens"] == 4
+
+
+def test_interrupted_fork_accounts_for_finished_and_partial_branches():
+    from torad_tpu.api.middleware.rate_limit import TenantRateLimitQuotaV3
+
+    class InterruptedFork(Scheduler):
+        def submit(self, tokens, **params):
+            if not self.submissions:
+                self.items = [{"content": "ok"}, {
+                    "done": True, "finish_reason": "stop", "prompt_tokens": len(tokens),
+                    "completion_tokens": 2, "request_accounting": {"device_prefilled_tokens": 7, "decoded_tokens": 2},
+                }]
+            else:
+                self.items = [{"content": "partial"}]
+            return super().submit(tokens, **params)
+
+        def pop_request_accounting(self, request_id):
+            if request_id == "request-2":
+                return {"device_prefilled_tokens": 4, "decoded_tokens": 3}
+            return {"device_prefilled_tokens": 7, "decoded_tokens": 2}
+
+    scheduler = InterruptedFork()
+    app = make_app(scheduler)
+    headers = {"X-Tenant-ID": "fork"}
+    app.state.rate_limiter.set_tenant_quota("fork", TenantRateLimitQuotaV3(rpm=100, itpm=10_000, otpm=16))
+    with TestClient(app) as client:
+        failed = client.post("/v1/chat/completions", json={**_CHAT, "n": 2, "temperature": 1}, headers=headers)
+        assert failed.status_code == 503
+        assert len(scheduler.submissions) == 2
+        counts = app.state.client_counters.totals()
+        assert counts["device_prefilled_tokens"] == 11
+        assert counts["decoded_tokens"] == 5
+        assert app.state.rate_limiter.stats()["active_reservations"] == 0
+        denied = client.post("/v1/chat/completions", json={**_CHAT, "max_tokens": 12}, headers=headers)
+        assert denied.status_code == 429
 
 
 def test_sse_error_is_the_last_anthropic_event():
@@ -197,9 +290,109 @@ def test_send_failure_before_first_sse_chunk_releases_all_request_ownership(monk
     assert scheduler.submissions[0][1]["cancelled"].is_set()
     assert app.state.activity_tracker.snapshot()[0] == 0
     assert app.state.idempotency_registry.stats()["inflight_entries"] == 0
-    assert not app.state.rate_limiter._reservations
+    assert app.state.rate_limiter.stats()["active_reservations"] == 0
     assert app.state.sse_coalescer_policy.stats()["active_streams"] == 0
     assert app.state.trace_recorder.stats()["spans_finished"] == 1
+
+
+@pytest.mark.parametrize("path,body", _GENERATION_ROUTES)
+def test_partial_stream_charges_the_scheduler_token_count(path, body):
+    from torad_tpu.api.middleware.rate_limit import TenantRateLimitQuotaV3
+
+    class Interrupted(Scheduler):
+        def pop_request_accounting(self, request_id):
+            return {"decoded_tokens": 3}
+
+    scheduler = Interrupted([{"content": "one chunk"}])
+    app = make_app(scheduler)
+    app.state.rate_limiter.set_tenant_quota("partial", TenantRateLimitQuotaV3(rpm=100, itpm=10_000, otpm=8))
+    headers = {"X-Tenant-ID": "partial"}
+    request = {**body, "stream": True, "max_output_tokens" if path == "/v1/responses" else "max_tokens": 8}
+    with TestClient(app) as client:
+        partial = client.post(path, json=request, headers=headers)
+        assert partial.status_code == 200
+        assert app.state.rate_limiter.stats()["active_reservations"] == 0
+        # The first request consumed three output tokens. Its full eight-token
+        # reservation cannot be granted a second time.
+        assert client.post(path, json=request, headers=headers).status_code == 429
+        assert len(scheduler.submissions) == 1
+
+
+def test_cancelling_large_body_during_fingerprinting_cannot_claim_a_replay_key(monkeypatch):
+    scheduler = Scheduler()
+    app = make_app(scheduler)
+    registry = app.state.idempotency_registry
+    fingerprint = registry.compute_request_fingerprint
+    release = threading.Event()
+    path = "/v1/chat/completions"
+    body = {**_CHAT, "metadata": {"context": "x" * 40000}}
+    key = "cancel-during-hash"
+
+    async def cancel_during_hash():
+        loop = asyncio.get_running_loop()
+        hashing = asyncio.Event()
+
+        def blocked(endpoint, data):
+            loop.call_soon_threadsafe(hashing.set)
+            assert release.wait(5)
+            return fingerprint(endpoint, data)
+
+        monkeypatch.setattr(registry, "compute_request_fingerprint", blocked)
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1", "method": "POST", "scheme": "http",
+            "path": path, "raw_path": path.encode(), "query_string": b"",
+            "headers": [(b"content-type", b"application/json"), (b"idempotency-key", key.encode())],
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": json.dumps(body).encode()}
+
+        async def send(message):
+            pytest.fail("cancelled before admission")
+
+        request = asyncio.create_task(app(scope, receive, send))
+        try:
+            await asyncio.wait_for(hashing.wait(), 5)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        finally:
+            release.set()
+
+    # asyncio.run joins the default executor, including abandoned fingerprint work.
+    asyncio.run(cancel_during_hash())
+    assert not scheduler.submissions
+    assert registry.stats()["inflight_entries"] == 0
+    monkeypatch.setattr(registry, "compute_request_fingerprint", fingerprint)
+    with TestClient(app) as client:
+        assert client.post(path, json=body, headers={"Idempotency-Key": key}).status_code == 200
+    assert len(scheduler.submissions) == 1
+
+
+def test_budgeted_stream_stopped_between_admission_gate_and_submit_returns_scheduler_error():
+    from torad_tpu.scheduler.loop import AsyncLiveTPUv3Scheduler
+
+    class StopOnSubmit(AsyncLiveTPUv3Scheduler):
+        def submit(self, tokens, **params):
+            self.stop()
+            return super().submit(tokens, **params)
+
+    engine = NoPrefillReservations()
+    scheduler = StopOnSubmit(engine, Tokenizer(), use_dspark=False)
+    try:
+        app = make_app(scheduler)
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions", json={**_CHAT, "stream": True},
+                headers={"x-torad-remaining-budget-ms": "5000"},
+            )
+            assert response.status_code == 200, response.text
+            assert "scheduler stopped" in response.text
+            assert "[DONE]" not in response.text
+            assert response.elapsed.total_seconds() < 2
+    finally:
+        scheduler.stop()
 
 
 def test_expired_budget_and_advisory_headers(monkeypatch):
@@ -335,6 +528,27 @@ def test_responses_uses_schema_hint_honors_none_and_gets_original_response():
         assert '"type": "function_call"' not in stream.text
 
 
+@pytest.mark.parametrize("terminal", ["done", "error", "eof"])
+def test_legacy_stream_delivers_ready_text_before_its_terminal_event(terminal):
+    items = [{"content": text} for text in ("one", "two", "three", "four")]
+    if terminal == "done":
+        items.append({"done": True, "finish_reason": "length", "completion_tokens": 4})
+    elif terminal == "error":
+        items.append({"error": "generation failed"})
+    with TestClient(make_app(Scheduler(items))) as client:
+        response = client.post("/v1/completions", json={"prompt": "hello", "stream": True})
+    events = _event_payloads(response)
+    text = [e["choices"][0]["text"] for e in events if e.get("choices")]
+    assert text[0] == "one"
+    assert "".join(text) == "onetwothreefour"
+    if terminal == "done":
+        assert events[-1]["choices"][0]["finish_reason"] == "length"
+        assert response.text.endswith("data: [DONE]\n\n")
+    else:
+        assert "error" in events[-1]
+        assert "data: [DONE]" not in response.text
+
+
 def test_legacy_pretokenized_echo_and_unicode_offsets_do_not_invent_probabilities():
     class OffsetTokenizer(Tokenizer):
         def encode(self, text, add_special_tokens=False):
@@ -412,7 +626,7 @@ def test_deadline_viability_checks_expired_at_ingress_and_prefill_cost_after_cac
 
     closed_sessions = []
 
-    class PostLookupEngine:
+    class PostLookupEngine(NoPrefillReservations):
         devices = []
         max_slots = 4
         global_kv_pages = 1280
@@ -478,7 +692,7 @@ async def test_stream_admission_cancels_on_disconnect_and_tolerates_closed_loop(
     release_first = threading.Event()
     started_sids = []
 
-    class BlockingSlotEngine:
+    class BlockingSlotEngine(NoPrefillReservations):
         devices = []
         max_slots = 1
         global_kv_pages = 1280
@@ -571,7 +785,7 @@ async def test_stream_admission_cancels_on_disconnect_and_tolerates_closed_loop(
         await asyncio.wait_for(ok_task, timeout=2.0)
         assert responses_ok[0]["status"] == 200
         assert len(started_sids) == 2
-        assert not app.state.rate_limiter._reservations
+        assert app.state.rate_limiter.stats()["active_reservations"] == 0
     finally:
         release_first.set()
         sched.stop()
@@ -580,23 +794,31 @@ async def test_stream_admission_cancels_on_disconnect_and_tolerates_closed_loop(
     closed_loop = asyncio.new_event_loop()
     closed_fut = closed_loop.create_future()
     closed_loop.close()
+    started_sids.clear()
+    block_first.clear()
+    release_first.clear()
     sched2 = AsyncLiveTPUv3Scheduler(BlockingSlotEngine(), Tokenizer(), use_dspark=False, max_batch_size=1)
+    notifications = []
 
-    def throwing_closed_loop_cb(_uncached):
+    def throwing_closed_loop_cb(uncached):
+        notifications.append(uncached)
         closed_loop.call_soon_threadsafe(closed_fut.set_result, None)
         return None
 
-    sched2._pending.append(
-        SimpleNamespace(
-            tenant_id="default",
-            background=False,
-            prefill_viability_check=throwing_closed_loop_cb,
-            out_queue=SimpleNamespace(put=lambda _v: None),
+    try:
+        sched2.submit([1], max_tokens=1, temperature=0.0, top_p=1.0)
+        assert await asyncio.to_thread(block_first.wait, 3.0)
+        _, q2 = sched2.submit(
+            [2], max_tokens=1, temperature=0.0, top_p=1.0, prefill_viability_check=throwing_closed_loop_cb,
         )
-    )
-    _, q2 = sched2.submit([2], max_tokens=1, temperature=0.0, top_p=1.0, loop=asyncio.get_running_loop())
-    sched2.stop()
-    assert q2.get(timeout=1.0) is None
+        # Seal admission while the worker still owns the only slot.
+        sched2.stop(timeout=0)
+    finally:
+        release_first.set()
+        await asyncio.to_thread(sched2.stop)
+    assert notifications == [-1]
+    assert await asyncio.wait_for(q2.aget(), 1.0) is None
+    assert not sched2.status().alive
 
 
 class _NeverFinishes(Scheduler):
@@ -653,7 +875,7 @@ async def test_whole_body_requests_stop_generating_when_the_client_disconnects(m
     await asyncio.wait_for(task, timeout=2.0)
     assert responses[0]["status"] == 499
     assert scheduler.submissions[0][1]["cancelled"].is_set()
-    assert not app.state.rate_limiter._reservations
+    assert app.state.rate_limiter.stats()["active_reservations"] == 0
     assert app.state.idempotency_registry.stats()["inflight_entries"] == 0
 
 
@@ -666,7 +888,7 @@ def test_responses_rate_limits_are_reserved_and_settled(monkeypatch, stream):
         assert response.status_code == 200
         assert "x-ratelimit-remaining-tokens" in response.headers
         assert app.state.rate_limiter.stats()["reconciled"] == 1
-        assert not app.state.rate_limiter._reservations
+        assert app.state.rate_limiter.stats()["active_reservations"] == 0
 
 
 def _batch_row(custom_id="recover"):
@@ -779,8 +1001,68 @@ def test_kv_directory_ranks_digests_on_injected_clock():
         assert ranked.json()["candidates"][0]["replica_id"] == "fixture-donor"
 
 
-def test_forks_only_start_when_live_slots_and_pages_fit_and_pass_distinct_seeds():
+@pytest.mark.parametrize("stream", [False, True])
+def test_live_scheduler_discloses_batch_sampling_instead_of_promising_a_request_seed(stream):
+    from tests.test_scheduler import _ScriptedEngine
+    from torad_tpu.scheduler.loop import AsyncLiveTPUv3Scheduler
+
+    scheduler = AsyncLiveTPUv3Scheduler(_ScriptedEngine(), Tokenizer(), use_dspark=False)
+    with TestClient(make_app(scheduler)) as client:
+        response = client.post("/v1/chat/completions", json={
+            **_CHAT, "stream": stream, "max_tokens": 1, "seed": 23,
+        })
+        assert response.status_code == 200, response.text
+        assert response.headers["X-Torad-Seed-Supported"] == "false"
+
+
+def test_seed_disclosure_survives_idempotent_replay():
     scheduler = Scheduler()
+    body = {**_CHAT, "seed": 23}
+    with TestClient(make_app(scheduler)) as client:
+        first, replay = [
+            client.post("/v1/chat/completions", json=body, headers={"Idempotency-Key": "seeded"})
+            for _ in range(2)
+        ]
+        assert replay.headers["X-Torad-Idempotency-Replayed"] == "true"
+        assert replay.headers["X-Torad-Seed-Supported"] == first.headers["X-Torad-Seed-Supported"] == "false"
+        assert replay.content == first.content
+        assert len(scheduler.submissions) == 1
+
+
+def test_forwarding_kwargs_does_not_grant_a_scheduler_control_over_randomness():
+    scheduler = Scheduler()
+    scheduler.engine.capacity = lambda: Capacity(8, 50, 1280)
+    with TestClient(make_app(scheduler)) as client:
+        response = client.post("/v1/chat/completions", json={**_CHAT, "n": 2, "seed": 23})
+        assert response.status_code == 200
+        assert response.headers["X-Torad-Seed-Supported"] == "false"
+    assert len(scheduler.submissions) == 2
+    assert all("seed" not in params for _, params in scheduler.submissions)
+
+
+@pytest.mark.parametrize(("path", "body"), _GENERATION_ROUTES)
+@pytest.mark.parametrize("capable", [False, True])
+def test_generation_seed_header_matches_the_actual_submission(path, body, capable):
+    scheduler = Scheduler()
+    scheduler.supports_request_seed = capable
+    with TestClient(make_app(scheduler)) as client:
+        response = client.post(path, json={**body, "seed": 0})
+        assert response.status_code == 200, response.text
+        assert response.headers["X-Torad-Seed-Supported"] == str(capable).lower()
+        (_, options), = scheduler.submissions
+        if capable:
+            assert options["seed"] == 0
+        else:
+            assert "seed" not in options
+        assert client.post(path, json={**body, "seed": True}).status_code == 400
+        assert len(scheduler.submissions) == 1
+
+
+def test_seed_capable_adapter_receives_single_request_and_distinct_fork_seeds():
+    class SeededScheduler(Scheduler):
+        supports_request_seed = True
+
+    scheduler = SeededScheduler()
     scheduler.engine.capacity = lambda: Capacity(1, 50, 1280)
     request = {**_CHAT, "temperature": 0.8, "n": 2, "seed": 23}
     with TestClient(make_app(scheduler)) as client:
@@ -790,7 +1072,11 @@ def test_forks_only_start_when_live_slots_and_pages_fit_and_pass_distinct_seeds(
         assert scheduler.submissions == []
         scheduler.engine.capacity = lambda: Capacity(8, 50, 1280)
         assert client.post("/v1/chat/completions", json=request).status_code == 200
-    assert len({params["seed"] for _, params in scheduler.submissions}) == 2
+        assert len({params["seed"] for _, params in scheduler.submissions}) == 2
+        single = client.post("/v1/chat/completions", json={**_CHAT, "seed": 37})
+        assert single.status_code == 200
+        assert single.headers["X-Torad-Seed-Supported"] == "true"
+    assert scheduler.submissions[-1][1]["seed"] == 37
 
 
 def test_scheduler_receives_supported_sampling_modifiers_and_compiled_bias():

@@ -191,7 +191,6 @@ def test_concurrent_stream_lifecycle_preserves_all_counts():
 def test_translates_with_project_cython_directives(tmp_path):
     pytest.importorskip("Cython", minversion="3.3.2")
     source = Path(sse.__file__)
-    assert source.read_text(encoding="utf-8").splitlines()[0] == "# cython: annotation_typing=False"
     output = tmp_path / "adaptive_sse_frame_coalescer.c"
     subprocess.run([
         sys.executable, "-m", "cython", "-3", "-X",

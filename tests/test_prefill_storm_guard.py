@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from tests.support.engines import NoPrefillReservations
 from torad_tpu.scheduler.interleave import (
     PrefillStormGuard,
@@ -303,7 +305,7 @@ def test_tier2_host_only_prefix_classified_as_warm_in_admission():
     """Offloaded Tier-2 host pages must count as warm prefix so resumed 220K turns don't starve."""
     from torad_tpu.scheduler.admission import plan_pending_admissions_v3
     from torad_tpu.cache.prefix.pages import BoundarySnapshot, compute_page_hashes
-    from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+    from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
     from tests.test_tiered_kv_manager import make_manager, make_page
 
     ps = 16
@@ -491,7 +493,7 @@ def test_parked_pages_cannot_steal_reserved_prefill_capacity():
     """With 11 evictable pages (10 parked-only + 1 freeable) and 10 reserved for A, warm B cannot steal them."""
     from torad_tpu.scheduler.admission import plan_pending_admissions_v3
     from torad_tpu.cache.prefix.pages import BoundarySnapshot
-    from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+    from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 
     ps = 8
     cache = TurnAwarePrefixCacheV3(page_size=ps, compact_snapshots=False)
@@ -637,7 +639,7 @@ def test_scheduler_defers_only_page_blocked_decoder_without_aborting_batch():
     import pytest
     from torad_tpu.scheduler.decode import pack_decode_step
 
-    sched._end_message_token_id = 2
+    from torad_tpu.scheduler.delivery import hold_for_thinking
     act_ok.force_plain_step_once = act_blocked.force_plain_step_once = True
     _, _, plain_meta = pack_decode_step(eng, [act_ok, act_blocked], True, pytest.fail, eng.max_context, [])
     ds_kept, pl_kept, deferred = sched._partition_decode_by_page_budget(
@@ -646,7 +648,7 @@ def test_scheduler_defers_only_page_blocked_decoder_without_aborting_batch():
     assert ds_kept.acts == []
     assert [a.session_id for a in pl_kept.acts] == ["dec_ok"]
     assert [a.session_id for a in deferred] == ["dec_blocked"]
-    assert sched._holds_lookahead_for_thinking_guard(pl_kept.acts)
+    assert hold_for_thinking(pl_kept.acts, end_message=2)
     # The deferred request did not execute: it still needs its one plain refresh.
     _, draft, plain = pack_decode_step(eng, deferred, True, pytest.fail, eng.max_context, [])
     assert not draft.acts and plain.acts == [act_blocked]
@@ -693,7 +695,7 @@ def test_decoder_starved_by_prefill_reservation_at_dispatch_pauses_alone():
     paused: list[str] = []
 
     class _Preemptor:
-        def suspend_active_decode(self, engine, act, *, vtc=None):
+        def suspend_active_decode(self, engine, act, *, vtc=None, page_pressure=False):
             paused.append(act.session_id)
 
     sched._preemptor = _Preemptor()
@@ -714,7 +716,8 @@ def test_decoder_starved_by_prefill_reservation_at_dispatch_pauses_alone():
     assert detok_entries == []  # Nobody in the batch got an error.
 
 
-def test_mandatory_batch_allocations_run_before_optional_lookahead():
+@pytest.mark.parametrize("mode, width", [("plain", 1), ("folded", 1), ("dspark", 8)])
+def test_mandatory_batch_allocations_run_before_optional_lookahead(mode, width):
     """Earlier row's optional lookahead must never steal a later row's mandatory page in the same batch."""
     from torad_tpu.engine import executor as runtime
     from tests.test_prod_hardening_engine import _engine_for_close
@@ -728,30 +731,34 @@ def test_mandatory_batch_allocations_run_before_optional_lookahead():
     eng.sessions["pf"] = runtime.LiveSession(
         session_id="pf", slot_id=0, prefill_tokens=[1] * (2 * size), page_table=[1]
     )  # 1 reserved page
-    # Row A: len=size-1 -> mandatory (+1)=size fits in 1 page, lookahead (+2)=size+1 wants 1 extra page!
+    # A fits exactly this step. B crosses a page boundary on the last write.
     eng.sessions["row_a"] = runtime.LiveSession(
-        session_id="row_a", slot_id=1, token_ids=[2] * (size - 1), page_table=[2]
+        session_id="row_a", slot_id=1, token_ids=[2] * (size - width), page_table=[2]
     )
-    # Row B: len=size -> mandatory (+1)=size+1 NEEDS the 1 unreserved page!
     eng.sessions["row_b"] = runtime.LiveSession(
-        session_id="row_b", slot_id=2, token_ids=[3] * size, page_table=[3]
+        session_id="row_b", slot_id=2, token_ids=[3] * (size - width + 1), page_table=[3]
     )
+    import numpy as np
 
-    # Simulate Pass 1 (mandatory) + Pass 2 (optional lookahead) exactly as submit_plain_step does:
-    active_sess = [eng.sessions["row_a"], eng.sessions["row_b"]]
-    for s in active_sess:
-        eng.ensure_pages(s, len(s.token_ids) + 1, respect_prefill_reservations=True)
-    reserved_pf = eng.reserved_prefill_pages()
-    for s in active_sess:
-        if len(eng._free_pages) <= reserved_pf:
-            break
-        la_target = len(s.token_ids) + 2
-        la_need = (la_target + size - 1) // size
-        if len(s.page_table) < la_need:
-            try:
-                eng.ensure_pages(s, la_target, respect_prefill_reservations=True)
-            except RuntimeError:
-                break
+    eng._rng = np.random.default_rng(9)
+    eng._sharding_rep = None
+    eng.adaptive_min_survival = 0.1
+    eng.enable_adaptive_verify = False
+    eng.draft_depth = 7
+    eng.dspark_weights = eng._dspark_arrs = None if mode == "plain" else object()
+    # Stop at the device boundary; run real reservation, packing and dispatch selection.
+    class Submitted(Exception):
+        pass
+
+    def dispatch(*args, **kwargs):
+        raise Submitted
+
+    eng._dispatch_dspark_meta = dispatch
+    if mode == "plain":
+        eng._dispatch_plain_meta = dispatch
+    submit = eng.submit_dspark_step if mode == "dspark" else eng.submit_plain_step
+    with pytest.raises(Submitted):
+        submit(["row_a", "row_b"], [5, 5])
 
     assert len(eng.sessions["row_b"].page_table) == 2  # Mandatory page satisfied!
     assert len(eng.sessions["row_a"].page_table) == 1  # Optional lookahead cleanly skipped!
@@ -1142,7 +1149,12 @@ def test_async_pipelined_prefill_shadow_wall_time_attribution_prevents_decode_cl
             loop=None,
         )
         sched._prefilling = deque([_PrefillJob(req=tool_req, session_id="tool-2500", cached_tokens=0)])
-        assert sched._has_warm_waiting_prefill() is True
+        from torad_tpu.scheduler.prefill import interleave_budget
+
+        assert interleave_budget(
+            eng, sched._prefilling, active=True, heavy=False, normal=2048, backlog=1024,
+            interactive=512, idle=2048, warm_threshold=4096,
+        ) == 2048
         assert sched._has_short_warm_waiting_prefill() is False
         eng.sessions["tool-2500"].prefill_pos = 2048  # 452 remaining <= 512
         assert sched._has_short_warm_waiting_prefill() is True

@@ -747,28 +747,28 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
         eng.close_session(f"cap-{i}")
     assert eng.free_slot_count == 4
 
-    # 2. Sampled (temperature > 0) prefill, folded plain decode (`anchor_only=True` in `_fused_dspark_fns`),
-    #    & Leviathan DSpark (`anchor_only=False`) across both `full_vocab` and `top_p` — ZERO `_plain_decode_fns`!
+    # 2. Sampled (temperature > 0) prefill, folded plain decode (`anchor_only=True` in `_fused_dspark_compiled`),
+    #    & Leviathan DSpark (`anchor_only=False`) across both `full_vocab` and `top_p` — ZERO `_plain_decode_compiled`!
     t_samp = eng.prefill("samp-1", [1, 2, 3], temperature=1.0, top_p=1.0)
     assert 0 <= t_samp < vocab
     t_samp_fv = eng.decode_step_plain(["samp-1"], [t_samp], temperatures=[1.0], top_ps=[1.0])[0]
     assert 0 <= t_samp_fv < vocab
-    assert eng._plain_decode_fns == {}
-    assert (1, 1, "full_vocab", False, False, 7) in eng._fused_dspark_fns
+    assert eng._plain_decode_compiled == {}
+    assert (1, 1, "full_vocab", False, False, 7) in eng._fused_dspark_compiled
     t_samp_tp = eng.decode_step_plain(["samp-1"], [t_samp_fv], temperatures=[0.8], top_ps=[0.9])[0]
     assert 0 <= t_samp_tp < vocab
-    assert eng._plain_decode_fns == {}
-    assert (1, 1, "top_p", False, False, 7) in eng._fused_dspark_fns
+    assert eng._plain_decode_compiled == {}
+    assert (1, 1, "top_p", False, False, 7) in eng._fused_dspark_compiled
     em_stoch_fv = eng.decode_step_dspark(["samp-1"], [t_samp_tp], temperatures=[1.0], top_ps=[1.0])[0]
     assert 1 <= len(em_stoch_fv) <= 8 and all(0 <= t < vocab for t in em_stoch_fv)
-    assert (1, 1, "full_vocab", False, False, 7) in eng._fused_dspark_fns
+    assert (1, 1, "full_vocab", False, False, 7) in eng._fused_dspark_compiled
     eng.close_session("samp-1")
 
     t_topp = eng.prefill("samp-topp", [1, 2, 3], temperature=0.8, top_p=0.9)
     assert 0 <= t_topp < vocab
     em_stoch_tp = eng.decode_step_dspark(["samp-topp"], [t_topp], temperatures=[0.8], top_ps=[0.9])[0]
     assert 1 <= len(em_stoch_tp) <= 8 and all(0 <= t < vocab for t in em_stoch_tp)
-    assert (1, 1, "top_p", False, False, 7) in eng._fused_dspark_fns
+    assert (1, 1, "top_p", False, False, 7) in eng._fused_dspark_compiled
     eng.close_session("samp-topp")
 
     # 3. Exact greedy continuation parity: folded plain (`anchor_only=True`) vs fused DSpark (`anchor_only=False`)!
@@ -778,8 +778,8 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
     for _ in range(9):
         tp = eng.decode_step_plain(["par-plain"], [tp])[0]
         plain_seq.append(tp)
-    assert eng._plain_decode_fns == {}
-    assert (1, 1, "full_vocab", False, False, 7) in eng._fused_dspark_fns
+    assert eng._plain_decode_compiled == {}
+    assert (1, 1, "full_vocab", False, False, 7) in eng._fused_dspark_compiled
     eng.close_session("par-plain")
 
     td = eng.prefill("par-dspark", prompt, temperature=0.0)
@@ -788,7 +788,7 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
         em = eng.decode_step_dspark(["par-dspark"], [td])[0]
         dspark_seq.extend(em)
         td = em[-1]
-    assert (1, 1, "full_vocab", False, False, 7) in eng._fused_dspark_fns
+    assert (1, 1, "full_vocab", False, False, 7) in eng._fused_dspark_compiled
     eng.close_session("par-dspark")
     assert dspark_seq[: len(plain_seq)] == plain_seq, (
         f"Plain vs fused DSpark greedy mismatch!\nplain ={plain_seq}\ndspark={dspark_seq[:len(plain_seq)]}"
@@ -807,7 +807,7 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
             temperatures=[0.0, temp_s],
             top_ps=[1.0, tp_s],
         )
-        assert (2, 1, expect_mode, False, True, 7) in eng._fused_dspark_fns
+        assert (2, 1, expect_mode, False, True, 7) in eng._fused_dspark_compiled
         assert em_mix[0] == plain_seq[1 : 1 + len(em_mix[0])], (
             f"Greedy row in mixed {expect_mode} batch diverged!"
         )
@@ -819,7 +819,7 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
     tc = eng.prefill("ctx-guard", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], temperature=0.0)
     em_tail = eng.decode_step_dspark(["ctx-guard"], [tc])[0]
     assert len(em_tail) == 1  # fell back to anchor-only plain step since 10 + 8 > 14!
-    assert eng._plain_decode_fns == {}
+    assert eng._plain_decode_compiled == {}
     with pytest.raises(ValueError, match="exceeds max_context"):
         eng.ensure_pages(eng.sessions["ctx-guard"], 15)
     eng.close_session("ctx-guard")
@@ -851,10 +851,10 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
     _ = eng_pc.prefill("pc-turn1", turn1_prompt, temperature=0.0)
     eng_pc.close_session("pc-turn1")
     eng_pc.flush_prefix_snapshots()
-    assert (True, 1, 1024, 2, "last") in eng_pc._fwd_fns
+    assert (True, 1, 1024, 2, "last", True) in eng_pc._prefill_compiled
     # Before background warmup completes, short suffix chunks pad up into the warm 1024 program (S2/P1-A)
-    assert (True, 1, 16, 2, "last") not in eng_pc._fwd_fns
-    assert all(k[4] != "all" for k in eng_pc._fwd_fns), f"Unexpected 'all' logits_mode in prefill: {eng_pc._fwd_fns.keys()}"
+    assert (True, 1, 16, 2, "last", True) not in eng_pc._prefill_compiled
+    assert all(k[4] != "all" for k in eng_pc._prefill_compiled), f"Unexpected 'all' logits_mode in prefill: {eng_pc._prefill_compiled.keys()}"
     st1 = eng_pc.prefix_cache_stats()
     assert st1["enabled"] and st1["cached_pages"] == 1 and st1["cached_snapshots"] == 1
     assert st1["parked_turns"] == 1 and eng_pc.free_page_count == 4
@@ -870,8 +870,8 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
     for _ in range(3):
         t_cur = eng_pc.decode_step_plain(["pc-turn2"], [t_cur])[0]
         hit_seq.append(t_cur)
-    assert eng_pc._plain_decode_fns == {}
-    assert (1, 2, "full_vocab", False, False, 7) in eng_pc._fused_dspark_fns
+    assert eng_pc._plain_decode_compiled == {}
+    assert (1, 2, "full_vocab", False, False, 7) in eng_pc._fused_dspark_compiled
     eng_pc.close_session("pc-turn2")
 
     t2_cold = eng_cold.prefill("cold-turn2", turn2_prompt, temperature=0.0)
@@ -880,8 +880,8 @@ def test_live_tpu_v3_engine_capacity_sampling_parity_and_context_guard():
     for _ in range(3):
         t_cur = eng_cold.decode_step_plain(["cold-turn2"], [t_cur])[0]
         cold_seq.append(t_cur)
-    assert eng_cold._fused_dspark_fns == {}
-    assert (1, 2, "full_vocab") in eng_cold._plain_decode_fns
+    assert eng_cold._fused_dspark_compiled == {}
+    assert (1, 2, "full_vocab", False, False) in eng_cold._plain_decode_compiled
     eng_cold.close_session("cold-turn2")
 
     assert hit_seq == cold_seq, f"Prefix-cached Turn 2 diverged from cold prefill: {hit_seq} vs {cold_seq}"

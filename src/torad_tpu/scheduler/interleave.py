@@ -24,6 +24,12 @@ import os
 from dataclasses import dataclass
 from typing import Sequence
 
+from torad_tpu.config.scheduling import (
+    DEFAULT_BACKLOG_PREFILL_TIME_SHARE,
+    DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS,
+    DEFAULT_MAX_PREFILL_TIME_SHARE,
+    PrefillLimits,
+)
 from torad_tpu.scheduler.policy.chunking import (
     DEFAULT_DYNAMIC_CHUNK_SMOOTH_FACTOR,
     QuadraticPrefillCostModel,
@@ -34,13 +40,10 @@ from torad_tpu.scheduler.policy.chunking import (
     estimate_fallback_prefix_position,
 )
 
-DEFAULT_MAX_PREFILL_TIME_SHARE: float = 0.25
-DEFAULT_BACKLOG_PREFILL_TIME_SHARE: float = 0.45
 DEFAULT_WARM_COLD_TOKENS_THRESHOLD: int = 4096
 DEFAULT_MEDIUM_TOOL_TOKENS_THRESHOLD: int = 32768
 DEFAULT_FAST_COLD_TOKENS_THRESHOLD: int = 49152
 DEFAULT_MEDIUM_COLD_BURST_TOKENS_THRESHOLD: int = 65536
-DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS: int = 2
 DEFAULT_MAX_CONCURRENT_FAST_COLD_PREFILLS: int = 2
 DEFAULT_MAX_COLD_BURST_MEDIUM_PREFILLS: int = 4
 DEFAULT_MIN_DECODE_STEPS_PER_PREFILL: int = 4
@@ -58,29 +61,6 @@ DEFAULT_MAX_HOL_SKIPS: int = 4
 DEFAULT_MAX_JOB_CHUNK_WAIT_S: float = 1.5
 
 
-def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return max(minimum, int(raw.strip()))
-    except ValueError:
-        return default
-
-
-def _env_float(name: str, default: float, *, lo: float = 0.05, hi: float = 0.95) -> float:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = float(raw.strip())
-    except ValueError:
-        return default
-    if lo < val < hi:
-        return val
-    return default
-
-
 @dataclass(frozen=True)
 class PrefillPassSelection:
     """Which waiting prefill job indices to step in the next TPU prefill slice."""
@@ -96,8 +76,7 @@ class PrefillStormGuard:
     In steady state (`has_heavy_backlog=False`), caps prefill to `max_prefill_time_share`
     (default 25%) with small chunks (`512` tokens) so active decode streams stay smooth.
     During a restart storm / queued heavy prefill backlog (`has_heavy_backlog=True`), shifts
-    to `backlog_prefill_time_share` (default 65%) with `2048`-token chunks so queued sessions
-    release 1-by-1 in ~1 min instead of stalling 10+ minutes while still interleaving decode.
+    to `backlog_prefill_time_share` (default 45%) with chunks up to 2048 tokens.
     """
 
     def __init__(
@@ -117,14 +96,10 @@ class PrefillStormGuard:
         share = float(max_prefill_time_share)
         if not (0.0 < share < 1.0):
             raise ValueError(f"max_prefill_time_share must be in (0, 1), got {share}")
-        b_share = (
-            float(backlog_prefill_time_share)
-            if backlog_prefill_time_share is not None
-            else _env_float("TORAD_TPU_BACKLOG_PREFILL_SHARE", DEFAULT_BACKLOG_PREFILL_TIME_SHARE)
+        limits = PrefillLimits.resolve(
+            os.environ, backlog_share=backlog_prefill_time_share, heavy_cap=max_concurrent_heavy_prefills,
         )
-        if not (0.0 < b_share < 1.0):
-            raise ValueError(f"backlog_prefill_time_share must be in (0, 1), got {b_share}")
-        b_share = max(share, b_share)
+        b_share = max(share, limits.backlog_share)
         self.max_prefill_time_share: float = share
         self.backlog_prefill_time_share: float = b_share
         self._credit_ratio: float = share / (1.0 - share)
@@ -140,16 +115,8 @@ class PrefillStormGuard:
         self.max_credit_s: float = max(0.01, float(max_credit_s))
         self.max_debt_s: float = max(0.05, float(max_debt_s))
         self.warm_cold_tokens_threshold: int = max(1, int(warm_cold_tokens_threshold))
-        eff_cap = (
-            max(1, int(max_concurrent_heavy_prefills))
-            if max_concurrent_heavy_prefills is not None
-            else _env_int("TORAD_TPU_MAX_CONCURRENT_HEAVY_PREFILLS", DEFAULT_MAX_CONCURRENT_HEAVY_PREFILLS)
-        )
-        self._explicit_heavy_cap: bool = (
-            max_concurrent_heavy_prefills is not None
-            or bool(os.environ.get("TORAD_TPU_MAX_CONCURRENT_HEAVY_PREFILLS", "").strip())
-        )
-        self.max_concurrent_heavy_prefills: int = eff_cap
+        self.fixed_heavy_cap = limits.fixed_cap
+        self.max_concurrent_heavy_prefills = limits.heavy_cap
 
         self._credit_s: float = 0.0
         self._decode_steps_since_prefill: int = 0

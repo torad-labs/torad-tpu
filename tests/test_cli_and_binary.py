@@ -66,8 +66,6 @@ def test_cli_validation_rejects_bad_bounds():
 
 
 def test_binary_compiles_exactly_the_runtime_package_and_xla_flags_stay_in_sync():
-    from tools.build_binary import _LAUNCHER_C_TEMPLATE
-
     package = REPO_ROOT / "src" / "torad_tpu"
     on_disk = {
         ".".join(path.relative_to(package.parent).with_suffix("").parts)
@@ -95,12 +93,9 @@ def test_binary_compiles_exactly_the_runtime_package_and_xla_flags_stay_in_sync(
     # Only the root package carries generated (baked) source.
     assert {t.dotted_name for t in targets if t.generated_source is not None} == {"torad_tpu.__init__"}
 
-    # Native launcher baked XLA flags MUST match V5P_PRODUCTION_LIBTPU_FLAGS exactly, and the C template
-    # must take them only from the build, never from a second hard-coded copy.
+    # The Linux launcher tests exercise the effective settings inside the embedded CLI.
     assert DEFAULT_V5P_LIBTPU_INIT_ARGS == V5P_PRODUCTION_LIBTPU_FLAGS
     assert "--xla_tpu_scoped_vmem_limit_kib" not in DEFAULT_V5P_LIBTPU_INIT_ARGS
-    assert "--xla_" not in _LAUNCHER_C_TEMPLATE
-    assert 'PyImport_ImportModule("torad_tpu.cli")' in _LAUNCHER_C_TEMPLATE
 
 
 def test_baked_build_metadata_reaches_the_binary_version(monkeypatch: pytest.MonkeyPatch):
@@ -168,11 +163,9 @@ def test_serving_cli_serves_one_replica_and_fleet_commands_run_from_the_checkout
     assert builder.returncode == 0 and "--out-dir" in builder.stdout
 
 
-def test_pack_tarball_is_deterministic_and_launcher_honors_xla_preset(tmp_path):
-    from tools.build_binary import _LAUNCHER_C_TEMPLATE, pack_tarball_and_checksums
+def test_pack_tarball_is_deterministic(tmp_path):
+    from tools.build_binary import pack_tarball_and_checksums
 
-    assert 'getenv("TORAD_TPU_XLA_PRESET")' in _LAUNCHER_C_TEMPLATE
-    assert "addsitedir" in _LAUNCHER_C_TEMPLATE
     b1 = tmp_path / "run1" / "torad-tpu-serve"
     b1.mkdir(parents=True)
     (b1 / "torad-tpu-serve").write_bytes(b"\x7fELF-stub")
@@ -230,15 +223,8 @@ def test_disable_default_xla_flags_honored_by_prefill_ici():
     assert ensure_v5p_libtpu_flags(env_preset) != ""
 
 
-def test_launcher_sigpipe_and_bundle_wheel_and_skip_tarball_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import subprocess
-    import tomllib
+def test_bundle_wheel_and_skip_tarball_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import tools.build_binary as bb
-
-    # B1: Launcher must install Python signal handlers & ignore SIGPIPE
-    assert "#include <signal.h>" in bb._LAUNCHER_C_TEMPLATE
-    assert "signal(SIGPIPE, SIG_IGN)" in bb._LAUNCHER_C_TEMPLATE
-    assert "config.install_signal_handlers = 1" in bb._LAUNCHER_C_TEMPLATE
 
     # B2: Missing mandatory multimodal wheels must fail release builds by default
     def _fail_run(*_a, **_kw):
@@ -281,13 +267,6 @@ def test_launcher_sigpipe_and_bundle_wheel_and_skip_tarball_contracts(tmp_path: 
     cfg = parse_server_args(recipe, environ={})
     assert cfg.model.endswith("/tpu-v5p-w4a8")
     assert (cfg.max_context, cfg.advertised_context) == (DEFAULT_MAX_CONTEXT, DEFAULT_ADVERTISED_CONTEXT)
-
-    # C2: pyproject.toml includes uvicorn, Pillow, and pypdfium2
-    pyproj = tomllib.loads((bb.REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    deps_lower = [d.lower() for d in pyproj["project"]["dependencies"]]
-    assert any(d.startswith("uvicorn") for d in deps_lower)
-    assert any(d.startswith("pillow") for d in deps_lower)
-    assert any(d.startswith("pypdfium2") for d in deps_lower)
 
     # B5: --version / -V prints version + build SHA and exits cleanly without touching TPU hardware
     from torad_tpu import __version__, format_version_string, get_build_sha

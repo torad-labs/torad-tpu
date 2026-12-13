@@ -29,15 +29,16 @@ Offline / CI dry-run (writes to `*.dryrun.{json,md}` by default, never clobberin
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 import json
 import math
 import os
-from pathlib import Path
 import sys
 import time
-from typing import Any, Callable, Sequence
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO_ROOT / "src"), str(REPO_ROOT)]
@@ -298,16 +299,14 @@ def _collect_nonrepeating_repo_slices(
             seen.add(p)
             candidate_paths.append((rel, p))
 
-    for sub_dir in ("src/torad_tpu", "benchmarks", "tools", "scripts"):
-        pkg_dir = repo_root / sub_dir
-        if not pkg_dir.is_dir():
+    # The replay is about the serving engine. Benchmark validators and local
+    # scripts are not model input, even when the number of runtime files changes.
+    for p in sorted((repo_root / "src/torad_tpu").rglob("*.py")):
+        rp = p.resolve()
+        if rp in seen or "__pycache__" in p.parts:
             continue
-        for p in sorted(pkg_dir.rglob("*.py")):
-            rp = p.resolve()
-            if rp in seen or "__pycache__" in p.parts:
-                continue
-            seen.add(rp)
-            candidate_paths.append((str(p.relative_to(repo_root)), p))
+        seen.add(rp)
+        candidate_paths.append((str(p.relative_to(repo_root)), p))
 
     slices: list[_RepoCodeSlice] = []
     for rel_s, p in candidate_paths:
@@ -816,34 +815,16 @@ def reset_engine_between_contexts(engine: Any) -> int:
     return len(reclaimed)
 
 
-def set_engine_draft_depth_inplace(
-    engine: Any,
-    draft_k: int,
-    compiled_stash: dict[int, tuple[dict[Any, Callable], dict[Any, Any]]],
-) -> None:
-    """Switch scalar `draft_depth` on `V3PagedEngine` with `_batch_draft_depths={}` (`K2`)."""
+def set_engine_draft_depth_inplace(engine: Any, draft_k: int) -> None:
+    """Use a uniform depth while the benchmark is idle; the engine owns executable reuse."""
     k = int(draft_k)
     if k < 0 or k > 15:
         raise ValueError(f"draft_depth must be in [0, 15], got {k}")
-    prev_k = int(getattr(engine, "draft_depth", -1))
-    if prev_k >= 0 and hasattr(engine, "_fused_dspark_fns") and hasattr(engine, "_fused_dspark_compiled"):
-        compiled_stash[prev_k] = (engine._fused_dspark_fns, engine._fused_dspark_compiled)
-
     engine.draft_depth = k
-    engine._verify_q = (k + 1) if k > 0 else 1
-    engine._dspark_meta_c_base = 4 + 2 * engine._verify_q
-    engine._dspark_meta_hdr = engine._dspark_meta_c_base + 5
-    # Clear `_batch_draft_depths` so `engine.draft_k_for_batch(b_pad)` resolves to exact `k` across all B=1..32!
-    if hasattr(engine, "_batch_draft_depths"):
-        engine._batch_draft_depths = {}
+    engine._batch_draft_depths = {}
     if hasattr(engine, "draft_arbitrator") and engine.draft_arbitrator is not None and k > 0:
         if hasattr(engine.draft_arbitrator, "max_draft_depth"):
             engine.draft_arbitrator.max_draft_depth = k
-
-    if hasattr(engine, "_fused_dspark_fns") and hasattr(engine, "_fused_dspark_compiled"):
-        fns, comp = compiled_stash.get(k, ({}, {}))
-        engine._fused_dspark_fns = fns
-        engine._fused_dspark_compiled = comp
 
 
 def resolve_effective_engine_k(engine: Any, batch_size: int, requested_k: int) -> tuple[int, int]:
@@ -1129,7 +1110,6 @@ def run_silicon_sweep(args: argparse.Namespace) -> tuple[list[SweepCellResult], 
         stop_token_ids=tuple(sorted(resolve_stop_token_ids(tokenizer))),
     )
 
-    compiled_stash: dict[int, tuple[dict[Any, Callable], dict[Any, Any]]] = {}
     raw_cells: list[SweepCellResult] = []
 
     for ctx in args.contexts:
@@ -1158,7 +1138,7 @@ def run_silicon_sweep(args: argparse.Namespace) -> tuple[list[SweepCellResult], 
         if shared_toks >= PAGE_SIZE_V3:
             engine.pin_system_prompt_tokens(prompts[0][:shared_toks], name=f"bench_shared_{ctx}")
 
-        set_engine_draft_depth_inplace(engine, max(1, max_k), compiled_stash)
+        set_engine_draft_depth_inplace(engine, max(1, max_k))
         slot_sids = [f"bench-ctx{ctx}-slot{i:02d}" for i in range(max_b)]
         base_anchors: list[int] = []
         t_pf0 = time.perf_counter()
@@ -1207,7 +1187,7 @@ def run_silicon_sweep(args: argparse.Namespace) -> tuple[list[SweepCellResult], 
 
         depths_to_run = ([0] if args.include_plain else []) + list(args.draft_depths)
         for k in depths_to_run:
-            set_engine_draft_depth_inplace(engine, k, compiled_stash)
+            set_engine_draft_depth_inplace(engine, k)
             for b in args.batch_sizes:
                 eff_k, eff_q = resolve_effective_engine_k(engine, b, k)
                 active_sids = slot_sids[:b]

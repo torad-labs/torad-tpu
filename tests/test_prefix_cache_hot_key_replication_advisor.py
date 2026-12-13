@@ -219,7 +219,6 @@ def test_empty_prefix_or_invalid_health_roster_does_not_admit_work(prefix, repli
 def test_translates_with_project_cython_directives(tmp_path):
     pytest.importorskip("Cython", minversion="3.3.2")
     source = Path(advisor.__file__)
-    assert source.read_text(encoding="utf-8").splitlines()[0] == "# cython: annotation_typing=False"
     output = tmp_path / "prefix_cache_hot_key_replication_advisor.c"
     subprocess.run([
         sys.executable, "-m", "cython", "-3", "-X",

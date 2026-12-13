@@ -18,8 +18,9 @@ import pytest
 
 from torad_tpu.engine import executor as engine_mod
 from torad_tpu.engine.sessions import affinity as affinity_mod
-from torad_tpu.cache.prefix import pages as pc_mod
-from torad_tpu.engine.sessions import parking as sp_mod
+from torad_tpu.cache.offload import write_through
+from torad_tpu.cache.prefix import pages, turns
+from torad_tpu.engine.sessions import parking
 from torad_tpu.models.inkling2_small.chat import CONTENT_TOOL_JSON
 from torad_tpu.cache.prefix.snapshots import (
     CompactBoundarySnapshotV3,
@@ -30,12 +31,10 @@ from torad_tpu.cache.prefix.pages import (
     V3PagePrefixCache,
     compute_page_hashes,
 )
-from torad_tpu.engine.sessions.parking import (
-    AsyncWriteThroughMirrorWorker,
-    SubPageTailSnapshot,
-    TurnAwarePrefixCacheV3,
-)
-from torad_tpu.cache.transcript.continuity import AsyncTurnParker
+from torad_tpu.cache.offload.write_through import AsyncWriteThroughMirrorWorker
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
+from torad_tpu.engine.sessions.parking import AsyncTurnParker
 from tests.test_prod_hardening_engine import _engine_for_close
 from tests.test_tiered_kv_manager import make_manager, make_page
 
@@ -328,7 +327,6 @@ def test_async_turn_parker_write_through_decode_pages_and_snapshot_handoff(monke
 
     with make_manager(use_pinned_host=False, max_host_pages=32) as tier:
         eng = _engine_for_close(engine_mod, tier)
-        eng._pending_turn_think_meta = {}
         eng.think_time_predictor = affinity_mod.AgentThinkTimePredictorV3()
         eng._extract_gkv_page_fn = lambda _gkv, phys: _make_fake_dev_page(int(phys))
         eng._snap_extract_fn = lambda *args: ((), (), None)
@@ -339,7 +337,7 @@ def test_async_turn_parker_write_through_decode_pages_and_snapshot_handoff(monke
             max_pending=16,
             device_get_fn=_device_get_checked,
         )
-        eng._async_turn_parker = AsyncTurnParker(eng._materialize_and_commit_turn_park)
+        eng._async_turn_parker = AsyncTurnParker(eng._turn_committer())
         try:
             # 2 prefill pages + 2 decode-generated pages = 4 full pages (page-aligned turn)
             tokens = [11] * (4 * ps)
@@ -449,13 +447,6 @@ def test_burst_eviction_default_budget_64_sliced_16_and_285k_zero_drop(monkeypat
     and a 285K (278-page) pre-mirrored session demotes 100% of its chain with 0 drops.
     """
     monkeypatch.delenv("TORAD_TPU_MAX_MIRROR_PAGES_PER_EVICT", raising=False)
-    monkeypatch.delenv("TORAD_TPU_HICACHE_WRITE_THROUGH", raising=False)
-    assert engine_mod.LiveTPUv3Engine._evict_mirror_budget() == 64
-    assert engine_mod.LiveTPUv3Engine._hicache_write_through_enabled() is True
-
-    monkeypatch.setenv("TORAD_TPU_HICACHE_WRITE_THROUGH", "0")
-    assert engine_mod.LiveTPUv3Engine._hicache_write_through_enabled() is False
-    monkeypatch.delenv("TORAD_TPU_HICACHE_WRITE_THROUGH", raising=False)
 
     ps = engine_mod.BLOCKSPEC_PAGE_SIZE
     d2h_batch_sizes: list[int] = []
@@ -467,22 +458,22 @@ def test_burst_eviction_default_budget_64_sliced_16_and_285k_zero_drop(monkeypat
 
     monkeypatch.setattr(engine_mod.jax, "device_get", _spy_device_get)
 
-    # Part A: 48 unmirrored pages burst-evicted with default budget 64 -> 3 x 16-page slices, 0 dropped!
+    # Evict one page more than the default budget; the deepest page must not displace its ancestors.
     with make_manager(use_pinned_host=False, max_host_pages=80) as tier:
         eng = _engine_for_close(engine_mod, tier)
         eng._extract_gkv_page_fn = lambda _gkv, phys: _make_fake_dev_page(int(phys))
-        toks_48 = [3] * (48 * ps)
-        h_48 = compute_page_hashes(toks_48, page_size=ps)
-        snap_48 = BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=48 * ps)
-        for idx, h in enumerate(h_48):
+        hashes = compute_page_hashes([3] * (65 * ps), page_size=ps)
+        snapshot = BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=65 * ps)
+        for idx, h in enumerate(hashes):
             eng.prefix_cache.insert_or_pin_page(
-                h_48[idx - 1] if idx else None, h, idx + 1, snapshot=(snap_48 if idx == 47 else None)
+                hashes[idx - 1] if idx else None, h, idx + 1, snapshot=(snapshot if idx == 64 else None)
             )
-        eng.prefix_cache.release_pages(h_48)
-        freed = eng._evict_prefix_pages_with_tier2_mirror(48)
-        assert len(freed) == 48
-        assert d2h_batch_sizes == [16, 16, 16]
-        assert all(tier.get_restore_page(h) is not None for h in h_48)
+        eng.prefix_cache.release_pages(hashes)
+        freed = eng._evict_prefix_pages_with_tier2_mirror(65)
+        assert len(freed) == 65
+        assert d2h_batch_sizes == [16, 16, 16, 16]
+        assert all(tier.get_restore_page(h) is not None for h in hashes[:64])
+        assert tier.get_restore_page(hashes[-1]) is None
 
     # Part B: 285K-token (278-page) pre-mirrored session demotes 100% of its 278 pages in O(1), 0 drops!
     d2h_batch_sizes.clear()
@@ -743,7 +734,6 @@ def test_engine_close_and_resume_wires_think_time_predictor_automatically():
 
     eng = _engine_for_close(engine_mod, None)
     eng.enable_turn_parking = True
-    eng._pending_turn_think_meta = {}
     eng.think_time_predictor = affinity_mod.AgentThinkTimePredictorV3(clock=clock)
     eng.prefix_cache = TurnAwarePrefixCacheV3(
         page_size=ps, clock=clock, compact_snapshots=False, think_time_predictor=eng.think_time_predictor
@@ -856,12 +846,24 @@ def test_compact_snapshots_lossless_roundtrip_with_paged_dspark_and_tier2_restor
         assert cos > 0.9999
     cache.release_pages(m_pref.page_hashes)
 
-    # `evict_pages_with_meta` decompresses compacted snapshots cleanly for Tier-2 / NVMe!
+    # Eviction must not expand the snapshot under memory pressure. Only restore needs raw arrays.
+    from torad_tpu.cache.offload.mirror import verified_restore
+
+    compact = stored_entry.snapshot
     evicted = cache.evict_pages_with_meta(2)
-    assert len(evicted) == 2
+    assert {item[1] for item in evicted} == {1, 2}
     ev_h1 = next(item for item in evicted if item[0] == hashes[1])
-    assert isinstance(ev_h1[2], BoundarySnapshot)
-    assert len(ev_h1[2].dspark_state) == 4
+    assert ev_h1[2] is compact
+    with make_manager(use_pinned_host=False) as tier:
+        tier.insert_page(hashes[1], make_page(2), snapshot=ev_h1[2], boundary_tokens=ev_h1[3])
+        assert tier.stats()["snapshot_bytes"] == compact.nbytes
+        _, restored = verified_restore(
+            tier, hashes[1], has_paged_dspark=False, rotated=False,
+            compatible=eng.boundary_dspark_compatible, scrubber=None,
+        )
+        assert isinstance(restored, BoundarySnapshot)
+        assert len(restored.dspark_state) == 4
+        np.testing.assert_array_equal(restored.dspark_state[2], snap.dspark_state[2])
 
 
 def test_snapshot_callback_shares_the_stored_payload_with_the_host_tier(tmp_path):
@@ -955,18 +957,11 @@ def test_radix_subpage_default_enabled_serves_midpage_sibling_forks(monkeypatch)
 
 
 # --------------------------------------------------------------------------- #
-# 4. Cython 3.x Directive & Translation Check
+# 4. Native translation
 # --------------------------------------------------------------------------- #
-def test_edited_serving_files_preserve_cython_directive_and_compile(tmp_path: Path):
-    """Every edited serving `.py` preserves `# cython: annotation_typing=False` and compiles cleanly."""
-    modules = (sp_mod, pc_mod, affinity_mod, engine_mod)
-    for mod in modules:
-        src = Path(mod.__file__).read_text(encoding="utf-8")
-        first_line = src.splitlines()[0].strip()
-        assert first_line == "# cython: annotation_typing=False", f"Missing Cython directive in {mod.__file__}"
-
+def test_session_cache_and_executor_translate_with_build_directives(tmp_path: Path):
     cython = pytest.importorskip("Cython")
-    for mod in (sp_mod, pc_mod, affinity_mod):
+    for mod in (parking, pages, turns, write_through, affinity_mod, engine_mod):
         c_out = tmp_path / f"{Path(mod.__file__).stem}.c"
         proc = subprocess.run(
             [

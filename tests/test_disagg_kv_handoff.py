@@ -12,7 +12,8 @@ import pytest
 from torad_tpu.fleet import handoff as handoff
 from torad_tpu.cache.prefix.snapshots import compress_boundary_snapshot
 from torad_tpu.cache.prefix.pages import BoundarySnapshot, compute_page_hashes
-from torad_tpu.engine.sessions.parking import SubPageTailSnapshot, TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.cache.offload.tiers import KVPage, TieredKVManagerV3
 
 PAGE_SIZE = 8

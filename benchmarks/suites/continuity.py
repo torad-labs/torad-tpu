@@ -12,7 +12,7 @@ from time import perf_counter
 from typing import Any
 
 from torad_tpu.api.anthropic.citations import AnthropicDocumentAndCitationsBridgeV3
-from torad_tpu.fleet.rollout import ClosedLoopCanaryRolloutControllerV3
+from tools.fleet_ops.rollout import ClosedLoopCanaryRolloutControllerV3
 from torad_tpu.api.compaction import CompactionAdvisoryV3, ConversationCompactionAdvisorV3
 from torad_tpu.api.logit_bias import LogitBiasCompilerV3
 from torad_tpu.api.middleware.deadline import (

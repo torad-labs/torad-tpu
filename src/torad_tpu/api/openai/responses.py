@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-from typing import Any, AsyncIterator, Optional, Tuple
+from collections.abc import AsyncGenerator
+from typing import Any, Optional, Tuple
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 from torad_tpu.scheduler.policy.entropy import parse_request_sampling_params
 from torad_tpu.api.response_format import ResponseFormatValidationError
@@ -40,7 +41,7 @@ from torad_tpu.api.admission import (
     _scheduler_error_response,
     _scheduler_is_alive,
 )
-from torad_tpu.api.generation import _GenerationCall, handle_generation
+from torad_tpu.api.generation import GenerationCall, GenerationResult, handle_generation
 
 
 def _responses_scope_kw(fn: Any, tenant_id: str) -> Optional[dict[str, str]]:
@@ -70,7 +71,7 @@ class _ResponsesWriter:
         return result
 
 
-async def _generate_responses(body: dict[str, Any], call: _GenerationCall) -> Any:
+async def _generate_responses(body: dict[str, Any], call: GenerationCall) -> GenerationResult:
     services = call.services
     stream_r = bool(body.get("stream", False))
     venc_r = _active_vision_encoder(services)
@@ -96,7 +97,7 @@ async def _generate_responses(body: dict[str, Any], call: _GenerationCall) -> An
             res_loc.tools,
             body.get("tool_choice"),
             parallel_tool_calls=(
-                True if body.get("parallel_tool_calls") is None else body.get("parallel_tool_calls")
+                True if body.get("parallel_tool_calls") is None else body["parallel_tool_calls"]
             ),
         )
         lb_loc = (
@@ -202,7 +203,7 @@ async def _generate_responses(body: dict[str, Any], call: _GenerationCall) -> An
             bridge=_ResponsesWriter(services, call.tenant_id),  # type: ignore[arg-type]
         )
 
-        async def _responses_sse_gen() -> AsyncIterator[bytes]:
+        async def _responses_sse_gen() -> AsyncGenerator[bytes, None]:
             pending_get_r: Optional[asyncio.Task[Any]] = None
             sr_reason: list[str] = []
             sr_content: list[str] = []
@@ -341,9 +342,7 @@ async def _generate_responses(body: dict[str, Any], call: _GenerationCall) -> An
                                 arguments_delta=str(fn.get("arguments") or ""),
                             ):
                                 yield frame.encode_sse()
-            except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
-                if not call._accounting_recorded:
-                    call.record_error("client_disconnected")
+            except ClientDisconnect:
                 raise
             except Exception as exc:
                 call.record_error("scheduler_error")
@@ -353,7 +352,6 @@ async def _generate_responses(body: dict[str, Any], call: _GenerationCall) -> An
             finally:
                 if pending_get_r is not None and not pending_get_r.done():
                     pending_get_r.cancel()
-                call.close()
 
         return _GenerationStream(_responses_sse_gen(), call)
 
@@ -455,7 +453,7 @@ async def _generate_responses(body: dict[str, Any], call: _GenerationCall) -> An
 
 def register_responses(app: FastAPI, services: ApiServices) -> None:
     @app.post("/v1/responses")
-    async def openai_responses(request: Request):
+    async def openai_responses(request: Request) -> Response:
         return await handle_generation(services, request, _generate_responses)
 
     @app.get("/v1/responses/{response_id}")

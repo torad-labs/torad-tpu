@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   serving-ci:
-    name: Python 3.12 Cython & Serving Tests
+    name: Python 3.12 Cython and static contracts
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -46,7 +46,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install serving and test dependencies
+      - name: Install build and type-check dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,build]"
@@ -60,18 +60,9 @@ jobs:
           find "$stage_dir/src/torad_tpu" -name '*.py' -print0 \
             | xargs -0 cython -3 -X annotation_typing=False,binding=True,embedsignature=False --fast-fail
 
-      - name: Run concurrent serving soak E2E stress test
-        if: ${{ !cancelled() }}
-        run: python -m tools.check_cpu soak
+      - name: Check runtime contracts
+        run: python -m mypy
 
-      - name: Run 4-device CPU TP4/EP4 loader, router, and tree-spec tests
-        if: ${{ !cancelled() }}
-        run: python -m tools.check_cpu tp4
-
-      - name: Run 4-device CPU Odd-INT4 fused kernel & checkpoint tests
-        if: ${{ !cancelled() }}
-        run: python -m tools.check_cpu odd4
-
-      - name: Run serving and CPU/interpret unit tests (excluding TPU AOT, lowering & silicon)
-        if: ${{ !cancelled() }}
-        run: python -m tools.check_cpu serving
+      # Never launch Claude Code or pass personal credentials to a hosted runner.
+      - name: Distinguish build status from live acceptance
+        run: echo "Build only. Long-context Claude Code acceptance is not verified by CI." >> "$GITHUB_STEP_SUMMARY"

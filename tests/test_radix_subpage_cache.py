@@ -8,12 +8,12 @@ import time
 import numpy as np
 import pytest
 
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
 from torad_tpu.cache.prefix.pages import BoundarySnapshot
 from torad_tpu.cache.prefix.radix import (
     RadixSubPageNode,
     RadixSubPagePrefixTreeV3,
 )
-from torad_tpu.engine.sessions.parking import SubPageTailSnapshot
 
 PAGE = 16  # small page size so tests stay cheap; production default is 1024
 

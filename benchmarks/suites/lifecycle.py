@@ -32,11 +32,8 @@ from tools.fleet_ops.prefix import (
 from torad_tpu.engine.speculation.lookup import PromptLookupIndexV3
 from torad_tpu.cache.prefix.compaction import ProactiveCompactionCoordinatorV3
 from torad_tpu.engine.speculation.spans import SharedRepoSpanCorpusV3
-from torad_tpu.engine.sessions.parking import (
-    ParkedTurnMatch,
-    SubPageTailSnapshot,
-    TurnAwarePrefixCacheV3,
-)
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
+from torad_tpu.cache.prefix.turns import ParkedTurnMatch, TurnAwarePrefixCacheV3
 from torad_tpu.observability.slo import RollingSLORecorderV3
 from torad_tpu.engine.speculation.grammar import (
     ToolJumpForwardDrafterV3,

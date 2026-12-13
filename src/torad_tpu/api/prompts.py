@@ -12,10 +12,10 @@ from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.models.inkling2_small.chat import render_inkling2_prompt
 from torad_tpu.config.context import fit_compaction_messages_to_budget, is_compaction_request
 from torad_tpu.cache.prefix.pages import compute_page_hashes
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.cache.transcript.continuity import TurnEncodingPlan, _render_multimodal_messages_segment
 from torad_tpu.api.services import ApiServices
-from torad_tpu.api.generation import _GenerationCall
+from torad_tpu.api.generation import GenerationCall
 
 
 def _active_vision_encoder(services: ApiServices) -> Optional[Any]:
@@ -279,7 +279,7 @@ def _prepend_instruction(messages: list[dict[str, Any]], hint: Optional[str]) ->
     return [{"role": "system", "content": hint}, *messages]
 
 
-async def _estimate_prompt(services: ApiServices, messages: Any, tools: Any, call: _GenerationCall) -> Any:
+async def _estimate_prompt(services: ApiServices, messages: Any, tools: Any, call: GenerationCall) -> Any:
     if call.large_body:
         return await asyncio.to_thread(services.prompts.pretokenization_guard.estimate, messages, tools=tools)
     return services.prompts.pretokenization_guard.estimate(messages, tools=tools)

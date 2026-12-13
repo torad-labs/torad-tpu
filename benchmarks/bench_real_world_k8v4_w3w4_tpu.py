@@ -44,18 +44,15 @@ _NEEDLE_LINE_RE = re.compile(
     r"(?:\*\*|`)?(?P<val>[^\s`,;*]+)(?:\*\*|`)?\.?\s*$"
 )
 
-_BENCH_CODE_FILES: tuple[str, ...] = (
-    "benchmarks/bench_real_world_k8v4_w3w4_tpu.py",
-    "benchmarks/eval_k8v4_w3w4_parity.py",
-    "tools/convert_mixed_w3w4_moe.py",
-    "src/torad_tpu/engine/executor.py",
-    "src/torad_tpu/kernels/quantization/calibration.py",
-    "src/torad_tpu/kernels/moe/mixed.py",
-    "src/torad_tpu/kernels/moe/bitplane.py",
-    "src/torad_tpu/kernels/quantization/kv.py",
-    "src/torad_tpu/kernels/attention/paged.py",
-    "src/torad_tpu/kernels/primitives/router.py",
-)
+def _benchmark_sources(root: Path) -> list[str]:
+    """Cover uncommitted runtime changes, including new kernels, without a module inventory."""
+    runtime = root / "src" / "torad_tpu"
+    return [
+        "benchmarks/bench_real_world_k8v4_w3w4_tpu.py",
+        "benchmarks/eval_k8v4_w3w4_parity.py",
+        "tools/convert_mixed_w3w4_moe.py",
+        *(p.relative_to(root).as_posix() for p in sorted(runtime.rglob("*.py"))),
+    ]
 
 
 def extract_final_answer_text(decoded_text: str) -> str:
@@ -178,7 +175,7 @@ def compute_run_cache_fingerprint(
     needle_prompts: dict[int, tuple[Sequence[int], Sequence[tuple[str, str]]]],
     coding_prompts: dict[int, Sequence[int]],
     batch_decode_prompts: dict[str, Any] | None = None,
-    code_files: Sequence[str] = _BENCH_CODE_FILES,
+    code_files: Sequence[str] | None = None,
     repo_root: Path = REPO_ROOT,
 ) -> str:
     """Bind cache identity to weights manifest, working-tree code bytes, config, and exact prompt tokens."""
@@ -198,6 +195,8 @@ def compute_run_cache_fingerprint(
         git_head = "unknown"
     h.update(git_head.encode("utf-8"))
     h.update(b"\x00")
+    if code_files is None:
+        code_files = _benchmark_sources(repo_root)
     for rel in code_files:
         p = repo_root / rel
         h.update(rel.encode("utf-8"))

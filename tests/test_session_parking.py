@@ -29,12 +29,9 @@ from torad_tpu.cache.prefix.pages import (
     BoundarySnapshot,
     compute_page_hashes,
 )
-from torad_tpu.engine.sessions.parking import (
-    SubPageTailSnapshot,
-    TurnAwarePrefixCacheV3,
-    build_hybrid_extract_slot_boundary_tuple_fn,
-    compute_entry_utility,
-)
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3, compute_entry_utility
+from torad_tpu.engine.sessions.transfers import build_hybrid_extract_slot_boundary_tuple_fn
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +423,7 @@ def test_utility_eviction_prefers_low_hit_old_turns() -> None:
     assert cache.parked_turn_count() == 2
     # t1 and t2 both had 0 hits but different utility by age; t1 older -> evicted
     parked_keys = {k for k in cache._parked}
-    from torad_tpu.engine.sessions.parking import _token_hash
+    from torad_tpu.cache.prefix.turns import _token_hash
     assert _token_hash(t3) in parked_keys
     assert _token_hash(t1) not in parked_keys
 
@@ -637,7 +634,7 @@ def test_fresh_zero_hit_turn_beats_stale_one_hit_turn() -> None:
         t_newest, [9021, 9022, 9023], already_cached_hashes=[], boundary_snapshot=_boundary_snapshot(len(t_newest))
     )
 
-    from torad_tpu.engine.sessions.parking import _token_hash
+    from torad_tpu.cache.prefix.turns import _token_hash
 
     assert _token_hash(t_fresh) in cache._parked
     assert _token_hash(t_newest) in cache._parked

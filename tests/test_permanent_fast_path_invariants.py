@@ -11,7 +11,6 @@ from __future__ import annotations
 import gc
 import inspect
 from types import SimpleNamespace
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -29,7 +28,6 @@ from torad_tpu.api.streaming.response import _GenerationStream
 from torad_tpu.config import platform as ici_mod
 from torad_tpu.kernels.collectives import gather
 from torad_tpu.scheduler import interleave as storm_mod
-from torad_tpu.scheduler import loop as sched_mod
 from torad_tpu.cache.transcript import continuity as tc_mod
 from torad_tpu.engine.compilation import shapes as warmup_mod
 from tools import build_binary as build_bin_mod
@@ -492,14 +490,296 @@ def test_permanent_dspark_top64_candidate_leviathan_exact_full_vocab_target(monk
 # ---------------------------------------------------------------------------
 # 4. 100% Fused Pallas Target Verify & Prefill Coverage (`P1-D`, `K1`, `K2`)
 # ---------------------------------------------------------------------------
-def test_permanent_target_verify_and_moe_fused_pallas_dispatch(monkeypatch):
-    """Every reachable decode `(B, K(B)+1)` and prefill `Q <= 256` MUST stay on Pallas kernels."""
-    from tests.test_work_soak_scheduler_and_draft import (
-        test_all_reachable_batch_draft_depths_hit_fused_pallas_paths,
+def test_all_reachable_batch_draft_depths_hit_fused_pallas_paths(monkeypatch):
+    """Permanent invariant: EVERY reachable decode batch bucket `b` in `DECODE_BATCH_BUCKETS` (`1..32`)
+    at its configured `q_len = resolve_draft_k_for_batch(b) + 1` MUST hit the fused Pallas paths for
+    `swa_ring_verify_flash_pallas_v3`, `swa_fused_q8_pallas_v3`, `post_conv_res_q8_pallas_v3`, and
+    TP4 Pallas MoE (`w4a16_moe_tp4_small_dedup_pallas` / `w4a8_moe_tp4_dedup_in_vmem_pallas`), with
+    ZERO silent fallback to generic XLA!
+    """
+    from torad_tpu.kernels.attention import dispatch as attn_mod
+    from torad_tpu.kernels.attention import sliding_window as fswa_mod
+    from torad_tpu.models.inkling2_small import forward as forward_mod
+    from torad_tpu.models.inkling2_small.loader.gguf_stream_loader import (
+        StackedGlobalDenseV3,
+        StackedSWADenseV3,
     )
 
-    test_all_reachable_batch_draft_depths_hit_fused_pallas_paths(monkeypatch)
+    devs = jax.local_devices(backend="cpu")
+    if len(devs) < 4:
+        pytest.skip("Requires 4 JAX host CPU devices")
+    mesh = Mesh(np.asarray(devs[:4]), ("tp",))
+    sh_tp = NamedSharding(mesh, P("tp"))
+    sh_rep = NamedSharding(mesh, P())
 
+    reachable_buckets = warmup_mod.decode_batch_buckets(32, warmup_mod.DECODE_BATCH_BUCKETS)
+    assert reachable_buckets == (1, 2, 4, 8, 12, 16, 24, 32)
+
+    # 1. Verify `swa_ring_attention_v3` dispatches to `swa_ring_verify_flash_pallas_v3` (never XLA scan/dense)
+    #    for EVERY reachable `(b, q_len)`!
+    flash_verify_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(attn_mod, "_is_tpu_backend", lambda: True)
+
+    def _spy_flash_verify(q, *args, **kwargs):
+        flash_verify_calls.append((int(q.shape[0]), int(q.shape[1])))
+        return jnp.zeros_like(q, dtype=jnp.bfloat16)
+
+    monkeypatch.setattr(fswa_mod, "swa_ring_verify_flash_pallas_v3", _spy_flash_verify)
+
+    for b in reachable_buckets:
+        q_len = warmup_mod.resolve_draft_k_for_batch(b, max_draft_depth=7) + 1
+        assert 2 <= q_len <= 8, f"Bucket b={b} produced out-of-range verify q_len={q_len}"
+        flash_verify_calls.clear()
+        _ = jax.jit(
+            lambda q_, r_, sk_, rw_, kr_, vr_, ks_, vs_, rp_, qp_, kn_, vn_: attn_mod.swa_ring_attention_v3(
+                q_, r_, sk_, rw_, kr_, vr_, ks_, vs_, rp_, qp_,
+                k_new=kn_, v_new=vn_, ring_is_modulo=True,
+            )
+        ).trace(
+            jax.ShapeDtypeStruct((b, q_len, 12, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((b, q_len, 12, 16), jnp.bfloat16),
+            jax.ShapeDtypeStruct((b, q_len, 12), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1024, 16), jnp.bfloat16),
+            jax.ShapeDtypeStruct((b, 2, 1024, 128), jnp.int8),
+            jax.ShapeDtypeStruct((b, 2, 1024, 128), jnp.int8),
+            jax.ShapeDtypeStruct((b, 2, 1024), jnp.bfloat16),
+            jax.ShapeDtypeStruct((b, 2, 1024), jnp.bfloat16),
+            jax.ShapeDtypeStruct((b, 1024), jnp.int32),
+            jax.ShapeDtypeStruct((b, q_len), jnp.int32),
+            jax.ShapeDtypeStruct((b, q_len, 2, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((b, q_len, 2, 128), jnp.bfloat16),
+        )
+        assert flash_verify_calls == [(b, q_len)], (
+            f"swa_ring_attention_v3 fell back to XLA at b={b}, q_len={q_len}!"
+        )
+
+    # 2. Trace real `_make_sharded_forward_fn` across EVERY reachable `(b, q_len)` on simulated TPU backend
+    #    with production TP4 MoE + packed SWA/Global/PostConv layouts and assert ALL fused Pallas kernels fire!
+    swa_fused_calls: list[tuple[int, int]] = []
+    post_conv_calls: list[tuple[int, int]] = []
+    moe_small_calls: list[int] = []
+    moe_vmem_calls: list[int] = []
+    moe_xla_ref_calls: list[int] = []
+
+    monkeypatch.setattr(engine_mod.jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(moe_mod, "_is_tpu_backend", lambda: True)
+    monkeypatch.setattr(
+        forward_mod,
+        "w8a8_dense_pallas_v3",
+        lambda x, w_i8, w_sc, *, layer_idx=None: jnp.zeros(
+            x.shape[:-1] + (int(w_i8.shape[-1]),), dtype=jnp.bfloat16
+        ),
+    )
+    monkeypatch.setattr(
+        forward_mod,
+        "attn_res_mix_norm_v3",
+        lambda blocks_n, n_blks, cur, q, nw=None, *, has_attn_res=None, eps=1e-6, squeeze_single=False: (
+            jnp.zeros(cur.shape, dtype=jnp.bfloat16)
+            if squeeze_single
+            else jnp.zeros((int(q.shape[0]),) + cur.shape, dtype=jnp.bfloat16)
+        ),
+    )
+    monkeypatch.setattr(
+        forward_mod,
+        "router_matmul_sigmoid_topk_pallas_v3",
+        lambda x_flat, rw, rb, *, valid_tok=None, layer_idx=0, topk=8, route_scale=1.0, invalid_expert_id=-1: (
+            jnp.zeros((int(x_flat.shape[0]), int(topk)), dtype=jnp.int32),
+            jnp.full((int(x_flat.shape[0]), int(topk)), 1.0 / float(topk), dtype=jnp.float32),
+        ),
+    )
+    monkeypatch.setattr(
+        forward_mod,
+        "global_paged_attention_v3",
+        lambda q, *a, **kw: jnp.zeros(q.shape, dtype=jnp.bfloat16),
+    )
+
+    def _spy_swa_fused_q8(qkvgrs, *args, **kwargs):
+        b_i, q_i = int(qkvgrs.shape[0]), int(qkvgrs.shape[1])
+        swa_fused_calls.append((b_i, q_i))
+        return (
+            jnp.zeros((b_i, q_i, 1536), dtype=jnp.bfloat16),
+            jnp.zeros((b_i, 2, q_i, 128), dtype=jnp.int8),
+            jnp.zeros((b_i, 2, q_i, 128), dtype=jnp.int8),
+            jnp.zeros((b_i, 2, q_i), dtype=jnp.bfloat16),
+            jnp.zeros((b_i, 2, q_i), dtype=jnp.bfloat16),
+        )
+
+    def _spy_post_conv_q8(res, x, *args, **kwargs):
+        post_conv_calls.append((int(x.shape[0]), int(x.shape[1])))
+        return jnp.zeros_like(x, dtype=jnp.bfloat16)
+
+    def _spy_moe_small(x, *args, **kwargs):
+        moe_small_calls.append(int(x.shape[0]))
+        return jnp.zeros((int(x.shape[0]), engine_mod.HIDDEN_SIZE), dtype=jnp.bfloat16)
+
+    def _spy_moe_vmem(x, *args, **kwargs):
+        moe_vmem_calls.append(int(x.shape[0]))
+        return jnp.zeros((int(x.shape[0]), engine_mod.HIDDEN_SIZE), dtype=jnp.bfloat16)
+
+    def _spy_moe_ref(x, *args, **kwargs):
+        moe_xla_ref_calls.append(int(x.shape[0]))
+        return jnp.zeros((int(x.shape[0]), engine_mod.HIDDEN_SIZE), dtype=jnp.bfloat16)
+
+    monkeypatch.setattr(forward_mod, "swa_fused_q8_pallas_v3", _spy_swa_fused_q8)
+    monkeypatch.setattr(forward_mod, "post_conv_res_q8_pallas_v3", _spy_post_conv_q8)
+    monkeypatch.setattr(moe_mod, "w4a16_moe_tp4_small_dedup_pallas", _spy_moe_small)
+    monkeypatch.setattr(moe_mod, "w4a8_moe_tp4_dedup_in_vmem_pallas", _spy_moe_vmem)
+    monkeypatch.setattr(moe_mod, "moe_tp4_w4a8_ref", _spy_moe_ref)
+
+    def _tp_spec(dtype, *s):
+        return jax.ShapeDtypeStruct((4,) + s, dtype, sharding=sh_tp)
+
+    def _rep_spec(dtype, *s):
+        return jax.ShapeDtypeStruct(s, dtype, sharding=sh_rep)
+
+    d_m = engine_mod.HIDDEN_SIZE  # 4608
+    n_swa, n_glob, n_lay = 5, 1, 6
+    e_tot, i_loc = 384, 384
+    v_loc = 128
+
+    swa_spec = StackedSWADenseV3(
+        has_attn_res=_tp_spec(jnp.bool_, n_swa),
+        attn_res_query=_tp_spec(jnp.float32, n_swa, 1, d_m),
+        attn_norm=_tp_spec(jnp.float32, n_swa, d_m),
+        ffn_res_query=_tp_spec(jnp.float32, n_swa, d_m),
+        ffn_norm=_tp_spec(jnp.float32, n_swa, d_m),
+        w_qkvgr_i8=_tp_spec(jnp.int8, n_swa, d_m, 3840),
+        w_qkvgr_sc=_tp_spec(jnp.bfloat16, n_swa, 3840),
+        w_o_i8=_tp_spec(jnp.int8, n_swa, 1536, d_m),
+        w_o_sc=_tp_spec(jnp.bfloat16, n_swa, d_m),
+        w_sink=_tp_spec(jnp.bfloat16, n_swa, d_m, 12),
+        q_clip=_tp_spec(jnp.float32, n_swa, 12, 128),
+        rel_clip=_tp_spec(jnp.float32, n_swa, 12, 16),
+        rel_bias=_tp_spec(jnp.bfloat16, n_swa, 1024, 16),
+        k_conv=_tp_spec(jnp.float32, n_swa, 8, 256),
+        v_conv=_tp_spec(jnp.float32, n_swa, 8, 256),
+        attn_post_conv=_tp_spec(jnp.float32, n_swa, 8, d_m),
+        ffn_post_conv=_tp_spec(jnp.float32, n_swa, 8, d_m),
+        router_w=_tp_spec(jnp.bfloat16, n_swa, d_m, e_tot),
+        router_bias=_tp_spec(jnp.float32, n_swa, e_tot),
+        rel_bias_rev_t=_tp_spec(jnp.bfloat16, n_swa, 16, 1024),
+    )
+    glob_spec = StackedGlobalDenseV3(
+        attn_res_query=_tp_spec(jnp.float32, n_glob, 3, d_m),
+        attn_q_norm=_tp_spec(jnp.float32, n_glob, d_m),
+        attn_k_norm=_tp_spec(jnp.float32, n_glob, d_m),
+        attn_v_norm=_tp_spec(jnp.float32, n_glob, d_m),
+        ffn_res_query=_tp_spec(jnp.float32, n_glob, d_m),
+        ffn_norm=_tp_spec(jnp.float32, n_glob, d_m),
+        w_qgr_i8=_tp_spec(jnp.int8, n_glob, d_m, 3328),
+        w_qgr_sc=_tp_spec(jnp.bfloat16, n_glob, 3328),
+        w_k_i8=_tp_spec(jnp.int8, n_glob, d_m, 384),
+        w_k_sc=_tp_spec(jnp.bfloat16, n_glob, 384),
+        w_v_i8=_tp_spec(jnp.int8, n_glob, d_m, 384),
+        w_v_sc=_tp_spec(jnp.bfloat16, n_glob, 384),
+        w_o_i8=_tp_spec(jnp.int8, n_glob, 1536, d_m),
+        w_o_sc=_tp_spec(jnp.bfloat16, n_glob, d_m),
+        w_sink=_tp_spec(jnp.bfloat16, n_glob, d_m, 12),
+        q_clip=_tp_spec(jnp.float32, n_glob, 12, 128),
+        rel_clip=_tp_spec(jnp.float32, n_glob, 12, 16),
+        rel_bias=_tp_spec(jnp.bfloat16, n_glob, 1024, 16),
+        k_conv=_tp_spec(jnp.float32, n_glob, 256, 4),
+        v_conv=_tp_spec(jnp.float32, n_glob, 256, 4),
+        k_conv_proj=_tp_spec(jnp.bfloat16, n_glob, d_m, 8),
+        v_conv_proj=_tp_spec(jnp.bfloat16, n_glob, d_m, 8),
+        attn_post_conv=_tp_spec(jnp.float32, n_glob, 8, d_m),
+        ffn_post_conv=_tp_spec(jnp.float32, n_glob, 8, d_m),
+        router_w=_tp_spec(jnp.bfloat16, n_glob, d_m, e_tot),
+        router_bias=_tp_spec(jnp.float32, n_glob, e_tot),
+    )
+    moe_spec = moe_mod.W4A8TP4ExpertWeights(
+        w_gu_i4=_tp_spec(jnp.int4, n_lay, e_tot, d_m, 2 * i_loc),
+        w_gu_sc=_tp_spec(jnp.bfloat16, n_lay, e_tot, 40, 2 * i_loc),
+        w_dn_i4=_tp_spec(jnp.int4, n_lay, e_tot, i_loc, d_m),
+        w_dn_sc=_tp_spec(jnp.bfloat16, n_lay, e_tot, 8, d_m),
+    )
+    gkv_spec = engine_mod.GlobalKVPoolV3(
+        k_pages=_tp_spec(jnp.int8, n_glob, 4, 2, 1024, 128),
+        v_pages=_tp_spec(jnp.int8, n_glob, 4, 2, 1024, 128),
+        k_scales=_tp_spec(jnp.bfloat16, n_glob, 4, 2, 8, 1024),
+        v_scales=_tp_spec(jnp.bfloat16, n_glob, 4, 2, 8, 1024),
+    )
+    slots_spec = engine_mod.SessionSlotStatesV3(
+        swa_k_ring=_tp_spec(jnp.int8, n_swa, 33, 2, 1024, 128),
+        swa_v_ring=_tp_spec(jnp.int8, n_swa, 33, 2, 1024, 128),
+        swa_k_sc=_tp_spec(jnp.bfloat16, n_swa, 33, 2, 1024),
+        swa_v_sc=_tp_spec(jnp.bfloat16, n_swa, 33, 2, 1024),
+        swa_ring_pos=_tp_spec(jnp.int32, 33, 1024),
+        conv_k=_tp_spec(jnp.bfloat16, n_lay, 33, 3, 256),
+        conv_v=_tp_spec(jnp.bfloat16, n_lay, 33, 3, 256),
+        conv_attn_post=_tp_spec(jnp.bfloat16, n_lay, 33, 3, d_m),
+        conv_ffn_post=_tp_spec(jnp.bfloat16, n_lay, 33, 3, d_m),
+    )
+    w_common_specs = (
+        _tp_spec(jnp.bfloat16, v_loc, d_m),
+        _tp_spec(jnp.float32, d_m),
+        _tp_spec(jnp.float32, d_m),
+        _tp_spec(jnp.float32, d_m),
+        _tp_spec(jnp.int8, d_m, v_loc),
+        _tp_spec(jnp.bfloat16, v_loc),
+        swa_spec,
+        glob_spec,
+        moe_spec,
+    )
+
+    fwd_fn = forward_mod._make_sharded_forward_fn(
+        mesh,
+        num_layers=n_lay,
+        group_size=128,
+        log_scale_floor=128000,
+        log_scale_alpha=0.1,
+        situ_beta=2.0,
+        situ_linear_beta=4.0,
+        qk_clip=22.6274,
+        rel_clip_thr=8.0,
+        route_scale=8.0,
+        final_logit_softcapping=30.0,
+        unpadded_vocab_size=500,
+        moe_max_tiles=64,
+        is_prefill=False,
+        global_num_splits=2,
+        logits_mode="all",
+        compute_taps=False,
+    )
+
+    for b in reachable_buckets:
+        q_len = warmup_mod.resolve_draft_k_for_batch(b, max_draft_depth=7) + 1
+        n_tok = b * q_len
+        swa_fused_calls.clear()
+        post_conv_calls.clear()
+        moe_small_calls.clear()
+        moe_vmem_calls.clear()
+        moe_xla_ref_calls.clear()
+
+        _ = fwd_fn.trace(
+            *w_common_specs,
+            gkv_spec,
+            slots_spec,
+            _rep_spec(jnp.int32, b, q_len),
+            _rep_spec(jnp.int32, b, q_len),
+            _rep_spec(jnp.int32, b),
+            _rep_spec(jnp.bool_, b),
+            _rep_spec(jnp.int32, b, 2),
+            _rep_spec(jnp.int32, b),
+            _rep_spec(jnp.int32, b, q_len),
+            _rep_spec(jnp.int32, b, q_len),
+        )
+        assert swa_fused_calls and all(c == (b, q_len) for c in swa_fused_calls), (
+            f"swa_fused_q8_pallas_v3 missed at b={b}, q_len={q_len}: {swa_fused_calls}"
+        )
+        assert post_conv_calls and all(c == (b, q_len) for c in post_conv_calls), (
+            f"post_conv_res_q8_pallas_v3 missed at b={b}, q_len={q_len}: {post_conv_calls}"
+        )
+        assert moe_xla_ref_calls == [], (
+            f"TP4 MoE fell back to XLA ref at b={b}, q_len={q_len} (n_tok={n_tok})!"
+        )
+        if n_tok <= 8:
+            assert moe_small_calls and all(t == n_tok for t in moe_small_calls)
+        else:
+            assert moe_vmem_calls and all(t == n_tok for t in moe_vmem_calls)
+
+
+def test_moe_dispatch_on_both_sides_of_small_batch_threshold(monkeypatch):
     # Verify `moe_tp4_w4a8_pallas_or_xla` threshold boundaries directly (`<= 8` small, `9..256` VMEM K1)
     small_hits: list[int] = []
     vmem_hits: list[int] = []
@@ -707,39 +987,93 @@ def test_permanent_winners_default_on_and_short_prefill_fast_path():
 # ---------------------------------------------------------------------------
 # 10. Native INT8-QK Global Decode & Native INT8 48L Router Invariants
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("dtype", [jnp.int8, jnp.int4])
+def test_decode_routes_supported_kv_pools_to_concurrent_attention(monkeypatch, dtype):
+    from torad_tpu.kernels.attention import dispatch, paged
+
+    selected = object()
+
+    def concurrent(*args, **kwargs):
+        assert args[4].dtype == args[5].dtype == dtype
+        assert kwargs["use_pallas"]
+        return selected
+
+    monkeypatch.setattr(paged, "global_paged_attention_concurrent_v4", concurrent)
+    pool = jax.ShapeDtypeStruct((2, 2, 1024, 128), dtype)
+    scales = jax.ShapeDtypeStruct((2, 2, 8, 1024), jnp.bfloat16)
+    output = dispatch.global_paged_attention_v3(
+        jax.ShapeDtypeStruct((1, 1, 12, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1, 1, 12, dispatch.D_REL), jnp.bfloat16),
+        jnp.zeros(12), jax.ShapeDtypeStruct((dispatch.REL_EXTENT, dispatch.D_REL), jnp.bfloat16),
+        pool, pool, scales, scales, jnp.zeros((1, 2), jnp.int32),
+        jnp.zeros((1, 1), jnp.int32), jnp.ones(1, jnp.int32), use_pallas=True,
+    )
+    assert output is selected
+
+
+@pytest.mark.parametrize(("rows", "expected_width"), [(32, 256), (48, 512)])
+@pytest.mark.parametrize("interpret", [False, True])
+def test_far_launch_selects_int8_chunks_and_interpret_bounds(monkeypatch, rows, expected_width, interpret):
+    from contextlib import nullcontext
+
+    from jax.experimental.pallas import tpu as pltpu
+
+    from torad_tpu.kernels.attention import paged
+
+    widths = []
+    stream = paged._make_page_stream
+
+    def page_stream(pages, width, pipeline, *, int8_qk):
+        assert int8_qk
+        widths.append(width)
+        return stream(pages, width, pipeline, int8_qk=int8_qk)
+
+    def launch(kernel, *, out_shape, compiler_params, **kwargs):
+        assert compiler_params.disable_bounds_checks is (not interpret)
+        return lambda *args: jnp.zeros(out_shape.shape, out_shape.dtype)
+
+    monkeypatch.setattr(paged, "_make_page_stream", page_stream)
+    monkeypatch.setattr(paged.pl, "pallas_call", launch)
+    q = jnp.zeros((2, 1, rows, 128), jnp.bfloat16)
+    page = jax.ShapeDtypeStruct((2, 2, 1024, 128), jnp.int8)
+    scale = jax.ShapeDtypeStruct((2, 2, 8, 1024), jnp.bfloat16)
+    mode = pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()) if interpret else nullcontext()
+    with mode:
+        out = paged._fused_priv_far_and_near_single_qtile(
+            q, q, q, q, q, jnp.zeros((paged.D_REL, 7168), jnp.bfloat16),
+            jnp.zeros((1, rows), jnp.int32), jnp.zeros((1, 8), jnp.int32),
+            jnp.zeros((1, 2), jnp.int32), jnp.zeros((1, 8), jnp.int32),
+            (page, page, scale, scale), scale_log2=1., int8_qk=True,
+        )
+    assert out.shape == q.shape
+    assert widths == [expected_width, expected_width]
+
+
+def test_legacy_checkpoint_without_router_scales_loads(tmp_path):
+    import json
+
+    from tests.test_sharded_checkpoint import _make_synthetic_weights
+    from torad_tpu.models.inkling2_small.loader import sharded_checkpoint as checkpoint
+
+    original, _ = _make_synthetic_weights(include_dspark=False)
+    checkpoint.save_sharded_checkpoint(original, str(tmp_path))
+    manifest_file = tmp_path / checkpoint.MANIFEST_FILENAME
+    manifest = json.loads(manifest_file.read_text())
+    manifest["tensors"] = [t for t in manifest["tensors"] if not t["name"].endswith(".router_w_sc")]
+    manifest_file.write_text(json.dumps(manifest))
+
+    weights, _, _, _ = checkpoint.load_sharded_checkpoint(str(tmp_path), load_dspark=False)
+    for actual, previous in ((weights.swa, original.swa), (weights.glob, original.glob)):
+        assert actual.router_w_sc is None
+        np.testing.assert_array_equal(actual.router_w, previous.router_w)
+
+
 def test_permanent_int8_qk_global_decode_and_native_int8_router():
-    """Lock in zero-flag INT8-QK Stage-2 global decode (`int8` & `int4` KV pools) and native INT8
-    48-layer MoE router (`router_matmul_sigmoid_topk_pallas_v3` + optional `router_w_sc` fields).
-    """
-    from torad_tpu.kernels.attention import dispatch as attn_mod
     from torad_tpu.kernels.attention import paged as g4_mod
     from torad_tpu.kernels.primitives import router as router_mod
-    from torad_tpu.models.inkling2_small.loader.gguf_stream_loader import (
-        StackedGlobalDenseV3,
-        StackedSWADenseV3,
-    )
 
-    # 1. Global concurrent v4 defaults to INT8-QK Stage-2 far decode, with exact BF16 Stage-1 & Near.
-    g4_sig = inspect.signature(g4_mod.global_paged_attention_concurrent_v4).parameters
-    assert g4_sig["use_int8_qk"].default is True
-    g4_src = inspect.getsource(g4_mod)
-    assert "disable_bounds_checks=(not _is_tpu_interpret_active())" in g4_src
-    assert "_FAR_SUB_PAGE_CHUNK if q_pad <= 32 else 512" in g4_src
-
-    # 2. `global_paged_attention_v3` dispatches both `int8` and `int4` pools to `global_attn_concurrent_v4`.
-    attn_src = inspect.getsource(attn_mod.global_paged_attention_v3)
-    assert "k_pages.dtype in (jnp.int8, jnp.int4)" in attn_src
-
-    # 3. Stacked dense weights support optional `router_w_sc` without breaking existing checkpoints.
-    from torad_tpu.models.inkling2_small.loader import sharded_checkpoint as sc_mod
-
-    assert "router_w_sc" in StackedSWADenseV3._fields
-    assert "router_w_sc" in StackedGlobalDenseV3._fields
-    sc_src = inspect.getsource(sc_mod._reconstruct_pytrees)
-    assert 'arrays_by_name.get(f"main.swa.{f}")' in sc_src
-    assert 'arrays_by_name.get(f"main.glob.{f}")' in sc_src
-
-    # 4. Native INT8 router matches BF16 router top-8 experts & weights closely on CPU path.
+    assert inspect.signature(g4_mod.global_paged_attention_concurrent_v4).parameters["use_int8_qk"].default is True
+    # Compare the native INT8 router with its BF16 reference.
     rng = np.random.default_rng(7)
     t_tok, d_dim, e_dim = 16, 256, 128
     x_bf = jnp.asarray(rng.normal(0.0, 0.5, (t_tok, d_dim)), dtype=jnp.bfloat16)

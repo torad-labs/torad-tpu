@@ -34,37 +34,44 @@ from torad_tpu.config.engine import (
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_P,
 )
+from torad_tpu.config.environment import env_int, env_text
 from torad_tpu.config.server import (
-    DEFAULT_COMPILE_CACHE_DIR,
     DEFAULT_HOST,
     DEFAULT_MODEL_ID,
     DEFAULT_PORT,
+    LaunchEnvironment,
     ServerConfig,
-    _env_bool,
 )
-from torad_tpu.config.speculation import DEFAULT_DRAFT_DEPTH
+from torad_tpu.config.speculation import DEFAULT_DRAFT_DEPTH, MAX_FUSED_DRAFT_DEPTH
 
 
-def _env_int(env: Mapping[str, str], name: str, default: int) -> int:
-    raw = env.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    return int(raw.strip())
+class _ServerParser(argparse.ArgumentParser):
+    """Resolve only the environment defaults still needed by the parsed flags."""
 
+    def __init__(self, defaults: LaunchEnvironment, **kwargs):
+        super().__init__(**kwargs)
+        self._defaults_env = defaults
 
-def _env_float(env: Mapping[str, str], name: str, default: float) -> float:
-    raw = env.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    return float(raw.strip())
+    def parse_known_args(self, args=None, namespace=None):
+        ns, extra = super().parse_known_args(args, namespace)
+        if ns.no_dspark:
+            ns.draft_depth = 0
+        elif ns.draft_depth is None:
+            ns.draft_depth = env_int(self._defaults_env.env, "TORAD_TPU_DRAFT_DEPTH", DEFAULT_DRAFT_DEPTH)
+        for name in ("compact_snapshots", "hicache_write_through", "disable_mmproj"):
+            if getattr(ns, name) is None:
+                setattr(ns, name, getattr(self._defaults_env, name))
+        return ns, extra
 
 
 def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.ArgumentParser:
     """Build the configurable CLI parser with `TORAD_TPU_*` environment fallbacks."""
     env = os.environ if environ is None else environ
 
-    parser = argparse.ArgumentParser(
-        prog="torad-tpu-serve",
+    # argparse converts a string default with the option type only when no flag was supplied.
+    defaults = LaunchEnvironment(env)
+    parser = _ServerParser(
+        defaults, prog="torad-tpu-serve",
         description=(
             "Inkling 2 Small continuous-batching HTTP server for 4-chip Cloud TPU v5p-8 "
             "(OpenAI /v1/chat/completions + Anthropic /v1/messages)."
@@ -84,7 +91,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
     parser.add_argument(
         "--port",
         type=int,
-        default=_env_int(env, "TORAD_TPU_PORT", DEFAULT_PORT),
+        default=env_text(env, "TORAD_TPU_PORT") or DEFAULT_PORT,
         help=f"Bind TCP port (env TORAD_TPU_PORT, default {DEFAULT_PORT}).",
     )
     source = parser.add_mutually_exclusive_group()
@@ -112,9 +119,9 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--draft-depth",
         dest="draft_depth",
         type=int,
-        default=_env_int(env, "TORAD_TPU_DRAFT_DEPTH", DEFAULT_DRAFT_DEPTH),
+        default=None,
         help=(
-            f"DSpark speculative draft depth K in [0..15] (0 disables spec dec; "
+            f"DSpark speculative draft depth K in [0..{MAX_FUSED_DRAFT_DEPTH}] (0 disables spec dec; "
             f"env TORAD_TPU_DRAFT_DEPTH, default {DEFAULT_DRAFT_DEPTH})."
         ),
     )
@@ -133,7 +140,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--max-context",
         dest="max_context",
         type=int,
-        default=_env_int(env, "TORAD_TPU_MAX_CONTEXT", DEFAULT_MAX_CONTEXT),
+        default=env_text(env, "TORAD_TPU_MAX_CONTEXT") or DEFAULT_MAX_CONTEXT,
         help=(
             f"Physical maximum context window in tokens (env TORAD_TPU_MAX_CONTEXT, "
             f"default {DEFAULT_MAX_CONTEXT} = 432K with +32K compaction headroom above 400K)."
@@ -143,7 +150,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--advertised-context",
         dest="advertised_context",
         type=int,
-        default=_env_int(env, "TORAD_TPU_ADVERTISED_CONTEXT", 0),
+        default=env_text(env, "TORAD_TPU_ADVERTISED_CONTEXT") or 0,
         help=(
             f"Context window advertised on /v1/models (env TORAD_TPU_ADVERTISED_CONTEXT, "
             f"default 0 = auto {DEFAULT_ADVERTISED_CONTEXT} when --max-context > {DEFAULT_ADVERTISED_CONTEXT})."
@@ -153,14 +160,14 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--max-batch-size",
         dest="max_batch_size",
         type=int,
-        default=_env_int(env, "TORAD_TPU_MAX_BATCH_SIZE", DEFAULT_MAX_BATCH_SIZE),
+        default=env_text(env, "TORAD_TPU_MAX_BATCH_SIZE") or DEFAULT_MAX_BATCH_SIZE,
         help=f"Max concurrent active decoding slots (env TORAD_TPU_MAX_BATCH_SIZE, default {DEFAULT_MAX_BATCH_SIZE}).",
     )
     parser.add_argument(
         "--global-kv-pages",
         dest="global_kv_pages",
         type=int,
-        default=_env_int(env, "TORAD_TPU_GLOBAL_KV_PAGES", ServerConfig.global_kv_pages),
+        default=env_text(env, "TORAD_TPU_GLOBAL_KV_PAGES") or ServerConfig.global_kv_pages,
         help=(
             "1024-token global KV pages per chip; 0 (default) auto-sizes from free TPU HBM3 "
             "(env TORAD_TPU_GLOBAL_KV_PAGES)."
@@ -176,20 +183,20 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--idle-offload-ttl-seconds",
         dest="idle_offload_ttl_s",
         type=float,
-        default=_env_float(env, "TORAD_TPU_IDLE_OFFLOAD_TTL_S", DEFAULT_IDLE_OFFLOAD_TTL_S),
+        default=env_text(env, "TORAD_TPU_IDLE_OFFLOAD_TTL_S") or DEFAULT_IDLE_OFFLOAD_TTL_S,
         help=(
             "Idle seconds in TPU HBM3 before automatically offloading context to Host DDR5 RAM "
-            "(env TORAD_TPU_IDLE_OFFLOAD_TTL_S, default 1800 = 30 min; <=0 disables)."
+            f"(env TORAD_TPU_IDLE_OFFLOAD_TTL_S, default {DEFAULT_IDLE_OFFLOAD_TTL_S:g}; <=0 disables)."
         ),
     )
     parser.add_argument(
         "--host-kv-gb",
         dest="host_kv_gb",
         type=float,
-        default=_env_float(env, "TORAD_TPU_HOST_KV_GB", DEFAULT_HOST_KV_GB),
+        default=env_text(env, "TORAD_TPU_HOST_KV_GB") or DEFAULT_HOST_KV_GB,
         help=(
             "Host DDR5 RAM budget in GiB for Tier-2 offloaded KV pages "
-            "(env TORAD_TPU_HOST_KV_GB, default 224.0, auto-clamped to available RAM; 0 disables)."
+            f"(env TORAD_TPU_HOST_KV_GB, default {DEFAULT_HOST_KV_GB}, auto-clamped to available RAM; 0 disables)."
         ),
     )
     parser.add_argument(
@@ -205,7 +212,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--kv-disk-gb",
         dest="kv_disk_gb",
         type=float,
-        default=_env_float(env, "TORAD_TPU_KV_DISK_GB", DEFAULT_KV_DISK_GB),
+        default=env_text(env, "TORAD_TPU_KV_DISK_GB") or DEFAULT_KV_DISK_GB,
         help=(
             f"Max disk budget in GiB for Tier-3 NVMe KV cache "
             f"(env TORAD_TPU_KV_DISK_GB, default {DEFAULT_KV_DISK_GB})."
@@ -215,7 +222,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--quest-topk-pages",
         dest="quest_topk_pages",
         type=int,
-        default=_env_int(env, "TORAD_TPU_QUEST_TOPK_PAGES", 0),
+        default=env_text(env, "TORAD_TPU_QUEST_TOPK_PAGES") or 0,
         help=(
             "Optional Quest sparse Far-KV top-K 1024-token pages per global layer during decode/verify "
             "(env TORAD_TPU_QUEST_TOPK_PAGES, default 0 = full dense Far-KV)."
@@ -225,7 +232,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--quest-min-context-tokens",
         dest="quest_min_context_tokens",
         type=int,
-        default=_env_int(env, "TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS", DEFAULT_QUEST_MIN_CONTEXT_TOKENS),
+        default=env_text(env, "TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS") or DEFAULT_QUEST_MIN_CONTEXT_TOKENS,
         help=(
             f"Minimum context length in tokens before HiSparse Quest sparse Far-KV activates "
             f"(dense below threshold; env TORAD_TPU_QUEST_MIN_CONTEXT_TOKENS, "
@@ -236,7 +243,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--compact-snapshots",
         dest="compact_snapshots",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool(env, "TORAD_TPU_COMPACT_SNAPSHOTS", DEFAULT_COMPACT_SNAPSHOTS),
+        default=None,
         help=(
             "Compress parked boundary snapshots on Host RAM (saves RAM at the cost of CPU "
             "decompression latency on warm turn resume; env TORAD_TPU_COMPACT_SNAPSHOTS, "
@@ -247,7 +254,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--hicache-write-through",
         dest="hicache_write_through",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool(env, "TORAD_TPU_HICACHE_WRITE_THROUGH", DEFAULT_HICACHE_WRITE_THROUGH),
+        default=None,
         help=(
             "Asynchronously write-through committed KV pages into Tier-2 Host DDR5 HiCache "
             "so evicted sessions resume without cold prefill (env TORAD_TPU_HICACHE_WRITE_THROUGH, "
@@ -267,7 +274,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
     parser.add_argument(
         "--mmproj",
         dest="mmproj",
-        default=env.get("TORAD_MMPROJ_PATH") or env.get("TORAD_TPU_MMPROJ") or None,
+        default=defaults.mmproj,
         help=(
             "Optional path, HTTPS URL, or gs:// URI to Inkling2v mmproj .gguf vision weights "
             "(env TORAD_MMPROJ_PATH; auto-resolves default R2 mmproj unless --no-mmproj is set)."
@@ -277,13 +284,13 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         "--no-mmproj",
         dest="disable_mmproj",
         action="store_true",
-        default=(env.get("TORAD_DISABLE_MMPROJ", "").strip().lower() in ("1", "true", "yes", "on")),
+        default=None,
         help="Disable loading Inkling2v vision projector weights (env TORAD_DISABLE_MMPROJ=1).",
     )
     parser.add_argument(
         "--batch-draft-depths",
         dest="batch_draft_depths",
-        default=env.get("TORAD_TPU_BATCH_DRAFT_DEPTHS") or env.get("TORAD_BATCH_DRAFT_DEPTHS") or None,
+        default=defaults.batch_draft_depths,
         help=(
             "Optional comma-separated batch_bucket:draft_k overrides, e.g. "
             "'1:7,2:7,4:7,8:3,16:3,32:2' (env TORAD_TPU_BATCH_DRAFT_DEPTHS)."
@@ -312,7 +319,7 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
     parser.add_argument("--default-temperature", type=float, default=DEFAULT_TEMPERATURE)
     parser.add_argument("--default-top-p", type=float, default=DEFAULT_TOP_P)
     parser.add_argument(
-        "--compile-cache-dir", default=env.get("TORAD_TPU_COMPILE_CACHE_DIR", DEFAULT_COMPILE_CACHE_DIR),
+        "--compile-cache-dir", default=defaults.compile_cache_dir,
         help="Persistent JAX compilation cache directory; pass 'none' to disable.",
     )
     parser.add_argument("--verify-export", action="store_true",
@@ -335,7 +342,7 @@ def server_config_from_args(ns: argparse.Namespace) -> ServerConfig:
     """Resolve CLI defaults and explicit overrides before opening a model or TPU."""
     checkpoint = ns.checkpoint_url or (ns.checkpoint_from_env if not ns.model else None)
     model = checkpoint or ns.model
-    depth = 0 if ns.no_dspark else ns.draft_depth
+    depth = ns.draft_depth
     return ServerConfig(
         host=ns.host, port=ns.port, model=model, tokenizer=ns.tokenizer,
         sharded_checkpoint=bool(checkpoint),

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from torad_tpu.engine.compilation.coordinator import CompileCoordinator
 from torad_tpu.engine.compilation.shapes import (
     DecodeShape,
     build_tiered_warmup_plan,
@@ -119,7 +120,6 @@ def test_explicit_buckets_are_respected():
 @pytest.fixture
 def tiny_engine():
     """The engine's real AOT/dispatch paths with tiny, donated JAX kernels."""
-    from threading import Lock
 
     import jax
     import jax.numpy as jnp
@@ -143,22 +143,19 @@ def tiny_engine():
     engine.draft_depth = 7
     engine.enable_adaptive_verify = None
     engine.adaptive_min_survival = 0.15
-    engine._dspark_meta_hdr = 25
-    engine._dspark_meta_c_base = 20
     engine.dspark_weights = object()
     engine._w_common = ()
     engine.gkv, engine.slots, engine.dkv, engine._dspark_arrs = (state() for _ in range(4))
     engine._compile_state = jax.tree.map(
         runtime._compile_arg, ((), engine.gkv, engine.slots, engine._dspark_arrs, engine.dkv),
     )
-    engine._compile_lock = Lock()
-    engine._compiles_in_flight = {}
+    engine._compiler = CompileCoordinator()
     engine._plain_decode_compiled = {}
     engine._fused_dspark_compiled = {}
     engine._prefill_compiled = {}
     engine._prefill_commit_compiled = {}
 
-    def get_prefill(is_prefill, b, q, pages, mode, *, use_padded_prefill):
+    def get_prefill(is_prefill, b, q, pages, mode, *, use_padded_prefill, has_vision):
         @jax.jit(donate_argnums=(0, 1), out_shardings=(
             state_sharding, state_sharding,
             *((engine._sharding_rep,) * (2 if mode == "none" else 4)),
@@ -176,8 +173,8 @@ def tiny_engine():
     def commit(dw, dkv, taps, positions, slots, mask, write_phys, write_offs):
         return dkv + jnp.sum(mask, dtype=jnp.int32)
 
-    def get_decode(*args, plain=False, **kwargs):
-        if plain:
+    def get_decode(key):
+        if isinstance(key, runtime.PlainDecodeKey):
             @jax.jit(donate_argnums=(0, 1, 3), out_shardings=(
                 state_sharding, state_sharding, state_sharding,
                 engine._sharding_rep, engine._sharding_rep,
@@ -194,15 +191,13 @@ def tiny_engine():
         ))
         def decode_fused(gkv, slots, dw, dkv, meta, anchor_only):
             step = jnp.sum(meta[:, 3], dtype=jnp.int32)
-            emitted = jnp.broadcast_to(meta[:, 0:1], (meta.shape[0], 8))
+            emitted = jnp.broadcast_to(meta[:, 0:1], (meta.shape[0], key.depth + 1))
             n_acc = jnp.where(anchor_only, jnp.ones((meta.shape[0],), jnp.int32), jnp.full((meta.shape[0],), 2, jnp.int32))
             return gkv + step, slots + step, dkv + step, emitted, n_acc, meta
 
         return decode_fused
 
-    engine._get_fwd_fn = get_prefill
-    engine._get_plain_decode_fn = lambda *a, **kw: get_decode(*a, plain=True, **kw)
-    engine._get_fused_dspark_fn = get_decode
+    engine._programs = SimpleNamespace(prefill=get_prefill, decode=get_decode)
     engine._dspark_commit_fn = commit
     return engine
 
@@ -234,9 +229,8 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
         assert before is after and not before.is_deleted()
 
     with monkeypatch.context() as m:
-        m.setattr(engine, "_get_fwd_fn", unexpected_device_work)
-        m.setattr(engine, "_get_plain_decode_fn", unexpected_device_work)
-        m.setattr(engine, "_get_fused_dspark_fn", unexpected_device_work)
+        m.setattr(engine._programs, "prefill", unexpected_device_work)
+        m.setattr(engine._programs, "decode", unexpected_device_work)
         positions = np.arange(16, dtype=np.int32)[None]
         slot_ids = np.zeros(1, dtype=np.int32)
         valid_mask = np.ones((1, 16), dtype=np.bool_)
@@ -262,6 +256,106 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
         assert engine._plain_decode_compiled == {}
 
 
+@pytest.mark.parametrize("vision_only", [False, True])
+def test_invalid_worker_count_is_rejected_before_any_shape_is_compiled(tiny_engine, vision_only):
+    warm = tiny_engine.warmup_vision_prefill if vision_only else tiny_engine.warmup_shapes
+    with pytest.raises(ValueError, match="warmup compile workers"):
+        warm(max_compile_workers=0, run_dummy_exec=False)
+    assert not tiny_engine._prefill_compiled
+
+
+def test_live_compile_counters_follow_actual_cache_even_after_manifest_warmup(tiny_engine):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from torad_tpu.engine.compilation.manifest import (
+        ABIEnvironmentSpec,
+        WarmupCoverageAuditorV3,
+    )
+
+    abi = ABIEnvironmentSpec("test", 1, "int8", "bf16", False, 7, 2, "a" * 64)
+    auditor = WarmupCoverageAuditorV3(abi, expected_shapes=[])
+    tiny_engine.warmup_auditor = auditor
+    tiny_engine._compiler = CompileCoordinator(auditor)
+    tiny_engine._dspark_commit_fn = SimpleNamespace(lower=lambda: SimpleNamespace(compile=lambda: object()))
+    dispatch = tiny_engine._prefill_commit_program
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first, _ = dispatch(1, 16, (), executor=pool)
+        first.result()
+        dispatch(1, 16, (), executor=pool)
+    assert auditor.coverage_report()["warm_dispatch_hits"] == 0
+    dispatch(1, 16, ())
+    assert auditor.coverage_report()["warm_dispatch_hits"] == 1
+    assert auditor.coverage_report()["unexpected_compile_misses"] == 0
+    # A recorded warm shape is not an executable in a new process.
+    tiny_engine._prefill_commit_compiled.clear()
+    compiled, _ = dispatch(1, 16, ())
+    compiled.result()
+    assert auditor.coverage_report()["unexpected_compile_misses"] == 1
+    dispatch(1, 16, ())
+    assert auditor.coverage_report()["warm_dispatch_hits"] == 2
+
+
+def test_trace_failure_releases_joined_dispatch_and_cache_reader(tiny_engine):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    tracing, release = Event(), Event()
+
+    def fail_lower():
+        tracing.set()
+        release.wait()
+        raise ValueError("could not lower commit")
+
+    tiny_engine._dspark_commit_fn = SimpleNamespace(lower=fail_lower)
+    dispatch = tiny_engine._prefill_commit_program
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        owner = caller.submit(dispatch, 1, 16, ())
+        try:
+            assert tracing.wait(5)
+            joined, second_owner = dispatch(1, 16, ())
+            assert not second_owner
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="could not lower commit"):
+            owner.result()
+        assert joined.done()
+        with pytest.raises(ValueError, match="could not lower commit"):
+            joined.result()
+    with tiny_engine.quiesce_compiles_for_cache_snapshot(timeout_s=0) as idle:
+        assert idle
+
+
+def test_cancelled_warmup_releases_live_waiters_and_snapshot_barrier(tiny_engine):
+    from concurrent.futures import CancelledError, ThreadPoolExecutor
+    from threading import Event
+
+    def executable():
+        return "ready"
+
+    tiny_engine._dspark_commit_fn = SimpleNamespace(lower=lambda: SimpleNamespace(compile=lambda: executable))
+    gate = Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(gate.wait)
+        try:
+            queued, owner = tiny_engine._prefill_commit_program(1, 16, (), executor=pool)
+            joined, second_owner = tiny_engine._prefill_commit_program(1, 16, ())
+            assert owner and not second_owner and tiny_engine.compiling
+            with tiny_engine.quiesce_compiles_for_cache_snapshot(timeout_s=0) as idle:
+                assert not idle
+            pool.shutdown(wait=False, cancel_futures=True)
+        finally:
+            gate.set()
+
+    with tiny_engine.quiesce_compiles_for_cache_snapshot(timeout_s=0) as idle:
+        assert idle and not tiny_engine.compiling
+    for program in (queued, joined):
+        assert program.done()
+        with pytest.raises(CancelledError):
+            program.result()
+    retried, owner = tiny_engine._prefill_commit_program(1, 16, ())
+    assert owner and retried.result()() == "ready"
+
+
 def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_engine, monkeypatch):
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
@@ -270,15 +364,16 @@ def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_
     engine = tiny_engine
     engine.max_context = 16
     engine.max_slots = 16
-    get_fused = engine._get_fused_dspark_fn
+    decode = engine._programs.decode
     held = (2, 12)
     compile_started = {b: Event() for b in held}
     release = {b: Event() for b in held}
     joined = Event()
     compile_counts = Counter()
 
-    def observed_get_fused(batch, *args, stochastic_mode, **kwargs):
-        fn = get_fused(batch, *args, stochastic_mode=stochastic_mode, **kwargs)
+    def observed_decode(key):
+        fn = decode(key)
+        batch, stochastic_mode = key.batch, key.mode
         hold = batch in held and stochastic_mode == "full_vocab"
 
         def lower(*operands):
@@ -297,7 +392,7 @@ def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_
 
         return SimpleNamespace(lower=lower)
 
-    monkeypatch.setattr(engine, "_get_fused_dspark_fn", observed_get_fused)
+    monkeypatch.setattr(engine._programs, "decode", observed_decode)
     decode_program = engine._decode_program
 
     def observed_decode_program(**kwargs):
@@ -383,7 +478,7 @@ class _PageCacheStub:
 
 def _dispatch_engine(*, max_slots, max_context, dspark, prefix_cache):
     """Real warmup, chunk planning and decode dispatch; programs are host fakes."""
-    from threading import Lock, RLock
+    from threading import RLock
 
     import jax
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -394,8 +489,7 @@ def _dispatch_engine(*, max_slots, max_context, dspark, prefix_cache):
     engine.devices = jax.local_devices(backend="cpu")[:1]
     engine._sharding_rep = NamedSharding(Mesh(np.asarray(engine.devices), ("tp",)), P())
     engine._exec_lock = RLock()
-    engine._compile_lock = Lock()
-    engine._compiles_in_flight = {}
+    engine._compiler = CompileCoordinator()
     caches = {
         "prefill": _RecordingCache(), "prefill_commit": _RecordingCache(),
         "plain_decode": _RecordingCache(), "dspark_decode": _RecordingCache(),
@@ -411,7 +505,6 @@ def _dispatch_engine(*, max_slots, max_context, dspark, prefix_cache):
     engine.max_pages_per_seq = -(-max_context // _PAGE)
     engine.PAGE_BUCKETS = (engine.max_pages_per_seq,)
     engine.draft_depth = 7 if dspark else 0
-    engine._verify_q = engine.draft_depth + 1
     engine._init_batch_draft_depths(None)
     engine.enable_adaptive_verify = None
     engine.adaptive_min_survival = 0.15
@@ -483,7 +576,7 @@ def _drive_decode(engine, *, dspark):
         "greedy+nucleus": [(0.0, 1.0), (0.8, 0.9)],
         "all": [(0.0, 0.95), (1.0, 1.0), (0.6, 0.8)],
     }
-    headroom = 2 * engine._verify_q + 2
+    headroom = 2 * (engine.draft_depth + 1) + 2
     lengths = [min(100, engine.max_context - headroom)]
     if engine.max_context >= 3 * _PAGE + headroom:
         lengths.append(3 * _PAGE - 10)  # two shared far pages when the batch shares them
@@ -610,7 +703,7 @@ def test_after_warmup_dispatch_compiles_nothing_and_reaches_every_warmed_program
         program = cache[key] = _fake_program(names[id(cache)], key)
         return program, True
 
-    engine._compile_once = compile_once
+    engine._compiler.compile_once = compile_once
     summary = engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)
     warmed = {name: set(cache) for name, cache in caches.items()}
     assert summary["compiled"] == sum(map(len, warmed.values()))
@@ -636,7 +729,7 @@ def test_before_background_warmup_ends_b1_prefill_pads_up_to_an_essential_progra
         program = cache[key] = _fake_program(names[id(cache)], key)
         return program, True
 
-    engine._compile_once = compile_once
+    engine._compiler.compile_once = compile_once
     engine.warmup_shapes(tier="essential", run_dummy_exec=False, max_compile_workers=1)
 
     for total in (n for n in (1, 17, 300, 1000, 1500, 2049, 5000) if n <= max_context):
@@ -673,7 +766,7 @@ def test_before_background_warmup_ends_all_live_decode_and_prefill_compile_nothi
         program = cache[key] = _fake_program(names[id(cache)], key)
         return program, True
 
-    engine._compile_once = compile_once
+    engine._compiler.compile_once = compile_once
     engine.warmup_shapes(tier="essential", run_dummy_exec=False, max_compile_workers=1)
 
     serving = True
@@ -734,17 +827,36 @@ def test_before_background_warmup_ends_all_live_decode_and_prefill_compile_nothi
     assert compiled_while_serving == []
 
 
+def test_draft_sweep_reuses_only_programs_with_matching_verify_width(tiny_engine):
+    from benchmarks.bench_batch_draft_depths_v3 import set_engine_draft_depth_inplace
+    from torad_tpu.engine.pipeline import dspark_meta_layout
+
+    engine = tiny_engine
+    engine.max_context, engine.max_slots = 16, 1
+    # The configured maximum is seven but the initial bucket was warmed at four.
+    engine._init_batch_draft_depths({1: 4})
+    engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)
+    for depth in (2, 7, 4):
+        set_engine_draft_depth_inplace(engine, depth)
+        width = dspark_meta_layout(depth + 1)[1] + 2
+        meta, = engine._put_replicated(np.zeros((1, width), dtype=np.int32))
+        tokens, _, next_meta = engine._dispatch_dspark_meta(1, 2, "full_vocab", meta)
+        assert tokens.shape == (1, depth + 1)
+        assert next_meta.shape == (1, width)
+    assert engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)["compiled"] == 0
+
+
 def test_adaptive_verify_defaults_off_even_on_large_batches(tiny_engine):
     engine = tiny_engine
     engine.max_context = 16  # one prefill width
     engine.max_slots = 8  # decode buckets 1, 2, 4 and 8
-    fused = engine._fused_dspark_compiled  # keys: (batch, pages, mode, adaptive, shared)
+    fused = engine._fused_dspark_compiled
 
     engine.enable_adaptive_verify = None
     engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)
-    assert {(key[0], key[3]) for key in fused} == {(b, False) for b in (1, 2, 4, 8)}
+    assert {(key.batch, key.adaptive) for key in fused} == {(b, False) for b in (1, 2, 4, 8)}
 
     unset = set(fused)
     engine.enable_adaptive_verify = True
     engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)
-    assert {(key[0], key[3]) for key in set(fused) - unset} == {(b, True) for b in (1, 2, 4, 8)}
+    assert {(key.batch, key.adaptive) for key in set(fused) - unset} == {(b, True) for b in (1, 2, 4, 8)}

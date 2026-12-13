@@ -364,7 +364,7 @@ def test_default_app_watchdog_starts_only_with_lifespan(running_scheduler, monke
 
 
 @pytest.mark.parametrize("enter_lifespan", [True, False], ids=["serving", "uvicorn-error"])
-def test_gguf_server_starts_and_stops_watchdog(server, monkeypatch, enter_lifespan):
+def test_gguf_watchdog_runs_only_during_http_lifespan(server, monkeypatch, enter_lifespan):
     monkeypatch.setenv("TORAD_TPU_WATCHDOG_ENABLED", "1")
     monkeypatch.setenv("TORAD_TPU_STAGED_WARMUP", "0")
     run, _, _ = server
@@ -374,10 +374,11 @@ def test_gguf_server_starts_and_stops_watchdog(server, monkeypatch, enter_lifesp
     def run_uvicorn(app, **_kwargs):
         watchdog = app.state.hang_watchdog
         watchdogs.append(watchdog)
-        assert watchdog.running
+        assert not watchdog.running
         if not enter_lifespan:
             raise RuntimeError("uvicorn failed before lifespan")
         with TestClient(app) as client:
+            assert watchdog.running
             assert client.get("/health").json()["watchdog_healthy"] is True
             assert client.get("/metrics").json()["hang_watchdog"]["running"] is True
         assert not watchdog.running

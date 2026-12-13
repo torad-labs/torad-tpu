@@ -381,7 +381,7 @@ def test_w3a8_cold_tile_budget_never_drops_routes_and_skips_all_hot() -> None:
 
 def test_rank3_per_expert_hessians_follow_source_expert_ids_and_shared_gram_factored_once(monkeypatch) -> None:
     """Verify rank-3 Hessians gather by source expert IDs (#22) and shared 2D Grams factor once (#26)."""
-    import torad_tpu.kernels.moe.mixed as mod
+    import torad_tpu.kernels.quantization.mixed_moe as mod
 
     rng = np.random.default_rng(411)
     num_layers, n_exp, k_dim, i_loc, g_w4 = 3, 6, 128, 128, 64

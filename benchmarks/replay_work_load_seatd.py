@@ -1,26 +1,8 @@
 #!/usr/bin/env python3
-"""Replay work's live TPU serving workload on real Claude Code sessions via seatd.
+"""Run real, read-only Claude Code coding sessions on long Inkling contexts.
 
-Reproduces the concurrent workload captured in `perf-snapshot-2026-12-01.zip`
-(hot 250K rapid-fire tool loops, parked 220K continuation, cold 8.6K prompt,
-68K/50K long coding completions, warm 9K turns, and heavy cold prefill) using
-real Claude Code seats connected through Splice's door to `127.0.0.1:8104`,
-while continuously scraping `/metrics` & `/health` to expose any kernel,
-scheduler, prefill, decode, or host-CPU bottleneck.
-
-Usage:
-  # Validate corpus, transcript seeding, snapshot parsing, and seatd plan (no TPU needed)
-  python3 benchmarks/replay_work_load_seatd.py --dry-run
-
-  # Fast 2-minute sanity replay on live :8104
-  python3 benchmarks/replay_work_load_seatd.py --mode quick
-
-  # Full work-scale 250K concurrent replay on live :8104
-  python3 benchmarks/replay_work_load_seatd.py --mode full \
-    --snapshot /home/marcos/Downloads/perf-snapshot-2026-12-01.zip
-
-  # 16-lane high-effort real multi-turn + 110K-200K cold-fork soak with 0.5s freeze catcher
-  python3 benchmarks/replay_work_load_seatd.py --mode soak16 --soak-minutes 20 --concurrency 16
+Only the interactive client generates traffic. History comes from repository
+source, sized with the local Inkling tokenizer before any seat starts.
 """
 
 from __future__ import annotations
@@ -58,13 +40,14 @@ import zlib
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO_ROOT / "src"), str(REPO_ROOT)]
 
-from benchmarks.claude_code_workload import stdlib_chunks
+from benchmarks.claude_code_workload import stdlib_chunks as stdlib_chunks
 
 DEFAULT_SERVER_URL = "http://127.0.0.1:8104"
 DEFAULT_SPLICE_MODEL = "claude-inkling-tpu--Inkling-2-Small-abliterated-W4A8-TPU"
 DEFAULT_WORK_LABEL = "tpu-work-replay"
 DEFAULT_SEAT_GROUP = ""
-DEFAULT_SNAPSHOT_PATH = Path.home() / "Downloads" / "perf-snapshot-2026-12-01.zip"
+MIN_INPUT_TOKENS = 200_000
+HISTORY_TOKENS = 220_000
 CLAUDE_VERSION_TAG = "2.1.334"
 ALLOWED_READONLY_TOOLS = "Read,Grep,Glob"
 DISALLOWED_MUTATING_TOOLS = "Edit,MultiEdit,Write,NotebookEdit,Bash,WebFetch,WebSearch,Task,Agent"
@@ -78,8 +61,7 @@ SOAK16_DISALLOWED_TOOLS = (
     "Bash(git push:*),Bash(git commit:*),Bash(git reset:*),Bash(git stash:*),"
     "Bash(gh:*),Bash(curl:*),Bash(rm:*),Bash(gcloud:*),Bash(ssh:*)"
 )
-# Match splice.toml [providers.inkling-tpu] context_window so 250K lanes are not auto-compacted at 200K.
-TARGET_CONTEXT_WINDOW_TOKENS = 294_912
+TARGET_CONTEXT_WINDOW_TOKENS = 409_600
 # Claude Code's base system prompt + tool definitions contribute ~16-18K tokens.
 CLAUDE_CODE_OVERHEAD_TOKENS = 17_000
 CHARS_PER_TOKEN_EST = 3.7
@@ -111,7 +93,7 @@ class WorkBaseline:
 class LaneSpec:
     name: str
     seat_name: str
-    role: str  # "hot_burst" | "parked_victim" | "cold_victim" | "mid_decode" | "long_decode" | "warm_short" | "cold_heavy" | "disconnect"
+    role: str
     target_total_tokens: int
     seeded_history_tokens: int
     start_delay_s: float
@@ -134,6 +116,7 @@ class TurnMetric:
     reply_chars: int = 0
     error: str = ""
     reply_preview: str = ""
+    completed_reads: int = 0
 
 
 @dataclass
@@ -299,74 +282,19 @@ def parse_work_snapshot(snapshot_path: Path | None) -> WorkBaseline:
 
 
 def build_lane_specs(
-    mode: str,
-    *,
-    seat_prefix: str = "torad-tpu-replay",
-    hot_turns: int | None = None,
-    with_disconnect: bool = False,
-    with_cold_heavy: bool = True,
-    concurrency: int = 16,
+    *, seat_prefix: str = "torad-tpu-replay", concurrency: int = 1, turns: int = 4,
 ) -> list[LaneSpec]:
-    """Construct concurrent Claude Code lanes mirroring work's gateway-last20.csv or soak16."""
-    if mode == "soak16":
-        return build_soak16_lane_specs(concurrency=concurrency, seat_prefix=seat_prefix)
-    if mode == "chaos":
-        # Real-world messy chaos scenario:
-        #   - 3 steady sessions already generating smoothly (turns 1..4)
-        #   - 4 simultaneous compactions burst at t=+12s (2 warm 200K + 2 cold 185K)
-        #   - 1 cold 200K-deep resumed session slams in at t=+14s (NEVER pre-warmed!)
-        #   - 5 simultaneous subagents spawn together at t=+16s (shared ~74K system prompt + distinct tasks)
-        specs = [
-            # 3 steady generating sessions (warmed in Phase 1, keep generating through chaos)
-            LaneSpec("steady-1", f"{seat_prefix}-steady-1", "steady_gen", 115_000, 41_000, 0.0, hot_turns or 4, 1.0, warmup_needed=True, expected_output_hint="medium"),
-            LaneSpec("steady-2", f"{seat_prefix}-steady-2", "steady_gen", 120_000, 46_000, 0.5, hot_turns or 4, 1.0, warmup_needed=True, expected_output_hint="medium"),
-            LaneSpec("steady-3", f"{seat_prefix}-steady-3", "steady_gen", 110_000, 36_000, 1.0, hot_turns or 4, 1.0, warmup_needed=True, expected_output_hint="medium"),
-            # 4 simultaneous compactions (2 warm + 2 cold deep contexts)
-            LaneSpec("compact-1", f"{seat_prefix}-compact-1", "compaction", 205_000, 131_000, 12.0, 1, 0.0, warmup_needed=True, expected_output_hint="long"),
-            LaneSpec("compact-2", f"{seat_prefix}-compact-2", "compaction", 195_000, 121_000, 12.0, 1, 0.0, warmup_needed=True, expected_output_hint="long"),
-            LaneSpec("compact-3", f"{seat_prefix}-compact-3", "compaction", 185_000, 111_000, 12.2, 1, 0.0, warmup_needed=False, expected_output_hint="long"),
-            LaneSpec("compact-4", f"{seat_prefix}-compact-4", "compaction", 180_000, 106_000, 12.4, 1, 0.0, warmup_needed=False, expected_output_hint="long"),
-            # 1 cold 200K-deep resumed session (NEVER pre-warmed -> ~148K uncached conversation history / ~220K total!)
-            LaneSpec("resume-200k-cold", f"{seat_prefix}-resume-200k-cold", "cold_resume_200k", 220_000, 148_000, 14.0, 1, 0.0, warmup_needed=False, expected_output_hint="medium"),
-            # 5 simultaneous subagents bursting together (cold seats sharing ~74K system prompt + distinct slices)
-            LaneSpec("subagent-1", f"{seat_prefix}-subagent-1", "subagent", 80_000, 0, 16.0, 1, 0.0, inline_prompt_tokens=4_500, warmup_needed=False, expected_output_hint="short"),
-            LaneSpec("subagent-2", f"{seat_prefix}-subagent-2", "subagent", 80_000, 0, 16.0, 1, 0.0, inline_prompt_tokens=4_500, warmup_needed=False, expected_output_hint="short"),
-            LaneSpec("subagent-3", f"{seat_prefix}-subagent-3", "subagent", 80_000, 0, 16.0, 1, 0.0, inline_prompt_tokens=4_500, warmup_needed=False, expected_output_hint="short"),
-            LaneSpec("subagent-4", f"{seat_prefix}-subagent-4", "subagent", 80_000, 0, 16.0, 1, 0.0, inline_prompt_tokens=4_500, warmup_needed=False, expected_output_hint="short"),
-            LaneSpec("subagent-5", f"{seat_prefix}-subagent-5", "subagent", 80_000, 0, 16.0, 1, 0.0, inline_prompt_tokens=4_500, warmup_needed=False, expected_output_hint="short"),
-        ]
-    elif mode == "quick":
-        specs = [
-            LaneSpec("hot-100k", f"{seat_prefix}-hot-100k", "hot_burst", 96_000, 22_000, 0.0, hot_turns or 4, 1.0, warmup_needed=True, expected_output_hint="short"),
-            LaneSpec("parked-90k", f"{seat_prefix}-parked-90k", "parked_victim", 90_000, 16_000, 3.0, 1, 0.0, inline_prompt_tokens=1_500, warmup_needed=True, expected_output_hint="medium"),
-            LaneSpec("mid-82k", f"{seat_prefix}-mid-82k", "mid_decode", 82_000, 8_000, 0.5, 2, 1.0, warmup_needed=True, expected_output_hint="medium"),
-            LaneSpec("mid-78k", f"{seat_prefix}-mid-78k", "long_decode", 78_000, 4_000, 1.0, 1, 0.0, warmup_needed=True, expected_output_hint="long"),
-            LaneSpec("cold-9k", f"{seat_prefix}-cold-9k", "cold_victim", 83_000, 0, 4.0, 1, 0.0, inline_prompt_tokens=8_600, warmup_needed=False, expected_output_hint="short"),
-        ]
-        if with_cold_heavy:
-            specs.append(
-                LaneSpec("cold-heavy", f"{seat_prefix}-cold-heavy", "cold_heavy", 92_000, 0, 6.0, 1, 0.0, inline_prompt_tokens=18_000, warmup_needed=False, expected_output_hint="short")
-            )
-    else:
-        # Calibrated to real Claude Code (~74K base prompt + repo/skill reminders):
-        # 176K seeded -> ~250K hot burst, 144K seeded -> ~220K parked victim (matching work's gateway-last20.csv).
-        specs = [
-            LaneSpec("hot-250k", f"{seat_prefix}-hot-250k", "hot_burst", 250_000, 176_000, 0.0, hot_turns or 8, 1.5, warmup_needed=True, expected_output_hint="short"),
-            LaneSpec("parked-220k", f"{seat_prefix}-parked-220k", "parked_victim", 220_000, 144_000, 4.0, 1, 0.0, inline_prompt_tokens=1_850, warmup_needed=True, expected_output_hint="medium"),
-            LaneSpec("mid-110k", f"{seat_prefix}-mid-110k", "mid_decode", 110_000, 36_000, 0.5, 2, 1.5, warmup_needed=True, expected_output_hint="medium"),
-            LaneSpec("mid-95k", f"{seat_prefix}-mid-95k", "long_decode", 95_000, 21_000, 1.0, 1, 0.0, warmup_needed=True, expected_output_hint="long"),
-            LaneSpec("warm-75k", f"{seat_prefix}-warm-75k", "warm_short", 75_000, 2_000, 2.0, 2, 2.0, warmup_needed=True, expected_output_hint="short"),
-            LaneSpec("cold-9k", f"{seat_prefix}-cold-9k", "cold_victim", 83_000, 0, 5.0, 1, 0.0, inline_prompt_tokens=8_650, warmup_needed=False, expected_output_hint="short"),
-        ]
-        if with_cold_heavy:
-            specs.append(
-                LaneSpec("cold-heavy", f"{seat_prefix}-cold-heavy", "cold_heavy", 112_000, 0, 9.0, 1, 0.0, inline_prompt_tokens=38_000, warmup_needed=False, expected_output_hint="short")
-            )
-    if with_disconnect:
-        specs.append(
-            LaneSpec("disconnect", f"{seat_prefix}-disconnect", "disconnect", 22_000, 0, 7.0, 1, 0.0, inline_prompt_tokens=4_000, warmup_needed=False, interrupt_after_s=4.5, expected_output_hint="long")
+    """Every seat starts with long history, without relying on client prompt overhead."""
+    if not 1 <= concurrency <= 32 or turns < 2:
+        raise ValueError("Use 1–32 real sessions and at least two coding turns per session")
+    return [
+        LaneSpec(
+            name=f"coding-{i}", seat_name=f"{seat_prefix}-{i}", role="coding",
+            target_total_tokens=MIN_INPUT_TOKENS, seeded_history_tokens=HISTORY_TOKENS,
+            start_delay_s=0.0, turns=turns, inter_turn_pause_s=1.0,
         )
-    return specs
+        for i in range(1, concurrency + 1)
+    ]
 
 
 def prepare_sandbox_corpus(sandbox_dir: Path, chunks: list[tuple[str, str]]) -> dict[str, Any]:
@@ -604,7 +532,7 @@ def build_seatd_commands(
     `--strict-mcp-config`, grants read-only access to the sandbox corpus via
     `--add-dir` + `--allowedTools Read,Grep,Glob` (or full isolated clone tools in
     `soak16`), and sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to match splice.toml's
-    294,912-token window.
+    409,600-token window.
     """
     env_ctx = f"CLAUDE_CODE_MAX_CONTEXT_TOKENS={TARGET_CONTEXT_WINDOW_TOKENS}"
     provider = _resolve_direct_claude_binary() if direct_endpoint else "claude"
@@ -1015,19 +943,6 @@ class LiveMetricsPoller:
             self._stop.wait(max(0.05, self.interval_s - spent))
 
 
-def _confirm_startup_dialog_if_present(seat_name: str, screen: str) -> bool:
-    """Confirm Claude Code's folder-trust or startup modal if visible on screen."""
-    for affirmative in ("Yes, I trust this folder", "Yes, I accept"):
-        if affirmative not in screen:
-            continue
-        lines = screen.splitlines()
-        selected_yes = any(("❯" in ln or ">" in ln) and affirmative in ln for ln in lines)
-        keys = ["Enter"] if selected_yes else ["Down", "Enter"]
-        _run_cmd(["seatd", "send-keys", seat_name, *keys], timeout=10.0)
-        return True
-    return False
-
-
 def _sleep_cancelable(seconds: float, cancel_event: threading.Event | None) -> bool:
     """Sleep up to `seconds`; return True if cancelled."""
     if cancel_event is not None:
@@ -1044,7 +959,6 @@ def _wait_seat_ready(
 ) -> tuple[bool, str]:
     """Wait for a freshly started Claude Code seat to clear startup dialogs and become idle."""
     deadline = time.monotonic() + float(timeout_s)
-    last_confirm = 0.0
     last_state = "unknown"
     last_screen_tail = ""
     while time.monotonic() < deadline:
@@ -1068,12 +982,7 @@ def _wait_seat_ready(
         last_screen_tail = " | ".join(non_empty[-3:]) if non_empty else ""
 
         if "Yes, I trust this folder" in screen or "Yes, I accept" in screen:
-            if time.monotonic() - last_confirm >= 2.0:
-                if _confirm_startup_dialog_if_present(seat_name, screen):
-                    last_confirm = time.monotonic()
-            if _sleep_cancelable(0.8, cancel_event):
-                return False, "cancelled"
-            continue
+            return False, "Claude Code requires user approval; use an already trusted checkout"
 
         if state in ("idle", "waiting") and non_empty:
             return True, state
@@ -1514,7 +1423,9 @@ def _send_turn_and_wait(
     )
 
 
-def parse_transcript_stats(transcript_path: Path, *, after_iso: str) -> dict[str, Any]:
+def parse_transcript_stats(
+    transcript_path: Path, *, after_iso: str, turn_marker: str | None = None,
+) -> dict[str, Any]:
     """Read deduplicated live API usages, unique tool calls, and failed tool results.
 
     Claude Code writes multiple JSONL rows with the same `message.id` (e.g. split
@@ -1524,6 +1435,7 @@ def parse_transcript_stats(transcript_path: Path, *, after_iso: str) -> dict[str
     if not transcript_path.is_file():
         return {
             "usages": [],
+            "completed_reads": 0,
             "tool_calls": 0,
             "read_tool_calls": 0,
             "edit_or_write_calls": 0,
@@ -1551,6 +1463,8 @@ def parse_transcript_stats(transcript_path: Path, *, after_iso: str) -> dict[str
     assistant_texts_by_mid: dict[str, str] = {}
     http_error_rows = 0
     failed_tool_ids: set[str] = set()
+    successful_reads: set[str] = set()
+    in_turn = turn_marker is None
     observed_models: set[str] = set()
     compact_boundaries = 0
     compact_pre_tokens = 0
@@ -1564,6 +1478,11 @@ def parse_transcript_stats(transcript_path: Path, *, after_iso: str) -> dict[str
         if ts < after_iso:
             continue
         rec_type = obj.get("type")
+        if not in_turn:
+            body = obj.get("message")
+            if rec_type == "user" and isinstance(body, dict):
+                in_turn = bool(turn_marker and turn_marker in _extract_content_text(body.get("content")))
+            continue
         if rec_type in ("error", "api_error"):
             http_error_rows += 1
             continue
@@ -1585,9 +1504,13 @@ def parse_transcript_stats(transcript_path: Path, *, after_iso: str) -> dict[str
             content = msg.get("content")
             if isinstance(content, list):
                 for blk_idx, blk in enumerate(content):
-                    if isinstance(blk, dict) and blk.get("type") == "tool_result" and blk.get("is_error") is True:
-                        tid = str(blk.get("tool_use_id") or f"err_{row_idx}_{blk_idx}")
-                        failed_tool_ids.add(tid)
+                    if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                        continue
+                    tid = str(blk.get("tool_use_id") or "")
+                    if blk.get("is_error"):
+                        failed_tool_ids.add(tid or f"err_{row_idx}_{blk_idx}")
+                    elif tid and tool_names_by_id.get(tid) == "Read" and _extract_content_text(blk.get("content")).strip():
+                        successful_reads.add(tid)
             continue
         if rec_type != "assistant":
             continue
@@ -1692,6 +1615,7 @@ def parse_transcript_stats(transcript_path: Path, *, after_iso: str) -> dict[str
     total_output_tokens = sum(u["output_tokens"] for u in usages)
     return {
         "usages": usages,
+        "completed_reads": len(successful_reads - failed_tool_ids),
         "tool_calls": len(tool_names_by_id),
         "read_tool_calls": read_calls,
         "edit_or_write_calls": edit_or_write_calls,
@@ -1720,83 +1644,15 @@ def parse_transcript_usage(transcript_path: Path, *, after_iso: str) -> tuple[li
     return stats["usages"], stats["tool_calls"]
 
 
-def _prompt_for_lane(
-    spec: LaneSpec,
-    turn_idx: int,
-    corpus: dict[str, Any],
-    lane_seed: int,
-) -> str:
-    """Build a concise user prompt (<1000 chars) that drives real Claude Code Read calls."""
-    small_files: list[Path] = corpus["small_files"]
-    target_file = small_files[(lane_seed + turn_idx) % len(small_files)]
-    if spec.role == "steady_gen":
-        return (
-            f"Use Read on {target_file} (offset 1, limit 80), then write a ~300-word analysis of its "
-            f"control flow, error handling, and edge cases. Turn {turn_idx + 1}."
-        )
-    if spec.role == "compaction":
-        return (
-            "/compact Focus on audited modules, key invariants found, open risks, and next exact steps."
-        )
-    if spec.role == "cold_resume_200k":
-        return (
-            f"Resuming this cold 200K-deep session: call Read on {target_file} (offset 1, limit 60) "
-            f"and reconcile what you just read with the earliest modules in our prior history in ~250 words."
-        )
-    if spec.role == "subagent":
-        parts = corpus["cold_heavy_parts"]
-        sub_file = parts[lane_seed % len(parts)]
-        return (
-            f"Subagent task #{lane_seed}: call Read on {sub_file} (offset 1, limit 600) and report "
-            f"the 3 highest-risk failure modes in ~120 words."
-        )
-    if spec.role == "hot_burst":
-        return (
-            f"Use the Read tool on {target_file} (offset 1, limit 40). "
-            f"Then reply in 2 short sentences (40-70 words) naming one function or class in that file "
-            f"and one edge case it handles. Turn {turn_idx + 1}."
-        )
-    if spec.role == "parked_victim":
-        parked_diff: Path = corpus["parked_diff"]
-        return (
-            f"Use Read on {parked_diff} to inspect this fresh ~{spec.inline_prompt_tokens}-token diff "
-            f"against the codebase history you already read, and also check {target_file} (limit 30). "
-            f"Write a ~450-word structured review with 4 concrete findings."
-        )
-    if spec.role == "cold_victim":
-        cold_9k: Path = corpus["cold_9k"]
-        return (
-            f"Cold session audit (~{spec.inline_prompt_tokens} tokens): call Read on the entire file "
-            f"{cold_9k} (offset 1, limit 2000). After reading it, answer in ~120 words with the 3 most "
-            f"important invariants across the modules inside."
-        )
-    if spec.role == "cold_heavy":
-        parts: list[Path] = corpus["cold_heavy_parts"]
-        selected = parts[:2] if spec.inline_prompt_tokens <= 20_000 else parts
-        file_list = ", ".join(str(p) for p in selected)
-        return (
-            f"Heavy cold prefill audit (~{spec.inline_prompt_tokens} tokens): in ONE parallel tool turn, "
-            f"call Read (offset 1, limit 2000) on ALL of these files: {file_list}. "
-            f"Then summarize the shared architectural patterns across them in ~150 words."
-        )
-    if spec.role == "long_decode":
-        return (
-            f"Use Read on {target_file}, then write a thorough ~900-word technical design critique covering "
-            f"concurrency, error propagation, edge cases, and a concrete pytest plan. Do not truncate."
-        )
-    if spec.role == "mid_decode":
-        return (
-            f"Use Read on {target_file}, then write a ~400-word analysis of state transitions and "
-            f"failure modes (turn {turn_idx + 1})."
-        )
-    if spec.role == "disconnect":
-        return (
-            "Without calling any tools, write a detailed 1500-word technical deep-dive on "
-            "Python asyncio event loops, task cancellation, and backpressure. Start immediately."
-        )
+def coding_prompt(spec: LaneSpec, turn: int) -> str:
+    """Ask for real source inspection, not a canned response or generated padding."""
+    files = REAL_SOAK16_SOURCE_FILES
+    index = (int(spec.name.rsplit("-", 1)[1]) - 1 + turn) % len(files)
     return (
-        f"Use Read on {target_file} (offset 1, limit 30) and summarize its purpose in ~100 words "
-        f"(turn {turn_idx + 1})."
+        f"Use Read to inspect {files[index]} in this checkout. Trace one concrete failure "
+        "path across its callers. Cite file and line numbers, explain the effect on a "
+        "running coding session, and propose a fix or explain why none is needed. "
+        "Relate this to the earlier review. Do not modify files or run commands."
     )
 
 
@@ -1852,7 +1708,14 @@ def _evaluate_workload_fidelity(
             issues.append(f"{lr.name}: completed {ok_storm_turns}/{min_turns} storm turns")
         if lr.failed_tool_results > 0:
             issues.append(f"{lr.name}: {lr.failed_tool_results} failed tool_result(s)")
-        if lr.role in ("hot_burst", "parked_victim"):
+        if lr.role == "coding":
+            if lr.min_prompt_tokens < MIN_INPUT_TOKENS or len(lr.transcript_usage) < min_turns:
+                issues.append(f"{lr.name}: missing or undersized input (minimum {lr.min_prompt_tokens:,})")
+            if lr.compact_boundaries or lr.http_4xx_5xx_errors:
+                issues.append(f"{lr.name}: context compacted or API error")
+            if any(turn.completed_reads < 1 for turn in lr.storm_turns) or lr.total_output_tokens <= 0:
+                issues.append(f"{lr.name}: each coding turn needs its own successful Read and output")
+        elif lr.role in ("hot_burst", "parked_victim"):
             has_seeded_lanes = True
             min_reads = max(1, lr.expected_turns) if (lr.role == "hot_burst" and lr.expected_turns > 0) else 1
             if lr.read_tool_calls < min_reads:
@@ -1993,6 +1856,19 @@ def evaluate_scorecard(
     d_pc_hits = max(0, int(end_pc.get("hits", 0) or 0) - int(start_pc.get("hits", 0) or 0)) if (start_valid and end_valid) else 0
     d_pc_matched = max(0, int(end_pc.get("matched_tokens", 0) or 0) - int(start_pc.get("matched_tokens", 0) or 0)) if (start_valid and end_valid) else 0
 
+    # The cache counts candidate matches even when the executor rejects the snapshot.
+    # Only the completed-request ledger knows how many tokens were actually reused.
+    live_coding = any(lr.role == "coding" for lr in lane_results)
+    before = start_metrics.get("prompt_cache_savings") or {}
+    after = end_metrics.get("prompt_cache_savings") or {}
+
+    def completed_delta(key: str) -> int:
+        if not isinstance(before.get(key), int) or not isinstance(after.get(key), int):
+            return 0
+        return max(0, after[key] - before[key])
+
+    completed_input = completed_delta("total_prompt_tokens")
+    completed_reuse = completed_delta("cached_read_tokens")
     eff_s = max(1.0, float(storm_elapsed_s))
     slo = end_metrics.get("slo") or {}
     tkv = end_pc.get("tiered_kv") or {}
@@ -2082,7 +1958,7 @@ def evaluate_scorecard(
         and failed_scrapes == 0
         and has_slo_data
         and d_decode > 0
-        and d_prefill > 0
+        and (completed_input > 0 if live_coding else d_prefill > 0)
     )
 
     has_cold_lane = any(lr.role == "cold_victim" for lr in lane_results)
@@ -2126,7 +2002,7 @@ def evaluate_scorecard(
     else:
         cold_ok = telemetry_ok and cold_ttft_max < 25_000.0
         cold_actual = f"cold_max={cold_ttft_max:.0f} ms"
-        cold_target = f"< 25,000 ms (work={baseline.cold_9k_ttft_ms:.0f} ms)"
+        cold_target = "< 25,000 ms"
 
     wd_healthy = end_valid and bool(hw.get("healthy", False))
     nc_healthy = end_valid and bool(nc.get("healthy", False)) and int(nc.get("live_nan_events", 0) or 0) == 0
@@ -2246,12 +2122,14 @@ def evaluate_scorecard(
 
     # Correlate seats' observed token/request volume with the polled TPU server's counters.
     seat_out_tokens = sum(lr.total_output_tokens for lr in lane_results if lr.role != "disconnect")
-    seat_uncached_in = sum(
-        lr.total_uncached_input_tokens
-        + (lr.compact_pre_tokens if (lr.role == "compaction" and not lr.warmup_turns and lr.total_uncached_input_tokens == 0) else 0)
-        for lr in lane_results
-        if lr.role != "disconnect"
+    # Streaming can report the whole prompt as input_tokens, without a cache breakdown.
+    # Compare logical input with logical coverage, not just the physical prefill suffix.
+    seat_input = sum(
+        int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+        + int(u.get("cache_creation_input_tokens") or 0)
+        for lr in lane_results if lr.role != "disconnect" for u in lr.transcript_usage
     )
+    covered_input = completed_input if live_coding else d_prefill
     seat_api_calls = sum(
         len(lr.transcript_usage) + (lr.compact_boundaries if not lr.transcript_usage else 0)
         for lr in lane_results
@@ -2278,8 +2156,13 @@ def evaluate_scorecard(
             corr_issues.append(f"model mismatch: server={srv_model!r} vs seats={seat_models}")
     if seat_out_tokens > 0 and d_decode < int(0.75 * seat_out_tokens):
         corr_issues.append(f"srv d_decode={d_decode:,} < 0.75*seat_out={seat_out_tokens:,}")
-    if seat_uncached_in > 0 and d_prefill < int(0.50 * seat_uncached_in):
-        corr_issues.append(f"srv d_prefill={d_prefill:,} < 0.50*seat_uncached={seat_uncached_in:,}")
+    if live_coding:
+        if completed_reuse == 0:
+            corr_issues.append("no confirmed prefix reuse on completed requests")
+        if not seat_input or covered_input != seat_input:
+            corr_issues.append(f"completed prompt tokens={covered_input:,} vs client input={seat_input:,}")
+    elif covered_input < int(0.5 * sum(lr.total_uncached_input_tokens for lr in lane_results)):
+        corr_issues.append("server prefill below observed uncached input")
     if d_requests is not None and seat_api_calls > 0 and d_requests < seat_api_calls:
         corr_issues.append(f"srv d_requests={d_requests} < seat_api_calls={seat_api_calls}")
     checks.append(
@@ -2289,18 +2172,18 @@ def evaluate_scorecard(
             "actual": (
                 f"routing={'ok' if routing_verified else 'MISMATCH'}; "
                 f"srv d_dec={d_decode:,} vs seat_out={seat_out_tokens:,}; "
-                f"srv d_pf={d_prefill:,} vs seat_uncached={seat_uncached_in:,}"
+                f"srv input={covered_input:,} vs seat_input={seat_input:,}"
                 + (f"; srv d_req={d_requests} vs seat_calls={seat_api_calls}" if d_requests is not None else "")
                 + (f" ({'; '.join(corr_issues)})" if corr_issues else "")
             ),
-            "target": "Splice routing matches --server-url and server /metrics deltas account for seats' decode, uncached prefill, and API calls",
+            "target": "Routing matches --server-url and server counters cover output, input including reuse, and API calls",
         }
     )
     checks.extend(
         [
-            {"name": "overall_ttft_p95_bounded", "ok": telemetry_ok and storm_ttft_ok, "actual": f"peak_p95={ttft_p95:.0f} ms, end_p95={end_ttft_p95:.0f} ms" + (f" (pre_storm={pre_storm_ttft_p95:.0f} ms)" if pre_storm_ttft_p95 >= 25_000.0 else ""), "target": f"< 25,000 ms (work={baseline.ttft_p95_ms:.0f} ms)"},
-            {"name": "decode_max_itl_no_20s_stall", "ok": telemetry_ok and storm_itl_ok, "actual": f"peak_p95={max_itl_p95:.0f} ms, peak_max={max_itl_max:.0f} ms, end_p95={end_itl_p95:.0f} ms" + (f" (pre_storm_max={pre_storm_itl_max:.0f} ms)" if pre_storm_itl_max >= 3_000.0 else ""), "target": f"< 3,000 ms (work max={baseline.max_itl_max_ms:.0f} ms)"},
-            {"name": "no_heavy_deferral_spinloop", "ok": telemetry_ok and d_heavy_def < 200, "actual": f"+{d_heavy_def}", "target": f"< 200 (work={baseline.heavy_admission_deferrals})"},
+            {"name": "overall_ttft_p95_bounded", "ok": telemetry_ok and storm_ttft_ok, "actual": f"peak_p95={ttft_p95:.0f} ms, end_p95={end_ttft_p95:.0f} ms" + (f" (pre_storm={pre_storm_ttft_p95:.0f} ms)" if pre_storm_ttft_p95 >= 25_000.0 else ""), "target": "< 25,000 ms"},
+            {"name": "decode_max_itl_no_20s_stall", "ok": telemetry_ok and storm_itl_ok, "actual": f"peak_p95={max_itl_p95:.0f} ms, peak_max={max_itl_max:.0f} ms, end_p95={end_itl_p95:.0f} ms" + (f" (pre_storm_max={pre_storm_itl_max:.0f} ms)" if pre_storm_itl_max >= 3_000.0 else ""), "target": "< 3,000 ms"},
+            {"name": "no_heavy_deferral_spinloop", "ok": telemetry_ok and d_heavy_def < 200, "actual": f"+{d_heavy_def}", "target": "< 200"},
             {"name": "dspark_active", "ok": telemetry_ok and d_dspark_steps > 0 and dspark_acc >= 2.0, "actual": f"steps=+{d_dspark_steps}, avg={dspark_acc:.2f}", "target": ">= 2.0 tok/step"},
             {"name": "zero_failed_claude_turns", "ok": failed_turns == 0 and lane_errors == 0, "actual": f"{failed_turns} failed turns, {lane_errors} seat errors, {total_tool_calls} tool calls", "target": "0 failed"},
         ]
@@ -2320,6 +2203,8 @@ def evaluate_scorecard(
         "prefix_cache_hit_rate": round(hit_rate, 4),
         "prefix_cache_hits_delta": d_pc_hits,
         "prefix_cache_matched_tokens_delta": d_pc_matched,
+        "completed_prompt_tokens": completed_input,
+        "completed_cached_tokens": completed_reuse,
         "tiered_kv_host_only": int(tkv.get("host_only", 0) or 0),
         "peak_inflight": peak_inflight,
         "peak_active_decode": peak_active,
@@ -2347,51 +2232,19 @@ def evaluate_scorecard(
 
 
 def format_markdown_report(scorecard: dict[str, Any], lane_results: list[LaneResult]) -> str:
-    b = scorecard["work_baseline"]
-    cold_val = (
-        f"{scorecard['cold_victim_wall_ms']:.0f} ms turn (srv cold_max={scorecard['cold_ttft_max_ms']:.0f} ms)"
-        if scorecard.get("cold_victim_wall_ms") is not None
-        else f"{scorecard['cold_ttft_max_ms']:.0f} ms"
-    )
-    parked_val = (
-        f"{scorecard['parked_victim_wall_ms']:.0f} ms turn"
-        if scorecard.get("parked_victim_wall_ms") is not None
-        else "n/a"
-    )
-    hot_val = (
-        f"{scorecard['hot_burst_p50_wall_ms']:.0f} ms turn"
-        if scorecard.get("hot_burst_p50_wall_ms") is not None
-        else "n/a"
-    )
-    scrape_p99_str = (
-        f"{scorecard['metrics_scrape_p99_ms']:.1f} ms"
-        if scorecard.get("metrics_scrape_p99_ms") is not None
-        else "FAILED"
-    )
     lines = [
-        f"# Work-Load Replay Report (`{'PASS' if scorecard['overall_pass'] else 'FAIL'}`)",
+        f"# Long-context Claude Code ({'PASS' if scorecard['overall_pass'] else 'FAIL'})",
         "",
-        f"Baseline source: `{b['source']}` (binary `{b['binary_sha']}`)",
+        f"Sessions: {len(lane_results)}. Minimum required input per request: {MIN_INPUT_TOKENS:,} tokens.",
+        f"Aggregate server decode: {scorecard['agg_decode_tok_s']} tok/s across the whole run "
+        "(not the per-stream generation rate).",
+        f"Completed prompt tokens: {scorecard['completed_prompt_tokens']:,}, "
+        f"including {scorecard['completed_cached_tokens']:,} reused.",
+        f"Peak active decodes: {scorecard['peak_active_decode']}. "
+        f"TTFT p50: {scorecard['ttft_p50_ms']} ms. "
+        f"DSpark average accepted per step: {scorecard['dspark_avg_accepted_per_step']}.",
         "",
-        "## Before (work `806d5c9`) vs After (live replay)",
-        "",
-        "| Metric | Work `806d5c9` | Live Replay |",
-        "|---|---:|---:|",
-        f"| Aggregate decode throughput | `{b['decode_tok_s']} tok/s` | `{scorecard['agg_decode_tok_s']} tok/s` (`+{scorecard['delta_decode_tokens']:,}` tok) |",
-        f"| Aggregate prefill throughput | `{b['prefill_tok_s']} tok/s` | `{scorecard['agg_prefill_tok_s']} tok/s` (`+{scorecard['delta_prefill_tokens']:,}` tok) |",
-        f"| DSpark avg accepted / step | `{b['dspark_avg_accepted']}` | `{scorecard['dspark_avg_accepted_per_step']}` (`+{scorecard['dspark_steps_delta']:,}` steps) |",
-        f"| TTFT p50 / peak p95 | `{b['ttft_p50_ms']:.0f} ms` / `{b['ttft_p95_ms']:.0f} ms` | `{scorecard['ttft_p50_ms']:.0f} ms` / `{scorecard['ttft_p95_ms']:.0f} ms` |",
-        f"| Hot 250K lane p50 | `{b['hot_250k_ttft_p50_ms']:.0f} ms TTFT` | `{hot_val}` |",
-        f"| Cold 9K victim | `{b['cold_9k_ttft_ms']:.0f} ms TTFT` | `{cold_val}` |",
-        f"| Parked 220K victim | `{b['parked_220k_ttft_ms']:.0f} ms TTFT` | `{parked_val}` |",
-        f"| TPOT p50 | `{b['tpot_p50_ms']:.1f} ms` | `{scorecard['tpot_p50_ms']:.1f} ms` |",
-        f"| Max ITL peak p95 / peak max | `{b['max_itl_p95_ms']:.0f} ms` / `{b['max_itl_max_ms']:.0f} ms` | `{scorecard['max_itl_p95_ms']:.0f} ms` / `{scorecard['max_itl_max_ms']:.0f} ms` |",
-        f"| Heavy admission deferrals | `{b['heavy_admission_deferrals']:,}` | `+{scorecard['heavy_admission_deferrals_delta']:,}` (min credit `{scorecard['min_storm_credit_ms']:.1f} ms`) |",
-        f"| Prefix cache hit rate | `{b['prefix_hit_rate'] * 100:.1f}%` | `{scorecard['prefix_cache_hit_rate'] * 100:.1f}%` (+{scorecard['prefix_cache_hits_delta']} hits, host_only `{scorecard['tiered_kv_host_only']}`) |",
-        f"| `/metrics` scrape p99 | `>3000 ms` | `{scrape_p99_str}` |",
-        f"| Peak inflight / decode / prefill / HBM | `11 / 4 / 6 / —` | `{scorecard['peak_inflight']} / {scorecard['peak_active_decode']} / {scorecard['peak_prefilling']} / {scorecard['peak_hbm_gib']:.1f} GiB` |",
-        "",
-        "## Bottleneck Checks",
+        "## Checks",
         "",
     ]
     for chk in scorecard["checks"]:
@@ -2402,9 +2255,9 @@ def format_markdown_report(scorecard: dict[str, Any], lane_results: list[LaneRes
         storm_ms = [t.wall_ms for t in lr.storm_turns]
         storm_ok = sum(1 for t in lr.storm_turns if t.ok)
         lines.append(
-            f"- **`{lr.seat_name}`** (`{lr.role}`, seeded `~{lr.seeded_tokens_est:,}` tok, max_prompt `{lr.max_prompt_tokens:,}`): "
+            f"- **`{lr.seat_name}`** (`{lr.role}`, minimum input `{lr.min_prompt_tokens:,}` tok, max_prompt `{lr.max_prompt_tokens:,}`): "
             f"`{storm_ok}/{len(lr.storm_turns)}` storm turns ok, wall ms={storm_ms}, "
-            f"reads={lr.read_tool_calls}, tools={lr.tool_calls_observed}, api_calls={len(lr.transcript_usage)}"
+            f"completed reads by turn={[t.completed_reads for t in lr.storm_turns]}, api_calls={len(lr.transcript_usage)}"
             + (f", errors={lr.errors}" if lr.errors else "")
         )
     return "\n".join(lines) + "\n"
@@ -2499,8 +2352,8 @@ SOAK16_PAGESEDIT_STEPS: tuple[tuple[str, str], ...] = (
     ("src/torad_tpu/scheduler/admission.py", "Age-ordered admission queue and head-of-line skip bounds"),
     ("src/torad_tpu/scheduler/interleave.py", "Guaranteed prefill share and cold-token debt pacing"),
     ("src/torad_tpu/cache/prefix/pages.py", "Chained page hashing, refcounts, and BoundarySnapshot invariants"),
-    ("src/torad_tpu/cache/transcript/continuity.py", "Warm multi-turn continuation and sub-page tail resumption"),
-    ("src/torad_tpu/engine/sessions/parking.py", "Async turn parking and idle HBM3 -> DDR5 offload"),
+    ("src/torad_tpu/cache/transcript/continuity.py", "Exact transcript token reuse and suffix encoding"),
+    ("src/torad_tpu/engine/sessions/parking.py", "Async turn commit and slot and page reclamation"),
     ("src/torad_tpu/kernels/attention/dispatch.py", "BlockSpec 1024-token paged Far-KV split-K attention kernel"),
     ("src/torad_tpu/kernels/moe/w4a8.py", "4-chip EP4/TP4 W4A8 MoE dispatch and tile sizing"),
     ("src/torad_tpu/kernels/primitives/fused.py", "Fused Tuned DSpark Markov draft and Leviathan verification"),
@@ -4388,516 +4241,15 @@ def _aggregate_transcript_stats_into_lane(
     lr.assistant_reply_corpus = "\n".join(assistant_chunks)
 
 
-def run_soak16_replay(args: argparse.Namespace) -> int:
-    """Execute `--mode soak16`: 10 active multi-turn reasoning/decode lanes + 6 rotating 115K-200K cold forks."""
-    specs = build_soak16_lane_specs(concurrency=args.concurrency, seat_prefix=args.seat_prefix)
-    soak_duration_s = max(30.0, float(args.soak_minutes) * 60.0)
-    run_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
-    repo_root = Path(args.work_dir).resolve()
-    scratch_root = Path(tempfile.mkdtemp(prefix=f"torad-tpu-soak16-{run_tag}-"))
-
-    if args.dry_run:
-        sample_clone = create_soak16_scratch_clone(
-            repo_root, scratch_root / "dryrun-multimodal", include_multimodal_assets=True
-        )
-        sample_sid = str(uuid.uuid4())
-        sample_proj = encode_claude_project_dir(sample_clone["clone_dir"])
-        sample_tpath = sample_proj / f"{sample_sid}.jsonl"
-        fork_meta = build_real_cold_fork_session_jsonl(
-            sample_tpath,
-            session_id=sample_sid,
-            cwd=sample_clone["clone_dir"],
-            repo_root=repo_root,
-            model_id=args.model,
-            target_cold_tokens=125_000,
-            run_nonce=f"dryrun-{run_tag}",
-        )
-        sample_tpath.unlink(missing_ok=True)
-        try:
-            sample_proj.rmdir()
-        except OSError:
-            pass
-        print(
-            f"[dry-run] soak16 plan: concurrency={len(specs)} "
-            f"({sum(1 for s in specs if s.role != 'soak_cold_fork')} active reasoning/decode + "
-            f"{sum(1 for s in specs if s.role == 'soak_cold_fork')} heavy cold-fork), "
-            f"duration={args.soak_minutes:.1f} min, health_poll=0.5s, metrics_poll=5.0s"
-        )
-        print(
-            f"[dry-run] Verified real cold-fork builder: est_tokens={fork_meta['estimated_tokens']:,} "
-            f"(exact_tok={fork_meta['exact_tokens_counted']}), files={len(fork_meta['files_included'])}, "
-            f"PNG={sample_clone['png_path'].stat().st_size:,} B, PDF={sample_clone['pdf_path'].stat().st_size:,} B"
-        )
-        for idx, spec in enumerate(specs):
-            is_cold = spec.role == "soak_cold_fork"
-            d_cmd, l_cmd = build_seatd_commands(
-                spec,
-                work_dir=scratch_root / spec.name,
-                model_selector=args.model,
-                session_id=sample_sid,
-                work_label=args.work_label,
-                seat_group=args.seat_group,
-                effort=args.effort,
-                resume_seeded=is_cold,
-                permission_mode="auto",
-                allowed_tools=SOAK16_ALLOWED_TOOLS,
-                disallowed_tools=SOAK16_DISALLOWED_TOOLS,
-                direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
-            )
-            p0 = soak16_prompt_for_turn(spec, 0, sample_clone, lane_index=idx)
-            print(
-                f"  - {spec.seat_name:34s} role={spec.role:16s} target~{spec.target_total_tokens:7,d} "
-                f"cold_seed~{spec.seeded_history_tokens:7,d} delay={spec.start_delay_s:4.1f}s prompt0_chars={len(p0)}"
-            )
-            if idx in (0, len(specs) - 1):
-                print(f"    declare: {' '.join(d_cmd)}")
-                print(f"    launch : {' '.join(l_cmd)}")
-        cleanup_disposable_path(scratch_root)
-        return 0
-
-    created_transcripts: set[Path] = set()
-    created_project_dirs: set[Path] = set()
-    owned_seats: set[str] = set()
-    state_lock = threading.Lock()
-    lifecycle_cond = threading.Condition(state_lock)
-    in_flight_lifecycle = 0
-    cancel_event = threading.Event()
-    lane_results: dict[str, LaneResult] = {
-        s.name: LaneResult(
-            name=s.name,
-            seat_name=s.seat_name,
-            role=s.role,
-            session_id="",
-            transcript_path="",
-            seeded_tokens_est=s.seeded_history_tokens,
-            target_total_tokens=s.target_total_tokens,
-            expected_turns=s.turns,
-        )
-        for s in specs
-    }
-
-    def _cleanup_soak16_artifacts() -> None:
-        with state_lock:
-            tpaths = list(created_transcripts)
-            pdirs = list(created_project_dirs)
-        for tp in tpaths:
-            tp.unlink(missing_ok=True)
-        for pd in pdirs:
-            try:
-                if pd.is_dir() and not any(pd.iterdir()):
-                    pd.rmdir()
-            except OSError:
-                pass
-        cleanup_disposable_path(scratch_root)
-
-    h_code, h_ms, h_body = _http_get_json(f"{args.server_url.rstrip('/')}/health", timeout=5.0)
-    if h_code != 200 or h_body.get("status") != "ok" or h_body.get("ready") is False:
-        print(f"ERROR: {args.server_url}/health not ready (HTTP {h_code}, {h_ms:.0f} ms): {h_body}", file=sys.stderr)
-        _cleanup_soak16_artifacts()
-        return 2
-
-    existing_conflicts = _find_conflicting_seats([s.seat_name for s in specs])
-    if existing_conflicts:
-        if args.force_clean_prefix:
-            cleanup_seatd_seats(existing_conflicts)
-        else:
-            print(
-                f"ERROR: seats already exist for prefix '{args.seat_prefix}': {existing_conflicts}. "
-                "Use a distinct --seat-prefix or pass --force-clean-prefix.",
-                file=sys.stderr,
-            )
-            _cleanup_soak16_artifacts()
-            return 2
-
-    if getattr(args, "direct_endpoint", False):
-        routing_ok, routing_detail = True, f"direct Anthropic endpoint {args.server_url} (model={args.model})"
-    else:
-        routing_ok, routing_detail = verify_seatd_routing(args.model, args.server_url)
-    if not routing_ok:
-        print(f"ERROR: {routing_detail}", file=sys.stderr)
-        _cleanup_soak16_artifacts()
-        return 2
-    print(f"[soak16:preflight] Verified routing: {routing_detail}")
-
-    token_counter = make_production_token_counter(server_url=args.server_url, model_id=args.model)
-
-    clone_infos: dict[str, dict[str, Any]] = {}
-    for spec in specs:
-        cinfo = create_soak16_scratch_clone(
-            repo_root,
-            scratch_root / spec.name,
-            include_multimodal_assets=(spec.role == "soak_multimodal"),
-        )
-        clone_infos[spec.name] = cinfo
-        if spec.role == "soak_multimodal":
-            lane_results[spec.name].expected_png_canary = str(cinfo["png_canary"])
-            lane_results[spec.name].expected_pdf_canary = str(cinfo["pdf_canary"])
-        with state_lock:
-            created_project_dirs.add(encode_claude_project_dir(cinfo["clone_dir"]))
-
-    metrics_interval = float(args.poll_interval) if args.poll_interval != 2.0 else 5.0
-    poller = LiveMetricsPoller(
-        args.server_url,
-        interval_s=metrics_interval,
-        health_interval_s=0.5,
-        freeze_threshold_ms=1000.0,
-    )
-    launch_env = _seatd_launch_env()
-
-    def _declare_and_launch_seat_guarded(
-        spec: LaneSpec,
-        d_cmd: list[str],
-        l_cmd: list[str],
-        lr: LaneResult,
-        *,
-        ctx_label: str,
-    ) -> subprocess.CompletedProcess[str] | None:
-        """Atomically track lifecycle so cancellation NEVER spawns seats after teardown (`S5`)."""
-        nonlocal in_flight_lifecycle
-        with lifecycle_cond:
-            if cancel_event.is_set():
-                return None
-            in_flight_lifecycle += 1
-        try:
-            d_proc = _run_cmd(d_cmd, timeout=30.0, env=launch_env)
-            if d_proc.returncode != 0:
-                lr.errors.append(f"{ctx_label} declare failed: {d_proc.stderr.strip() or d_proc.stdout.strip()}")
-                return None
-            with lifecycle_cond:
-                owned_seats.add(spec.seat_name)
-                if cancel_event.is_set():
-                    return None
-            l_proc = _run_cmd(l_cmd, timeout=45.0, env=launch_env)
-            if l_proc.returncode != 0:
-                lr.errors.append(f"{ctx_label} launch failed: {l_proc.stderr.strip() or l_proc.stdout.strip()}")
-                return None
-            if cancel_event.is_set():
-                return None
-            return l_proc
-        finally:
-            with lifecycle_cond:
-                in_flight_lifecycle -= 1
-                if in_flight_lifecycle == 0:
-                    lifecycle_cond.notify_all()
-
-    def _sig_handler(_signum: int, _frame: Any) -> None:
-        cancel_event.set()
-        raise KeyboardInterrupt()
-
-    prev_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
-    try:
-        poller.start()
-        start_sample = poller.sample_once()
-        if not start_sample.metrics_ok:
-            print(f"ERROR: preflight /metrics failed: {start_sample.metrics}", file=sys.stderr)
-            return 2
-
-        soak_start_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        soak_t0 = time.monotonic()
-        soak_deadline = soak_t0 + soak_duration_s
-        print(
-            f"[soak16] Running {len(specs)} concurrent real Claude Code seats (`--effort {args.effort}`) "
-            f"for {args.soak_minutes:.1f} min (`0.5s` freeze-catcher + `{metrics_interval:.1f}s` /metrics)..."
-        )
-
-        def _boot_fresh_active_seat(spec: LaneSpec, clone_dir: Path, lr: LaneResult) -> Path | None:
-            sid = str(uuid.uuid4())
-            d_cmd, l_cmd = build_seatd_commands(
-                spec,
-                work_dir=clone_dir,
-                model_selector=args.model,
-                session_id=sid,
-                work_label=args.work_label,
-                seat_group=args.seat_group,
-                effort=args.effort,
-                resume_seeded=False,
-                if_absent=True,
-                permission_mode="auto",
-                allowed_tools=SOAK16_ALLOWED_TOOLS,
-                disallowed_tools=SOAK16_DISALLOWED_TOOLS,
-                direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
-            )
-            l_proc = _declare_and_launch_seat_guarded(spec, d_cmd, l_cmd, lr, ctx_label="active")
-            if l_proc is None:
-                return None
-            ok, detail = _wait_seat_ready(spec.seat_name, timeout_s=90.0, cancel_event=cancel_event)
-            if not ok:
-                lr.errors.append(f"seat not ready: {detail}")
-                return None
-            actual_sid = _discover_seat_session_id(spec.seat_name, l_proc.stdout)
-            if not actual_sid:
-                lr.errors.append("unable to resolve active seat session UUID")
-                return None
-            proj_dir = encode_claude_project_dir(clone_dir)
-            tpath = proj_dir / f"{actual_sid}.jsonl"
-            lr.session_id = actual_sid
-            lr.transcript_path = str(tpath)
-            lr.all_transcript_paths.append(str(tpath))
-            with state_lock:
-                created_transcripts.add(tpath)
-            return tpath
-
-        def _run_active_lane(idx: int, spec: LaneSpec) -> None:
-            lr = lane_results[spec.name]
-            cinfo = clone_infos[spec.name]
-            if spec.start_delay_s > 0 and _sleep_cancelable(spec.start_delay_s, cancel_event):
-                return
-            tpath = _boot_fresh_active_seat(spec, cinfo["clone_dir"], lr)
-            if tpath is None:
-                return
-            turn_idx = 0
-            while not cancel_event.is_set() and time.monotonic() < soak_deadline:
-                if turn_idx > 0 and (soak_deadline - time.monotonic()) < 45.0:
-                    break
-                prompt = soak16_prompt_for_turn(spec, turn_idx, cinfo, lane_index=idx)
-                tm = _send_turn_and_wait(
-                    spec.seat_name,
-                    prompt,
-                    transcript_path=tpath,
-                    phase="soak16",
-                    turn_idx=turn_idx,
-                    timeout_s=args.turn_timeout,
-                    cancel_event=cancel_event,
-                )
-                lr.storm_turns.append(tm)
-                print(
-                    f"  [active:{spec.name}] turn {turn_idx + 1}: ok={tm.ok} "
-                    f"wall={tm.wall_ms / 1000.0:.1f}s chars={tm.reply_chars} {tm.error}"
-                )
-                if not tm.ok:
-                    break
-                turn_idx += 1
-                if spec.inter_turn_pause_s > 0 and time.monotonic() < soak_deadline:
-                    if _sleep_cancelable(spec.inter_turn_pause_s, cancel_event):
-                        break
-
-        def _run_cold_fork_lane(idx: int, spec: LaneSpec) -> None:
-            lr = lane_results[spec.name]
-            cinfo = clone_infos[spec.name]
-            clone_dir: Path = cinfo["clone_dir"]
-            proj_dir = encode_claude_project_dir(clone_dir)
-            if spec.start_delay_s > 0 and _sleep_cancelable(spec.start_delay_s, cancel_event):
-                return
-            rot_idx = 0
-            global_turn_idx = 0
-            while not cancel_event.is_set() and time.monotonic() < soak_deadline:
-                if rot_idx > 0:
-                    cleanup_seatd_seats([spec.seat_name])
-                if cancel_event.is_set():
-                    break
-                sid = str(uuid.uuid4())
-                nonce = f"soak16-{run_tag}-lane{idx}-rot{rot_idx}-{uuid.uuid4().hex[:10]}"
-                tpath = proj_dir / f"{sid}.jsonl"
-                rot_start_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                # Subtract the measured post-`<env>` Claude Code skills/instructions/tools tail
-                # (~106K uncached tokens on torad-server, calibrated dynamically from active lanes
-                # when observed) so Turn-1 `uncached_tokens` lands cleanly inside `[115K, 200K]`!
-                post_env_uncached_est = 106_000
-                for cand_lr in lane_results.values():
-                    if cand_lr.role != "soak_cold_fork" and cand_lr.transcript_path:
-                        tp_cand = Path(cand_lr.transcript_path)
-                        if tp_cand.is_file():
-                            st_cand = parse_transcript_stats(tp_cand, after_iso=soak_start_iso)
-                            if st_cand["usages"]:
-                                u_first = st_cand["usages"][0]
-                                obs_u = int(u_first["input_tokens"] + u_first["cache_creation_input_tokens"])
-                                if 45_000 <= obs_u <= 135_000:
-                                    post_env_uncached_est = max(45_000, obs_u - 400)
-                                    break
-                fork_meta = build_real_cold_fork_session_jsonl(
-                    tpath,
-                    session_id=sid,
-                    cwd=clone_dir,
-                    repo_root=repo_root,
-                    model_id=args.model,
-                    target_cold_tokens=max(20_000, spec.seeded_history_tokens - post_env_uncached_est),
-                    run_nonce=nonce,
-                    lane_index=idx,
-                    rotation_index=rot_idx,
-                    count_tokens_fn=token_counter,
-                    server_url=args.server_url,
-                )
-                with state_lock:
-                    created_transcripts.add(tpath)
-                lr.session_id = sid
-                lr.transcript_path = str(tpath)
-                lr.all_transcript_paths.append(str(tpath))
-
-                d_cmd, l_cmd = build_seatd_commands(
-                    spec,
-                    work_dir=clone_dir,
-                    model_selector=args.model,
-                    session_id=sid,
-                    work_label=args.work_label,
-                    seat_group=args.seat_group,
-                    effort=args.effort,
-                    resume_seeded=True,
-                    if_absent=False,
-                    permission_mode="auto",
-                    allowed_tools=SOAK16_ALLOWED_TOOLS,
-                    disallowed_tools=SOAK16_DISALLOWED_TOOLS,
-                    direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
-                )
-                l_proc = _declare_and_launch_seat_guarded(
-                    spec, d_cmd, l_cmd, lr, ctx_label=f"cold rot {rot_idx}"
-                )
-                if l_proc is None:
-                    break
-                ok, detail = _wait_seat_ready(spec.seat_name, timeout_s=90.0, cancel_event=cancel_event)
-                if not ok:
-                    lr.errors.append(f"cold rot {rot_idx} not ready: {detail}")
-                    break
-
-                rot_rec = ColdRotationRecord(
-                    rotation_idx=rot_idx,
-                    session_id=sid,
-                    transcript_path=str(tpath),
-                    run_nonce=nonce,
-                    seeded_cold_tokens_est=int(fork_meta["estimated_tokens"]),
-                )
-                rot_failed = False
-                for sub_t in range(spec.turns):
-                    if cancel_event.is_set() or (sub_t > 0 and time.monotonic() >= soak_deadline):
-                        break
-                    prompt = soak16_prompt_for_turn(spec, sub_t, cinfo, lane_index=idx)
-                    tm = _send_turn_and_wait(
-                        spec.seat_name,
-                        prompt,
-                        transcript_path=tpath,
-                        phase=f"cold_rot{rot_idx}",
-                        turn_idx=global_turn_idx,
-                        timeout_s=args.turn_timeout,
-                        cancel_event=cancel_event,
-                    )
-                    lr.storm_turns.append(tm)
-                    global_turn_idx += 1
-                    print(
-                        f"  [cold:{spec.name}:rot{rot_idx}:t{sub_t + 1}] ok={tm.ok} "
-                        f"wall={tm.wall_ms / 1000.0:.1f}s {tm.error}"
-                    )
-                    if not tm.ok:
-                        rot_failed = True
-                        break
-                    if sub_t == 0:
-                        rot_rec.turn1_wall_ms = tm.wall_ms
-                        t1_stats = parse_transcript_stats(tpath, after_iso=rot_start_iso)
-                        if t1_stats["usages"]:
-                            u0 = t1_stats["usages"][0]
-                            rot_rec.turn1_cached_tokens = int(u0["cache_read_input_tokens"])
-                            rot_rec.turn1_uncached_tokens = int(
-                                u0["input_tokens"] + u0["cache_creation_input_tokens"]
-                            )
-                            rot_rec.turn1_prompt_tokens = (
-                                rot_rec.turn1_cached_tokens + rot_rec.turn1_uncached_tokens
-                            )
-                    else:
-                        rot_rec.followup_turns_ok += 1
-                lr.cold_rotations.append(rot_rec)
-                if rot_failed:
-                    break
-                rot_idx += 1
-
-        def _dispatch_lane(spec_and_idx: tuple[int, LaneSpec]) -> None:
-            idx, spec = spec_and_idx
-            if spec.role == "soak_cold_fork":
-                _run_cold_fork_lane(idx, spec)
-            else:
-                _run_active_lane(idx, spec)
-
-        _run_pool_cancelable(len(specs), _dispatch_lane, list(enumerate(specs)), cancel_event)
-
-        soak_elapsed_s = time.monotonic() - soak_t0
-        end_sample = poller.sample_once()
-        poller.stop()
-
-        for lr in lane_results.values():
-            tpaths = [Path(p) for p in lr.all_transcript_paths] if lr.all_transcript_paths else (
-                [Path(lr.transcript_path)] if lr.transcript_path else []
-            )
-            if tpaths:
-                _aggregate_transcript_stats_into_lane(lr, tpaths, after_iso=soak_start_iso)
-
-        ordered_results = [lane_results[s.name] for s in specs]
-        scorecard = evaluate_soak16_gates(
-            start_metrics=start_sample.metrics if start_sample.metrics_ok else {},
-            end_metrics=end_sample.metrics if end_sample.metrics_ok else {},
-            metrics_samples=poller.samples,
-            health_samples=poller.health_samples,
-            freeze_incidents=poller.freeze_incidents,
-            http_5xx_count=poller.http_5xx_count,
-            lane_results=ordered_results,
-            soak_elapsed_s=soak_elapsed_s,
-            soak_start_ts=start_sample.ts,
-            target_concurrency=len(specs),
-            routing_verified=routing_ok,
-            routing_detail=routing_detail,
-        )
-        md = format_soak16_markdown_report(scorecard, ordered_results)
-
-        report_dir = Path(args.report_dir)
-        report_dir.mkdir(parents=True, exist_ok=True)
-        json_out = report_dir / f"soak16-replay-{run_tag}.json"
-        md_out = report_dir / f"soak16-replay-{run_tag}.md"
-        json_out.write_text(
-            json.dumps(
-                {
-                    "scorecard": scorecard,
-                    "lanes": [asdict(lr) for lr in ordered_results],
-                    "freeze_incidents": [asdict(fi) for fi in poller.freeze_incidents],
-                    "health_polls_count": len(poller.health_samples),
-                    "metrics_samples_count": len(poller.samples),
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        md_out.write_text(md, encoding="utf-8")
-        print("\n" + md)
-        print(f"Soak16 reports saved: {md_out} and {json_out}")
-        return 0 if scorecard["overall_pass"] else 1
-    finally:
-        cancel_event.set()
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        poller.stop()
-        if not args.keep_seats:
-            with lifecycle_cond:
-                deadline_drain = time.monotonic() + 90.0
-                while in_flight_lifecycle > 0 and time.monotonic() < deadline_drain:
-                    lifecycle_cond.wait(timeout=max(0.1, deadline_drain - time.monotonic()))
-                to_clean = sorted(owned_seats)
-            cleanup_seatd_seats(to_clean)
-            with lifecycle_cond:
-                stragglers = sorted(owned_seats.difference(to_clean))
-            if stragglers:
-                cleanup_seatd_seats(stragglers)
-            _cleanup_soak16_artifacts()
-        else:
-            print(f"[keep-seats] Retained soak16 seats and clones at {scratch_root}")
-
-
 def run_replay(args: argparse.Namespace) -> int:
     global _DIRECT_ENDPOINT_ACTIVE
     _DIRECT_ENDPOINT_ACTIVE = bool(getattr(args, "direct_endpoint", False))
-    if args.mode == "soak16":
-        return run_soak16_replay(args)
-    baseline = parse_work_snapshot(Path(args.snapshot) if args.snapshot else None)
-    chunks = stdlib_chunks()
     specs = build_lane_specs(
-        args.mode,
-        seat_prefix=args.seat_prefix,
-        hot_turns=args.hot_turns,
-        with_disconnect=args.with_disconnect,
-        with_cold_heavy=not args.no_cold_heavy,
+        seat_prefix=args.seat_prefix, concurrency=args.concurrency, turns=args.turns,
     )
-
     run_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
     work_dir = Path(args.work_dir).resolve()
     project_dir = encode_claude_project_dir(work_dir)
-    sandbox_dir = Path(tempfile.mkdtemp(prefix=f"torad-tpu-work-replay-{run_tag}-"))
-    corpus = prepare_sandbox_corpus(sandbox_dir, chunks)
-    small_files: list[Path] = corpus["small_files"]
-
     created_transcripts: set[Path] = set()
     owned_seats: set[str] = set()
     started_seats: set[str] = set()
@@ -4908,77 +4260,20 @@ def run_replay(args: argparse.Namespace) -> int:
     lane_results: dict[str, LaneResult] = {}
     session_ids: dict[str, str] = {}
 
-    for idx, spec in enumerate(specs):
-        sid = str(uuid.uuid4())
-        session_ids[spec.name] = sid
-        tpath = project_dir / f"{sid}.jsonl"
-        seeded_est = 0
-        if spec.seeded_history_tokens > 0:
-            if not args.dry_run:
-                seeded_est = write_seeded_claude_transcript(
-                    tpath,
-                    session_id=sid,
-                    cwd=work_dir,
-                    model_id=args.model,
-                    target_history_tokens=spec.seeded_history_tokens,
-                    chunks=chunks,
-                    corpus_files=small_files,
-                    lane_seed=idx + 1,
-                )
-                created_transcripts.add(tpath)
-            else:
-                seeded_est = spec.seeded_history_tokens
-        lane_results[spec.name] = LaneResult(
-            name=spec.name,
-            seat_name=spec.seat_name,
-            role=spec.role,
-            session_id=sid if spec.seeded_history_tokens > 0 else "",
-            transcript_path=str(tpath) if spec.seeded_history_tokens > 0 else "",
-            seeded_tokens_est=seeded_est,
-            target_total_tokens=spec.target_total_tokens,
-            inline_prompt_tokens=spec.inline_prompt_tokens,
-            expected_turns=spec.turns,
-        )
-
     if args.dry_run:
-        cold9k_lines = len(corpus["cold_9k"].read_text(encoding="utf-8").splitlines())
-        heavy0_lines = len(corpus["cold_heavy_parts"][0].read_text(encoding="utf-8").splitlines())
-        print(f"[dry-run] Work baseline loaded from: {baseline.source}")
-        print(
-            f"[dry-run] Sandbox corpus: {len(small_files)} small files + parked_diff + "
-            f"cold_9k ({cold9k_lines} lines) + 4x cold_heavy ({heavy0_lines} lines/part) in {sandbox_dir}"
-        )
-        print(f"[dry-run] Project transcript dir: {project_dir}")
-        for idx, spec in enumerate(specs):
-            declare_cmd, launch_cmd = build_seatd_commands(
-                spec,
-                work_dir=work_dir,
-                model_selector=args.model,
-                session_id=session_ids[spec.name],
-                work_label=args.work_label,
-                seat_group=args.seat_group,
-                effort=args.effort,
-                resume_seeded=(spec.seeded_history_tokens > 0),
-                add_dir=sandbox_dir,
-                if_absent=not args.force_clean_prefix,
-                direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
+        print("Plan only; no sessions started, no benchmark result.")
+        for spec in specs:
+            declare, launch = build_seatd_commands(
+                spec, work_dir=work_dir, model_selector=args.model, session_id=str(uuid.uuid4()),
+                work_label=args.work_label, seat_group=args.seat_group, effort=args.effort,
+                resume_seeded=True, direct_endpoint=args.server_url if args.direct_endpoint else None,
             )
-            sample_prompt = _prompt_for_lane(spec, 0, corpus, idx + 1)
-            print(
-                f"  - {spec.seat_name:28s} role={spec.role:14s} target~{spec.target_total_tokens:7,d} "
-                f"seeded~{spec.seeded_history_tokens:7,d} inline~{spec.inline_prompt_tokens:6,d} "
-                f"turns={spec.turns} delay={spec.start_delay_s}s prompt_chars={len(sample_prompt):,d}"
-            )
-            print(f"    declare: {' '.join(declare_cmd)}")
-            print(f"    launch : {' '.join(launch_cmd)}")
-        shutil.rmtree(sandbox_dir, ignore_errors=True)
+            print(f"{spec.name}: {spec.seeded_history_tokens:,} history tokens, {spec.turns} turns")
+            print(f"{launch[1]} {spec.seat_name} --permission-mode {declare[declare.index('--permission-mode') + 1]}")
         return 0
 
     def _cleanup_temp_files() -> None:
-        shutil.rmtree(sandbox_dir, ignore_errors=True)
-        with state_lock:
-            tpaths = list(created_transcripts)
-        for tp in tpaths:
+        for tp in created_transcripts:
             tp.unlink(missing_ok=True)
 
     # Preflight check on live server (supports both direct TPU /health and rig gatekeeper)
@@ -4988,19 +4283,9 @@ def run_replay(args: argparse.Namespace) -> int:
         _cleanup_temp_files()
         return 2
 
-    # Refuse to clobber seats belonging to another concurrent run unless explicitly forced.
-    existing_conflicts = _find_conflicting_seats([s.seat_name for s in specs])
-    if existing_conflicts:
-        if args.force_clean_prefix:
-            cleanup_seatd_seats(existing_conflicts)
-        else:
-            print(
-                f"ERROR: seats already exist for prefix '{args.seat_prefix}': {existing_conflicts}. "
-                "Use a distinct --seat-prefix or pass --force-clean-prefix.",
-                file=sys.stderr,
-            )
-            _cleanup_temp_files()
-            return 2
+    if _find_conflicting_seats([s.seat_name for s in specs]):
+        print("Seat prefix in use; choose a different --seat-prefix.", file=sys.stderr)
+        return 2
 
     if getattr(args, "direct_endpoint", False):
         routing_ok, routing_detail = True, f"direct Anthropic endpoint {args.server_url} (model={args.model})"
@@ -5012,8 +4297,18 @@ def run_replay(args: argparse.Namespace) -> int:
         return 2
     print(f"[preflight] Verified seat routing: {routing_detail}")
 
+    health = h_body.get("upstream") or h_body
+    if not isinstance(health, dict) or health.get("num_chips") != 4 or int(health.get("max_context") or 0) < HISTORY_TOKENS:
+        print("Cannot verify a four-chip long-context target; no sessions launched.", file=sys.stderr)
+        return 2
+    if not (work_dir / "src/torad_tpu").is_dir():
+        print("Expected a trusted torad-tpu checkout.", file=sys.stderr)
+        return 2
+    counter = make_production_token_counter(model_id=args.model)
+    if counter is None:
+        print("A local Inkling tokenizer is required (TORAD_TPU_TOKENIZER).", file=sys.stderr)
+        return 2
     poller = LiveMetricsPoller(args.server_url, interval_s=args.poll_interval)
-    replay_start_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
     def _sig_handler(_signum: int, _frame: Any) -> None:
         cancel_event.set()
@@ -5021,6 +4316,23 @@ def run_replay(args: argparse.Namespace) -> int:
 
     prev_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
     try:
+        # Size every lane before launching any clients. Never use the character estimate.
+        for idx, spec in enumerate(specs):
+            sid = session_ids[spec.name] = str(uuid.uuid4())
+            path = project_dir / f"{sid}.jsonl"
+            created_transcripts.add(path)
+            seed = build_real_cold_fork_session_jsonl(
+                path, session_id=sid, cwd=work_dir, repo_root=work_dir, model_id=args.model,
+                target_cold_tokens=spec.seeded_history_tokens, lane_index=idx, count_tokens_fn=counter,
+            )
+            if not seed["exact_tokens_counted"] or seed["estimated_tokens"] < MIN_INPUT_TOKENS:
+                print(f"{spec.name}: insufficient verified history; no clients launched", file=sys.stderr)
+                return 2
+            lane_results[spec.name] = LaneResult(
+                name=spec.name, seat_name=spec.seat_name, role=spec.role, session_id=sid,
+                transcript_path=str(path), seeded_tokens_est=seed["estimated_tokens"],
+                target_total_tokens=spec.target_total_tokens, expected_turns=spec.turns,
+            )
         poller.start()
         start_sample = poller.sample_once()
         if not start_sample.metrics_ok:
@@ -5032,15 +4344,10 @@ def run_replay(args: argparse.Namespace) -> int:
         print(
             f"[preflight] {args.server_url} healthy (scrape={start_sample.scrape_ms:.1f} ms, "
             f"hbm={start_sample.chip0_hbm_gib:.1f} GiB), "
-            f"replaying mode={args.mode} across {len(specs)} real Claude Code seats..."
+            f"running {len(specs)} long-context Claude Code sessions..."
         )
 
-        # Phase 1: Boot all seats and warm up pre-seeded cached lanes so TPU prefix cache + turn parking are hot.
-        warm_specs = [s for s in specs if s.warmup_needed]
-        print(
-            f"[phase 1] Booting {len(specs)} real Claude Code seats "
-            f"(warming {len(warm_specs)} seeded lanes, concurrency={args.warmup_concurrency})..."
-        )
+        # Start the clients without sending a separate warmup request.
         launch_env = _seatd_launch_env()
 
         def _start_seat_if_needed(spec: LaneSpec, lr: LaneResult) -> bool:
@@ -5052,7 +4359,6 @@ def run_replay(args: argparse.Namespace) -> int:
                     return True
                 in_flight_lifecycle += 1
             try:
-                resume_seeded = spec.seeded_history_tokens > 0
                 declare_cmd, launch_cmd = build_seatd_commands(
                     spec,
                     work_dir=work_dir,
@@ -5061,8 +4367,7 @@ def run_replay(args: argparse.Namespace) -> int:
                     work_label=args.work_label,
                     seat_group=args.seat_group,
                     effort=args.effort,
-                    resume_seeded=resume_seeded,
-                    add_dir=sandbox_dir,
+                    resume_seeded=True,
                     if_absent=True,
                     direct_endpoint=(args.server_url if getattr(args, "direct_endpoint", False) else None),
                 )
@@ -5088,17 +4393,6 @@ def run_replay(args: argparse.Namespace) -> int:
                 if not ok:
                     lr.errors.append(f"seat not ready: {detail}")
                     return False
-                if not resume_seeded:
-                    actual_sid = _discover_seat_session_id(spec.seat_name, l_proc.stdout)
-                    if actual_sid:
-                        tpath = project_dir / f"{actual_sid}.jsonl"
-                        lr.session_id = actual_sid
-                        lr.transcript_path = str(tpath)
-                        with lifecycle_cond:
-                            created_transcripts.add(tpath)
-                    else:
-                        lr.errors.append("could not resolve seatd session id for cold lane")
-                        return False
                 return True
             finally:
                 with lifecycle_cond:
@@ -5106,34 +4400,14 @@ def run_replay(args: argparse.Namespace) -> int:
                     if in_flight_lifecycle == 0:
                         lifecycle_cond.notify_all()
 
-        def _prepare_seat(spec_and_idx: tuple[int, LaneSpec]) -> None:
-            idx, spec = spec_and_idx
-            lr = lane_results[spec.name]
-            if cancel_event.is_set() or not _start_seat_if_needed(spec, lr):
-                return
-            if not spec.warmup_needed:
-                print(f"  [ready ] {spec.seat_name}: cold seat booted & idle (0 tokens sent)")
-                return
-            warm_prompt = (
-                f"Confirm you have the prior conversation loaded for lane {idx + 1} by replying in "
-                f"one sentence (under 20 words) with the word READY."
-            )
-            tm = _send_turn_and_wait(
-                spec.seat_name,
-                warm_prompt,
-                transcript_path=Path(lr.transcript_path),
-                phase="warmup",
-                turn_idx=0,
-                timeout_s=args.turn_timeout,
-                cancel_event=cancel_event,
-            )
-            lr.warmup_turns.append(tm)
-            print(
-                f"  [warmup] {spec.seat_name}: ok={tm.ok} wall={tm.wall_ms:.0f} ms "
-                f"chars={tm.reply_chars} {tm.error}"
-            )
+        def _prepare_seat(spec: LaneSpec) -> None:
+            if not cancel_event.is_set():
+                _start_seat_if_needed(spec, lane_results[spec.name])
 
-        _run_pool_cancelable(args.warmup_concurrency, _prepare_seat, list(enumerate(specs)), cancel_event)
+        _run_pool_cancelable(args.launch_concurrency, _prepare_seat, specs, cancel_event)
+        if any(lr.errors for lr in lane_results.values()):
+            print("Not all Claude Code seats could start; no workload sent.", file=sys.stderr)
+            return 2
 
         # Phase 2: Synchronized concurrent work-load storm!
         storm_start_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -5153,13 +4427,15 @@ def run_replay(args: argparse.Namespace) -> int:
             for t_idx in range(spec.turns):
                 if cancel_event.is_set():
                     break
-                prompt = _prompt_for_lane(spec, t_idx, corpus, idx + 1)
+                prompt = coding_prompt(spec, t_idx)
+                marker = f"[replay-turn:{spec.name}:{t_idx}:{uuid.uuid4().hex}]"
                 tm = _send_turn_and_wait(
                     spec.seat_name,
                     prompt,
                     transcript_path=Path(lr.transcript_path),
                     phase="storm",
                     turn_idx=t_idx,
+                    marker_override=marker,
                     timeout_s=args.turn_timeout,
                     interrupt_after_s=spec.interrupt_after_s,
                     cancel_event=cancel_event,
@@ -5170,6 +4446,17 @@ def run_replay(args: argparse.Namespace) -> int:
                     f"ok={tm.ok} wall={tm.wall_ms:.0f} ms chars={tm.reply_chars} {tm.error}"
                 )
                 if not tm.ok:
+                    break
+                usage = parse_transcript_stats(
+                    Path(lr.transcript_path), after_iso=storm_start_iso, turn_marker=marker,
+                )
+                tm.completed_reads = usage["completed_reads"]
+                if usage["min_prompt_tokens"] < MIN_INPUT_TOKENS or usage["compact_boundaries"]:
+                    lr.errors.append("Missing or shortened context; stopped before the next turn")
+                    cancel_event.set()
+                    break
+                if not tm.completed_reads or usage["failed_tool_results"] or not usage["total_output_tokens"]:
+                    lr.errors.append(f"Turn {t_idx + 1}: missing successful Read result or model output")
                     break
                 if t_idx + 1 < spec.turns and spec.inter_turn_pause_s > 0:
                     if _sleep_cancelable(spec.inter_turn_pause_s, cancel_event):
@@ -5193,6 +4480,7 @@ def run_replay(args: argparse.Namespace) -> int:
                 lr.max_prompt_tokens = stats["max_prompt_tokens"]
                 lr.max_uncached_prompt_tokens = stats["max_uncached_prompt_tokens"]
                 lr.total_uncached_input_tokens = stats["total_uncached_input_tokens"]
+                lr.http_4xx_5xx_errors = stats["http_4xx_5xx_errors"]
                 lr.compact_boundaries = stats["compact_boundaries"]
                 lr.compact_pre_tokens = stats["compact_pre_tokens"]
                 lr.total_output_tokens = stats["total_output_tokens"]
@@ -5200,7 +4488,7 @@ def run_replay(args: argparse.Namespace) -> int:
 
         ordered_results = [lane_results[s.name] for s in specs]
         scorecard = evaluate_scorecard(
-            baseline,
+            WorkBaseline(source="historical reference only"),
             storm_start_sample.metrics if storm_start_sample.metrics_ok else {},
             end_sample.metrics if end_sample.metrics_ok else {},
             poller.samples,
@@ -5210,6 +4498,11 @@ def run_replay(args: argparse.Namespace) -> int:
             routing_verified=routing_ok,
             routing_detail=routing_detail,
         )
+        scorecard.pop("work_baseline")
+        scorecard["server_build"] = health.get("build_sha")
+        scorecard["server_model"] = health.get("model_id")
+        scorecard["sessions"] = len(specs)
+        scorecard["minimum_input_tokens"] = min(lr.min_prompt_tokens for lr in ordered_results)
         md = format_markdown_report(scorecard, ordered_results)
 
         report_dir = Path(args.report_dir)
@@ -5251,40 +4544,27 @@ def run_replay(args: argparse.Namespace) -> int:
                 cleanup_seatd_seats(stragglers)
             _cleanup_temp_files()
         else:
-            print(f"[keep-seats] Retained seats and sandbox at {sandbox_dir}")
+            print("[keep-seats] Retained seats and their seeded transcripts")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(
-        description="Replay work's live TPU workload on real Claude Code sessions via seatd."
-    )
-    ap.add_argument("--server-url", default=DEFAULT_SERVER_URL, help="TPU server base URL (default: http://127.0.0.1:8104)")
-    ap.add_argument("--model", default=DEFAULT_SPLICE_MODEL, help="Splice Claude Code model selector")
-    ap.add_argument(
-        "--mode",
-        choices=("quick", "full", "chaos", "soak16"),
-        default="chaos",
-        help="soak16 (10 active multi-turn + 6 rotating 115K-200K cold forks), chaos, quick, or full",
-    )
-    ap.add_argument("--soak-minutes", type=float, default=20.0, help="Duration in minutes for --mode soak16 (default: 20, e.g. 15..90)")
-    ap.add_argument("--concurrency", type=int, default=16, help="Total concurrent real seatd Claude Code lanes in --mode soak16 (default: 16)")
-    ap.add_argument("--snapshot", default=str(DEFAULT_SNAPSHOT_PATH), help="Path to work perf-snapshot zip for baseline comparison")
-    ap.add_argument("--work-dir", default=str(REPO_ROOT), help="Trusted working directory for Claude Code seats")
-    ap.add_argument("--seat-prefix", default="torad-tpu-replay", help="Prefix for seatd seat names")
-    ap.add_argument("--work-label", default=DEFAULT_WORK_LABEL, help="seatd --work label")
-    ap.add_argument("--seat-group", default=DEFAULT_SEAT_GROUP, help="seatd --group name")
-    ap.add_argument("--effort", default="high", help="Claude Code --effort level (work default: high)")
-    ap.add_argument("--hot-turns", type=int, default=None, help="Override rapid-fire turn count for the 250K hot lane")
-    ap.add_argument("--warmup-concurrency", type=int, default=2, help="Max concurrent warmup seats in Phase 1")
-    ap.add_argument("--poll-interval", type=float, default=2.0, help="/metrics poll interval in seconds")
-    ap.add_argument("--turn-timeout", type=float, default=300.0, help="Per-turn timeout in seconds")
-    ap.add_argument("--with-disconnect", action="store_true", help="Include a mid-stream seatd interrupt cancel lane")
-    ap.add_argument("--no-cold-heavy", action="store_true", help="Skip the cold heavy 38K prefill lane")
-    ap.add_argument("--force-clean-prefix", action="store_true", help="Stop/undeclare pre-existing seats with the same --seat-prefix before starting")
-    ap.add_argument("--report-dir", default=str(REPO_ROOT / "reports"), help="Directory for JSON + Markdown reports")
-    ap.add_argument("--keep-seats", action="store_true", help="Do not stop/undeclare seats or remove temp transcripts")
-    ap.add_argument("--direct-endpoint", action="store_true", help="Route seats directly to loopback --server-url via seatd --endpoint + ANTHROPIC_BASE_URL (skipping splice.toml)")
-    ap.add_argument("--dry-run", action="store_true", help="Validate plan, snapshot parsing, and seatd commands without starting seats")
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    ap.add_argument("--server-url", default=DEFAULT_SERVER_URL, help="Authorized TPU endpoint")
+    ap.add_argument("--model", required=True, help="Splice selector for the target Inkling deployment")
+    ap.add_argument("--concurrency", type=int, default=1, help="Real Claude Code sessions (1–32)")
+    ap.add_argument("--turns", type=int, default=4, help="Coding turns per session (minimum 2)")
+    ap.add_argument("--work-dir", default=str(REPO_ROOT), help="Trusted torad-tpu checkout")
+    ap.add_argument("--seat-prefix", default="torad-tpu-replay")
+    ap.add_argument("--work-label", default=DEFAULT_WORK_LABEL)
+    ap.add_argument("--seat-group", default=DEFAULT_SEAT_GROUP)
+    ap.add_argument("--effort", default="high")
+    ap.add_argument("--launch-concurrency", type=int, default=2)
+    ap.add_argument("--poll-interval", type=float, default=2.0)
+    ap.add_argument("--turn-timeout", type=float, default=300.0)
+    ap.add_argument("--report-dir", default=str(REPO_ROOT / "reports"))
+    ap.add_argument("--keep-seats", action="store_true")
+    ap.add_argument("--direct-endpoint", action="store_true", help="Connect Claude Code to local TPU tunnel")
+    ap.add_argument("--dry-run", action="store_true", help="Print plan only; not a test or result")
     return ap.parse_args(argv)
 
 

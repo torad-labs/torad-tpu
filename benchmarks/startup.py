@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import sys
@@ -179,6 +179,7 @@ def run_matrix(runtime: ServingRuntime, args: argparse.Namespace) -> int:
     import jax
     from torad_tpu.kernels.attention.dispatch import BLOCKSPEC_PAGE_SIZE
     from torad_tpu.api.app import build_v3_app
+    from torad_tpu.scheduler.policy.offline import OfflineBatchIdleSpoolerV3
 
     config = runtime.config
     engine, tokenizer = runtime.engine, runtime.tokenizer
@@ -199,17 +200,24 @@ def run_matrix(runtime: ServingRuntime, args: argparse.Namespace) -> int:
 
     delivery = TokenDelivery()
 
-    @contextmanager
-    def open_app(mode):
+    @asynccontextmanager
+    async def open_app(mode):
         scheduler = timed_scheduler(
             engine, tokenizer, delivery, use_dspark=mode == "dspark", max_batch_size=config.max_batch_size,
         )
         try:
-            yield build_v3_app(scheduler, tokenizer, model_id=config.model_id, max_context=config.max_context,
-                               default_temperature=config.default_temperature, default_top_p=config.default_top_p,
-                       advertised_context=config.advertised_context, vision_encoder=runtime.vision_encoder)
+            # A trial borrows the shared engine but must not consume the serving spool.
+            app = build_v3_app(
+                scheduler, tokenizer, model_id=config.model_id, max_context=config.max_context,
+                default_temperature=config.default_temperature, default_top_p=config.default_top_p,
+                advertised_context=config.advertised_context, vision_encoder=runtime.vision_encoder,
+                owns_runtime=False, enable_preemption_watcher=False,
+                offline_batch_spooler=OfflineBatchIdleSpoolerV3(),
+            )
+            async with app.router.lifespan_context(app):
+                yield app
         finally:
-            scheduler.stop()
+            await asyncio.to_thread(scheduler.stop)
 
     meter = CompileMeter()
     listener = meter.observe

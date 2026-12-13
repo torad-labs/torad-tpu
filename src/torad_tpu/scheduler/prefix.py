@@ -10,6 +10,15 @@ from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 from torad_tpu.scheduler.requests import _PendingRequest, _PrefillJob
 
 
+MIN_SHARED_PAGES = 2
+MIN_SHARED_TOKENS = MIN_SHARED_PAGES * BLOCKSPEC_PAGE_SIZE
+
+
+def _reusable_pages(tokens: Sequence[int]) -> int:
+    """Leave one suffix token for the first logits, not a whole page."""
+    return max(0, (len(tokens) - 1) // BLOCKSPEC_PAGE_SIZE)
+
+
 def shared_full_pages_between(
     tokens_a: Sequence[int],
     hashes_a: Sequence[bytes],
@@ -55,33 +64,21 @@ def find_peer_shared_prefix_page(
     first admitted heavy session ensures subsequent queued sessions hit the cached boundary
     snapshot in O(1) instead of replaying the shared system/repo prefix.
     """
-    ps = BLOCKSPEC_PAGE_SIZE
-    own_full_pages = len(prompt_tokens) // ps
-    if own_full_pages < 2 or not peers:
+    own_pages = _reusable_pages(prompt_tokens)
+    if own_pages < MIN_SHARED_PAGES:
         return None
     best_pages = 0
-    checked = 0
-    for peer in peers:
-        pt = peer.prompt_tokens
-        if pt is prompt_tokens:
-            continue
-        checked += 1
-        if min(own_full_pages - 1, len(pt) // ps) <= best_pages:
-            if checked >= max_peers:
-                break
+    for peer in peers[:max_peers]:
+        limit = min(own_pages, _reusable_pages(peer.prompt_tokens))
+        if limit <= best_pages:
             continue
         matched = shared_full_pages_between(
-            prompt_tokens,
-            own_hashes,
-            pt,
-            peer.page_hashes,
-            max_pages_a=own_full_pages - 1,
+            prompt_tokens, own_hashes, peer.prompt_tokens, peer.page_hashes, max_pages_a=limit,
         )
-        if matched > best_pages:
-            best_pages = matched
-        if checked >= max_peers:
+        best_pages = max(best_pages, matched)
+        if best_pages == own_pages:
             break
-    return best_pages if best_pages >= 1 else None
+    return best_pages or None
 
 
 def select_prefix_leaders(
@@ -90,7 +87,6 @@ def select_prefix_leaders(
     admitted_idx: list[int],
     pending_list: Sequence[_PendingRequest],
     cold_by_idx: dict[int, int],
-    warm_thresh: int,
     *,
     dedup_within_batch: bool = True,
 ) -> tuple[list[int], int]:
@@ -103,13 +99,11 @@ def select_prefix_leaders(
     sessions_map = getattr(engine, "sessions", {})
     pc = getattr(engine, "prefix_cache", None)
     is_pending_fn = getattr(engine, "snapshot_pending", None)
-    min_shared_uncached_pages = 2
-    sf_min_cold = min_shared_uncached_pages * ps
 
     # Active prefilling jobs with >2 uncached pages that have not yet reached their end.
     active_leaders: list[tuple[Sequence[int], Sequence[bytes], int, Any]] = []
     for job in prefilling:
-        if not is_heavy_prefill_job(engine, job, sf_min_cold):
+        if not is_heavy_prefill_job(engine, job, MIN_SHARED_TOKENS):
             continue
         sess = sessions_map.get(job.session_id)
         cur_pos = int(getattr(sess, "prefill_pos", 0) or 0) if sess is not None else 0
@@ -121,17 +115,17 @@ def select_prefix_leaders(
     for idx in admitted_idx:
         req = pending_list[idx]
         cold_n = cold_by_idx.get(idx, len(req.prompt_tokens))
-        if cold_n <= sf_min_cold or len(req.prompt_tokens) < sf_min_cold:
+        if cold_n <= MIN_SHARED_TOKENS or len(req.prompt_tokens) < MIN_SHARED_TOKENS:
             kept.append(idx)
             continue
         cached_pages_est = max(0, (len(req.prompt_tokens) - cold_n) // ps)
-        own_max_p = max(0, (len(req.prompt_tokens) - 1) // ps)
+        own_max_p = _reusable_pages(req.prompt_tokens)
         is_follower = False
 
         # Hold if any uncached shared prefix page (>= 2 pages) already has an in-flight async snapshot D2H
-        if callable(is_pending_fn) and len(req.page_hashes) >= cached_pages_est + min_shared_uncached_pages:
+        if callable(is_pending_fn) and len(req.page_hashes) >= cached_pages_est + MIN_SHARED_PAGES:
             check_limit = min(len(req.page_hashes), own_max_p)
-            for p_i in range(cached_pages_est + min_shared_uncached_pages - 1, check_limit):
+            for p_i in range(cached_pages_est + MIN_SHARED_PAGES - 1, check_limit):
                 if is_pending_fn(req.page_hashes[p_i]):
                     is_follower = True
                     break
@@ -139,7 +133,7 @@ def select_prefix_leaders(
         # Check already-prefilling heavy leaders first.
         if not is_follower:
             for l_toks, l_hashes, l_pos, l_sess in active_leaders:
-                l_max_p = max(0, (len(l_toks) - 1) // ps)
+                l_max_p = _reusable_pages(l_toks)
                 shared_p = shared_full_pages_between(
                     req.prompt_tokens,
                     req.page_hashes,
@@ -147,7 +141,7 @@ def select_prefix_leaders(
                     l_hashes,
                     max_pages_a=min(own_max_p, l_max_p),
                 )
-                if shared_p >= cached_pages_est + min_shared_uncached_pages:
+                if shared_p >= cached_pages_est + MIN_SHARED_PAGES:
                     shared_hash = (
                         req.page_hashes[shared_p - 1]
                         if len(req.page_hashes) >= shared_p
@@ -182,7 +176,7 @@ def select_prefix_leaders(
                     l_hashes,
                     max_pages_a=min(own_max_p, l_max_p),
                 )
-                if shared_p >= cached_pages_est + min_shared_uncached_pages:
+                if shared_p >= cached_pages_est + MIN_SHARED_PAGES:
                     is_follower = True
                     break
 

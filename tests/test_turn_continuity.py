@@ -1,4 +1,4 @@
-"""Tests for TurnTranscriptTokenCache and AsyncTurnParker (`turn_continuity.py`)."""
+"""Transcript reuse and asynchronous parking across conversation turns."""
 
 from __future__ import annotations
 
@@ -16,12 +16,11 @@ from torad_tpu.models.inkling2_small.chat import (
     render_inkling2_prompt,
 )
 from torad_tpu.cache.transcript.continuity import (
-    AsyncTurnParker,
-    PendingTurnParkJob,
     TurnTranscriptTokenCache,
     canonical_message_digest,
     render_inkling2_suffix_messages,
 )
+from torad_tpu.engine.sessions.parking import AsyncTurnParker, PendingTurnParkJob
 
 
 @dataclass
@@ -477,7 +476,7 @@ def test_anthropic_messages_sse_streams_tool_call_deltas_live_and_records_turn_t
 def test_async_turn_parker_wait_if_matching_skips_unrelated_sessions():
     """Verify `wait_if_matching` returns immediately for unrelated prompts while awaiting matching ones."""
     import threading
-    from torad_tpu.cache.transcript.continuity import AsyncTurnParker, PendingTurnParkJob
+    from torad_tpu.engine.sessions.parking import AsyncTurnParker, PendingTurnParkJob
 
     gate = threading.Event()
     started = threading.Event()

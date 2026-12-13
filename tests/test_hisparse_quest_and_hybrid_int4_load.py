@@ -606,13 +606,8 @@ def test_cli_kv_modes_and_new_production_flags_and_env_overrides():
         cli_mod.parse_server_args(["--kv-mode", "bogus_mode"], environ={})
 
 
-def test_all_l4_modules_preserve_cython_directive_and_translate_cleanly(tmp_path: Path):
+def test_quest_modules_translate_with_build_directives(tmp_path: Path):
     modules = (qcal_mod, qk, kv_router_mod, cli_mod)
-    for mod in modules:
-        src = Path(mod.__file__)
-        first_line = src.read_text(encoding="utf-8").splitlines()[0]
-        assert first_line == "# cython: annotation_typing=False", f"Missing directive in {src}"
-
     pytest.importorskip("Cython")
     from Cython.Build import cythonize
 

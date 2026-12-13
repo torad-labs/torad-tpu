@@ -17,7 +17,7 @@ import pytest
 from torad_tpu.models.inkling2_small.chat import render_inkling2_prompt
 from torad_tpu.cache.prefix.pages import compute_page_hashes
 from torad_tpu.scheduler.policy.queue import StarvationFreeQoSAdmissionQueueV3
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.observability.slo import RollingSLORecorderV3
 from torad_tpu.config.speculation import (
     DEFAULT_BATCH_DRAFT_DEPTHS,
@@ -192,10 +192,7 @@ def test_bench_k1_reset_pinned_pages_k2_effective_k_k4_dryrun_paths_k5_geomean(t
             self._free_pages = [100]
             self.dspark_weights = object()
             self.draft_depth = 7
-            self._verify_q = 8
             self._batch_draft_depths = parse_batch_draft_depths(batch_draft_depths, max_draft_depth=7)
-            self._fused_dspark_fns: dict[Any, Any] = {("k7",): lambda: None}
-            self._fused_dspark_compiled: dict[Any, Any] = {("k7",): "exec7"}
 
         def close_session(self, sid: str, commit_turn: bool = True) -> None:
             self.sessions.pop(sid, None)
@@ -224,16 +221,13 @@ def test_bench_k1_reset_pinned_pages_k2_effective_k_k4_dryrun_paths_k5_geomean(t
 
     # K2: Engine constructed with `batch_draft_depths={}` + `set_engine_draft_depth_inplace` runs exact K at all B=1..32
     unclamped_eng = _MockEngineK1K2({})
-    stash: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
     for k in (2, 3, 4, 5, 7):
-        bdd.set_engine_draft_depth_inplace(unclamped_eng, k, stash)
+        bdd.set_engine_draft_depth_inplace(unclamped_eng, k)
         assert unclamped_eng._batch_draft_depths == {}
         for b in (1, 2, 4, 8, 12, 16, 32):
             eff_k, eff_q = bdd.resolve_effective_engine_k(unclamped_eng, b, k)
             assert (eff_k, eff_q) == (k, k + 1)
-    # Switching back to K=7 restores K=7's stashed compiled dict instead of cross-contaminating K=5's
-    bdd.set_engine_draft_depth_inplace(unclamped_eng, 7, stash)
-    assert unclamped_eng._fused_dspark_compiled == {("k7",): "exec7"}
+
 
     # K4: Default `--dry-run` paths never clobber real silicon report paths
     dry_json, dry_md = bdd.resolve_output_paths(dry_run=True, out_json=None, out_md=None, reports_dir=tmp_path)
@@ -383,7 +377,7 @@ def test_real_cold_fork_session_builder_exact_sizing_zero_filler_and_zero_page_o
 
 def test_soak16_lane_specs_prompts_and_seatd_only_commands(tmp_path: Path) -> None:
     """Verify exact 10 active + 6 cold-fork lane composition (`[120K, 184K]` history), real multi-turn prompts, and zero `claude -p`."""
-    specs = rw.build_lane_specs("soak16", seat_prefix="soak-test", concurrency=16)
+    specs = rw.build_soak16_lane_specs(seat_prefix="soak-test", concurrency=16)
     assert len(specs) == 16
 
     roles = [s.role for s in specs]
@@ -925,7 +919,7 @@ def test_soak16_gates_with_real_slo_and_queue_producers_and_all_regressions() ->
 def test_soak16_dry_run_and_bench_batch_draft_depths_dry_run(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rc_soak = rw.main(["--mode", "soak16", "--soak-minutes", "20", "--concurrency", "16", "--dry-run"])
+    rc_soak = rw.main(["--model", "inkling", "--concurrency", "16", "--dry-run"])
     assert rc_soak == 0
     dry_out = capsys.readouterr().out
     assert "--permission-mode auto" in dry_out

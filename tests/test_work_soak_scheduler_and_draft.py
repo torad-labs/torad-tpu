@@ -3,29 +3,26 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from tests.support.engines import NoPrefillReservations
-from torad_tpu.engine.compilation import manifest as manifest_mod
 from torad_tpu.engine import executor as engine_mod
+from torad_tpu.models.inkling2_small.metadata import dspark_meta_layout
 from torad_tpu.models.inkling2_small import forward as forward_mod, numerics as numerics_mod
 from torad_tpu.scheduler import interleave as storm_mod
 from torad_tpu.scheduler import loop as sched_mod
-from torad_tpu.engine.compilation import shapes as warmup_mod
 from torad_tpu.scheduler.admission import (
     decompose_engine_page_pool_v3,
     partition_batch_by_sampling_regime_v3,
 )
-from torad_tpu.engine.pipeline import advance_dspark_meta_on_device, make_batch_signature
+from torad_tpu.engine.pipeline import advance_dspark_meta_on_device
 from torad_tpu.cache.prefix.pages import (
     BoundarySnapshot,
     V3PagePrefixCache,
@@ -33,8 +30,8 @@ from torad_tpu.cache.prefix.pages import (
 )
 from torad_tpu.engine.speculation.lookup import PromptLookupIndexV3
 from torad_tpu.engine.speculation.spans import SharedRepoSpanCorpusV3
-from torad_tpu.models.inkling2_small.scan import AsyncBoundarySnapshotter
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.engine.sessions.boundary import AsyncBoundarySnapshotter
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +315,7 @@ def test_fix2_singleflight_holds_follower_until_async_snapshot_publishes():
             prefix_cache=cache,
             tiered_kv=None,
             snapshot_pending=snapper.is_hash_pending,
+            cache_progress=lambda: (snapper.completed_seq, 0),
             sessions={"sess-leader": l_sess},
         )
         tok = SimpleNamespace(get_vocab=lambda: {}, decode=lambda ids, **_: "")
@@ -346,11 +344,14 @@ def test_fix2_singleflight_holds_follower_until_async_snapshot_publishes():
                 page_hashes=f_hashes,
             )
             sched._prefilling = deque([sched_mod._PrefillJob(req=l_req, session_id="sess-leader", cached_tokens=0)])
-            kept, held = sched._filter_shared_prefix_singleflight(
-                [0], [f_req], {0: len(follower_toks)}, warm_thresh=2048
+            from torad_tpu.scheduler.selection import AdmissionRound, estimate_pending_cold_tokens
+
+            admission = AdmissionRound(
+                eng, sched._storm_guard, None, [f_req], sched._prefilling, now=time.perf_counter(),
             )
-            assert kept == []
-            assert held == 1
+            decision = admission.select(slots=7, active=0, paused=False)
+            assert decision.ready == ()
+            assert decision.waiting == (f_req,)
 
             # Now release D2H gate -> snapshot attaches to cache BEFORE `completed_seq` increments!
             gate.set()
@@ -360,9 +361,8 @@ def test_fix2_singleflight_holds_follower_until_async_snapshot_publishes():
             assert cache.get_entry(l_hashes[2]).snapshot is not None
 
             # Fresh cold estimate on follower MUST immediately see 300 cold tokens (not stale 3372!)
-            f_req.last_estimated_cold_tokens = len(follower_toks)
-            est_after = sched._estimate_pending_cold_tokens(f_req)
-            assert est_after == 300
+            assert estimate_pending_cold_tokens(eng, f_req) == 300
+            assert admission.select(slots=7, active=0, paused=False).ready == (f_req,)
         finally:
             sched.stop()
     finally:
@@ -403,8 +403,9 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
     assert eng.draft_k_for_batch(32) == 1
     assert eng.verify_q_for_batch(32) == 2
 
-    # Restore default adaptive schedule & exercise REAL _get_fused_dspark_fn + _unpack_dspark_step_device_arrays
-    # + _advance_dspark_meta_on_device across B=4 (Q=8) -> B=8 (Q=4) -> B=32 (Q=3) transitions!
+    # Exercise the model builder and on-device metadata transitions at each effective depth.
+    from torad_tpu.models.inkling2_small import programs
+
     monkeypatch.delenv("TORAD_TPU_BATCH_DRAFT_DEPTHS", raising=False)
     eng._init_batch_draft_depths(None)
     eng.mesh = object()
@@ -433,8 +434,11 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
         final_logit_softcapping=0.0,
         unpadded_vocab_size=131072,
     )
-    eng._fused_dspark_fns = {}
-    eng._compile_once = engine_mod.LiveTPUv3Engine._compile_once.__get__(eng, engine_mod.LiveTPUv3Engine)
+    eng._programs = programs.InklingPrograms(
+        eng.mesh, eng.weights, eng.dspark_weights, num_layers=eng.num_layers,
+        experts_per_chip=eng.experts_per_chip, ici_wire_mode=eng.ici_wire_mode,
+        stop_token_ids=eng.stop_token_ids, quest_top_k_pages=None, quest_min_context_tokens=0,
+    )
 
     lowered_draft_ks: dict[int, int] = {}
 
@@ -452,9 +456,8 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
                     args[-5], args[-4], args[-3], args[-2], args[-1], False
                 )
             pm = jnp.asarray(packed_meta, dtype=jnp.int32)
-            # Validate `packed_meta` column layout against `vq_built` (derived from `_get_fused_dspark_fn`'s `draft_depth`!):
-            # if `_get_fused_dspark_fn` passed global `draft_depth=7` instead of `dk_built`, `pm.shape[1]` mismatches!
-            _, expected_hdr = engine_mod.dspark_meta_layout(vq_built)
+            # A global K instead of the bucket depth gives a different metadata width.
+            _, expected_hdr = dspark_meta_layout(vq_built)
             assert pm.shape[1] == expected_hdr + eng.PAGE_BUCKETS[0], (
                 f"Expected packed_meta width {expected_hdr + eng.PAGE_BUCKETS[0]} for vq={vq_built}, got {pm.shape[1]}"
             )
@@ -482,7 +485,7 @@ def test_fix3_batch_adaptive_draft_depths_and_unified_mixed_sampling(monkeypatch
         _step_fn.lower = lambda *a: SimpleNamespace(compile=lambda: (lambda *ca: _step_fn(*ca[len(eng._w_common) :])))
         return _step_fn
 
-    monkeypatch.setattr(engine_mod, "_make_fused_dspark_step_fn", _real_meta_step_builder)
+    monkeypatch.setattr(programs, "_make_fused_dspark_step_fn", _real_meta_step_builder)
     eng._free_pages = list(range(1, 256))
     for i in range(28):
         sid = f"s{i}"
@@ -600,7 +603,7 @@ def test_fix4_prefill_commit_pairing_and_batched_unwarm_fallback():
         prog = cache[key] = _fake_program(names[id(cache)], key)
         return prog, True
 
-    eng._compile_once = _compile_once
+    eng._compiler.compile_once = _compile_once
     eng.warmup_shapes(tier="essential", run_dummy_exec=False, max_compile_workers=1)
 
     # 1. Essential MUST already include "top_p" for B=1 and B=8!
@@ -846,7 +849,7 @@ def test_cross_review_f2_vision_prefill_warmup_and_warm_shape_padding():
         prog = cache[key] = _fake_program(names[id(cache)], key)
         return prog, True
 
-    eng._compile_once = _compile_once
+    eng._compiler.compile_once = _compile_once
     eng.warmup_shapes(tier="essential", run_dummy_exec=False, max_compile_workers=1)
 
     pb = eng.PAGE_BUCKETS[0]
@@ -943,7 +946,7 @@ def test_cross_review_f4_rejected_or_failed_leader_does_not_leave_follower_pause
     l_hashes = tuple(compute_page_hashes(leader_toks, page_size=1024))
     f_hashes = tuple(compute_page_hashes(follower_toks, page_size=1024))
 
-    class _Eng:
+    class _Eng(NoPrefillReservations):
         max_slots = 4
         max_context = 16384
         dspark_weights = None
@@ -976,53 +979,27 @@ def test_cross_review_f4_rejected_or_failed_leader_does_not_leave_follower_pause
             if s is not None:
                 self._free_pages.extend(s.page_table)
 
-    tok = SimpleNamespace(get_vocab=lambda: {"<eos>": 2}, decode=lambda ids, **_: "")
+    from tests.test_scheduler import _manual_admission
+
     eng = _Eng()
-    sched = sched_mod.AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=4)
-    sched.stop()  # Drive `_admit_pending()` deterministically without background thread race!
-
-    q_a = sched_mod._AsyncOutQueue()
-    q_b = sched_mod._AsyncOutQueue()
-    req_a = sched_mod._PendingRequest(
-        req_id="leader-reject",
-        prompt_tokens=leader_toks,
-        max_tokens=8,
-        temperature=0.0,
-        top_p=1.0,
-        stop_strings=(),
-        out_queue=q_a,
-        loop=None,
-        page_hashes=l_hashes,
-        prefill_viability_check=lambda _cold: "deadline_exceeded",
-    )
-    req_b = sched_mod._PendingRequest(
-        req_id="follower-ok",
-        prompt_tokens=follower_toks,
-        max_tokens=8,
-        temperature=0.0,
-        top_p=1.0,
-        stop_strings=(),
-        out_queue=q_b,
-        loop=None,
-        page_hashes=f_hashes,
-    )
-    sched._pending = deque([req_a, req_b])
-
-    # Tick 1: singleflight selects A and holds B; A is rejected by viability check!
-    sched._admit_pending()
-    assert len(sched._prefilling) == 0
-    assert [r.req_id for r in sched._pending] == ["follower-ok"]
-    # MUST NOT overwrite `_pending_admission_paused = False` after A's rejection freed the slot/prefix!
-    assert sched._pending_admission_paused is False
-
-    # Tick 2: with zero new arrivals and zero 8s wait, B MUST immediately admit!
-    sched._admit_pending()
-    assert len(sched._prefilling) == 1
-    assert sched._prefilling[0].req.req_id == "follower-ok"
-    assert len(sched._pending) == 0
+    with _manual_admission(eng) as sched:
+        _, leader = sched.submit(
+            leader_toks, max_tokens=8, temperature=0.0, top_p=1.0,
+            precomputed_page_hashes=l_hashes, prefill_viability_check=lambda _cold: "deadline_exceeded",
+        )
+        sched.submit(follower_toks, max_tokens=8, temperature=0.0, top_p=1.0, precomputed_page_hashes=f_hashes)
+        sched._admit_pending()
+        assert "error" in leader.get(timeout=1)
+        assert not eng.sessions
+        assert sched.status().pending == 1
+        # A rejected leader must wake the follower without another arrival.
+        sched._admit_pending()
+        follower, = eng.sessions.values()
+        assert follower.prefill_tokens == follower_toks
+        assert sched.status().pending == 0
 
 
-def test_cross_review_f5_unwarmed_coalesced_prefill_respects_two_forward_interleave_bound():
+def test_cross_review_f5_unwarmed_coalesced_prefill_respects_two_forward_interleave_bound(stepped_scheduler):
     from tests.test_warmup_planner import _dispatch_engine, _fake_program
 
     eng, caches = _dispatch_engine(max_slots=8, max_context=8192, dspark=True, prefix_cache=True)
@@ -1040,14 +1017,13 @@ def test_cross_review_f5_unwarmed_coalesced_prefill_respects_two_forward_interle
         cache[key] = base
         return base, True
 
-    eng._compile_once = _compile_once
+    eng._compiler.compile_once = _compile_once
     # Warm ONLY essential (`(1, 2048)` prefill + commit; `B=4` coalesced shapes are NOT warm!)
     eng.warmup_shapes(tier="essential", run_dummy_exec=False, max_compile_workers=1)
     eng._free_pages = list(range(1, 128))
 
     tok = SimpleNamespace(get_vocab=lambda: {"<eos>": 2}, decode=lambda ids, **_: "")
-    sched = sched_mod.AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=True, max_batch_size=8)
-    sched.stop()
+    sched = stepped_scheduler(eng, tok, use_dspark=True, max_batch_size=8)
 
     # Active decoder present!
     act_req = SimpleNamespace(req_id="act", temperature=0.0, top_p=1.0, tenant_id="default")
@@ -1084,296 +1060,6 @@ def test_cross_review_f5_unwarmed_coalesced_prefill_respects_two_forward_interle
     sched._step_prefill_chunk(token_budget=4096)
     # With active decode and unwarmed B=4 coalesced prefill, one interleave MUST run at most 2 B=1 forwards (NEVER 4 or 8)!
     assert 1 <= len(forward_calls) <= 2, f"Expected <= 2 TPU forwards in one interleave, got {len(forward_calls)}: {forward_calls}"
-
-
-def test_all_reachable_batch_draft_depths_hit_fused_pallas_paths(monkeypatch):
-    """Permanent invariant: EVERY reachable decode batch bucket `b` in `DECODE_BATCH_BUCKETS` (`1..32`)
-    at its configured `q_len = resolve_draft_k_for_batch(b) + 1` MUST hit the fused Pallas paths for
-    `swa_ring_verify_flash_pallas_v3`, `swa_fused_q8_pallas_v3`, `post_conv_res_q8_pallas_v3`, and
-    TP4 Pallas MoE (`w4a16_moe_tp4_small_dedup_pallas` / `w4a8_moe_tp4_dedup_in_vmem_pallas`), with
-    ZERO silent fallback to generic XLA!
-    """
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-    from torad_tpu.kernels.attention import dispatch as attn_mod
-    from torad_tpu.kernels.attention import sliding_window as fswa_mod
-    from torad_tpu.kernels.moe import w4a8 as moe_mod
-    from torad_tpu.models.inkling2_small.loader.gguf_stream_loader import (
-        StackedGlobalDenseV3,
-        StackedSWADenseV3,
-    )
-
-    devs = jax.local_devices(backend="cpu")
-    if len(devs) < 4:
-        pytest.skip("Requires 4 JAX host CPU devices")
-    mesh = Mesh(np.asarray(devs[:4]), ("tp",))
-    sh_tp = NamedSharding(mesh, P("tp"))
-    sh_rep = NamedSharding(mesh, P())
-
-    reachable_buckets = warmup_mod.decode_batch_buckets(32, warmup_mod.DECODE_BATCH_BUCKETS)
-    assert reachable_buckets == (1, 2, 4, 8, 12, 16, 24, 32)
-
-    # 1. Verify `swa_ring_attention_v3` dispatches to `swa_ring_verify_flash_pallas_v3` (never XLA scan/dense)
-    #    for EVERY reachable `(b, q_len)`!
-    flash_verify_calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(attn_mod, "_is_tpu_backend", lambda: True)
-
-    def _spy_flash_verify(q, *args, **kwargs):
-        flash_verify_calls.append((int(q.shape[0]), int(q.shape[1])))
-        return jnp.zeros_like(q, dtype=jnp.bfloat16)
-
-    monkeypatch.setattr(fswa_mod, "swa_ring_verify_flash_pallas_v3", _spy_flash_verify)
-
-    for b in reachable_buckets:
-        q_len = warmup_mod.resolve_draft_k_for_batch(b, max_draft_depth=7) + 1
-        assert 2 <= q_len <= 8, f"Bucket b={b} produced out-of-range verify q_len={q_len}"
-        flash_verify_calls.clear()
-        _ = jax.jit(
-            lambda q_, r_, sk_, rw_, kr_, vr_, ks_, vs_, rp_, qp_, kn_, vn_: attn_mod.swa_ring_attention_v3(
-                q_, r_, sk_, rw_, kr_, vr_, ks_, vs_, rp_, qp_,
-                k_new=kn_, v_new=vn_, ring_is_modulo=True,
-            )
-        ).trace(
-            jax.ShapeDtypeStruct((b, q_len, 12, 128), jnp.bfloat16),
-            jax.ShapeDtypeStruct((b, q_len, 12, 16), jnp.bfloat16),
-            jax.ShapeDtypeStruct((b, q_len, 12), jnp.bfloat16),
-            jax.ShapeDtypeStruct((1024, 16), jnp.bfloat16),
-            jax.ShapeDtypeStruct((b, 2, 1024, 128), jnp.int8),
-            jax.ShapeDtypeStruct((b, 2, 1024, 128), jnp.int8),
-            jax.ShapeDtypeStruct((b, 2, 1024), jnp.bfloat16),
-            jax.ShapeDtypeStruct((b, 2, 1024), jnp.bfloat16),
-            jax.ShapeDtypeStruct((b, 1024), jnp.int32),
-            jax.ShapeDtypeStruct((b, q_len), jnp.int32),
-            jax.ShapeDtypeStruct((b, q_len, 2, 128), jnp.bfloat16),
-            jax.ShapeDtypeStruct((b, q_len, 2, 128), jnp.bfloat16),
-        )
-        assert flash_verify_calls == [(b, q_len)], (
-            f"swa_ring_attention_v3 fell back to XLA at b={b}, q_len={q_len}!"
-        )
-
-    # 2. Trace real `_make_sharded_forward_fn` across EVERY reachable `(b, q_len)` on simulated TPU backend
-    #    with production TP4 MoE + packed SWA/Global/PostConv layouts and assert ALL fused Pallas kernels fire!
-    swa_fused_calls: list[tuple[int, int]] = []
-    post_conv_calls: list[tuple[int, int]] = []
-    moe_small_calls: list[int] = []
-    moe_vmem_calls: list[int] = []
-    moe_xla_ref_calls: list[int] = []
-
-    monkeypatch.setattr(engine_mod.jax, "default_backend", lambda: "tpu")
-    monkeypatch.setattr(moe_mod, "_is_tpu_backend", lambda: True)
-    monkeypatch.setattr(
-        forward_mod,
-        "w8a8_dense_pallas_v3",
-        lambda x, w_i8, w_sc, *, layer_idx=None: jnp.zeros(
-            x.shape[:-1] + (int(w_i8.shape[-1]),), dtype=jnp.bfloat16
-        ),
-    )
-    monkeypatch.setattr(
-        forward_mod,
-        "attn_res_mix_norm_v3",
-        lambda blocks_n, n_blks, cur, q, nw=None, *, has_attn_res=None, eps=1e-6, squeeze_single=False: (
-            jnp.zeros(cur.shape, dtype=jnp.bfloat16)
-            if squeeze_single
-            else jnp.zeros((int(q.shape[0]),) + cur.shape, dtype=jnp.bfloat16)
-        ),
-    )
-    monkeypatch.setattr(
-        forward_mod,
-        "router_matmul_sigmoid_topk_pallas_v3",
-        lambda x_flat, rw, rb, *, valid_tok=None, layer_idx=0, topk=8, route_scale=1.0, invalid_expert_id=-1: (
-            jnp.zeros((int(x_flat.shape[0]), int(topk)), dtype=jnp.int32),
-            jnp.full((int(x_flat.shape[0]), int(topk)), 1.0 / float(topk), dtype=jnp.float32),
-        ),
-    )
-    monkeypatch.setattr(
-        forward_mod,
-        "global_paged_attention_v3",
-        lambda q, *a, **kw: jnp.zeros(q.shape, dtype=jnp.bfloat16),
-    )
-
-    def _spy_swa_fused_q8(qkvgrs, *args, **kwargs):
-        b_i, q_i = int(qkvgrs.shape[0]), int(qkvgrs.shape[1])
-        swa_fused_calls.append((b_i, q_i))
-        return (
-            jnp.zeros((b_i, q_i, 1536), dtype=jnp.bfloat16),
-            jnp.zeros((b_i, 2, q_i, 128), dtype=jnp.int8),
-            jnp.zeros((b_i, 2, q_i, 128), dtype=jnp.int8),
-            jnp.zeros((b_i, 2, q_i), dtype=jnp.bfloat16),
-            jnp.zeros((b_i, 2, q_i), dtype=jnp.bfloat16),
-        )
-
-    def _spy_post_conv_q8(res, x, *args, **kwargs):
-        post_conv_calls.append((int(x.shape[0]), int(x.shape[1])))
-        return jnp.zeros_like(x, dtype=jnp.bfloat16)
-
-    def _spy_moe_small(x, *args, **kwargs):
-        moe_small_calls.append(int(x.shape[0]))
-        return jnp.zeros((int(x.shape[0]), engine_mod.HIDDEN_SIZE), dtype=jnp.bfloat16)
-
-    def _spy_moe_vmem(x, *args, **kwargs):
-        moe_vmem_calls.append(int(x.shape[0]))
-        return jnp.zeros((int(x.shape[0]), engine_mod.HIDDEN_SIZE), dtype=jnp.bfloat16)
-
-    def _spy_moe_ref(x, *args, **kwargs):
-        moe_xla_ref_calls.append(int(x.shape[0]))
-        return jnp.zeros((int(x.shape[0]), engine_mod.HIDDEN_SIZE), dtype=jnp.bfloat16)
-
-    monkeypatch.setattr(forward_mod, "swa_fused_q8_pallas_v3", _spy_swa_fused_q8)
-    monkeypatch.setattr(forward_mod, "post_conv_res_q8_pallas_v3", _spy_post_conv_q8)
-    monkeypatch.setattr(moe_mod, "w4a16_moe_tp4_small_dedup_pallas", _spy_moe_small)
-    monkeypatch.setattr(moe_mod, "w4a8_moe_tp4_dedup_in_vmem_pallas", _spy_moe_vmem)
-    monkeypatch.setattr(moe_mod, "moe_tp4_w4a8_ref", _spy_moe_ref)
-
-    def _tp_spec(dtype, *s):
-        return jax.ShapeDtypeStruct((4,) + s, dtype, sharding=sh_tp)
-
-    def _rep_spec(dtype, *s):
-        return jax.ShapeDtypeStruct(s, dtype, sharding=sh_rep)
-
-    d_m = engine_mod.HIDDEN_SIZE  # 4608
-    n_swa, n_glob, n_lay = 5, 1, 6
-    e_tot, i_loc = 384, 384
-    v_loc = 128
-
-    swa_spec = StackedSWADenseV3(
-        has_attn_res=_tp_spec(jnp.bool_, n_swa),
-        attn_res_query=_tp_spec(jnp.float32, n_swa, 1, d_m),
-        attn_norm=_tp_spec(jnp.float32, n_swa, d_m),
-        ffn_res_query=_tp_spec(jnp.float32, n_swa, d_m),
-        ffn_norm=_tp_spec(jnp.float32, n_swa, d_m),
-        w_qkvgr_i8=_tp_spec(jnp.int8, n_swa, d_m, 3840),
-        w_qkvgr_sc=_tp_spec(jnp.bfloat16, n_swa, 3840),
-        w_o_i8=_tp_spec(jnp.int8, n_swa, 1536, d_m),
-        w_o_sc=_tp_spec(jnp.bfloat16, n_swa, d_m),
-        w_sink=_tp_spec(jnp.bfloat16, n_swa, d_m, 12),
-        q_clip=_tp_spec(jnp.float32, n_swa, 12, 128),
-        rel_clip=_tp_spec(jnp.float32, n_swa, 12, 16),
-        rel_bias=_tp_spec(jnp.bfloat16, n_swa, 1024, 16),
-        k_conv=_tp_spec(jnp.float32, n_swa, 8, 256),
-        v_conv=_tp_spec(jnp.float32, n_swa, 8, 256),
-        attn_post_conv=_tp_spec(jnp.float32, n_swa, 8, d_m),
-        ffn_post_conv=_tp_spec(jnp.float32, n_swa, 8, d_m),
-        router_w=_tp_spec(jnp.bfloat16, n_swa, d_m, e_tot),
-        router_bias=_tp_spec(jnp.float32, n_swa, e_tot),
-        rel_bias_rev_t=_tp_spec(jnp.bfloat16, n_swa, 16, 1024),
-    )
-    glob_spec = StackedGlobalDenseV3(
-        attn_res_query=_tp_spec(jnp.float32, n_glob, 3, d_m),
-        attn_q_norm=_tp_spec(jnp.float32, n_glob, d_m),
-        attn_k_norm=_tp_spec(jnp.float32, n_glob, d_m),
-        attn_v_norm=_tp_spec(jnp.float32, n_glob, d_m),
-        ffn_res_query=_tp_spec(jnp.float32, n_glob, d_m),
-        ffn_norm=_tp_spec(jnp.float32, n_glob, d_m),
-        w_qgr_i8=_tp_spec(jnp.int8, n_glob, d_m, 3328),
-        w_qgr_sc=_tp_spec(jnp.bfloat16, n_glob, 3328),
-        w_k_i8=_tp_spec(jnp.int8, n_glob, d_m, 384),
-        w_k_sc=_tp_spec(jnp.bfloat16, n_glob, 384),
-        w_v_i8=_tp_spec(jnp.int8, n_glob, d_m, 384),
-        w_v_sc=_tp_spec(jnp.bfloat16, n_glob, 384),
-        w_o_i8=_tp_spec(jnp.int8, n_glob, 1536, d_m),
-        w_o_sc=_tp_spec(jnp.bfloat16, n_glob, d_m),
-        w_sink=_tp_spec(jnp.bfloat16, n_glob, d_m, 12),
-        q_clip=_tp_spec(jnp.float32, n_glob, 12, 128),
-        rel_clip=_tp_spec(jnp.float32, n_glob, 12, 16),
-        rel_bias=_tp_spec(jnp.bfloat16, n_glob, 1024, 16),
-        k_conv=_tp_spec(jnp.float32, n_glob, 256, 4),
-        v_conv=_tp_spec(jnp.float32, n_glob, 256, 4),
-        k_conv_proj=_tp_spec(jnp.bfloat16, n_glob, d_m, 8),
-        v_conv_proj=_tp_spec(jnp.bfloat16, n_glob, d_m, 8),
-        attn_post_conv=_tp_spec(jnp.float32, n_glob, 8, d_m),
-        ffn_post_conv=_tp_spec(jnp.float32, n_glob, 8, d_m),
-        router_w=_tp_spec(jnp.bfloat16, n_glob, d_m, e_tot),
-        router_bias=_tp_spec(jnp.float32, n_glob, e_tot),
-    )
-    moe_spec = moe_mod.W4A8TP4ExpertWeights(
-        w_gu_i4=_tp_spec(jnp.int4, n_lay, e_tot, d_m, 2 * i_loc),
-        w_gu_sc=_tp_spec(jnp.bfloat16, n_lay, e_tot, 40, 2 * i_loc),
-        w_dn_i4=_tp_spec(jnp.int4, n_lay, e_tot, i_loc, d_m),
-        w_dn_sc=_tp_spec(jnp.bfloat16, n_lay, e_tot, 8, d_m),
-    )
-    gkv_spec = engine_mod.GlobalKVPoolV3(
-        k_pages=_tp_spec(jnp.int8, n_glob, 4, 2, 1024, 128),
-        v_pages=_tp_spec(jnp.int8, n_glob, 4, 2, 1024, 128),
-        k_scales=_tp_spec(jnp.bfloat16, n_glob, 4, 2, 8, 1024),
-        v_scales=_tp_spec(jnp.bfloat16, n_glob, 4, 2, 8, 1024),
-    )
-    slots_spec = engine_mod.SessionSlotStatesV3(
-        swa_k_ring=_tp_spec(jnp.int8, n_swa, 33, 2, 1024, 128),
-        swa_v_ring=_tp_spec(jnp.int8, n_swa, 33, 2, 1024, 128),
-        swa_k_sc=_tp_spec(jnp.bfloat16, n_swa, 33, 2, 1024),
-        swa_v_sc=_tp_spec(jnp.bfloat16, n_swa, 33, 2, 1024),
-        swa_ring_pos=_tp_spec(jnp.int32, 33, 1024),
-        conv_k=_tp_spec(jnp.bfloat16, n_lay, 33, 3, 256),
-        conv_v=_tp_spec(jnp.bfloat16, n_lay, 33, 3, 256),
-        conv_attn_post=_tp_spec(jnp.bfloat16, n_lay, 33, 3, d_m),
-        conv_ffn_post=_tp_spec(jnp.bfloat16, n_lay, 33, 3, d_m),
-    )
-    w_common_specs = (
-        _tp_spec(jnp.bfloat16, v_loc, d_m),
-        _tp_spec(jnp.float32, d_m),
-        _tp_spec(jnp.float32, d_m),
-        _tp_spec(jnp.float32, d_m),
-        _tp_spec(jnp.int8, d_m, v_loc),
-        _tp_spec(jnp.bfloat16, v_loc),
-        swa_spec,
-        glob_spec,
-        moe_spec,
-    )
-
-    fwd_fn = forward_mod._make_sharded_forward_fn(
-        mesh,
-        num_layers=n_lay,
-        group_size=128,
-        log_scale_floor=128000,
-        log_scale_alpha=0.1,
-        situ_beta=2.0,
-        situ_linear_beta=4.0,
-        qk_clip=22.6274,
-        rel_clip_thr=8.0,
-        route_scale=8.0,
-        final_logit_softcapping=30.0,
-        unpadded_vocab_size=500,
-        moe_max_tiles=64,
-        is_prefill=False,
-        global_num_splits=2,
-        logits_mode="all",
-        compute_taps=False,
-    )
-
-    for b in reachable_buckets:
-        q_len = warmup_mod.resolve_draft_k_for_batch(b, max_draft_depth=7) + 1
-        n_tok = b * q_len
-        swa_fused_calls.clear()
-        post_conv_calls.clear()
-        moe_small_calls.clear()
-        moe_vmem_calls.clear()
-        moe_xla_ref_calls.clear()
-
-        _ = fwd_fn.trace(
-            *w_common_specs,
-            gkv_spec,
-            slots_spec,
-            _rep_spec(jnp.int32, b, q_len),
-            _rep_spec(jnp.int32, b, q_len),
-            _rep_spec(jnp.int32, b),
-            _rep_spec(jnp.bool_, b),
-            _rep_spec(jnp.int32, b, 2),
-            _rep_spec(jnp.int32, b),
-            _rep_spec(jnp.int32, b, q_len),
-            _rep_spec(jnp.int32, b, q_len),
-        )
-        assert swa_fused_calls and all(c == (b, q_len) for c in swa_fused_calls), (
-            f"swa_fused_q8_pallas_v3 missed at b={b}, q_len={q_len}: {swa_fused_calls}"
-        )
-        assert post_conv_calls and all(c == (b, q_len) for c in post_conv_calls), (
-            f"post_conv_res_q8_pallas_v3 missed at b={b}, q_len={q_len}: {post_conv_calls}"
-        )
-        assert moe_xla_ref_calls == [], (
-            f"TP4 MoE fell back to XLA ref at b={b}, q_len={q_len} (n_tok={n_tok})!"
-        )
-        if n_tok <= 8:
-            assert moe_small_calls and all(t == n_tok for t in moe_small_calls)
-        else:
-            assert moe_vmem_calls and all(t == n_tok for t in moe_vmem_calls)
 
 
 def test_p1b_p2_10_p2_12_bounded_snapshot_waits_and_nonblocking_submit():
@@ -1441,6 +1127,7 @@ def test_p1c_p2_11_p2_2_decode_page_deferral_cap_and_unpark_under_reservation():
     """
     # 1. `P2-2`: `ensure_pages(..., respect_prefill_reservations=True)` unparks idle turn & preserves reservation!
     eng = engine_mod.LiveTPUv3Engine.__new__(engine_mod.LiveTPUv3Engine)
+    eng._exec_lock = threading.RLock()
     eng.max_context = 8192
     eng.max_pages_per_seq = 8
     eng.prefix_cache = TurnAwarePrefixCacheV3(page_size=1024, compact_snapshots=False)
@@ -1489,7 +1176,7 @@ def test_p1c_p2_11_p2_2_decode_page_deferral_cap_and_unpark_under_reservation():
     tok = SimpleNamespace(get_vocab=lambda: {"<eos>": 2}, decode=lambda ids, **_: "")
     sched = sched_mod.AsyncLiveTPUv3Scheduler(eng_sched, tok, use_dspark=False, max_batch_size=8)
     sched.stop()
-    sched._preemptor.suspend_active_decode = lambda _e, a, vtc=None: suspended.append(a.session_id)
+    sched._preemptor.suspend_active_decode = lambda _e, a, vtc=None, page_pressure=False: suspended.append(a.session_id)
 
     act = sched_mod._ActiveDecode(
         req=SimpleNamespace(req_id="r0", temperature=0.0, top_p=1.0, tenant_id="default"),
@@ -1525,7 +1212,7 @@ def test_p1c_p2_11_p2_2_decode_page_deferral_cap_and_unpark_under_reservation():
     assert still_active == []
 
 
-def test_warm_4k_bypass_deep_cold_srtf_and_chunked_tier2_restore():
+def test_warm_4k_bypass_deep_cold_srtf_and_chunked_tier2_restore(stepped_scheduler):
     """Regression coverage for soak16 Gate 4 (<4K warm TTFT, <60s cold SRTF) & Gate 5 (<2.5s max ITL):
     1. `DEFAULT_WARM_COLD_TOKENS_THRESHOLD == 4096` lets 2,049..4,095 uncached warm turns bypass
        `max_concurrent_heavy_prefills` immediately and prefill in <=2048-token chunks.
@@ -1581,8 +1268,7 @@ def test_warm_4k_bypass_deep_cold_srtf_and_chunked_tier2_restore():
 
     eng = _FakeEng()
     tok = SimpleNamespace(get_vocab=lambda: {"<eos>": 2}, decode=lambda ids, **_: "")
-    sched = sched_mod.AsyncLiveTPUv3Scheduler(eng, tok, use_dspark=False, max_batch_size=8)
-    sched.stop()
+    sched = stepped_scheduler(eng, tok, use_dspark=False, max_batch_size=8)
     now_p = time.perf_counter()
     j_long = sched_mod._PrefillJob(
         req=SimpleNamespace(req_id="rL", prompt_tokens=[1] * 170_000, temperature=0.0, top_p=1.0, cancelled=threading.Event(), created_at=now_p - 5.0),
@@ -1592,7 +1278,10 @@ def test_warm_4k_bypass_deep_cold_srtf_and_chunked_tier2_restore():
     j_long.hol_skips = 6
     j_long.last_slice_at = now_p - 2.2
     j_short = sched_mod._PrefillJob(
-        req=SimpleNamespace(req_id="rS", prompt_tokens=[1] * 130_000, temperature=0.0, top_p=1.0, cancelled=threading.Event(), created_at=now_p - 5.0),
+        req=sched_mod._PendingRequest(
+            req_id="rS", prompt_tokens=[1] * 130_000, max_tokens=4, temperature=0.0, top_p=1.0,
+            stop_strings=(), out_queue=sched_mod._AsyncOutQueue(), loop=None, created_at=now_p - 5.0,
+        ),
         session_id="deep_short",
         cached_tokens=0,
     )

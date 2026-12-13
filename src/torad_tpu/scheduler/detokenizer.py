@@ -9,7 +9,7 @@ import sys
 import time
 from typing import Any, Optional
 from torad_tpu.models.inkling2_small.chat import ParsedDelta
-from torad_tpu.scheduler.tokens import _filter_stop_strings
+from torad_tpu.scheduler.tokens import StreamingStopSequenceHoldbackV3
 from torad_tpu.scheduler.requests import PackedDetokBatch, PackedDetokEntry, _ActiveDecode
 
 
@@ -22,59 +22,29 @@ class Detokenizer:
     _control_token_ids: frozenset[int]
     _has_full_control_vocab: bool
 
+    @staticmethod
+    def _release_held_stop_text(act: _ActiveDecode) -> str:
+        """Return text held back as a possible stop prefix once the stream can no longer complete it."""
+        matcher = act._stop_matcher
+        return matcher.flush_final().safe_to_emit if matcher is not None else ""
+
     def _emit_parsed_delta(self, act: _ActiveDecode, delta: ParsedDelta) -> None:
         reasoning = delta.reasoning_delta
         content = delta.content_delta
         tcs = delta.tool_calls
         tc_deltas = delta.tool_call_deltas
         parser_stopped = delta.stopped
-        stops = act.req.stop_strings
-
-        if stops:
+        if act.req.stop_strings:
             if content:
-                combined = act._stop_hold_buf + content
-                emit_content, hold_suffix, hit_stop_str = _filter_stop_strings(combined, stops)
-                if hit_stop_str:
-                    act._stop_hold_buf = ""
-                    if reasoning or emit_content or tcs or tc_deltas:
-                        act.req.emit(
-                            {
-                                "reasoning": reasoning,
-                                "content": emit_content,
-                                "tool_calls": tcs,
-                                "tool_call_deltas": tc_deltas,
-                            }
-                        )
-                    act._matched_stop_sequence = hit_stop_str
-                    act._detok_stopped = True
-                    act._detok_finish_reason = "stop"
-                    act.async_stopped = True
-                    return
-                if parser_stopped:
-                    emit_content = emit_content + hold_suffix
-                    act._stop_hold_buf = ""
-                else:
-                    act._stop_hold_buf = hold_suffix
-            elif parser_stopped and act._stop_hold_buf:
-                emit_content = act._stop_hold_buf
-                act._stop_hold_buf = ""
-            else:
-                emit_content = ""
-
-            if reasoning or emit_content or tcs or tc_deltas:
-                act.req.emit(
-                    {
-                        "reasoning": reasoning,
-                        "content": emit_content,
-                        "tool_calls": tcs,
-                        "tool_call_deltas": tc_deltas,
-                    }
-                )
+                if act._stop_matcher is None:
+                    act._stop_matcher = StreamingStopSequenceHoldbackV3(act.req.stop_strings)
+                held = act._stop_matcher.push(content)
+                content = held.safe_to_emit
+                if held.stopped:
+                    act._matched_stop_sequence = held.matched_stop_sequence
+                    parser_stopped = True
             if parser_stopped:
-                act._detok_stopped = True
-                act._detok_finish_reason = "stop"
-                act.async_stopped = True
-            return
+                content = (content or "") + self._release_held_stop_text(act)
 
         if reasoning or content or tcs or tc_deltas:
             act.req.emit(
@@ -114,11 +84,9 @@ class Detokenizer:
         piece, hit_eos = act.decoder.push(tid_i)
         act.emitted_tokens += 1
         if hit_eos:
-            if act._stop_hold_buf:
-                act.req.emit(
-                    {"reasoning": "", "content": act._stop_hold_buf, "tool_calls": []}
-                )
-                act._stop_hold_buf = ""
+            held_text = self._release_held_stop_text(act)
+            if held_text:
+                act.req.emit({"reasoning": "", "content": held_text, "tool_calls": []})
             act._detok_stopped = True
             act._detok_finish_reason = "stop"
             act.async_stopped = True
@@ -170,11 +138,10 @@ class Detokenizer:
             if not act._detok_stopped:
                 flushed = act.parser.flush()
                 self._emit_parsed_delta(act, flushed)
-            if not act._detok_stopped and act._stop_hold_buf:
-                act.req.emit(
-                    {"reasoning": "", "content": act._stop_hold_buf, "tool_calls": []}
-                )
-                act._stop_hold_buf = ""
+            if not act._detok_stopped:
+                held_text = self._release_held_stop_text(act)
+                if held_text:
+                    act.req.emit({"reasoning": "", "content": held_text, "tool_calls": []})
 
             raw_fin = entry.finish_reason or act.finish_reason
             if not act._detok_stopped and raw_fin == "length":

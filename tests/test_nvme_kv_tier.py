@@ -15,7 +15,7 @@ import ml_dtypes
 
 from torad_tpu.cache.prefix.pages import BoundarySnapshot
 from torad_tpu.cache.prefix.pages import compute_page_hashes
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.cache.offload.nvme import (
     NVMeKVTierV3,
     WarmRestartCacheManifestV3,

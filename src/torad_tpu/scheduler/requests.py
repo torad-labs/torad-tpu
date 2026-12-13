@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable, Optional, Tuple
 from torad_tpu.models.inkling2_small.chat import Inkling2StreamParser
 from torad_tpu.scheduler.policy.shaping import derive_session_lineage_key
-from torad_tpu.scheduler.tokens import IncrementalTokenizerDecoder
+from torad_tpu.scheduler.tokens import IncrementalTokenizerDecoder, StreamingStopSequenceHoldbackV3
 from torad_tpu.scheduler.stream import _AsyncOutQueue
 
 
@@ -99,7 +99,6 @@ class _PendingRequest:
     finish_reason: Optional[str] = field(init=False, default=None)
     error_code: Optional[str] = field(init=False, default=None)
     _stream_lock: Any = field(init=False, default_factory=threading.Lock, repr=False)
-    _on_finish: Optional[Callable[[str], Any]] = field(default=None, repr=False)
     _on_finish_accounting: Optional[Callable[[str, dict[str, Any]], Any]] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -214,8 +213,6 @@ class _PendingRequest:
             acct = self._accounting_snapshot_locked(now)
             if self._on_finish_accounting is not None:
                 self._on_finish_accounting(self.req_id, acct)
-            if self._on_finish is not None:
-                self._on_finish(self.req_id)
             if payload is not None:
                 out_payload = dict(payload)
                 out_payload.setdefault("request_accounting", acct)
@@ -274,7 +271,8 @@ class _ActiveDecode:
     emitted_tokens: int = 0
     first_token_time: Optional[float] = None
     stop_tail: str = ""
-    _stop_hold_buf: str = ""
+    # Built on first content when the request has stop strings; owns the held-back partial match.
+    _stop_matcher: StreamingStopSequenceHoldbackV3 | None = None
     _detok_stopped: bool = False
     _detok_finish_reason: str = "stop"
     _matched_stop_sequence: Optional[str] = None

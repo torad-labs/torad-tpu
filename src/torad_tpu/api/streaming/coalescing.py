@@ -78,7 +78,7 @@ class AdaptiveSSECoalescerPolicyV3:
         with self._lock:
             self._active_streams -= 1
 
-    def _current_window_ms(self) -> float:
+    def current_window_ms(self) -> float:
         with self._lock:
             return self.target_window_ms(self._active_streams)
 
@@ -155,7 +155,7 @@ class AdaptiveSSEStreamBufferV3:
     def _due_reason(self, now: float) -> str | None:
         if self._reasoning and self._text:
             return "channel_switch"
-        window_ms = self._policy._current_window_ms()
+        window_ms = self._policy.current_window_ms()
         if window_ms == 0:
             return "unthrottled_low_concurrency"
         if self._chunks >= self._policy._max_chunks:

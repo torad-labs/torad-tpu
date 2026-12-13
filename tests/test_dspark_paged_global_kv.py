@@ -36,7 +36,7 @@ from torad_tpu.cache.paging.transfer import (
     build_batch_restore_dkv_pages_fn,
     pack_dspark_pages_for_batch_restore,
 )
-from torad_tpu.engine.sessions.parking import SubPageTailSnapshot
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
 from torad_tpu.cache.offload.tiers import KVPage, TieredKVManagerV3
 
 

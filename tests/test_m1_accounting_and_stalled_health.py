@@ -510,15 +510,20 @@ def test_m1_multi_request_accounting_matches_metrics_deltas_and_splits(capsys, m
             stderr_out = capsys.readouterr().err
             req_lines = _parse_req_log_lines(stderr_out)
 
-            # Verify TORAD_TPU_REQUEST_LOG=0 silences [torad-tpu-req] lines
+            # Logging is an app setting. A second app can disable it independently.
             monkeypatch.setenv("TORAD_TPU_REQUEST_LOG", "0")
-            r_silent = client.post(
-                "/v1/chat/completions",
-                json={"messages": [{"role": "user", "content": "quiet"}], "max_tokens": 16},
-                headers={"x-torad-client": "lane-quiet"},
+            quiet = http_app.build_v3_app(
+                scheduler, tok, model_id="quiet", max_context=8192,
+                enable_preemption_watcher=False, owns_runtime=False,
             )
-            assert r_silent.status_code == 200
-            assert _parse_req_log_lines(capsys.readouterr().err) == []
+            with TestClient(quiet) as silent_client:
+                r_silent = silent_client.post(
+                    "/v1/chat/completions",
+                    json={"messages": [{"role": "user", "content": "quiet"}], "max_tokens": 16},
+                    headers={"x-torad-client": "lane-quiet"},
+                )
+                assert r_silent.status_code == 200
+                assert _parse_req_log_lines(capsys.readouterr().err) == []
 
         assert len(req_lines) == 6
         required_keys = {

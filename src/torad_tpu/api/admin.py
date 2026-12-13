@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-import os
 import time
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
@@ -101,14 +100,13 @@ def register_admin(app: FastAPI, services: ApiServices) -> None:
         auth_err = _check_admin_key(request, services.config.admin_api_key)
         if auth_err is not None:
             return auth_err
-        sec_raw = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or services.config.api_key or ""
         eng_curr = getattr(services.runtime.scheduler, "engine", None)
         raw = await asyncio.to_thread(
             CrossUpgradeWarmStateBundleV3.export_bytes,
             auto_pin_detector=services.prompts.auto_pin_detector,
             turn_token_cache=services.prompts.turn_token_cache,
             repo_span_corpus=getattr(eng_curr, "repo_span_corpus", None),
-            hmac_secret=(sec_raw.encode("utf-8") if sec_raw else None),
+            hmac_secret=services.config.handoff_key,
         )
         return Response(content=raw, media_type="application/octet-stream")
 
@@ -118,7 +116,6 @@ def register_admin(app: FastAPI, services: ApiServices) -> None:
         if auth_err is not None:
             return auth_err
         raw = await request.body()
-        sec_raw = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or services.config.api_key or ""
         eng_curr = getattr(services.runtime.scheduler, "engine", None)
         try:
             summary = await asyncio.to_thread(
@@ -127,7 +124,7 @@ def register_admin(app: FastAPI, services: ApiServices) -> None:
                 auto_pin_detector=services.prompts.auto_pin_detector,
                 turn_token_cache=services.prompts.turn_token_cache,
                 repo_span_corpus=getattr(eng_curr, "repo_span_corpus", None),
-                hmac_secret=(sec_raw.encode("utf-8") if sec_raw else None),
+                hmac_secret=services.config.handoff_key,
             )
         except PermissionError as exc:
             return JSONResponse(status_code=403, content={"error": {"message": str(exc)}})
@@ -195,7 +192,7 @@ def register_admin(app: FastAPI, services: ApiServices) -> None:
         free_p = eng.capacity().free_pages if hasattr(eng, "capacity") else 0
         hbm_util = ((total_p - free_p) / total_p) if total_p > 0 else 0.0
         canary_ok = 1.0 if (services.runtime.numerical_canary is None or bool(services.runtime.numerical_canary.healthy)) else 0.0
-        rep_id = os.environ.get("TORAD_TPU_REPLICA_ID", services.config.model_id or "replica-0")
+        rep_id = services.config.replica_id
         transitions = services.telemetry.alert_evaluator.evaluate_replica(
             rep_id,
             {

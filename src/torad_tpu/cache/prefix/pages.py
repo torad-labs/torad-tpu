@@ -35,9 +35,12 @@ import hashlib
 import heapq
 import threading
 import time
-from typing import Any, Callable, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from torad_tpu.cache.prefix.snapshots import CompactBoundarySnapshotV3
 
 V3_PREFIX_PAGE_SIZE: int = 1024
 ROOT_PARENT_HASH: bytes = b"\x00" * 32
@@ -221,6 +224,11 @@ class BoundarySnapshot:
         )
 
 
+# Eviction transfers the stored representation without allocating restored arrays.
+StoredBoundarySnapshot = Union[BoundarySnapshot, "CompactBoundarySnapshotV3"]
+EvictedPage = tuple[bytes, int, Optional[StoredBoundarySnapshot], int, Optional[bytes]]
+
+
 @dataclass
 class PrefixCacheEntry:
     """One cached `page_size`-token physical global KV page in the hash-chained prefix trie."""
@@ -231,7 +239,7 @@ class PrefixCacheEntry:
     last_access: float = 0.0
     parent_hash: Optional[bytes] = None
     children: set[bytes] = field(default_factory=set)
-    snapshot: Optional[BoundarySnapshot] = None
+    snapshot: Optional[StoredBoundarySnapshot] = None
     tool_think_deadline: float = 0.0
     inherited_think_deadline: float = 0.0
     finish_reason: str = "stop"
@@ -738,6 +746,8 @@ class V3PagePrefixCache:
                         f"Parent mismatch for existing page {page_hash.hex()}: "
                         f"cached={existing.parent_hash}, passed={parent_hash}"
                     )
+                if snapshot is not None:
+                    self._attach_snapshot_locked(existing, snapshot, overwrite=False)
                 if existing.refcount == 0:
                     self._pinned_pages += 1
                     self._unqueue_leaf_locked(page_hash)
@@ -745,8 +755,6 @@ class V3PagePrefixCache:
                 existing.session_hit_count += 1
                 existing.last_access = now
                 self._entry_seq[page_hash] = op_seq
-                if snapshot is not None:
-                    self._attach_snapshot_locked(existing, snapshot, overwrite=False)
                 self._deduped_inserts += 1
                 return existing.phys_page, True
 
@@ -773,6 +781,18 @@ class V3PagePrefixCache:
                 children=set(),
                 snapshot=None,
             )
+            # Snapshot admission can fail or evict a leaf. Protect this parent during
+            # admission, but don't publish the new physical owner or consume pins yet.
+            if parent_entry is not None:
+                parent_entry.children.add(page_hash)
+            if snapshot is not None:
+                try:
+                    self._attach_snapshot_locked(entry, snapshot, overwrite=False)
+                except Exception:
+                    if parent_entry is not None:
+                        parent_entry.children.discard(page_hash)
+                    raise
+
             if self._demoted_pin_counts.pop(page_hash, 0) > 0:
                 restored_pins = 0
                 pinned_prefixes = getattr(self, "_pinned_prefixes", None)
@@ -791,15 +811,11 @@ class V3PagePrefixCache:
             self._pinned_pages += 1
 
             if parent_entry is not None:
-                parent_entry.children.add(page_hash)
                 if len(parent_entry.children) > parent_entry.shared_branch_peak:
                     parent_entry.shared_branch_peak = len(parent_entry.children)
                 parent_entry.last_access = now
                 self._entry_seq[parent_entry.page_hash] = op_seq
                 self._unqueue_leaf_locked(parent_entry.page_hash)
-
-            if snapshot is not None:
-                self._attach_snapshot_locked(entry, snapshot, overwrite=False)
 
             return phys_id, False
 
@@ -874,7 +890,7 @@ class V3PagePrefixCache:
         allow_think_window_eviction: bool = True,
         allow_mirrored_pinned_fallback: bool = False,
         is_mirrored_fn: Optional[Callable[[bytes], bool]] = None,
-    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
+    ) -> list[EvictedPage]:
         """Evict up to `num_needed` unreferenced (`refcount == 0`) leaves in KVFlow/Continuum order.
 
         Eviction priority:
@@ -900,7 +916,7 @@ class V3PagePrefixCache:
                     now_cached = float(self._clock())
                 return now_cached
 
-            evicted: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
+            evicted: list[EvictedPage] = []
             while len(evicted) < target:
                 if self._think_expiry_heap:
                     self._promote_expired_think_leaves_locked(_get_now())
@@ -954,35 +970,24 @@ class V3PagePrefixCache:
             )
         return evicted
 
-    @staticmethod
-    def _materialize_evicted_snapshots(
-        items: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]],
-    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
-        out: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
-        for h, phys, snap, b_toks, par_h in items:
-            if snap is not None and not isinstance(snap, BoundarySnapshot) and hasattr(snap, "to_boundary_snapshot"):
-                snap = snap.to_boundary_snapshot()
-            out.append((h, phys, snap, b_toks, par_h))
-        return out
-
     def evict_mirrored_only_with_meta(
         self,
         num_needed: int,
         is_mirrored_fn: Callable[[bytes], bool],
         *,
         candidate_hashes: Optional[Sequence[bytes]] = None,
-    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
+    ) -> list[EvictedPage]:
         """Evict up to `num_needed` unreferenced (`refcount == 0`, not pinned) leaves where `is_mirrored_fn(h)` is True."""
         target = int(num_needed)
         if target <= 0:
             return []
 
-        evicted: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
+        evicted: list[EvictedPage] = []
         with self._lock:
             now = float(self._clock())
             pinned_counts = getattr(self, "_pinned_page_counts", None)
 
-            def _evict_one_leaf_locked(entry: PrefixCacheEntry) -> tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]:
+            def _evict_one_leaf_locked(entry: PrefixCacheEntry) -> EvictedPage:
                 h = entry.page_hash
                 snap = entry.snapshot
                 b_toks = int(getattr(snap, "boundary_tokens", 0) or 0) if snap is not None else 0
@@ -1052,8 +1057,6 @@ class V3PagePrefixCache:
                             if not (isinstance(pinned_counts, dict) and pinned_counts.get(par_hash, 0) > 0):
                                 heapq.heappush(cand_heap, _leaf_rank(par_ent))
 
-        if getattr(self, "compact_snapshots", False) and evicted:
-            return self._materialize_evicted_snapshots(evicted)
         return evicted
 
     def evict_mirrored_only(
@@ -1111,7 +1114,7 @@ class V3PagePrefixCache:
         self,
         num_needed: int,
         is_mirrored_fn: Callable[[bytes], bool],
-    ) -> list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]]:
+    ) -> list[EvictedPage]:
         """Last-resort HBM demotion of idle pinned leaves (`active_session_refs == 0`) mirrored in Tier-2.
 
         Preserves `PinnedPrefix` metadata and records demoted pin counts so future Tier-2 restores
@@ -1121,7 +1124,7 @@ class V3PagePrefixCache:
         if target <= 0:
             return []
 
-        demoted: list[tuple[bytes, int, Optional[BoundarySnapshot], int, Optional[bytes]]] = []
+        demoted: list[EvictedPage] = []
         with self._lock:
             pinned_counts = getattr(self, "_pinned_page_counts", None)
             if not isinstance(pinned_counts, dict) or not pinned_counts:
@@ -1184,8 +1187,6 @@ class V3PagePrefixCache:
                 self._evictions += 1
                 self._pinned_demotions += 1
 
-        if getattr(self, "compact_snapshots", False) and demoted:
-            return self._materialize_evicted_snapshots(demoted)
         return demoted
 
     def evict_pages(self, num_needed: int) -> list[int]:
@@ -1223,6 +1224,11 @@ class V3PagePrefixCache:
             self._pinned_pages = 0
             self._demoted_pin_counts.clear()
             return freed
+
+    def resident_hashes(self) -> tuple[bytes, ...]:
+        """Snapshot the page keys without lending out mutable entries or their lock."""
+        with self._lock:
+            return tuple(self._entries)
 
     def get_entry(self, page_hash: bytes) -> Optional[PrefixCacheEntry]:
         """Return the cached `PrefixCacheEntry` for `page_hash`, or `None` if absent."""

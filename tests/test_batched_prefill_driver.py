@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from torad_tpu.scheduler.batching import (
+from torad_tpu.engine.prefill import (
     COALESCED_BATCH_SIZE,
     build_multi_session_padded_prefill_batch,
     plan_session_prefill_slice,

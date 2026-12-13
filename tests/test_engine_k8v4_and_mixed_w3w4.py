@@ -257,6 +257,53 @@ def test_stacked_mixed_w3w4_boundary_and_middle_forward():
 # ---------------------------------------------------------------------------
 # 3. End-to-End 4-Device `LiveTPUv3Engine` (`k8v4_for` + `MixedW3W4` + DSpark)
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize(("mode", "key_dtype", "value_dtype"), [
+    ("int8", jnp.int8, jnp.int8),
+    ("int4", jnp.int4, jnp.int4),
+    ("hybrid_int4", jnp.int4, jnp.int4),
+    ("k8v4_for", jnp.int8, jnp.int4),
+])
+def test_empty_resident_state_has_one_shard_per_chip_and_no_valid_positions(mode, key_dtype, value_dtype):
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from torad_tpu.engine.buffers import ResidentLayout
+
+    devices = jax.devices()
+    sharding = NamedSharding(Mesh(np.array(devices), ("tp",)), PartitionSpec("tp"))
+    draft = mode == "k8v4_for"
+    layout = ResidentLayout(
+        pages=3, slots=2, global_layers=1, swa_layers=1, layers=2, post_conv_channels=256,
+        kv_mode=mode, quest=not draft, draft_ring=64 if draft else None,
+    )
+    pool, slots, drafter = layout.allocate(devices, sharding)
+    for array in jax.tree.leaves((pool, slots, drafter)):
+        assert array.sharding.is_equivalent_to(sharding, array.ndim)
+        assert array.shape[0] == len(devices)
+        assert all(shard.data.shape[0] == 1 for shard in array.addressable_shards)
+    assert pool.k_pages.dtype == key_dtype and pool.v_pages.dtype == value_dtype
+    assert pool.k_pages.shape == pool.v_pages.shape == (len(devices), 1, 3, 2, 1024, 128)
+    assert pool.k_scales.shape == pool.v_scales.shape == (len(devices), 1, 3, 2, 8, 128)
+    assert not np.asarray(pool.k_pages, dtype=np.int8).any()
+    assert not np.asarray(pool.v_pages, dtype=np.int8).any()
+    assert np.all(np.asarray(slots.swa_ring_pos) == -1)
+    assert slots.conv_attn_post.shape == (len(devices), 2, 2, 3, 256)
+    if mode == "hybrid_int4":
+        assert pool.near_k_ring.dtype == pool.near_v_ring.dtype == jnp.int8
+        assert np.all(np.asarray(pool.near_ring_pos) == -1)
+    else:
+        assert pool.near_k_ring is pool.near_v_ring is pool.near_ring_pos is None
+    if draft:
+        assert pool.quest_k_min is pool.quest_k_max is None
+        assert not np.asarray(pool.v_means_rot).any()
+        assert drafter.ctx_pos_swa.shape == (len(devices), 2, 64)
+        assert np.all(np.asarray(drafter.ctx_pos_swa) == -1)
+        assert drafter.k_pages_glob.dtype == drafter.v_pages_glob.dtype == jnp.int8
+    else:
+        assert drafter is pool.v_means_rot is None
+        assert np.isposinf(np.asarray(pool.quest_k_min, dtype=np.float32)).all()
+        assert np.isneginf(np.asarray(pool.quest_k_max, dtype=np.float32)).all()
+
+
 def test_live_tpu_v3_engine_k8v4_for_and_mixed_w3w4_e2e():
     import gc
 
@@ -494,7 +541,7 @@ def test_k8v4_for_tier2_scrubber_nvme_and_disagg_preserve_means_and_reject_forma
     from torad_tpu.cache.offload.nvme import NVMeKVTierV3
     from torad_tpu.cache.prefix.pages import BoundarySnapshot, compute_page_hashes
     from torad_tpu.cache.paging.transfer import pack_host_pages_for_batch_restore
-    from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+    from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
     from torad_tpu.cache.offload.tiers import KVPage, TieredKVManagerV3
 
     rng = np.random.default_rng(606)

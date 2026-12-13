@@ -36,7 +36,7 @@ from torad_tpu.observability.savings import (
 )
 from torad_tpu.api.estimation import PreTokenizationContextGuardV3
 from tools.fleet_ops.upgrade import ReplicaUpgradeTarget, RollingUpgradeOrchestratorV3
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.api.schema import ResponseFormatJumpDrafterV3, parse_openai_response_format
 from torad_tpu.cache.offload.tiers import KVPage, TieredKVManagerV3
 from torad_tpu.scheduler.policy.budget import ReasoningBudgetPolicyV3, TokenBudgetReasoningGovernorV3

@@ -15,7 +15,7 @@ from torad_tpu.observability import topology as topology
 from torad_tpu.cache.offload.nvme import NVMeKVTierV3
 from torad_tpu.cache.prefix.pages import BoundarySnapshot, V3PagePrefixCache
 from torad_tpu.cache.prefix.radix import RadixSubPagePrefixTreeV3
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.cache.offload.tiers import KVPage, TieredKVManagerV3
 
 

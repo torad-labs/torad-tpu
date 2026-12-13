@@ -51,7 +51,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
-from torad_tpu.kernels.moe.w4a8 import (
+from torad_tpu.kernels.moe.w4a8_layout import (
     W8A8DenseWeight,
     dynamic_quantize_activations_i8,
 )

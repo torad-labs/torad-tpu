@@ -7,7 +7,16 @@ from collections.abc import Iterable, Mapping, Sequence
 import os
 
 
-DEFAULT_DRAFT_DEPTH = 7
+# A fused verify step fits eight queries including the anchor.
+MAX_FUSED_DRAFT_DEPTH = 7
+DEFAULT_DRAFT_DEPTH = MAX_FUSED_DRAFT_DEPTH
+
+
+def validate_draft_depth(depth: int) -> None:
+    if not 0 <= depth <= MAX_FUSED_DRAFT_DEPTH:
+        raise ValueError(f"--draft-depth must be in [0, {MAX_FUSED_DRAFT_DEPTH}], got {depth}")
+
+
 DEFAULT_BATCH_DRAFT_DEPTHS: dict[int, int] = {
     1: 7,
     2: 7,
@@ -45,8 +54,11 @@ def parse_batch_draft_depths(
             batch, depth = int(raw_batch), int(raw_depth)
         except (TypeError, ValueError) as exc:
             raise ValueError("Invalid --batch-draft-depths entry; expected batch:depth") from exc
-        if batch < 1 or not 1 <= depth <= 15:
-            raise ValueError(f"Out-of-range --batch-draft-depths entry {batch}:{depth}")
+        if batch < 1 or not 1 <= depth <= MAX_FUSED_DRAFT_DEPTH:
+            raise ValueError(
+                f"Out-of-range --batch-draft-depths entry {batch}:{depth}; "
+                f"expected a positive batch and depth in [1, {MAX_FUSED_DRAFT_DEPTH}]"
+            )
         out[batch] = min(depth, max_k)
     return out
 

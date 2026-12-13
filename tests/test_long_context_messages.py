@@ -4,7 +4,7 @@ Set INKLING_TEST_TOKENIZER to a public Inkling 2 Small tokenizer.json to run it.
 """
 from tests.support.engines import NoPrefillReservations
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 import os
 from types import SimpleNamespace
 import unittest
@@ -57,13 +57,12 @@ class LongContextMessagesTests(unittest.TestCase):
                 self.sessions.pop(sid, None)
 
         engine = DeviceStandIn()
-        @contextmanager
-        def open_app(mode):
+        @asynccontextmanager
+        async def open_app(mode):
             sched = AsyncLiveTPUv3Scheduler(engine, tokenizer, use_dspark=False)
-            try:
-                yield build_v3_app(sched, tokenizer, model_id="test", max_context=engine.max_context)
-            finally:
-                sched.stop()
+            app = build_v3_app(sched, tokenizer, model_id="test", max_context=engine.max_context)
+            async with app.router.lifespan_context(app):
+                yield app
 
         chunks = stdlib_chunks()
         loads = [(str(n), lambda lane, n=n: source_pair(n, lane, chunks, count), None) for n in DEFAULT_LENGTHS]

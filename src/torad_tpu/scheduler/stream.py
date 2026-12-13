@@ -87,7 +87,8 @@ class _AsyncOutQueue:
         return self._sq.get(block=block, timeout=timeout)
 
     def get_nowait(self) -> Optional[dict[str, Any]]:
-        return self._sq.get_nowait()
+        """Drain the same FIFO as the active consumer, including its terminal sentinel."""
+        return self._aq.get_nowait() if self._async_active else self._sq.get_nowait()
 
     def empty(self) -> bool:
         return self._aq.empty() if self._async_active else self._sq.empty()

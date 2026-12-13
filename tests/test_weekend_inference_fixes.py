@@ -977,9 +977,10 @@ def test_scheduler_thinking_force_close_returns_to_dspark_and_ignores_eos_when_r
             req=SimpleNamespace(max_tokens=200),
             tpu_emitted_tokens=100,
         )
-        assert sched._holds_lookahead_for_thinking_guard([fake_act]) is True
+        from torad_tpu.scheduler.delivery import hold_for_thinking
+        assert hold_for_thinking([fake_act], sched._end_message_token_id) is True
         fake_act.force_plain_step_once = False
-        assert sched._holds_lookahead_for_thinking_guard([fake_act]) is False
+        assert hold_for_thinking([fake_act], sched._end_message_token_id) is False
 
         # 1. Thinking loop force-close MUST return to DSpark after 1 plain refresh step (never stuck in plain):
         _, q1 = sched.submit(

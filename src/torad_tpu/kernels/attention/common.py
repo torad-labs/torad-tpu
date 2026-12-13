@@ -22,6 +22,11 @@ def _is_tpu_backend() -> bool:
 
 
 def _is_tpu_interpret_active() -> bool:
+    """True while a Pallas TPU interpret context (`force_tpu_interpret_mode` / `set_tpu_interpret_mode`) is active.
+
+    The single probe for every attention module. JAX 0.12 keeps this state only in
+    `jax._src.config.pallas_tpu_interpret_mode_context_manager`; older releases exposed a getter.
+    """
     getter = getattr(pltpu, "get_tpu_interpret_mode_state", None)
     if callable(getter):
         try:
@@ -52,10 +57,11 @@ def _has_abstract_tpu_mesh() -> bool:
         return False
 
 
-def _should_use_pallas(use_pallas: bool | None) -> bool:
+def _should_use_pallas(use_pallas: bool | None, *, interpret: bool = False) -> bool:
+    """Explicit `use_pallas` wins; `None` picks Pallas on a TPU target or under Pallas TPU interpret, else XLA."""
     if use_pallas is not None:
         return bool(use_pallas)
-    return _is_tpu_backend() or _has_abstract_tpu_mesh() or _is_tpu_interpret_active()
+    return bool(interpret) or _is_tpu_backend() or _has_abstract_tpu_mesh() or _is_tpu_interpret_active()
 
 
 def global_num_far_pages_v3(q_pos_min: jax.Array, *, page_size: int = BLOCKSPEC_PAGE_SIZE) -> jax.Array:

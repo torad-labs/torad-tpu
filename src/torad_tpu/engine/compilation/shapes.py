@@ -20,7 +20,7 @@ from torad_tpu.config.speculation import (
 )
 from torad_tpu.config.engine import DEFAULT_MAX_BATCH_SIZE
 
-from torad_tpu.scheduler.batching import (
+from torad_tpu.engine.prefill import (
     COALESCED_BATCH_SIZE,
     COALESCED_Q_BUCKETS,
 )
@@ -117,7 +117,7 @@ class DecodeShape:
     With DSpark enabled, plain-decode fallback is folded into the fused verify program via
     a traced `anchor_only` boolean scalar (K6), so `build_tiered_warmup_plan` emits only
     the primary decode shapes (`plain=False`). When DSpark is off, those primary shapes
-    compile `_plain_decode_fns` directly.
+    compile the standalone plain program directly.
 
     `shared_prefix` follows from the batch size (`uses_shared_prefix_program`); any
     value passed in is replaced, so a shape dispatch cannot reach cannot be built.
@@ -180,7 +180,7 @@ def build_tiered_warmup_plan(
     `decode_batches` defaults to every bucket `max_slots` active rows can pad to. With
     DSpark enabled, plain-decode fallback runs inside the fused decode program via the
     traced `anchor_only` boolean scalar, so no separate `plain=True` programs are emitted.
-    With speculative decode off, these primary decode shapes compile `_plain_decode_fns`.
+    With speculative decode off, these primary decode shapes compile the standalone plain program.
     """
     reachable_prefill = prefill_chunk_buckets(max_context, prefill_chunks)
     # The widest reachable width holds every chunk, so B=1 prefill always has a

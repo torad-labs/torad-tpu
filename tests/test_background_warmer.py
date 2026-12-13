@@ -3,7 +3,7 @@ from torad_tpu.scheduler.interface import SchedulerStatus
 import io
 import sys
 from pathlib import Path
-from threading import Event, get_ident
+from threading import Event, current_thread, get_ident
 from types import SimpleNamespace
 import urllib.request
 
@@ -49,7 +49,7 @@ def server(monkeypatch, tmp_path):
 
     def make_scheduler(engine, _tokenizer, **_kwargs):
         return SimpleNamespace(
-            engine=engine, use_dspark=False, status=lambda: SchedulerStatus(alive=True),
+            engine=engine, use_dspark=False, status=lambda: SchedulerStatus(alive=True), stop=lambda timeout: None,
         )
 
     monkeypatch.setattr(scheduler_loop, "AsyncLiveTPUv3Scheduler", make_scheduler)
@@ -59,7 +59,7 @@ def server(monkeypatch, tmp_path):
         monkeypatch.setattr(
             engine_module, "LiveTPUv3Engine",
             lambda *_args, **_kwargs: SimpleNamespace(
-                num_chips=4, devices=[], warmup_shapes=warmup_shapes,
+                num_chips=4, devices=[], warmup_shapes=warmup_shapes, close=lambda: None,
             ),
         )
         monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=run_uvicorn))
@@ -78,6 +78,7 @@ def test_health_serves_during_secondary_and_uploads_each_dirty_tier(server):
     run, cache, main_thread = server
     compiling = Event()
     release = Event()
+    workers = []
     uploads = []
 
     def warmup_shapes(*, tier, run_dummy_exec=True, **_kwargs):
@@ -86,6 +87,7 @@ def test_health_serves_during_secondary_and_uploads_each_dirty_tier(server):
             (cache / "essential-cache").touch()
         else:
             assert tier == "secondary" and not run_dummy_exec and get_ident() != main_thread
+            workers.append(current_thread())
             compiling.set()
             assert release.wait(10)
             (cache / "secondary-cache").touch()
@@ -112,13 +114,15 @@ def test_health_serves_during_secondary_and_uploads_each_dirty_tier(server):
             finally:
                 release.set()
 
-        health = client.get("/health")
-        assert health.status_code == 200
-        assert health.json()["warmup_stage"] == "complete"
-        warmup = client.get("/metrics").json()["warmup"]
-        assert warmup["background_done"] is True
-        assert warmup["cache_entries_after"] == 3
-        assert warmup["cache_uploads"] == 2
+            # The launcher, not the ASGI lifespan, owns the warmer.
+            workers[0].join()
+            health = client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["warmup_stage"] == "complete"
+            warmup = client.get("/metrics").json()["warmup"]
+            assert warmup["background_done"] is True
+            assert warmup["cache_entries_after"] == 3
+            assert warmup["cache_uploads"] == 2
 
     run(warmup_shapes, run_uvicorn, upload)
     assert uploads == [
@@ -131,10 +135,12 @@ def test_secondary_error_does_not_take_http_out_of_service(server):
     run, cache, _ = server
     compiling = Event()
     release = Event()
+    workers = []
     uploads = []
 
     def warmup_shapes(*, tier, run_dummy_exec=True, **_kwargs):
         if tier == "secondary":
+            workers.append(current_thread())
             compiling.set()
             assert release.wait(10)
             (cache / "partial-cache").touch()
@@ -149,13 +155,14 @@ def test_secondary_error_does_not_take_http_out_of_service(server):
             finally:
                 release.set()
 
-        health = client.get("/health")
-        assert health.status_code == 200
-        assert health.json()["warmup_stage"] == "failed"
-        warmup = client.get("/metrics").json()["warmup"]
-        assert warmup["error"] == "secondary compile failed"
-        assert warmup["background_done"] is True
-        assert warmup["cache_uploads"] == 1
+            workers[0].join()
+            health = client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["warmup_stage"] == "failed"
+            warmup = client.get("/metrics").json()["warmup"]
+            assert warmup["error"] == "secondary compile failed"
+            assert warmup["background_done"] is True
+            assert warmup["cache_uploads"] == 1
 
     run(warmup_shapes, run_uvicorn, lambda _directory, prefix, **_kw: uploads.append(prefix))
     assert uploads == ["gs://test-bucket/checkpoint"]

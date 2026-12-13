@@ -200,6 +200,24 @@ def test_async_mirror_demote_promote_bitexact():
         np.testing.assert_array_equal(np.asarray(got.v_scales), np.asarray(p1.v_scales))
 
 
+def test_releasing_a_virtual_hbm_copy_does_not_release_the_prefix_pin():
+    key = b"pinned"
+    with make_manager(max_hbm_pages=2, max_host_pages=2, use_pinned_host=False) as tier:
+        tier.insert_page(key, make_page(1), pinned=True)
+        tier.incref_page(key)
+        assert not tier.release_mirrored_hbm(key)
+        assert tier.phys_page(key) is not None
+        tier.release_page(key)
+        with pytest.raises(RuntimeError, match="pinned"):
+            tier.demote_to_host(key)
+        assert tier.release_mirrored_hbm(key)
+        assert tier.phys_page(key) is None and tier.host_slot(key) is not None
+        assert tier.evict_host_bytes(1)["bytes_freed"] == 0
+        assert tier.get_page(key) is not None
+        tier.unpin_page(key)
+        assert tier.evict_host_bytes(1)["bytes_freed"] > 0
+
+
 def test_pressure_only_credits_released_page_buffers_across_refills():
     # The virtual HBM id has no independent device payload. Until demotion its
     # host slot is the only restore source, even though the page is "mirrored".
@@ -269,6 +287,20 @@ def test_int4_page_roundtrip_through_host_tier():
         got = mgr.get_page(h)
         np.testing.assert_array_equal(unpack_int4_nibbles(got.k), k.astype(np.int8))
         np.testing.assert_array_equal(unpack_int4_nibbles(np.asarray(got.k)), unpack_int4_nibbles(np.asarray(got.k)))
+
+
+def test_disabled_idle_offload_keeps_hbm_resident_but_not_stale_host_copies():
+    hot, warm = b"h" * 32, b"w" * 32
+    with make_manager(ttl_hot_s=None, ttl_warm_s=3600.0, clock=lambda: 0.0) as mgr:
+        mgr.insert_page(hot, make_page(1))
+        mgr.insert_page(warm, make_page(2))
+        mgr.demote_to_host(warm)
+        assert mgr.host_slot(warm) is not None
+        before = mgr.phys_page(hot)
+        assert before is not None
+        swept = mgr.sweep_ttls(now=7200.0)
+        assert swept["demoted"] == 0 and mgr.phys_page(hot) == before
+        assert swept["evicted"] == 1 and mgr.host_slot(warm) is None
 
 
 def test_dual_ttl_sweep():

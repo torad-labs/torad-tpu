@@ -28,7 +28,7 @@ from torad_tpu.scheduler.control import (
     ClosedLoopServingGovernorV3,
     ControlTickInputsV3,
 )
-from torad_tpu.scheduler.pressure import MemoryTelemetrySample
+from torad_tpu.cache.pressure import MemoryTelemetrySample
 from torad_tpu.kernels.moe.placement import EP4ExpertLoadAnalyzerV3
 from torad_tpu.cache.prefix.pages import BoundarySnapshot
 from tools.fleet_ops.prefix import (
@@ -38,7 +38,7 @@ from tools.fleet_ops.prefix import (
 from torad_tpu.cache.prefix.radix import RadixSubPagePrefixTreeV3
 from torad_tpu.engine.speculation.spans import SharedRepoSpanCorpusV3
 from tools.fleet_ops.hedging import TailLatencyHedgerAndBreakerV3
-from torad_tpu.engine.sessions.parking import SubPageTailSnapshot
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
 from torad_tpu.engine.speculation.tuning import OnlineSpecDepthAutotunerV3
 from torad_tpu.engine.speculation.grammar import ToolJumpForwardDrafterV3
 

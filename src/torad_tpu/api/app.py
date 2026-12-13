@@ -50,7 +50,7 @@ from torad_tpu.api.middleware.idempotency import IdempotencySingleflightRegistry
 from torad_tpu.api.response_format import ResponseFormatAndJSONCoordinatorV3
 from torad_tpu.scheduler.interface import Scheduler
 from torad_tpu.scheduler.stream import aget_stream_item
-from torad_tpu.engine.sessions.parking import TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.observability.slo import (
     ClientRequestCounterRegistry,
     RollingDeltaWindow,
@@ -68,7 +68,12 @@ from torad_tpu.config.engine import (
     DEFAULT_TEMPERATURE as V3_DEFAULT_TEMPERATURE,
     DEFAULT_TOP_P as V3_DEFAULT_TOP_P,
 )
-from torad_tpu.config.server import ServerConfig, _env_bool
+from torad_tpu.config.http import (
+    DEFAULT_BATCH_POLL_INTERVAL_S,
+    DEFAULT_SSE_HEARTBEAT_S,
+    resolve_http_settings,
+)
+from torad_tpu.config.server import LaunchEnvironment, ServerConfig
 from torad_tpu.cache.transcript.continuity import DEFAULT_TURN_TOKEN_CACHE_MAX_TOKENS, TurnTranscriptTokenCache
 from torad_tpu.api.middleware.http import (
     _InferenceMiddleware,
@@ -105,8 +110,6 @@ from torad_tpu.api.openai.responses import register_responses
 from torad_tpu.api.anthropic.messages import register_messages
 
 
-DEFAULT_SSE_HEARTBEAT_S: float = 5.0
-
 class _ReleasesGILOnEncode:
     """A `tokenizers.Tokenizer` whose single-text `encode` runs as a batch of one.
 
@@ -137,13 +140,15 @@ def build_v3_app(
     advertised_context: Optional[int] = None,
     api_key: Optional[str] = None,
     admin_api_key: Optional[str] = None,
-    batch_poll_interval_s: float = 0.15,
+    batch_poll_interval_s: float = DEFAULT_BATCH_POLL_INTERVAL_S,
     boot_bench: Optional[dict[str, Any]] = None,
     default_temperature: float = V3_DEFAULT_TEMPERATURE,
     default_top_p: float = V3_DEFAULT_TOP_P,
     enable_preemption_watcher: bool = True,
     preemption_probe_fn: Optional[Callable[[], Optional[bool]]] = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    owns_runtime: bool = True,
+    offline_batch_spooler: OfflineBatchIdleSpoolerV3 | None = None,
     background_warmer: Optional[BackgroundShapeWarmer] = None,
     hang_watchdog: Optional[SchedulerHangWatchdogV3] = None,
     numerical_canary: Optional[NumericalCanaryV3] = None,
@@ -151,22 +156,12 @@ def build_v3_app(
     vision_encoder: Optional[Any] = None,
     sse_heartbeat_s: Optional[float] = None,
 ) -> FastAPI:
-    if not 0 < batch_poll_interval_s < float("inf"):
-        raise ValueError("batch_poll_interval_s must be finite and positive")
-    eff_sse_heartbeat_s = (
-        float(os.environ.get("TORAD_TPU_SSE_HEARTBEAT_S", str(DEFAULT_SSE_HEARTBEAT_S)))
-        if sse_heartbeat_s is None
-        else float(sse_heartbeat_s)
+    http = resolve_http_settings(
+        os.environ, model_id=model_id, api_key=api_key, admin_api_key=admin_api_key,
+        batch_poll_interval_s=batch_poll_interval_s, sse_heartbeat_s=sse_heartbeat_s,
     )
-    if not 0 < eff_sse_heartbeat_s < float("inf"):
-        raise ValueError("sse_heartbeat_s must be finite and positive")
     if callable(getattr(tokenizer, "encode_batch", None)):
         tokenizer = _ReleasesGILOnEncode(tokenizer)
-    if admin_api_key is None:
-        admin_api_key = os.environ.get("TORAD_TPU_INTERNAL_ADMIN_KEY")
-    if admin_api_key == api_key:
-        # Identical credentials cannot authorize separate trust levels.
-        admin_api_key = None
     if hang_watchdog is None:
         hang_watchdog = SchedulerHangWatchdogV3(scheduler, clock_fn=clock_fn)
     else:
@@ -180,10 +175,11 @@ def build_v3_app(
         except (AttributeError, TypeError):
             pass
 
-    offline_batch_spooler = OfflineBatchIdleSpoolerV3(
-        spool_dir=(os.environ.get("TORAD_TPU_BATCH_SPOOL_DIR") or None),
-        clock=clock_fn,
-    )
+    if offline_batch_spooler is None:
+        offline_batch_spooler = OfflineBatchIdleSpoolerV3(
+            spool_dir=http.batch_spool_dir,
+            clock=clock_fn,
+        )
 
     batch_work_ready = asyncio.Event()
 
@@ -192,6 +188,8 @@ def build_v3_app(
         batch_executor: Optional[asyncio.Task[Any]] = None
         try:
             hang_watchdog.start()
+            if numerical_canary is not None:
+                numerical_canary.start()
             if not bool(hang_watchdog.status()["stalled"]):
                 _read_or_seed_chip0_hbm_gib(services, stalled=False)
             if callable(getattr(scheduler, "submit", None)):
@@ -205,14 +203,18 @@ def build_v3_app(
             if batch_executor is not None:
                 batch_executor.cancel()
                 await asyncio.gather(batch_executor, return_exceptions=True)
-            eng_stop = getattr(scheduler, "engine", _eng_init)
+            # Standalone apps own supplied workers. The launcher instead owns them
+            # around uvicorn, including failures before the ASGI lifespan starts.
+            workers = (
+                (background_warmer, "stop"),
+                (scheduler, "stop"),
+                (getattr(scheduler, "engine", None), "close"),
+            ) if owns_runtime else ()
             for component, method in (
                 (preempt_watcher, "stop"),
                 (numerical_canary, "stop"),
-                (background_warmer, "stop"),
                 (hang_watchdog, "stop"),
-                (scheduler, "stop"),
-                (eng_stop, "close"),
+                *workers,
                 (offline_batch_spooler, "close"),
             ):
                 stop = getattr(component, method, None)
@@ -230,6 +232,7 @@ def build_v3_app(
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)", lifespan=lifespan)
     trace_recorder = GenAITracePropagatorAndRecorderV3()
     app.state.trace_recorder = trace_recorder
+    app.state.max_body_bytes = http.max_body_bytes
     app.add_middleware(_RetryAfterMiddleware)
     app.add_middleware(_InferenceMiddleware, recorder=trace_recorder, model=model_id)
     deadline_propagator = DeadlineBudgetPropagatorV3(clock=clock_fn)
@@ -274,7 +277,7 @@ def build_v3_app(
 
             numerical_canary.set_idle_fn(canary_is_idle)
         set_canary_hook = getattr(_eng_init, "set_numerical_canary_hook", None)
-        if numerical_canary.enabled and callable(set_canary_hook):
+        if owns_runtime and numerical_canary.enabled and callable(set_canary_hook):
             set_canary_hook(numerical_canary.record_live_nan)
     if _eng_init is not None and getattr(_eng_init, "tokenizer", None) is None:
         try:
@@ -287,13 +290,12 @@ def build_v3_app(
         and getattr(_eng_init, "tiered_kv", None) is not None
         and isinstance(getattr(_eng_init, "prefix_cache", None), TurnAwarePrefixCacheV3)
     ):
-        _sec_raw = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or api_key or ""
         _mat_fn = getattr(_eng_init, "materialize_handoff_pages", None)
         kv_handoff = DisaggKVHandoffEndpointV3(
-            replica_id=os.environ.get("TORAD_TPU_REPLICA_ID", model_id or "replica-0"),
+            replica_id=http.replica_id,
             tiered_kv=_eng_init.tiered_kv,
             prefix_cache=_eng_init.prefix_cache,
-            hmac_secret=(_sec_raw.encode("utf-8") if _sec_raw else None),
+            hmac_secret=http.handoff_key,
             clock=clock_fn,
             materialize_pages=(_mat_fn if callable(_mat_fn) else None),
         )
@@ -308,7 +310,7 @@ def build_v3_app(
     )
     app.state.qos_shaper = qos_shaper
     block_deduplicator = IntraSessionBlockDeduplicatorV3(
-        enabled=(os.environ.get("TORAD_TPU_DEDUP_BLOCKS", "0") == "1")
+        enabled=http.dedup_blocks
     )
     app.state.block_deduplicator = block_deduplicator
     app.state.canary_gate = canary_gate
@@ -345,8 +347,7 @@ def build_v3_app(
     app.state.spot_evacuator = spot_evacuator
     idempotency_registry = IdempotencySingleflightRegistryV3(clock=clock_fn)
     app.state.idempotency_registry = idempotency_registry
-    _sig_sec = os.environ.get("TORAD_TPU_KV_HANDOFF_SECRET") or api_key or None
-    thinking_signature_codec = ThinkingBlockSignatureCodecV3(secret_key=_sig_sec)
+    thinking_signature_codec = ThinkingBlockSignatureCodecV3(secret_key=http.signing_secret)
     app.state.thinking_signature_codec = thinking_signature_codec
     tool_call_healer = DeterministicToolCallHealerV3()
     app.state.tool_call_healer = tool_call_healer
@@ -358,7 +359,6 @@ def build_v3_app(
     app.state.tool_choice_governor = tool_choice_governor
     rate_limiter = MultiDimensionalRateLimiterV3(clock=clock_fn, wall_clock=time.time)
     app.state.rate_limiter = rate_limiter
-    _enforce_rate_limits = os.environ.get("TORAD_TPU_ENFORCE_RATE_LIMITS", "0").strip() == "1"
     message_canonicalizer = ProtocolMessageCanonicalizerV3()
     app.state.message_canonicalizer = message_canonicalizer
     response_format_coordinator = ResponseFormatAndJSONCoordinatorV3()
@@ -380,25 +380,17 @@ def build_v3_app(
     app.state.logit_bias_compiler = logit_bias_compiler
     _allow_early_pretoken_400 = _tok_vocab_n >= 200_000
 
-    max_turn_cache_tokens = max(
-        1,
-        int(
-            os.environ.get(
-                "TORAD_TPU_TURN_TOKEN_CACHE_MAX_TOKENS",
-                str(DEFAULT_TURN_TOKEN_CACHE_MAX_TOKENS),
-            )
-        ),
-    )
     turn_token_cache = TurnTranscriptTokenCache(
-        max_total_tokens=max_turn_cache_tokens,
+        max_total_tokens=(DEFAULT_TURN_TOKEN_CACHE_MAX_TOKENS if http.turn_token_cache_max_tokens is None
+                          else http.turn_token_cache_max_tokens),
         clock=clock_fn,
     )
     app.state.turn_token_cache = turn_token_cache
     auto_pin_detector = AutoSystemPrefixDetectorV3(
         tokenizer,
-        min_prefix_tokens=int(os.environ.get("TORAD_TPU_AUTOPIN_MIN_TOKENS", "512")),
-        min_occurrences=int(os.environ.get("TORAD_TPU_AUTOPIN_MIN_OCCURRENCES", "3")),
-        max_auto_pins=int(os.environ.get("TORAD_TPU_AUTOPIN_MAX_PINS", "8")),
+        min_prefix_tokens=http.autopin_min_tokens,
+        min_occurrences=http.autopin_min_occurrences,
+        max_auto_pins=http.autopin_max_pins,
     )
     app.state.auto_pin_detector = auto_pin_detector
     _end_sampling_tid: Optional[int] = None
@@ -412,7 +404,7 @@ def build_v3_app(
             _end_sampling_tid = None
 
 
-    sse_heartbeat_s = eff_sse_heartbeat_s
+    sse_heartbeat_s = http.sse_heartbeat_s
     app.state.sse_heartbeat_s = sse_heartbeat_s
 
     try:
@@ -435,13 +427,16 @@ def build_v3_app(
             model_id=model_id,
             max_context=max_context,
             advertised_context=eff_advertised_context,
-            api_key=api_key,
-            admin_api_key=admin_api_key,
+            api_key=http.api_key,
+            admin_api_key=http.admin_api_key,
+            handoff_key=http.handoff_key,
+            replica_id=http.replica_id,
             default_temperature=default_temperature,
             default_top_p=default_top_p,
             sse_heartbeat_s=sse_heartbeat_s,
-            batch_poll_interval_s=batch_poll_interval_s,
-            enforce_rate_limits=_enforce_rate_limits,
+            batch_poll_interval_s=http.batch_poll_interval_s,
+            enforce_rate_limits=http.enforce_rate_limits,
+            request_log_enabled=http.request_log_enabled,
         ),
         runtime=RuntimeServices(
             scheduler=scheduler,
@@ -481,6 +476,7 @@ def build_v3_app(
             response_format_coordinator=response_format_coordinator,
             tool_call_healer=tool_call_healer,
             sse_coalescer_policy=sse_coalescer_policy,
+            supports_request_seed=getattr(scheduler, "supports_request_seed", False),
             submit_keywords=frozenset(submit_keywords),
             submit_accepts_kwargs=submit_accepts_kwargs,
         ),
@@ -534,14 +530,15 @@ def build_v3_app(
         tokenizer=tokenizer,
         model_id=model_id,
         max_context=max_context,
-        api_key=api_key,
+        api_key=http.api_key,
         check_api_key=_check_api_key,
         render_chat_fn=partial(_render_and_encode_guarded, services),
         aget_stream_item=aget_stream_item,
         scheduler_is_alive=partial(_scheduler_is_alive, services),
         is_preempting=lambda: bool(preempt_watcher.draining),
         is_canary_healthy=lambda: numerical_canary is None or bool(numerical_canary.healthy),
-        submit_keywords=frozenset(submit_keywords),
+        supports_request_seed=services.policy.supports_request_seed,
+        submit_keywords=services.policy.submit_keywords,
         submit_accepts_kwargs=submit_accepts_kwargs,
         heartbeat_s=sse_heartbeat_s,
         default_temperature=default_temperature,
@@ -586,8 +583,9 @@ def run_v3_gguf_server(
     """Compatibility entrypoint for callers using the original keyword API."""
     from torad_tpu.startup import run_server
 
+    defaults = LaunchEnvironment(os.environ)
     if batch_draft_depths is None:
-        batch_draft_depths = os.environ.get("TORAD_TPU_BATCH_DRAFT_DEPTHS") or os.environ.get("TORAD_BATCH_DRAFT_DEPTHS")
+        batch_draft_depths = defaults.batch_draft_depths
     return run_server(ServerConfig(
         model=model_source, tokenizer=tokenizer_source, dspark=dspark_source,
         host=host, port=port, model_id=model_id, api_key=api_key, log_level=log_level,
@@ -599,16 +597,15 @@ def run_v3_gguf_server(
         idle_offload_ttl_s=idle_offload_ttl_s, host_kv_gb=host_kv_gb,
         kv_disk_cache_dir=kv_disk_cache_dir, kv_disk_gb=kv_disk_gb,
         system_prefix_file=system_prefix_file, export_checkpoint=export_checkpoint,
-        mmproj=mmproj_source,
-        disable_mmproj=disable_mmproj or _env_bool(os.environ, "TORAD_DISABLE_MMPROJ", False),
+        mmproj=defaults.mmproj if mmproj_source is None else mmproj_source,
+        disable_mmproj=disable_mmproj or defaults.disable_mmproj,
         quest_topk_pages=quest_topk_pages,
-        quest_min_context_tokens=(ServerConfig.quest_min_context_tokens
+        quest_min_context_tokens=(defaults.quest_min_context_tokens
                                   if quest_min_context_tokens is None else quest_min_context_tokens),
-        compact_snapshots=compact_snapshots if compact_snapshots is not None else _env_bool(
-            os.environ, "TORAD_TPU_COMPACT_SNAPSHOTS", ServerConfig.compact_snapshots),
-        hicache_write_through=hicache_write_through if hicache_write_through is not None else _env_bool(
-            os.environ, "TORAD_TPU_HICACHE_WRITE_THROUGH", ServerConfig.hicache_write_through),
-        compile_cache_dir=os.environ.get("TORAD_TPU_COMPILE_CACHE_DIR", ServerConfig.compile_cache_dir),
+        compact_snapshots=defaults.compact_snapshots if compact_snapshots is None else compact_snapshots,
+        hicache_write_through=(defaults.hicache_write_through
+                               if hicache_write_through is None else hicache_write_through),
+        compile_cache_dir=defaults.compile_cache_dir,
     ))
 
 

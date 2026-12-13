@@ -1,7 +1,10 @@
-# Claude-Code-shaped replay inputs from public corpora
+# Historical HTTP replay inputs (not Claude Code acceptance)
+
+These archived data formats are not a benchmark to run. Use the
+[real Claude Code workflow](../../CONTRIBUTING.md#long-context-claude-code-acceptance).
 
 `tools/prepare_claude_code_replay_inputs.py` builds `{"cold": body, "followup": body}` files for
-`benchmarks/claude_code_workload.py::load_pair` (`serve.py --bench-traces`). Each file is one independent public
+`benchmarks/claude_code_workload.py::load_pair`. Each file is one independent public
 coding task: `cold` is a real prefix of its trajectory ending on a tool-result turn, and `followup` is that prefix
 plus the trajectory's own next assistant turn and its tool results. No history is padded, duplicated, or spliced
 to another task. The wire-format conversions are listed below. `MANIFEST.json` has the provenance and the counts actually attained;
@@ -41,12 +44,6 @@ The build counts tokens with the same function as `scripts/serve.py` (`_anthropi
 `load_pair` and the consumer's floor binning. A second build from the same raw files wrote byte-identical pairs.
 `generated_with.git` in the manifest is the throwaway snapshot commit `on-mac` makes, not a branch commit; use
 `script_sha256`.
-
-## Using the pairs
-
-`pairs/t<floor>-lane<NN>.json`; `pair-paths.txt` lists them relative to the output directory. 8-way runs use lanes
-00-07 of a tier, 23-way runs all lanes. Pass `--bench-lengths 200000 280000 380000` so the consumer bins each cold
-request by its own count. A tier with fewer lanes than clients has fewer clients; it is never filled.
 
 ## What is not the exact original wire
 

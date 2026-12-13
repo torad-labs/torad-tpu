@@ -2,13 +2,10 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
-from torad_tpu.fleet import rollout as ramp
+from tools.fleet_ops import rollout as ramp
 
 
 class Clock:
@@ -154,15 +151,3 @@ def test_concurrent_ticks_do_not_duplicate_an_eligible_transition():
     assert sum(d.action == "advance" for d in decisions) == 1
     assert {d.current_stage for d in decisions} == {"canary_5pct"}
     assert controller.stats()["advances"] == 1
-
-
-def test_translates_with_project_cython_directives(tmp_path):
-    pytest.importorskip("Cython", minversion="3.3.2")
-    source = Path(ramp.__file__)
-    assert source.read_text(encoding="utf-8").splitlines()[0] == "# cython: annotation_typing=False"
-    output = tmp_path / "canary_rollout_step_controller.c"
-    subprocess.run([
-        sys.executable, "-m", "cython", "-3", "-X",
-        "annotation_typing=False,binding=True,embedsignature=False", "-o", str(output), str(source),
-    ], check=True)
-    assert output.stat().st_size > 0

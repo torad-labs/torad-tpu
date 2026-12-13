@@ -934,6 +934,7 @@ def test_run_v3_gguf_server_loads_mmproj_before_kv_budget_and_passes_batch_draft
             num_chips=4,
             devices=[],
             warmup_shapes=lambda **_kw: events.append(("warmup_shapes", _kw.get("tier", "all"))),
+            close=lambda: None,
         )
 
     monkeypatch.setattr(engine_module, "LiveTPUv3Engine", _fake_engine)
@@ -944,6 +945,7 @@ def test_run_v3_gguf_server_loads_mmproj_before_kv_budget_and_passes_batch_draft
             engine=engine,
             use_dspark=False,
             status=lambda: SchedulerStatus(alive=True),
+            stop=lambda timeout: None,
         ),
     )
     monkeypatch.setattr(http_app_mod, "_probe_gcp_preempted_metadata", lambda: None)
@@ -2023,7 +2025,7 @@ async def test_p1_e_p2_14_p2_5_sse_heartbeat_headers_token_freshness_and_admissi
 
 
 def test_p1_b_async_turn_parker_wait_if_matching_respects_20ms_timeout_s():
-    from torad_tpu.cache.transcript.continuity import AsyncTurnParker, PendingTurnParkJob
+    from torad_tpu.engine.sessions.parking import AsyncTurnParker, PendingTurnParkJob
 
     entered = threading.Event()
     release = threading.Event()

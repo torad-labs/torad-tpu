@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-from typing import Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 import uuid
 from fastapi.responses import JSONResponse, Response
 from torad_tpu.api.middleware.http import _wait_client_disconnect
 from torad_tpu.api.services import ApiServices
+
+if TYPE_CHECKING:
+    from torad_tpu.api.generation import GenerationCall
 
 
 def _available_inference_capacity(services: ApiServices, *, fallback_slots: int = 32) -> Tuple[int, int, float]:
@@ -137,7 +140,7 @@ def _make_deadline_gate(services: ApiServices,
 
 
 async def _await_stream_admission(services: ApiServices,
-    call: Any,
+    call: GenerationCall,
     deadline: Any,
     admitted_fut: Optional[asyncio.Future[Optional[str]]],
     *,
@@ -148,19 +151,19 @@ async def _await_stream_admission(services: ApiServices,
     wait_s = services.policy.deadline_propagator.remaining_seconds(deadline)
     if deadline.source != "torad_budget_ms":
         wait_s = max(0.0, wait_s - deadline.network_margin_s)
-    req_obj = getattr(call, "request", None)
-    recv_fn = getattr(req_obj, "receive", None)
+    recv_fn = call.request.receive if call.request is not None else None
 
     admit_task = asyncio.ensure_future(asyncio.shield(admitted_fut))
     disc_task = asyncio.create_task(_wait_client_disconnect(recv_fn)) if callable(recv_fn) else None
-    wait_set = {admit_task, disc_task} if disc_task is not None else {admit_task}
+    wait_set: set[asyncio.Future[Any]] = {admit_task}
+    if disc_task is not None:
+        wait_set.add(disc_task)
     try:
         done_set, _ = await asyncio.wait(
             wait_set, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED
         )
         if disc_task is not None and disc_task in done_set and disc_task.exception() is None:
             call.record_error("client_disconnected")
-            call.close()
             return Response(status_code=499)
         if admit_task in done_set:
             reject_reason = admit_task.result()
@@ -189,7 +192,7 @@ async def _await_stream_admission(services: ApiServices,
 
 
 def _scheduler_error_response(
-    call: Any, item: dict[str, Any], *, anthropic: bool = False
+    call: GenerationCall, item: dict[str, Any], *, anthropic: bool = False
 ) -> JSONResponse:
     if item.get("http_status") == 503:
         call.record_error("overloaded", item=item)

@@ -23,6 +23,7 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 import numpy as np
 
+from torad_tpu.config.server import StartupEnvironment
 from torad_tpu.models.inkling2_small.loader.ggml_dequant import (
     GGMLType,
     dequantize_tensor,
@@ -212,11 +213,7 @@ def resolve_or_download_mmproj_gguf(
     """Resolve a local `mmproj` GGUF path or atomically download & cache it."""
     raw_spec = (mmproj_path_or_url or "").strip()
     if not raw_spec:
-        for env_key in ("TORAD_MMPROJ_PATH", "TORAD_TPU_MMPROJ_URL", "TORAD_MMPROJ_URL"):
-            env_val = (os.environ.get(env_key) or "").strip()
-            if env_val:
-                raw_spec = env_val
-                break
+        raw_spec = StartupEnvironment(os.environ).mmproj_source or ""
 
     eff_cache_dir = (
         Path(cache_dir).expanduser()

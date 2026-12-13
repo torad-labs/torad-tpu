@@ -29,8 +29,8 @@ class GlobalKVPoolV3(NamedTuple):
     """8-layer paged global KV pool per chip (`axis 0 = chip rank 0..3`), plus optional 2048-slot Near INT8 ring."""
     k_pages: jax.Array   # (C, 8, num_pages, H_kv=2, 1024, 128) int8 or int4
     v_pages: jax.Array   # (C, 8, num_pages, H_kv=2, 1024, 128) int8 or int4
-    k_scales: jax.Array  # (C, 8, num_pages, H_kv=2, 8, 1024) bf16
-    v_scales: jax.Array  # (C, 8, num_pages, H_kv=2, 8, 1024) bf16
+    k_scales: jax.Array  # (C, 8, num_pages, H_kv=2, 8, 128) bf16
+    v_scales: jax.Array  # (C, 8, num_pages, H_kv=2, 8, 128) bf16
     near_k_ring: jax.Array | None = None    # optional (C, 8, slot_table_size, H_kv=2, 2048, 128) int8
     near_v_ring: jax.Array | None = None    # optional (C, 8, slot_table_size, H_kv=2, 2048, 128) int8
     near_k_sc: jax.Array | None = None      # optional (C, 8, slot_table_size, H_kv=2, 2048) bf16
@@ -61,9 +61,9 @@ class DSparkSlotKVStateV3(NamedTuple):
 
     - 4 SWA draft layers (`0, 1, 3, 4`): `1024`-token per-slot ring (`bf16`), matching
       `dflash.attention.sliding_window = 1024`.
-    - 1 Global draft layer (`2`): full-context `327K` paged `int8` pool (`page_size = 1024`)
+    - 1 Global draft layer (`2`): full-context paged `int8` pool (`page_size = 1024`)
       aligned 1:1 with `GlobalKVPoolV3` physical pages and `block_tables` (5D with `L = 1`
-      and `(8, 1024)` sublane-aligned `bf16` scales so all TPU BlockSpec/DMA kernels reuse
+      and `(8, 128)` sublane-aligned `bf16` scales so all TPU BlockSpec/DMA kernels reuse
       their production 5D path natively).
     """
     # 4 SWA draft layers (0, 1, 3, 4): 1024-token ring (clamped to `dspark_ctx` for tiny unit tests)
@@ -73,6 +73,6 @@ class DSparkSlotKVStateV3(NamedTuple):
     # 1 Global draft layer (2): full-context paged INT8 pool sharing `block_tables` with `GlobalKVPoolV3`
     k_pages_glob: jax.Array   # (C, 1, page_pool_size, H_kv=2, 1024, 128) int8
     v_pages_glob: jax.Array   # (C, 1, page_pool_size, H_kv=2, 1024, 128) int8
-    k_scales_glob: jax.Array  # (C, 1, page_pool_size, H_kv=2, 8, 1024) bf16
-    v_scales_glob: jax.Array  # (C, 1, page_pool_size, H_kv=2, 8, 1024) bf16
+    k_scales_glob: jax.Array  # (C, 1, page_pool_size, H_kv=2, 8, 128) bf16
+    v_scales_glob: jax.Array  # (C, 1, page_pool_size, H_kv=2, 8, 128) bf16
     last_f_rnn: jax.Array     # (C, slot_table_size, HIDDEN_SIZE) bf16

@@ -77,7 +77,9 @@ def _run_traffic(weights, dspark_w):
 
     emitted_log = []
     for kind, sids, temps, top_ps in _TRAFFIC:
-        assert engine._compute_shared_far_pages([engine.sessions[s] for s in sids]) == 0
+        # Independent prompts must not share any physical page.
+        pages = [set(engine.sessions[s].page_table) for s in sids]
+        assert sum(map(len, pages)) == len(set().union(*pages))
         for _ in range(_STEPS_PER_ENTRY):
             batch_anchors = [anchors[s] for s in sids]
             if kind == "dspark":

@@ -48,7 +48,8 @@ from torad_tpu.scheduler.interleave import (
 )
 from torad_tpu.cache.prefix.pages import BoundarySnapshot, compute_page_hashes
 from torad_tpu.scheduler.loop import AsyncLiveTPUv3Scheduler
-from torad_tpu.engine.sessions.parking import SubPageTailSnapshot, TurnAwarePrefixCacheV3
+from torad_tpu.cache.prefix.entries import SubPageTailSnapshot
+from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.cache.offload.tiers import KVPage, TieredKVManagerV3
 
 PAGE_SIZE = BLOCKSPEC_PAGE_SIZE  # 1024 tokens/page matching AsyncLiveTPUv3Scheduler

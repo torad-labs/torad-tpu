@@ -15,6 +15,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from benchmarks.harness.local_check import check_aot, check_interpret
 from torad_tpu.kernels.moe import w4a8 as moe_mod
+from torad_tpu.kernels.moe import w4a8_pallas as device_kernels
 from torad_tpu.kernels.moe.w4a8 import (
     W4A8_DEFAULT_GROUP_SIZE,
     W4A8_G128,
@@ -706,13 +707,12 @@ def test_w8a8_dense_pallas_v3_small_n_dual_tc_and_parity(n_dim: int):
     """Verify Global KV (`256`/`384`) and DSpark ctx KV (`512`) hit Dual-TC Pallas W8A8 with exact parity."""
     from torad_tpu.kernels.moe.w4a8 import (
         W8A8DenseWeight,
-        _select_w8a8_dense_tiles,
         quantize_w8a8_dense_jax,
         w8a8_dense_linear,
         w8a8_dense_pallas_v3,
     )
 
-    bk, bn = _select_w8a8_dense_tiles(4608, n_dim)
+    bk, bn = device_kernels._select_w8a8_dense_tiles(4608, n_dim)
     assert 4608 % bk == 0 and n_dim % bn == 0
     assert (n_dim // bn) >= 2, f"Expected Dual-TC nn>=2 for n_dim={n_dim}, got bn={bn}"
 
@@ -872,13 +872,13 @@ def test_tp4_dedup_prologue_quant_group_size_128_matches_ref():
 )
 def test_tp4_dedup_prologue_quant_dispatch_boundaries(monkeypatch, n_tok, n_experts, k_top, opt_in, expect_prologue):
     calls: list[int] = []
-    real = moe_mod._w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas
+    real = device_kernels._w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas
 
     def _spy(x, *a, **kw):
         calls.append(int(x.shape[0]))
         return real(x, *a, **kw)
 
-    monkeypatch.setattr(moe_mod, "_w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas", _spy)
+    monkeypatch.setattr(device_kernels, "_w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas", _spy)
     k_dim, i_loc, d_dim = 384, 192, 256
     w = W4A8TP4ExpertWeights(
         jax.ShapeDtypeStruct((n_experts, k_dim, 2 * i_loc), jnp.int4),
@@ -915,13 +915,13 @@ _PRODUCTION_TP4 = dict(n_layers=2, n_experts=384, k_dim=4608, i_loc=576, d_dim=4
 def _forward_reaches_prologue_candidate(monkeypatch, n_tok, *, k_top=8, group_size=W4A8_DEFAULT_GROUP_SIZE, **dims):
     """Trace the serving dispatch `moe_tp4_w4a8_forward` and report whether the candidate kernel was traced."""
     calls: list[int] = []
-    real = moe_mod._w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas
+    real = device_kernels._w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas
 
     def _spy(x, *a, **kw):
         calls.append(int(x.shape[0]))
         return real(x, *a, **kw)
 
-    monkeypatch.setattr(moe_mod, "_w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas", _spy)
+    monkeypatch.setattr(device_kernels, "_w4a8_moe_tp4_dedup_in_vmem_prologue_quant_pallas", _spy)
     dims = {**_PRODUCTION_TP4, **dims}
     n_layers = dims["n_layers"]
     out = jax.eval_shape(
@@ -1046,7 +1046,7 @@ def test_tp4_prologue_quantization_matches_dynamic_quantize_activations_i8(g_blk
     want_i8, want_sc = (np.asarray(a) for a in jax.jit(dynamic_quantize_activations_i8)(x))
 
     def _kernel(xr, oi8, osc):
-        moe_mod._tp4_quantize_prologue_vmem(xr, oi8, osc, bm=8, g_blk=g_blk, q_bn=q_bn, n_q_chunks=k_dim // q_bn)
+        device_kernels._tp4_quantize_prologue_vmem(xr, oi8, osc, bm=8, g_blk=g_blk, q_bn=q_bn, n_q_chunks=k_dim // q_bn)
 
     try:
         with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=False)):

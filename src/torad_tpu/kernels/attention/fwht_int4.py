@@ -24,7 +24,15 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from torad_tpu.kernels.attention.common import LOG2E, NEG_INF, _compute_rel_bias_fast
+from torad_tpu.kernels.attention.common import (
+    LOG2E,
+    NEG_INF,
+    _compute_rel_bias_fast,
+    _is_tpu_interpret_active,
+)
+from torad_tpu.kernels.attention.common import (
+    _should_use_pallas as _select_pallas,
+)
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
 from torad_tpu.kernels.quantization.kv_fwht_int4 import dequant_unpack_int4_v3
 from torad_tpu.kernels.quantization.kv_layout import V3_PACKED_HEAD_DIM, V3_PAGE_SIZE
@@ -38,45 +46,11 @@ __all__ = [
 
 
 # ===========================================================================
-# Backend & Interpret-Mode Detection Helpers
+# Backend Selection
 # ===========================================================================
-def _is_tpu_interpret_active() -> bool:
-    """Return True if `pltpu.force_tpu_interpret_mode` is currently active on this thread."""
-    getter = getattr(pltpu, "get_tpu_interpret_mode_state", None)
-    if callable(getter):
-        try:
-            return getter() is not None
-        except Exception:
-            pass
-    state = getattr(pltpu, "_INTERPRET_MODE_STATE", None)
-    if state is not None:
-        return getattr(state, "params", None) is not None
-    return False
-
-
-def _is_tpu_aot_mesh_active() -> bool:
-    """Return True when tracing under a virtual TPU abstract mesh (e.g. `check_aot`)."""
-    try:
-        abs_mesh = jax.sharding.get_abstract_mesh()
-        abs_dev = getattr(abs_mesh, "abstract_device", None)
-        if abs_dev is not None and str(getattr(abs_dev, "platform", "")).lower() == "tpu":
-            return True
-        dev_kind = str(getattr(abs_mesh, "device_kind", "") or "")
-        return "TPU" in dev_kind.upper() or "TPU" in repr(abs_mesh).upper()
-    except Exception:
-        return False
-
-
-def _should_use_pallas(use_pallas: bool | None, interpret: bool) -> bool:
-    if interpret:
-        return True
-    if use_pallas is not None:
-        return bool(use_pallas)
-    return (
-        jax.default_backend() == "tpu"
-        or _is_tpu_interpret_active()
-        or _is_tpu_aot_mesh_active()
-    )
+def _should_use_pallas(use_pallas: bool | None, interpret: bool = False) -> bool:
+    """`interpret=True` always means the Pallas kernel (in its interpret mode); otherwise the shared decision."""
+    return bool(interpret) or _select_pallas(use_pallas)
 
 
 # ===========================================================================

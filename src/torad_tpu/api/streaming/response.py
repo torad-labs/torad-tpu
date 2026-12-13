@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator, Optional, Sequence, Tuple
+from collections.abc import AsyncGenerator, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 from fastapi.responses import StreamingResponse
+
+if TYPE_CHECKING:
+    from torad_tpu.api.generation import GenerationCall
 
 
 def _finalize_stream_tool_calls(
@@ -46,13 +50,14 @@ def _finalize_stream_tool_calls(
 class _GenerationStream(StreamingResponse):
     """Own request resources even if ASGI fails while sending response start/frames."""
 
-    def __init__(self, iterator: AsyncIterator[bytes], call: Any) -> None:
+    def __init__(self, iterator: AsyncGenerator[bytes, None], call: GenerationCall) -> None:
         sse_headers = {
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
             **call.response_headers,
         }
         StreamingResponse.__init__(self, iterator, media_type="text/event-stream", headers=sse_headers)
+        self._events = iterator
         self.call = call
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -60,7 +65,7 @@ class _GenerationStream(StreamingResponse):
             await StreamingResponse.__call__(self, scope, receive, send)
         finally:
             try:
-                await self.body_iterator.aclose()
+                await self._events.aclose()
             finally:
                 self.call.close()
 
