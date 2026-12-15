@@ -66,11 +66,12 @@ def test_scoped_warmup_uses_dispatch_modes_not_sampling_labels(tmp_path):
 
 def test_matrix_cli_scopes_only_matrix_warmup_and_keeps_serve_defaults(tmp_path, monkeypatch):
     calls = []
+    warmer = Mock()
 
     @contextmanager
     def prepare(config, **kwargs):
         calls.append(kwargs)
-        yield SimpleNamespace(config=config, engine=None, tokenizer=None)
+        yield SimpleNamespace(config=config, engine=None, tokenizer=None, warmer=warmer)
 
     monkeypatch.setattr(serve, "prepare_server", prepare)
     monkeypatch.setattr(prefill_ici, "ensure_v5p_libtpu_flags", lambda: None)
@@ -86,6 +87,7 @@ def test_matrix_cli_scopes_only_matrix_warmup_and_keeps_serve_defaults(tmp_path,
     assert not calls
     assert production.call_args.args[0].default_temperature == 1.
     assert serve.main([*common, "--bench"]) == 0
+    warmer.enqueue_cache_publish.assert_called_once_with()
     assert calls.pop() == {"warmup": "all", "warmup_spec": None}
     assert serve.main([*common, "--bench-matrix", "--no-warmup"]) == 0
     assert calls.pop() == {"warmup": "none", "warmup_spec": None}
@@ -479,6 +481,13 @@ def test_greedy_parity_requires_agreed_endpoint(plain, dspark, reason, compared,
     for name, seq in [("plain", plain), ("dspark", dspark)]:
         assert result[f"{name}_stopped_at_eos"] is (0 in seq)
         assert result[f"{name}_tokens"] == (seq.index(0) + 1 if 0 in seq else len(seq))
+
+
+def test_greedy_parity_ignores_eos_beyond_target():
+    result = serve.compare_greedy_parity([1, 2, 3], [1, 2, 3, 0], target_tokens=3, stop_token_ids=(0,))
+    assert result["exact_match"] is True
+    assert result["compared_tokens"] == 3
+    assert not result["dspark_stopped_at_eos"]
 
 
 @pytest.mark.parametrize("stop_at", [None, 1, 4])

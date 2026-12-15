@@ -10,11 +10,11 @@ axis here, or better, find a way to run it in a program that already exists.
 
 from __future__ import annotations
 
+import os
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
-import os
 from typing import Any
 
 from models.inkling2_small.serving.batched_prefill_driver import (
@@ -22,7 +22,6 @@ from models.inkling2_small.serving.batched_prefill_driver import (
     COALESCED_Q_BUCKETS,
 )
 from models.inkling2_small.serving.prefill_ici import PADDED_PREFILL_BUCKETS
-
 
 DECODE_BATCH_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
 # Greedy rows (temperature <= 1e-5) take the target argmax in both programs, so they
@@ -161,7 +160,7 @@ def prefill_chunk_buckets(
     A chunk holds at most `min(max_context, max(buckets))` real tokens and pads to the
     smallest bucket that fits them, which can exceed `max_context`.
     """
-    ordered = sorted(set(int(b) for b in buckets))
+    ordered = sorted({int(b) for b in buckets})
     longest = ordered[-1] if max_context is None else min(ordered[-1], max(1, int(max_context)))
     return tuple(sorted({ordered[bisect_left(ordered, n)] for n in range(1, longest + 1)}))
 
@@ -292,7 +291,7 @@ def build_benchmark_warmup_plan(spec: BenchmarkWarmupSpec) -> WarmupTier:
     """Benchmark plain throughput on Q=1, never on an anchor-only verify step."""
     prefill = [
         PrefillShape(1, q, PREFILL_LOGITS_MODE, has_vision=vision)
-        for vision in ((False, True) if spec.include_vision else (False,))
+        for vision in ([False, True] if spec.include_vision else [False])
         for q in sorted(spec.prefill_chunks, reverse=True)
     ]
     if spec.include_coalesced:

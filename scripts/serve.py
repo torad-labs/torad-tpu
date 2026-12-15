@@ -64,7 +64,7 @@ def compare_greedy_parity(plain_seq, dspark_seq, *, target_tokens, stop_token_id
     stops = set(stop_token_ids)
 
     def until_stop(tokens):
-        for i, token in enumerate(tokens):
+        for i, token in enumerate(tokens[:target_tokens]):
             if token in stops:
                 return tokens[:i + 1], True
         return tokens, False
@@ -427,6 +427,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.bench_matrix:
             return _run_matrix(runtime, args)
         report = run_startup_coherence_and_bench(runtime.engine, runtime.tokenizer, out_json=Path(args.bench_out))
+        if runtime.warmer is not None and hasattr(runtime.warmer, "enqueue_cache_publish"):
+            runtime.warmer.enqueue_cache_publish()
         return serve_http(runtime, boot_bench=report)
 
 
