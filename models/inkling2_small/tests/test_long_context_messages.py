@@ -3,22 +3,25 @@
 Set INKLING_TEST_TOKENIZER to a public Inkling 2 Small tokenizer.json to run it.
 """
 import asyncio
-from contextlib import contextmanager
 import os
-from types import SimpleNamespace
 import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 
 @unittest.skipUnless(os.getenv("INKLING_TEST_TOKENIZER"), "requires the published Inkling tokenizer")
 class LongContextMessagesTests(unittest.TestCase):
     def test_public_source_reaches_both_long_contexts_through_messages(self):
         from tokenizers import Tokenizer
+
         from models.inkling2_small.serving.chat_format import render_inkling2_prompt
         from models.inkling2_small.serving.http_app import (
-            _anthropic_to_openai_messages, LiveTPUv3Scheduler, build_v3_app,
+            LiveTPUv3Scheduler,
+            _anthropic_to_openai_messages,
+            build_v3_app,
         )
+        from scripts.benchmark import DEFAULT_LENGTHS, CompileMeter, run_serving_matrix
         from scripts.claude_code_workload import source_pair, stdlib_chunks
-        from scripts.benchmark import CompileMeter, DEFAULT_LENGTHS, run_serving_matrix
 
         tokenizer = Tokenizer.from_file(os.environ["INKLING_TEST_TOKENIZER"])
         output_id = tokenizer.encode("Hello", add_special_tokens=False).ids[0]
@@ -43,13 +46,18 @@ class LongContextMessagesTests(unittest.TestCase):
                     if a != b:
                         break
                     n += 1
-                self.hits += n // 1024 * 1024
-                self.sessions[sid] = SimpleNamespace(token_ids=list(prompt))
+                sess = SimpleNamespace(token_ids=list(prompt), prefill_pos=n // 1024 * 1024)
+                self.hits += sess.prefill_pos
+                self.sessions[sid] = sess
                 self.peak_resident = len(self.sessions)
+                return sess
             def prefill_one_chunk(self, sid, *, temperature, top_p):
-                assert temperature == top_p == 1.0
-                self.cached = self.sessions[sid].token_ids
-                return len(self.cached), output_id
+                assert temperature == 0.0 and top_p == 1.0
+                sess = self.sessions[sid]
+                self.cached = sess.token_ids
+                remaining = len(self.cached) - sess.prefill_pos
+                sess.prefill_pos = len(self.cached)
+                return remaining, output_id
             def decode_step_plain(self, sids, anchors, *, temperatures, top_ps):
                 return [output_id] * len(sids)
             def close_session(self, sid):
@@ -60,16 +68,23 @@ class LongContextMessagesTests(unittest.TestCase):
         def open_app(mode):
             sched = LiveTPUv3Scheduler(engine, tokenizer, use_dspark=False)
             try:
-                yield build_v3_app(sched, tokenizer, model_id="test", max_context=engine.max_context)
+                app = build_v3_app(sched, tokenizer, model_id="test", max_context=engine.max_context,
+                                   enable_preemption_watcher=False, enable_offline_batch_spooler=False,
+                                   own_runtime=False)
+                try:
+                    yield app
+                finally:
+                    app.state.close_app_resources()
             finally:
-                sched.stop()
+                sched.stop(timeout=30.0)
 
         chunks = stdlib_chunks()
         loads = [(str(n), lambda lane, n=n: source_pair(n, lane, chunks, count), None) for n in DEFAULT_LENGTHS]
         report = asyncio.run(run_serving_matrix(engine, open_app, loads, count, [1], 2, CompileMeter(), 1024))
         self.assertEqual(len(report["cases"]), 4)
         for row in report["cases"]:
-            size = row["requests"][0]["input_tokens"]
+            size = row["requests"][0]["rendered_input_tokens"]
+            self.assertEqual(row["requests"][0]["cache_read_input_tokens"], row["matched_prefix_tokens"])
             self.assertGreaterEqual(size, int(row["workload"]))
             self.assertLessEqual(size + 256 + 7, engine.max_context)
             self.assertEqual(row["output_tokens"], 2)

@@ -5,8 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.benchmark import CompileMeter, DEFAULT_LENGTHS, measure_wave, resident_capacity
-from scripts.claude_code_workload import source_pair, load_pair
+from scripts.benchmark import (
+    DEFAULT_LENGTHS,
+    CompileMeter,
+    measure_wave,
+    resident_capacity,
+)
+from scripts.claude_code_workload import load_pair, source_pair
 
 
 class ServingBenchmarkTests(unittest.TestCase):
@@ -15,7 +20,9 @@ class ServingBenchmarkTests(unittest.TestCase):
         self.assertEqual([resident_capacity(n, 256, 1280, 32, 1024) for n in DEFAULT_LENGTHS], [5, 4])
 
     def test_real_code_history_and_new_tool_result_not_identical_replay(self):
-        count = lambda body: len(json.dumps(body["messages"]))  # deterministic stand-in for tokenizer
+        def count(body):
+            return len(json.dumps(body["messages"]))  # deterministic stand-in for tokenizer
+
         chunks = [(f"module{i}.py", f"def function{i}():\n    return {i}\n" * 20) for i in range(35)]
         cold, follow = source_pair(8000, 2, chunks, count)
         self.assertGreaterEqual(count(cold), 8000)
@@ -60,7 +67,9 @@ class ServingBenchmarkTests(unittest.TestCase):
         matched = [0]
         async def app(scope, receive, send):
             self.assertEqual(scope["path"], "/v1/messages")
-            self.assertTrue(json.loads((await receive())["body"])["stream"])
+            payload = json.loads((await receive())["body"])
+            self.assertTrue(payload["stream"])
+            self.assertEqual((payload["temperature"], payload["top_p"]), (0., 1.))
             await send({"type":"http.response.start","status":200})
             async def event(kind, **payload):
                 data = ("event: "+kind+"\ndata: "+json.dumps({"type":kind, **payload})+"\n\n").encode()
@@ -72,9 +81,13 @@ class ServingBenchmarkTests(unittest.TestCase):
                         "cache_creation_input_tokens":1024, "cache_read_input_tokens":248896}})
             now[0] += 4
             meter.observe("/jax/core/compile/backend_compile_duration", 1.)
+            meter.observe("/jax/compilation_cache/cache_retrieval_time_sec", .3)
+            for name in ("cache_hits", "cache_misses", "compile_requests_use_cache"):
+                meter.observe_event("/jax/compilation_cache/" + name, backend="cpu")
             await event("content_block_delta", delta={"type":"thinking_delta","thinking":"working"})
             now[0] += .5
             await event("content_block_delta", delta={"type":"text_delta","text":"hello world"})
+            now[0] += .5  # Terminal usage and stream close are not part of client decode.
             matched[0] += 248832
             await event("message_delta", usage={"output_tokens":7}, delta={"stop_reason":"end_turn"})
             await event("message_stop")
@@ -87,7 +100,18 @@ class ServingBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["ttft_p95_ms"], 4000)
         self.assertEqual(result["stream_gap_p95_ms"], 500)
         self.assertEqual(result["output_tokens"], 7)
-        self.assertAlmostEqual(result["output_tok_s"], 7/4.5)
+        self.assertEqual(req["decode_window_ms"], 500)
+        self.assertEqual(req["tpot_ms"], 500 / 6)
+        self.assertEqual(req["request_ms"], 5000)
+        self.assertAlmostEqual(result["output_tok_s"], 7 / 5)
+        self.assertEqual(result["aggregate_wall_output_tok_s"], 7 / 5)
+        self.assertEqual(result["per_stream_wall_output_tok_s"], [7 / 5])
+        self.assertEqual(result["per_stream_decode_tok_s"], [12])
+        self.assertEqual(result["request_cache_read_tokens"], 248896)
+        self.assertEqual(result["persistent_cache_hits"], 1)
+        self.assertEqual(result["persistent_cache_misses"], 1)
+        self.assertEqual(result["compile_requests_use_cache"], 1)
+        self.assertEqual(result["cache_retrieval_seconds"], .3)
         self.assertEqual(result["matched_prefix_tokens"], 248832)
         self.assertEqual(result["compile_or_load_s"], 1)
         self.assertIsNone(result["steady_output_tok_s"])
@@ -95,6 +119,7 @@ class ServingBenchmarkTests(unittest.TestCase):
     def test_production_only_matrix_never_runs_plain_decode(self):
         from contextlib import nullcontext
         from types import SimpleNamespace
+
         from scripts.benchmark import run_serving_matrix
 
         async def app(scope, receive, send):
@@ -126,6 +151,10 @@ class ServingBenchmarkTests(unittest.TestCase):
         metrics = delivery.metrics()
         self.assertEqual(metrics["scheduler_itl_p95_ms"], 2000)
         self.assertEqual(metrics["decode_tok_s_per_stream"], [1.5])
+        delivery.emit("single-token", 0.)
+        delivery.emit("stream-b", 2.)
+        delivery.emit("stream-b", 5.)
+        self.assertEqual(delivery.metrics()["scheduler_aggregate_decode_tok_s"], (3 + 1) / (5 - 1))
 
     def test_concurrent_requests_are_not_serialized_by_the_benchmark(self):
         async def run():
@@ -148,3 +177,5 @@ class ServingBenchmarkTests(unittest.TestCase):
         self.assertEqual(row["output_tokens"], 4)
         self.assertIsNone(row["ttft_p95_ms"])  # no visible delta, not a zero-latency response
         self.assertEqual(len(row["requests"]), 4)
+        self.assertEqual(row["per_stream_decode_tok_s"], [None] * 4)
+        self.assertTrue(all(r["tpot_ms"] is r["decode_window_ms"] is None for r in row["requests"]))
