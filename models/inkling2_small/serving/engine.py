@@ -311,6 +311,8 @@ class _CompileFuture(Future):
 @contextmanager
 def _warmup_cache_diagnostics():
     """JAX listeners are process-wide. Count only this call and its compile workers."""
+    import logging
+
     counts = {
         "cache_hits": 0, "cache_misses": 0, "compile_requests_use_cache": 0,
         "backend_compile_s": 0.0, "cache_retrieval_s": 0.0, "new_compilations": 0,
@@ -349,7 +351,7 @@ def _warmup_cache_diagnostics():
                 getattr(jax.monitoring, f"register_{kind}_listener")(observe)
                 removers.append(remove)
             except Exception:
-                continue
+                logging.getLogger(__name__).debug("JAX %s listener unavailable", kind, exc_info=True)
         yield counts, enter_scope
     finally:
         scope.active = False
@@ -357,7 +359,7 @@ def _warmup_cache_diagnostics():
             try:
                 remove(observe)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Could not remove JAX warmup listener", exc_info=True)
 
 
 def _compiled_result(program):

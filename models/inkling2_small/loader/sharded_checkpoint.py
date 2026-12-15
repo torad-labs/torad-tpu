@@ -2343,7 +2343,7 @@ def upload_compile_cache_to_checkpoint(
     max_workers: int = 8,
     only_keys: Optional[Sequence[str]] = None,
     snapshot_quiesce_ctx: Optional[Callable[[], Any]] = None,
-    static_buffer_params: Optional[dict[str, Any]] = None,
+    static_buffer_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Publish the executable key set, or return matching metadata without uploading.
 

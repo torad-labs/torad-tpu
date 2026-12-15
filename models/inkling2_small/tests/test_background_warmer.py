@@ -407,6 +407,7 @@ def test_compile_cache_tag_and_cross_region_mirrors(server, monkeypatch):
 
 def test_compilation_is_complete_while_unstaged_publisher_is_still_running(tmp_path):
     from threading import current_thread
+
     from models.inkling2_small.serving.background_warmer import BackgroundShapeWarmer
 
     entered, release = Event(), Event()

@@ -308,8 +308,9 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
 
 
 def test_foreground_compile_waves_true_plain_dummy_and_diagnostics(tiny_engine, monkeypatch):
-    import jax
     from threading import RLock
+
+    import jax
 
     engine = tiny_engine
     engine._exec_lock = RLock()
@@ -643,7 +644,10 @@ def test_plain_metadata_layout_and_chained_dispatch_follow_warmed_program(dspark
 
 def test_cold_cell_clear_preserves_boot_pin_and_drops_host_and_disk_mirrors(tmp_path):
     from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
-    from models.inkling2_small.tests.test_tiered_kv_manager import make_manager, make_page
+    from models.inkling2_small.tests.test_tiered_kv_manager import (
+        make_manager,
+        make_page,
+    )
 
     engine, _ = _dispatch_engine(max_slots=1, max_context=2048, dspark=False, prefix_cache=False)
     cache = engine.prefix_cache = TurnAwarePrefixCacheV3(page_size=16)

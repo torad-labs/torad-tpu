@@ -3,16 +3,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
 import logging
 import os
-from pathlib import Path
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
 from typing import Any
 
-_LOG = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
 def _lower_priority() -> None:
@@ -88,11 +88,13 @@ class BackgroundShapeWarmer:
     def _cache_entries(self) -> frozenset[str] | None:
         if self._cache_dir is None:
             return frozenset()
-        from models.inkling2_small.loader.sharded_checkpoint import snapshot_compile_cache_keys
+        from models.inkling2_small.loader.sharded_checkpoint import (
+            snapshot_compile_cache_keys,
+        )
         try:
             return snapshot_compile_cache_keys(self._cache_dir)
         except OSError as exc:
-            _LOG.warning("Could not inspect the JAX compile cache: %s", exc)
+            logger.warning("Could not inspect the JAX compile cache: %s", exc)
             return None
 
     def _idle(self) -> bool:
@@ -184,7 +186,7 @@ class BackgroundShapeWarmer:
                 error = self._publish_pass()
             except Exception as exc:
                 error = str(exc) or "upload_unacknowledged"
-                _LOG.warning("Could not publish the JAX compile cache: %s", exc)
+                logger.warning("Could not publish the JAX compile cache: %s", exc, exc_info=True)
             with self._cv:
                 self._last_publication_error = error
                 self._publishing = False
@@ -217,7 +219,7 @@ class BackgroundShapeWarmer:
                     ok = self._publish_destination_fn(dest, pending)
                     count = int(bool(ok))
             except Exception as exc:
-                _LOG.warning("Could not upload the JAX compile cache to %s: %s", dest, exc)
+                logger.warning("Could not upload the JAX compile cache to %s: %s", dest, exc, exc_info=True)
                 error = str(exc) or "upload_unacknowledged"
                 continue
             with self._cv:
@@ -302,7 +304,7 @@ class BackgroundShapeWarmer:
             report = self._secondary_fn()
         except Exception as exc:
             error = str(exc)
-            _LOG.exception("Secondary shape warmup failed")
+            logger.exception("Secondary shape warmup failed")
         elapsed = self._clock() - started
         with self._cv:
             self._secondary_report = report

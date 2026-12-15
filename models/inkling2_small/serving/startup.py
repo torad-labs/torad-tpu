@@ -3,15 +3,16 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
 import hashlib
 import inspect
 import logging
 import os
-from pathlib import Path
 import sys
-from typing import TYPE_CHECKING, Any, Iterator, Literal, Optional
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 try:
     import fcntl
@@ -424,7 +425,9 @@ def prepare_server(
         max_batch_size=config.max_batch_size, quest_topk_pages=config.quest_topk_pages,
         quest_min_context_tokens=config.quest_min_context_tokens,
     )
-    from models.inkling2_small.loader.sharded_checkpoint import snapshot_compile_cache_keys
+    from models.inkling2_small.loader.sharded_checkpoint import (
+        snapshot_compile_cache_keys,
+    )
 
     with _compile_cache(config.compile_cache_dir) as cache_path:
         pre_boot_cache_keys = set(snapshot_compile_cache_keys(cache_path)) if cache_path else set()
