@@ -8,11 +8,14 @@ import pytest
 
 from models.inkling2_small.serving.warmup_planner import (
     DecodeShape,
+    build_benchmark_warmup_plan,
+    build_benchmark_warmup_spec,
     build_tiered_warmup_plan,
     coalesced_q_buckets,
     decode_batch_buckets,
     decode_sampling_mode,
     prefill_chunk_buckets,
+    reachable_decode_buckets,
 )
 
 
@@ -26,6 +29,48 @@ def _decode(tier):
 
 MODES = ("full_vocab", "top_p")
 DEFAULT_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32)
+
+
+def test_benchmark_scope_includes_draining_rows_but_not_unmeasured_programs():
+    import json
+
+    spec = build_benchmark_warmup_spec(
+        bench_batches=(1, 4), bench_modes=("plain", "dspark", "plain"), max_slots=32,
+    )
+    assert spec.decode_batches == (1, 2, 4)
+    assert spec.modes == ("plain", "dspark")
+    assert json.loads(json.dumps(spec.to_dict()))["decode_batches"] == [1, 2, 4]
+    tier = spec.to_warmup_tier()
+    assert tier == build_benchmark_warmup_plan(spec)
+    assert tier.slot_page_helpers
+    assert not any(s.has_vision for s in tier.prefill)
+    assert {s.q_len for s in tier.prefill if s.batch_size == 4} == {256, 512}
+    assert _decode(tier) == {
+        (b, "full_vocab", b >= 2, plain) for b in (1, 2, 4) for plain in (True, False)
+    }
+    single = build_benchmark_warmup_spec(
+        bench_batches=[1], bench_modes=[" DSPARK "], sampling_modes=["top_p", "top_p"],
+        max_context=256, include_vision=True,
+    ).to_warmup_tier()
+    assert single.decode == (DecodeShape(1, "top_p"),)
+    assert [(s.q_len, s.has_vision) for s in single.prefill] == [
+        (q, vis) for vis in (False, True) for q in (256, 64, 16)
+    ]
+    assert not build_benchmark_warmup_spec(bench_batches=[2], max_slots=2).include_coalesced
+    assert not build_benchmark_warmup_spec(bench_batches=[4], include_coalesced=False).include_coalesced
+    assert reachable_decode_buckets([3]) == (1, 2, 4)
+    assert reachable_decode_buckets([32], max_slots=2) == (1, 2)
+    assert not any(s.plain for s in build_tiered_warmup_plan().select("all").decode)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"bench_batches": []}, {"bench_batches": [2, 0]}, {"bench_batches": [True]},
+    {"bench_batches": [1.5]}, {"bench_modes": []}, {"bench_modes": ["draft"]},
+    {"sampling_modes": []}, {"sampling_modes": ["greedy"]},
+])
+def test_reject_invalid_benchmark_scope(kwargs):
+    with pytest.raises(ValueError):
+        build_benchmark_warmup_spec(**{"bench_batches": [1], **kwargs})
 
 
 def test_first_traffic_waits_only_for_essential_shapes():
@@ -262,6 +307,99 @@ def test_compile_only_does_not_donate_buffers_and_live_dispatch_reuses_programs(
         assert engine._plain_decode_compiled == {}
 
 
+def test_foreground_compile_waves_true_plain_dummy_and_diagnostics(tiny_engine, monkeypatch):
+    import jax
+    from threading import RLock
+
+    engine = tiny_engine
+    engine._exec_lock = RLock()
+    engine.global_kv_pages = 1536
+    engine.global_kv_mode = "int8"
+    engine._init_batch_draft_depths({1: 7, 2: 4})
+    spec = build_benchmark_warmup_spec(bench_batches=[2], max_slots=2, prefill_chunks=[16])
+    listeners, durations, waves = [], [], []
+    monkeypatch.setattr(jax, "monitoring", SimpleNamespace(
+        register_event_listener=listeners.append, unregister_event_listener=listeners.remove,
+        register_event_duration_secs_listener=durations.append,
+        unregister_event_duration_listener=durations.remove,
+    ))
+
+    def helpers(has_dspark):
+        assert has_dspark
+        for name in ("cache_hits", "cache_misses", "compile_requests_use_cache"):
+            listeners[0]("/jax/compilation_cache/" + name)
+        durations[0]("/jax/core/compile/backend_compile_duration", 0.125)
+        durations[0]("/jax/compilation_cache/cache_retrieval_time_sec", 0.025)
+        waves.append("helpers")
+
+    def wave():
+        assert not engine._exec_lock._is_owned()
+        assert not engine._compiles_in_flight
+        waves.append("wave")
+
+    monkeypatch.setattr(engine, "_warmup_slot_page_helpers", helpers)
+    report = engine.warmup_shapes(warmup_spec=spec, on_wave_done=wave, max_compile_workers=2)
+    assert waves == ["wave", "wave", "helpers", "wave"]
+    assert not listeners and not durations
+    assert len(engine._plain_decode_compiled) == len(engine._fused_dspark_compiled) == 2
+    assert tuple(int(arr[0]) for arr in (engine.gkv, engine.slots, engine.dkv)) == (0, 0, 0)
+    assert report["compiled"] == len(report["shapes"]) == 6
+    assert all(s["compile_ms"] > 0 and not s["in_memory_hit"] for s in report["shapes"])
+    assert [s["shape"]["q_len"] for s in report["shapes"] if s["shape"].get("plain")] == [1, 1]
+    diag = report["cache_diagnostics"]
+    assert diag["cache_hits"] == diag["cache_misses"] == diag["compile_requests_use_cache"] == 1
+    assert diag["backend_compile_s"] == 0.125 and diag["cache_retrieval_s"] == 0.025
+    assert diag["static_buffer_params"]["batch_draft_depths"] == {1: 7, 2: 4}
+    assert diag["static_buffer_params"]["global_kv_pages"] == 1536
+    assert diag["static_buffer_params"]["has_dspark"]
+    monkeypatch.setattr(jax, "monitoring", None)
+    again = engine.warmup_shapes(warmup_spec=spec.to_warmup_tier(), run_dummy_exec=False)
+    assert again["skipped_cached"] == 6
+    assert all(s["in_memory_hit"] and s["compile_ms"] == 0 for s in again["shapes"])
+    assert again["cache_diagnostics"]["new_compilations"] == 0
+    meta = np.zeros((1, 13), dtype=np.int32)
+    meta[0, :4] = [41, 0, 0, 1]
+    tokens, next_meta = engine._dispatch_plain_meta(1, 2, "full_vocab", *engine._put_replicated(meta))
+    assert int(tokens[0]) == 41 and next_meta.shape == (1, 13)
+    assert int(engine.dkv[0]) == 1
+
+
+def test_publisher_arriving_during_next_wave_waits_for_whole_wave(tiny_engine, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    engine = tiny_engine
+    waiting = Event()
+    cond = engine._get_compile_cond()
+    wait = cond.wait
+
+    def signal_wait(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(cond, "wait", signal_wait)
+
+    def snapshot():
+        with engine.quiesce_compiles_for_cache_snapshot() as acquired:
+            assert not engine._compiles_in_flight
+            return acquired
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with engine._warmup_compile_wave():
+            reader = pool.submit(snapshot)
+            assert waiting.wait(10)
+            # A pending reader must not strand the rest of this wave.
+            cache = {}
+            future, _ = engine._compile_once(
+                cache, (1,), lambda: SimpleNamespace(compile=lambda: 42), executor=pool,
+            )
+            assert future.result(timeout=10) == 42 and not reader.done()
+            with engine.quiesce_compiles_for_cache_snapshot(timeout_s=0) as acquired:
+                assert not acquired
+        assert reader.result(timeout=10)
+    assert engine._compile_quiesce_waiters == 0
+
+
 def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_engine, monkeypatch):
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
@@ -468,6 +606,73 @@ def _fake_program(kind, key):
         return gkv, slots, dkv, np.zeros((b, vq), np.int32), np.ones((b,), np.int32), meta
 
     return {"prefill": prefill, "prefill_commit": commit, "plain_decode": plain, "dspark_decode": fused}[kind]
+
+
+@pytest.mark.parametrize("dspark", (True, False))
+def test_plain_metadata_layout_and_chained_dispatch_follow_warmed_program(dspark):
+    engine, caches = _dispatch_engine(max_slots=4, max_context=2048, dspark=dspark, prefix_cache=False)
+    engine.sessions["test"] = _new_session("test", 1)
+    engine._free_pages = [1, 2]
+    names = {id(cache): name for name, cache in caches.items()}
+
+    def compile_once(cache, key, lower, executor=None, shape_desc=None):
+        if key not in cache:
+            cache[key] = _fake_program(names[id(cache)], key)
+        return cache[key], True
+
+    engine._compile_once = compile_once
+    if dspark:
+        engine.warmup_shapes(run_dummy_exec=False)
+        sig, tokens, meta = engine.submit_plain_step(["test"], [11])
+        assert meta.shape == (1, 27) and int(np.asarray(tokens)[0]) == 0
+        assert not caches["plain_decode"]
+        assert engine.decode_step_plain(["test"], [7], force_true_plain=True) == [7]
+    spec = build_benchmark_warmup_spec(bench_batches=[4], bench_modes=["plain"], max_slots=4)
+    engine.warmup_shapes(warmup_spec=spec, run_dummy_exec=False)
+    assert len(caches["plain_decode"]) == 3
+    sig, tokens, meta = engine.submit_plain_step(["test"], [17])
+    assert int(tokens[0]) == 17 and meta.shape == (1, 13)
+    assert int(meta[0, 4]) == len(engine.sessions["test"].token_ids) + 1
+    chained, _ = engine.submit_plain_step_from_meta(sig, meta)
+    assert int(chained[0]) == 17
+    if dspark:
+        # A sampling mode without a standalone executable still uses the folded path.
+        _, _, meta = engine.submit_plain_step(["test"], [12], temperatures=[0.5], top_ps=[0.9])
+        assert meta.shape == (1, 27)
+
+
+def test_cold_cell_clear_preserves_boot_pin_and_drops_host_and_disk_mirrors(tmp_path):
+    from models.inkling2_small.serving.session_parking import TurnAwarePrefixCacheV3
+    from models.inkling2_small.tests.test_tiered_kv_manager import make_manager, make_page
+
+    engine, _ = _dispatch_engine(max_slots=1, max_context=2048, dspark=False, prefix_cache=False)
+    cache = engine.prefix_cache = TurnAwarePrefixCacheV3(page_size=16)
+    for phys, name in ((1, "system"), (2, "auto")):
+        tokens = [phys] * 16
+        key, = cache.compute_page_hashes(tokens)
+        cache.insert_or_pin_page(None, key, phys)
+        cache.pin_prefix(tokens, name=name)
+        cache.release_pages([key])
+    with make_manager(nvme_cache_dir=tmp_path) as tier:
+        engine.tiered_kv = tier
+        tier.insert_page(b"a" * 32, make_page(1))
+        tier.mirror_page_async(b"a" * 32)
+        tier._nvme_tier.put_page_async(b"b" * 32, make_page(2))
+        engine._write_through_worker = SimpleNamespace(
+            flush=lambda timeout=None: tier.insert_page(b"c" * 32, make_page(3)),
+        )
+        engine.sessions["test"] = _new_session("test", 1)
+        with pytest.raises(RuntimeError, match="active"):
+            engine.clear_idle_prefix_cache(clear_autopinned=True, include_tiered_kv=True)
+        engine.sessions.clear()
+        assert engine.clear_idle_prefix_cache(clear_autopinned=True, include_tiered_kv=True) == 4
+        assert [pin["name"] for pin in cache.list_pinned_prefixes()] == ["system"]
+        assert len(cache) == 1 and engine._free_pages == [2]
+        assert tier.stats()["entries"] == tier.stats()["host_slots_used"] == 0
+        assert not tier._nvme_tier.has_page(b"b" * 32)
+        assert tier.clear() == 0
+        cache.unpin_prefix("system")
+        assert engine.clear_idle_prefix_cache() == [1]
 
 
 def _drive_decode(engine, *, dspark):

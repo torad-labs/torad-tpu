@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Pre-quantized 4-chip TPU `v5p-8` sharded checkpoint saver & parallel-stream GCS/local loader.
 
 Persists and restores the exact post-`tpu_quant` 4-chip sharded weight pytrees
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 try:
@@ -1735,6 +1736,7 @@ def load_sharded_checkpoint(
     compile_cache_dir: str | Path | None = None,
     cache_tag: Optional[str] = None,
     allow_legacy_cache_fallback: bool = False,
+    restored_cache_keys: set[str] | None = None,
     large_tensor_isolate_bytes: int = _DEFAULT_LARGE_TENSOR_ISOLATE_BYTES,
     expected_expert_permutation_sha256: str | None = None,
 ) -> tuple[Inkling2WeightsV3, TunedDSparkWeightsV3 | None, Path | None, CheckpointLoadReport]:
@@ -1755,6 +1757,7 @@ def load_sharded_checkpoint(
                 compile_cache_dir,
                 cache_tag=cache_tag,
                 allow_legacy_fallback=allow_legacy_cache_fallback,
+                restored_cache_keys=restored_cache_keys,
             )
         return _load_sharded_weights(
             prefix, mesh, load_dspark, tokenizer_dst, max_chunk_workers,
@@ -2340,6 +2343,7 @@ def upload_compile_cache_to_checkpoint(
     max_workers: int = 8,
     only_keys: Optional[Sequence[str]] = None,
     snapshot_quiesce_ctx: Optional[Callable[[], Any]] = None,
+    static_buffer_params: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Publish the executable key set, or return matching metadata without uploading.
 
@@ -2366,39 +2370,46 @@ def upload_compile_cache_to_checkpoint(
             except ValueError:
                 return {}, None
 
+        def result(meta, uploaded):
+            # Keep the original idempotent return for callers requesting the whole
+            # cache. Per-call acknowledgements must never leak into the manifest.
+            if only_keys is None and static_buffer_params is None:
+                return meta
+            return {
+                **meta, "uploaded_keys": sorted(uploaded),
+                "already_present_keys": sorted(set(keys) - set(uploaded)),
+                "published_at": meta.get("published_at"),
+            }
+
+        def metadata_current(meta):
+            return static_buffer_params is None or (
+                "published_at" in meta and meta.get("static_buffer_params") == params
+            )
+
+        # JSON turns integer draft-depth keys into strings on a remote round trip.
+        params = json.loads(json.dumps(static_buffer_params)) if static_buffer_params is not None else None
         saved, saved_gen = _load_saved()
 
         if cache_tag is not None:
             saved_entries = _extract_saved_per_entry_map(saved, fingerprint)
             local_blobs: dict[str, bytes] = {}
-            if snapshot_quiesce_ctx is not None:
-                with snapshot_quiesce_ctx() as quiescent:
-                    if not quiescent:
-                        return {}
-                    local_keys = snapshot_compile_cache_keys(cdir)
-                    keys = (
-                        sorted(k for k in set(only_keys) if k in local_keys)
-                        if only_keys is not None
-                        else sorted(local_keys)
-                    )
-                    missing_keys = [k for k in keys if k not in saved_entries]
+            with (snapshot_quiesce_ctx() if snapshot_quiesce_ctx else nullcontext(True)) as quiescent:
+                if not quiescent:
+                    return {}
+                local_keys = snapshot_compile_cache_keys(cdir)
+                keys = sorted(local_keys if only_keys is None else local_keys.intersection(only_keys))
+                missing_keys = [k for k in keys if k not in saved_entries]
+                if snapshot_quiesce_ctx is not None:
                     for rel_key in missing_keys:
                         local_blobs[rel_key] = (cdir / rel_key).read_bytes()
-            else:
-                local_keys = snapshot_compile_cache_keys(cdir)
-                keys = (
-                    sorted(k for k in set(only_keys) if k in local_keys)
-                    if only_keys is not None
-                    else sorted(local_keys)
-                )
-                missing_keys = [k for k in keys if k not in saved_entries]
 
             if (
                 not missing_keys
                 and saved.get("fingerprint") == fingerprint
                 and saved.get("storage") == _COMPILE_CACHE_PER_ENTRY_STORAGE
+                and metadata_current(saved)
             ):
-                return saved
+                return result(saved, ())
 
             is_gcs = _is_gcs_uri(prefix)
 
@@ -2456,8 +2467,9 @@ def upload_compile_cache_to_checkpoint(
                         merged_entries == cur_entries
                         and saved.get("fingerprint") == fingerprint
                         and saved.get("storage") == _COMPILE_CACHE_PER_ENTRY_STORAGE
+                        and metadata_current(saved)
                     ):
-                        return saved
+                        return result(saved, uploaded_entries)
                     merged_keys = sorted(merged_entries.keys())
                     total_bytes = sum(int(e.get("nbytes", 0)) for e in merged_entries.values())
                     meta = {
@@ -2472,7 +2484,12 @@ def upload_compile_cache_to_checkpoint(
                         "entry_keys": merged_keys,
                         "entries_sha256": hashlib.sha256(json.dumps(merged_keys).encode("utf-8")).hexdigest(),
                         "entries": merged_entries,
+                        "published_at": time.time(),
                     }
+                    if params is not None:
+                        meta["static_buffer_params"] = params
+                    elif "static_buffer_params" in saved:
+                        meta["static_buffer_params"] = saved["static_buffer_params"]
                     payload = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
                     try:
                         if is_gcs and saved_gen is not None:
@@ -2502,7 +2519,7 @@ def upload_compile_cache_to_checkpoint(
                 f"(total {meta['num_files']}, {uploaded_bytes / 1e6:.1f} MB) to {prefix} in {dt:.1f}s",
                 flush=True,
             )
-            return meta
+            return result(meta, uploaded_entries)
 
         # Legacy untagged tarball format (cache_tag is None)
         # JAX cache keys describe compilation inputs. Hash their set, not
@@ -2514,8 +2531,9 @@ def upload_compile_cache_to_checkpoint(
             else sorted(local_keys)
         )
         key_digest = hashlib.sha256(json.dumps(keys).encode("utf-8")).hexdigest()
-        if saved.get("fingerprint") == fingerprint and saved.get("entries_sha256") == key_digest:
-            return saved
+        if (saved.get("fingerprint") == fingerprint and saved.get("entries_sha256") == key_digest
+                and metadata_current(saved)):
+            return result(saved, ())
 
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
@@ -2531,7 +2549,10 @@ def upload_compile_cache_to_checkpoint(
                 "sha256": hashlib.sha256(archive).hexdigest(),
                 "entry_keys": keys,
                 "entries_sha256": key_digest,
+                "published_at": time.time(),
             }
+            if params is not None:
+                meta["static_buffer_params"] = params
             name = _compile_cache_archive_name(object_dir, meta["sha256"])
             _write_object(prefix, name, archive, content_type="application/gzip")
         _write_object(
@@ -2546,7 +2567,7 @@ def upload_compile_cache_to_checkpoint(
             f"{meta['archive_bytes'] / 1e6:.1f} MB) to {prefix} in {dt:.1f}s",
             flush=True,
         )
-        return meta
+        return result(meta, keys)
     except Exception as exc:
         if not allow_errors:
             raise
@@ -2583,6 +2604,7 @@ def _restore_per_entry_compile_cache(
     meta: dict[str, Any],
     *,
     max_workers: int = 16,
+    restored_cache_keys: set[str] | None = None,
 ) -> int:
     entries = meta.get("entries")
     if not isinstance(entries, dict) or not entries:
@@ -2613,7 +2635,11 @@ def _restore_per_entry_compile_cache(
             raise ValueError(f"Compile-cache entry size mismatch for {rel_key!r}: {len(raw)} != {exp_nbytes}")
         if exp_sha and hashlib.sha256(raw).hexdigest() != exp_sha:
             raise ValueError(f"Compile-cache entry SHA-256 mismatch for {rel_key!r}")
-        return 1 if _write_cache_entry_atomic(cdir, rel_key, raw) else 0
+        if not _write_cache_entry_atomic(cdir, rel_key, raw):
+            return 0
+        if restored_cache_keys is not None:
+            restored_cache_keys.add(rel_key)
+        return 1
 
     workers = max(1, min(int(max_workers), len(to_fetch)))
     if workers == 1:
@@ -2622,7 +2648,9 @@ def _restore_per_entry_compile_cache(
         return sum(pool.map(_fetch_one, to_fetch))
 
 
-def _merge_compile_cache_archive(archive: Path, cdir: Path, meta: dict[str, Any]) -> int:
+def _merge_compile_cache_archive(
+    archive: Path, cdir: Path, meta: dict[str, Any], restored_cache_keys: set[str] | None = None,
+) -> int:
     if archive.stat().st_size != int(meta["archive_bytes"]):
         raise ValueError("JAX compile-cache archive size mismatch")
     with archive.open("rb") as f:
@@ -2656,6 +2684,8 @@ def _merge_compile_cache_archive(archive: Path, cdir: Path, meta: dict[str, Any]
                         os.link(tmp.name, dst)
                     except FileExistsError:
                         continue
+                if restored_cache_keys is not None:
+                    restored_cache_keys.add(rel.as_posix())
                 restored += 1
         return restored
 
@@ -2666,6 +2696,7 @@ def maybe_restore_compile_cache_from_checkpoint(
     *,
     cache_tag: Optional[str] = None,
     allow_legacy_fallback: bool = False,
+    restored_cache_keys: set[str] | None = None,
     max_workers: int = 16,
 ) -> bool:
     """Restore compatible compile-cache entries; return True if any entries were added.
@@ -2700,7 +2731,9 @@ def maybe_restore_compile_cache_from_checkpoint(
             if keys is not None and snapshot_compile_cache_keys(cdir).issuperset(keys):
                 continue
             if meta.get("storage") == _COMPILE_CACHE_PER_ENTRY_STORAGE:
-                restored += _restore_per_entry_compile_cache(prefix, cdir, meta, max_workers=max_workers)
+                restored += _restore_per_entry_compile_cache(
+                    prefix, cdir, meta, max_workers=max_workers, restored_cache_keys=restored_cache_keys,
+                )
                 continue
             src = _join_prefix(prefix, _compile_cache_archive_name(location, str(meta.get("sha256") or "")))
             if _is_remote_prefix(src):
@@ -2713,9 +2746,9 @@ def maybe_restore_compile_cache_from_checkpoint(
                     archive = Path(work) / COMPILE_CACHE_ARCHIVE_NAME
                     with urllib.request.urlopen(req, timeout=30.0) as response, archive.open("wb") as f:
                         shutil.copyfileobj(response, f)
-                    restored += _merge_compile_cache_archive(archive, cdir, meta)
+                    restored += _merge_compile_cache_archive(archive, cdir, meta, restored_cache_keys)
             else:
-                restored += _merge_compile_cache_archive(Path(src), cdir, meta)
+                restored += _merge_compile_cache_archive(Path(src), cdir, meta, restored_cache_keys)
         except FileNotFoundError:
             continue
         except Exception as exc:

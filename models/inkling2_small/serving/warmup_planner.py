@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """The program shapes live dispatch can reach, and the warmup that compiles them first.
 
 Dispatch in `engine.py` and warmup both derive program keys from the functions here,
@@ -12,7 +13,9 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from numbers import Integral
 import os
+from typing import Any
 
 from models.inkling2_small.serving.batched_prefill_driver import (
     COALESCED_BATCH_SIZE,
@@ -206,6 +209,104 @@ class WarmupTier:
     prefill: tuple[PrefillShape, ...]
     decode: tuple[DecodeShape, ...]
     slot_page_helpers: bool = False
+
+
+def reachable_decode_buckets(
+    bench_batches: Sequence[int], max_slots: int | None = None,
+) -> tuple[int, ...]:
+    """Include smaller batches reached as rows of a benchmark cell finish."""
+    if not bench_batches or any(
+        isinstance(b, bool) or not isinstance(b, Integral) or b <= 0 for b in bench_batches
+    ):
+        raise ValueError("bench_batches must be non-empty positive integers")
+    buckets = decode_batch_buckets(DEFAULT_MAX_SLOTS if max_slots is None else max_slots)
+    maximum = max(int(b) for b in bench_batches)
+    cap = next((b for b in buckets if b >= maximum), buckets[-1])
+    return tuple(b for b in buckets if b <= cap)
+
+
+@dataclass(frozen=True)
+class BenchmarkWarmupSpec:
+    decode_batches: tuple[int, ...]
+    modes: tuple[str, ...] = ("plain", "dspark")
+    sampling_modes: tuple[str, ...] = ("full_vocab",)
+    prefill_chunks: tuple[int, ...] = PADDED_PREFILL_BUCKETS
+    include_vision: bool = False
+    include_coalesced: bool = False
+    max_context: int | None = None
+    max_slots: int | None = None
+
+    def to_warmup_tier(self) -> WarmupTier:
+        return build_benchmark_warmup_plan(self)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "decode_batches": list(self.decode_batches),
+            "modes": list(self.modes),
+            "sampling_modes": list(self.sampling_modes),
+            "prefill_chunks": list(self.prefill_chunks),
+            "include_vision": self.include_vision,
+            "include_coalesced": self.include_coalesced,
+            "max_context": self.max_context,
+            "max_slots": self.max_slots,
+        }
+
+
+def build_benchmark_warmup_spec(
+    *,
+    bench_batches: Sequence[int],
+    bench_modes: Sequence[str] = ("plain", "dspark"),
+    sampling_modes: Sequence[str] = ("full_vocab",),
+    max_context: int | None = None,
+    max_slots: int | None = None,
+    prefill_chunks: Sequence[int] = PADDED_PREFILL_BUCKETS,
+    include_vision: bool = False,
+    include_coalesced: bool | None = None,
+) -> BenchmarkWarmupSpec:
+    def normalize(name, modes, allowed):
+        normalized = tuple(dict.fromkeys(str(m).strip().lower() for m in modes))
+        if not normalized or not set(normalized).issubset(allowed):
+            raise ValueError(f"{name} must be a non-empty subset of {allowed}")
+        return normalized
+
+    batches = reachable_decode_buckets(bench_batches, max_slots)
+    if include_coalesced is None:
+        include_coalesced = max(bench_batches) >= 2 and (
+            max_slots is None or max_slots >= COALESCED_BATCH_SIZE
+        )
+    # Match dispatch padding, including the ceiling bucket for an unaligned context.
+    chunks = prefill_chunk_buckets(max_context, prefill_chunks) if prefill_chunks else ()
+    return BenchmarkWarmupSpec(
+        decode_batches=batches,
+        modes=normalize("bench_modes", bench_modes, ("plain", "dspark")),
+        sampling_modes=normalize("sampling_modes", sampling_modes, SAMPLING_MODES),
+        prefill_chunks=chunks,
+        include_vision=include_vision,
+        include_coalesced=bool(include_coalesced),
+        max_context=max_context,
+        max_slots=max_slots,
+    )
+
+
+def build_benchmark_warmup_plan(spec: BenchmarkWarmupSpec) -> WarmupTier:
+    """Benchmark plain throughput on Q=1, never on an anchor-only verify step."""
+    prefill = [
+        PrefillShape(1, q, PREFILL_LOGITS_MODE, has_vision=vision)
+        for vision in ((False, True) if spec.include_vision else (False,))
+        for q in sorted(spec.prefill_chunks, reverse=True)
+    ]
+    if spec.include_coalesced:
+        prefill.extend(
+            PrefillShape(COALESCED_BATCH_SIZE, q, PREFILL_LOGITS_MODE)
+            for q in coalesced_q_buckets(spec.max_context)
+        )
+    decode = tuple(
+        DecodeShape(b, sampling, plain=mode == "plain")
+        for mode in spec.modes
+        for sampling in spec.sampling_modes
+        for b in spec.decode_batches
+    )
+    return WarmupTier(tuple(prefill), decode, slot_page_helpers=True)
 
 
 @dataclass(frozen=True)

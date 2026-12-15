@@ -3,17 +3,15 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
 import hashlib
 import inspect
 import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Iterator, Literal, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Optional
 
 try:
     import fcntl
@@ -23,6 +21,9 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 from .background_warmer import BackgroundShapeWarmer
 from .config import DEFAULT_GLOBAL_KV_PAGES, ServerConfig, clamp_host_kv_gb_to_available_ram
 from . import prefill_ici
+
+if TYPE_CHECKING:
+    from .warmup_planner import BenchmarkWarmupSpec, WarmupTier
 
 
 WarmupMode = Literal["serve", "all", "none"]
@@ -35,6 +36,7 @@ class ServingRuntime:
     tokenizer: Any
     vision_encoder: Any
     warmer: BackgroundShapeWarmer
+    warmup_report: dict[str, Any] | None = None
 
 
 def _build_compile_cache_tag(
@@ -127,7 +129,10 @@ def _compile_cache(directory: str) -> Iterator[Path | None]:
             compile_cache_lock_fh.close()
 
 
-def _load_model(config: ServerConfig, cache_dir: Path, compile_cache_path: Path | None, cache_tag: str):
+def _load_model(
+    config: ServerConfig, cache_dir: Path, compile_cache_path: Path | None, cache_tag: str,
+    *, restored_cache_keys: set[str] | None = None,
+):
     from tokenizers import Tokenizer
 
     from models.inkling2_small.loader.gguf_stream_loader import (
@@ -155,6 +160,7 @@ def _load_model(config: ServerConfig, cache_dir: Path, compile_cache_path: Path 
             tokenizer_dst=None if config.tokenizer else cache_dir / "tokenizer.json",
             compile_cache_dir=compile_cache_path,
             cache_tag=cache_tag,
+            restored_cache_keys=restored_cache_keys,
         )
 
     tok_src = config.tokenizer or ckpt_tok_path or TOKENIZER_JSON_URL
@@ -276,17 +282,20 @@ def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, token
     return engine, vision_encoder
 
 
-def _warm_engine(config: ServerConfig, engine, vision_encoder, sharded_source: bool,
-                 compile_cache_path: Path | None, compile_cache_tag: str, *,
-                 mode: WarmupMode) -> BackgroundShapeWarmer:
-    from models.inkling2_small.loader.sharded_checkpoint import upload_compile_cache_to_checkpoint
+def _warm_engine(
+    config: ServerConfig, engine, vision_encoder, sharded_source: bool,
+    compile_cache_path: Path | None, compile_cache_tag: str, *,
+    mode: WarmupMode, warmup_spec: BenchmarkWarmupSpec | WarmupTier | None = None,
+    initial_cache_entries: set[str] | None = None,
+) -> BackgroundShapeWarmer:
+    from models.inkling2_small.loader.sharded_checkpoint import (
+        _runtime_compile_cache_fingerprint,
+        upload_compile_cache_to_checkpoint,
+    )
 
-    model_source = config.model
-    export_checkpoint = config.export_checkpoint
-    # The engine derives every reachable shape from its own capacity.
     warmup = engine.warmup_shapes
     try:
-        warmup_params = inspect.signature(engine.warmup_shapes).parameters
+        warmup_params = inspect.signature(warmup).parameters
     except (TypeError, ValueError):
         warmup_params = {}
     keyword_params = {
@@ -294,94 +303,98 @@ def _warm_engine(config: ServerConfig, engine, vision_encoder, sharded_source: b
         for name, param in warmup_params.items()
         if param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     }
-    # Only stage an engine that can compile secondary shapes without dummy execution
-    # on live buffers. For the legacy signature, call once with its original arguments.
+    # Only stage engines that can compile without executing on live buffers.
     staged = (
-        mode == "serve"
+        mode == "serve" and warmup_spec is None
         and os.environ.get("TORAD_TPU_STAGED_WARMUP", "1").strip() != "0"
         and {"tier", "run_dummy_exec"} <= keyword_params
     )
-    foreground_engine = partial(warmup, tier="essential" if staged else "all") if "tier" in keyword_params else warmup
-    if "run_dummy_exec" in keyword_params:
-        foreground_engine = partial(foreground_engine, run_dummy_exec=True)
 
-    def foreground() -> Any:
-        res_fg = foreground_engine()
+    def run_tier(tier: str):
+        kwargs: dict[str, Any] = {}
+        if "tier" in keyword_params:
+            kwargs["tier"] = tier
+        if "run_dummy_exec" in keyword_params:
+            kwargs["run_dummy_exec"] = tier != "secondary"
+        if "on_wave_done" in keyword_params:
+            kwargs["on_wave_done"] = warmer.enqueue_cache_publish
+        if warmup_spec is not None and "warmup_spec" in keyword_params:
+            kwargs["warmup_spec"] = warmup_spec
+        if tier == "secondary" and ("max_compile_workers" in keyword_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in warmup_params.values()
+        )):
+            workers = os.environ.get("TORAD_TPU_BG_WARMUP_WORKERS", "").strip()
+            kwargs["max_compile_workers"] = max(1, int(workers)) if workers.isdigit() else 2
+        return warmup(**kwargs)
+
+    def foreground():
+        report = run_tier("essential" if staged else "all")
         warmup_vis = getattr(vision_encoder, "warmup_buckets", None)
-        if callable(warmup_vis):
+        if callable(warmup_vis) and (warmup_spec is None or getattr(warmup_spec, "include_vision", False)):
             warmup_vis((256, 1024, 4096))
-        return res_fg
+        return report
 
-    raw_mirrors = os.environ.get("TORAD_TPU_COMPILE_CACHE_MIRRORS", "")
-    mirror_prefixes = [
-        item.strip() for item in raw_mirrors.split(",") if item.strip()
-    ]
-    checkpoint_prefixes = dict.fromkeys(
+    mirrors = os.environ.get("TORAD_TPU_COMPILE_CACHE_MIRRORS", "").split(",")
+    destinations = tuple(dict.fromkeys(
         prefix.rstrip("/") or prefix
         for prefix in (
-            model_source if sharded_source and model_source.startswith("gs://") else None,
-            export_checkpoint,
-            *mirror_prefixes,
+            config.model if sharded_source and config.model and config.model.startswith("gs://") else None,
+            config.export_checkpoint,
+            *(entry.strip() for entry in mirrors),
         )
         if prefix
-    )
+    ))
+    get_params = getattr(engine, "compile_cache_static_params", None)
+    static_params: dict[str, Any] = get_params() if get_params is not None else {}
+    quiesce = getattr(engine, "quiesce_compiles_for_cache_snapshot", None)
 
-    quiesce_fn = getattr(engine, "quiesce_compiles_for_cache_snapshot", None)
-
-    def _upload_one_prefix(prefix: str) -> bool:
-        try:
-            up_kw: dict[str, Any] = {"cache_tag": compile_cache_tag}
-            if callable(quiesce_fn):
-                up_kw["snapshot_quiesce_ctx"] = quiesce_fn
-            res = upload_compile_cache_to_checkpoint(compile_cache_path, prefix, **up_kw)
-            # Empty dict means the compile quiesce barrier timed out while a live compile was running.
-            if isinstance(res, dict) and not res:
-                return False
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Could not upload the JAX compile cache to %s: %s", prefix, exc)
-            return False
+    def publish_destination(prefix: str, keys: list[str]) -> bool:
+        assert compile_cache_path is not None
+        res = upload_compile_cache_to_checkpoint(
+            compile_cache_path, prefix, cache_tag=compile_cache_tag, only_keys=keys,
+            snapshot_quiesce_ctx=quiesce, static_buffer_params=static_params,
+        )
+        if not isinstance(res, dict):
+            return res is not False  # Legacy upload callbacks return None.
+        if not res:
+            return False  # Quiesce timed out; retain the outstanding keys.
+        if "uploaded_keys" in res or "already_present_keys" in res:
+            acknowledged = set(res.get("uploaded_keys", ())) | set(res.get("already_present_keys", ()))
+            return acknowledged.issuperset(keys)
         return True
 
-    def upload_compile_cache() -> int:
-        prefixes = list(checkpoint_prefixes)
-        if len(prefixes) <= 1:
-            return sum(1 for p in prefixes if _upload_one_prefix(p))
-        with ThreadPoolExecutor(max_workers=min(4, len(prefixes)), thread_name_prefix="ckpt-cache-up") as pool:
-            return sum(1 for ok in pool.map(_upload_one_prefix, prefixes) if ok)
-
-    warmer_ref: list[BackgroundShapeWarmer] = []
-
-    def _on_secondary_wave_done() -> None:
-        if warmer_ref:
-            warmer_ref[0].sync_completed_cache()
-
-    if staged:
-        bg_workers_env = os.environ.get("TORAD_TPU_BG_WARMUP_WORKERS", "").strip()
-        bg_workers = max(1, int(bg_workers_env)) if bg_workers_env.isdigit() else 2
-        sec_kw: dict[str, Any] = {
-            "tier": "secondary",
-            "run_dummy_exec": False,
-            "max_compile_workers": bg_workers,
-        }
-        if "on_wave_done" in keyword_params:
-            sec_kw["on_wave_done"] = _on_secondary_wave_done
-        secondary = partial(warmup, **sec_kw)
-    else:
-        secondary = None
-
-    background_warmer = BackgroundShapeWarmer(
-        secondary_fn=secondary,
+    warmer = BackgroundShapeWarmer(
+        secondary_fn=(lambda: run_tier("secondary")) if staged else None,
         compile_cache_dir=compile_cache_path,
-        on_cache_dirty_fn=upload_compile_cache if checkpoint_prefixes and compile_cache_path is not None else None,
-        expected_uploads=(len(checkpoint_prefixes) if checkpoint_prefixes else None),
+        initial_cache_entries=initial_cache_entries,
+        destinations=destinations,
+        publish_destination_fn=publish_destination,
+        static_buffer_params=static_params,
+        fingerprint=_runtime_compile_cache_fingerprint(),
     )
-    warmer_ref.append(background_warmer)
-    background_warmer.warm_essential(foreground if mode != "none" else lambda: None)
-    return background_warmer
+    try:
+        warmer.warm_essential(foreground if mode != "none" else lambda: None)
+    except BaseException:
+        _finish_warmup(warmer)
+        raise
+    return warmer
+
+
+def _finish_warmup(warmer: BackgroundShapeWarmer) -> None:
+    try:
+        if not warmer.flush_cache_publications(timeout_s=30.0):
+            logging.getLogger(__name__).warning(
+                "Compile-cache publication incomplete: %s", warmer.publication_status(),
+            )
+    finally:
+        warmer.stop()
 
 
 @contextmanager
-def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Iterator[ServingRuntime]:
+def prepare_server(
+    config: ServerConfig, *, warmup: WarmupMode = "serve",
+    warmup_spec: BenchmarkWarmupSpec | WarmupTier | None = None,
+) -> Iterator[ServingRuntime]:
     """Own the cache lock until serving or a source-only benchmark is finished."""
     if not config.model:
         raise ValueError("--model (or TORAD_TPU_MODEL) is required to start torad-tpu-serve.")
@@ -411,23 +424,33 @@ def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Ite
         max_batch_size=config.max_batch_size, quest_topk_pages=config.quest_topk_pages,
         quest_min_context_tokens=config.quest_min_context_tokens,
     )
+    from models.inkling2_small.loader.sharded_checkpoint import snapshot_compile_cache_keys
+
     with _compile_cache(config.compile_cache_dir) as cache_path:
-        weights, dspark_w, tokenizer, sharded = _load_model(config, cache_dir, cache_path, cache_tag)
+        pre_boot_cache_keys = set(snapshot_compile_cache_keys(cache_path)) if cache_path else set()
+        restored_keys: set[str] = set()
+        weights, dspark_w, tokenizer, sharded = _load_model(
+            config, cache_dir, cache_path, cache_tag, restored_cache_keys=restored_keys,
+        )
         engine, vision = _make_engine(config, cache_dir, weights, dspark_w, tokenizer, sharded)
         del weights, dspark_w
-        warmer = _warm_engine(config, engine, vision, sharded, cache_path, cache_tag, mode=warmup)
-        if config.system_prefix_file:
-            from .chat_format import render_inkling2_prompt
-            sys_txt = Path(config.system_prefix_file).read_text(encoding="utf-8")
-            if sys_txt:
-                prompt = render_inkling2_prompt([{"role": "system", "content": sys_txt}])
-                tokens = list(tokenizer.encode(prompt, add_special_tokens=False).ids)
-                if tokens:
-                    engine.pin_system_prompt_tokens(tokens, name="system")
+        warmer = _warm_engine(
+            config, engine, vision, sharded, cache_path, cache_tag, mode=warmup,
+            warmup_spec=warmup_spec, initial_cache_entries=pre_boot_cache_keys | restored_keys,
+        )
         try:
-            yield ServingRuntime(config, engine, tokenizer, vision, warmer)
+            if config.system_prefix_file:
+                from .chat_format import render_inkling2_prompt
+                sys_txt = Path(config.system_prefix_file).read_text(encoding="utf-8")
+                if sys_txt:
+                    prompt = render_inkling2_prompt([{"role": "system", "content": sys_txt}])
+                    tokens = list(tokenizer.encode(prompt, add_special_tokens=False).ids)
+                    if tokens:
+                        engine.pin_system_prompt_tokens(tokens, name="system")
+            yield ServingRuntime(config, engine, tokenizer, vision, warmer, warmer.warmup_report())
         finally:
-            warmer.stop()
+            # Benchmarks never start the HTTP worker and can compile even with --no-warmup.
+            _finish_warmup(warmer)
 
 
 def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = None) -> int:

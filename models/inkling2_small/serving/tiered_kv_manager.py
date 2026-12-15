@@ -1,3 +1,4 @@
+# cython: annotation_typing=False
 """Tiered HBM3 -> Host DDR5 global-KV management for the Inkling 2 Small v3 v5p-8 engine.
 
 `GlobalKVPoolV3` keeps global KV pages (8 layers x 2 heads x 1024 tokens x 128 head_dim,
@@ -1639,6 +1640,34 @@ class TieredKVManagerV3:
     # --------------------------------------------------------------
     # stats & shutdown
     # --------------------------------------------------------------
+    def clear(self) -> int:
+        """Drop idle mirrored pages without spilling them back into the next cell."""
+        with self._lock:
+            self.flush_d2h()
+            if self._swaps or any(entry.refcount for entry in self._entries.values()):
+                raise RuntimeError("Cannot clear tiered KV with active or swapped sessions")
+            cleared = set(self._entries)
+            disk = self._nvme_tier
+            if disk is not None:
+                disk.flush()
+                # Disk-only pages may predate this process. Use the tier's index
+                # and deletion path, never a directory sweep of unrelated files.
+                with disk._lock:
+                    disk_keys = tuple(disk._index)
+                for key in disk_keys:
+                    if disk.delete_page(key):
+                        cleared.add(key)
+                disk.persist_index()
+            for entry in self._entries.values():
+                if entry.host_slot is not None:
+                    self.host_pool.free_slot(entry.host_slot)
+            self._entries.clear()
+            self._snapshot_lru.clear()
+            self._snapshot_bytes = 0
+            self._hbm_free.extend(self._hbm)
+            self._hbm.clear()
+            return len(cleared)
+
     def stats(self) -> dict[str, int | float]:
         with self._lock:
             mirrored = sum(1 for e in self._entries.values() if e.host_slot is not None)

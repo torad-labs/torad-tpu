@@ -29,7 +29,7 @@ import hashlib
 import inspect
 import math
 import os
-from threading import Condition, Lock, RLock
+from threading import Condition, Lock, RLock, local
 import sys
 import time
 from typing import Any, Callable, NamedTuple, Optional, Sequence
@@ -245,7 +245,9 @@ from models.inkling2_small.serving.scan_pipeline import (
 from models.inkling2_small.serving.warmup_planner import (
     DECODE_BATCH_BUCKETS,
     PREFILL_LOGITS_MODE,
+    BenchmarkWarmupSpec,
     PrefillShape,
+    WarmupTier,
     build_tiered_warmup_plan,
     coalesced_q_buckets,
     decode_batch_bucket,
@@ -300,6 +302,62 @@ def _make_kv_pool_exhausted(
 
 def _compile_arg(arr):
     return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=arr.sharding, weak_type=arr.weak_type)
+
+
+class _CompileFuture(Future):
+    compile_ms: float = 0.0
+
+
+@contextmanager
+def _warmup_cache_diagnostics():
+    """JAX listeners are process-wide. Count only this call and its compile workers."""
+    counts = {
+        "cache_hits": 0, "cache_misses": 0, "compile_requests_use_cache": 0,
+        "backend_compile_s": 0.0, "cache_retrieval_s": 0.0, "new_compilations": 0,
+    }
+    events = {
+        "/jax/compilation_cache/cache_hits": "cache_hits",
+        "/jax/compilation_cache/cache_misses": "cache_misses",
+        "/jax/compilation_cache/compile_requests_use_cache": "compile_requests_use_cache",
+        "/jax/core/compile/backend_compile_duration": "backend_compile_s",
+        "/jax/compilation_cache/cache_retrieval_time_sec": "cache_retrieval_s",
+    }
+    scope = local()
+    lock = Lock()
+
+    def enter_scope():
+        scope.active = True
+
+    def observe(event, value=1, **_metadata):
+        key = events.get(event)
+        if key and getattr(scope, "active", False):
+            with lock:
+                counts[key] += value
+                if key == "backend_compile_s":
+                    counts["new_compilations"] += 1
+
+    enter_scope()
+    removers = []
+    try:
+        for kind in ("event", "event_duration_secs"):
+            # Older JAX builds may not expose a matching unregister API.
+            try:
+                unregister_kind = kind.removesuffix("_secs")
+                remove = getattr(jax.monitoring, f"unregister_{unregister_kind}_listener", None)
+                if remove is None:
+                    remove = getattr(jax.monitoring, f"unregister_{kind}_listener")
+                getattr(jax.monitoring, f"register_{kind}_listener")(observe)
+                removers.append(remove)
+            except Exception:
+                continue
+        yield counts, enter_scope
+    finally:
+        scope.active = False
+        for remove in removers:
+            try:
+                remove(observe)
+            except Exception:
+                pass
 
 
 def _compiled_result(program):
@@ -5997,24 +6055,46 @@ class LiveTPUv3Engine:
         if wt is not None:
             wt.flush(timeout=timeout)
 
-    def clear_idle_prefix_cache(self) -> list[int]:
-        """Clear all cached prefix pages + snapshots when no sessions are active and recycle pages."""
+    def clear_idle_prefix_cache(
+        self, *, include_tiered_kv: bool = False, clear_autopinned: bool = False,
+    ) -> list[int] | int:
+        """Recycle idle pages. Cold-cell clears return a count; legacy calls return page IDs."""
         if self.sessions:
             raise RuntimeError("Cannot clear prefix cache while sessions are active")
-        if self._async_snapshotter is not None:
-            self._async_snapshotter.flush()
-        if self._async_turn_parker is not None:
-            self._async_turn_parker.flush()
-            self._drain_async_reclaims()
-        wt = getattr(self, "_write_through_worker", None)
-        if wt is not None:
-            wt.flush()
-        if self.prefix_cache is None:
-            return []
-        freed = self.prefix_cache.clear()
-        if freed:
+        self.flush_prefix_snapshots()
+        cache = self.prefix_cache
+        freed = []
+        restore_system = None
+        if cache is not None:
+            if clear_autopinned and isinstance(cache, TurnAwarePrefixCacheV3):
+                with cache._lock:
+                    for pin in tuple(cache._pinned_prefixes.values()):
+                        if pin.name != "system":
+                            cache.unpin_prefix(pin.key)
+                        elif include_tiered_kv and any(cache.get_entry(h) is None for h in pin.page_hashes):
+                            # A demoted boot pin would otherwise lose its sole backing copy.
+                            restore_system = list(pin.tokens)
+                            cache.unpin_prefix(pin.key)
+                    if cache._pinned_prefixes:
+                        # clear() rejects full-page pins. Evict all other leaves and
+                        # parked turns, including those held by a think-time window.
+                        freed = cache.evict_pages(len(cache) + 1)
+                        if cache.enable_radix_subpage:
+                            cache._init_radix_tree()
+                    else:
+                        freed = cache.clear()
+                    freed.extend(cache.drain_reclaimed_pages())
+            else:
+                freed = cache.clear()
             self._free_pages.extend(freed)
-        return freed
+        if not include_tiered_kv and not clear_autopinned:
+            return freed
+        cleared = len(freed)
+        if include_tiered_kv and self.tiered_kv is not None:
+            cleared += self.tiered_kv.clear()
+        if restore_system is not None:
+            self.pin_system_prompt_tokens(restore_system, name="system")
+        return cleared
 
     def _restore_slot_boundary(self, slot_id: int, snapshot: BoundarySnapshot) -> None:
         """Restore a host-RAM `BoundarySnapshot` back into TPU slot `slot_id` (zero ICI traffic)."""
@@ -7417,25 +7497,39 @@ class LiveTPUv3Engine:
         return cond
 
     @contextmanager
-    def quiesce_compiles_for_cache_snapshot(self, timeout_s: float = 0.5):
+    def _warmup_compile_wave(self):
+        """Admit one whole wave before a pending snapshot, not a partial set of futures."""
+        cond = self._get_compile_cond()
+        with cond:
+            cond.wait_for(lambda: not self._compile_quiesce_waiters)
+            self._warmup_waves = getattr(self, "_warmup_waves", 0) + 1
+        try:
+            yield
+        finally:
+            with cond:
+                self._warmup_waves -= 1
+                cond.notify_all()
+
+    @contextmanager
+    def quiesce_compiles_for_cache_snapshot(self, timeout_s: float | None = None):
         """Pause new XLA compiles and wait until 0 compiles are in flight before reading cache files.
 
         Yields True when quiescent (no warmup OR live serving compile can write to the JAX compile
         cache directory while inside the `with` block), or False if an active compile did not finish
-        within `timeout_s` (caller skips this barrier and retries later without stalling).
+        within `timeout_s`. By default a publisher arriving after the next warmup wave
+        has started waits for that boundary. Live compiles still get only 0.5 seconds.
         """
         cond = self._get_compile_cond()
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
-        acquired = False
         with cond:
             self._compile_quiesce_waiters = int(getattr(self, "_compile_quiesce_waiters", 0)) + 1
             try:
-                while self._compiles_in_flight:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.0:
-                        break
-                    cond.wait(timeout=rem)
-                acquired = not self._compiles_in_flight
+                if timeout_s is None:
+                    cond.wait_for(lambda: not getattr(self, "_warmup_waves", 0))
+                    timeout_s = 0.5
+                acquired = cond.wait_for(
+                    lambda: not getattr(self, "_warmup_waves", 0) and not self._compiles_in_flight,
+                    timeout=timeout_s,
+                )
             except BaseException:
                 self._compile_quiesce_waiters = max(0, int(self._compile_quiesce_waiters) - 1)
                 cond.notify_all()
@@ -7466,6 +7560,8 @@ class LiveTPUv3Engine:
         cond = self._get_compile_cond()
         with cond:
             while getattr(self, "_compile_quiesce_waiters", 0) > 0:
+                if executor is not None and getattr(self, "_warmup_waves", 0):
+                    break  # The publisher waits for this entire wave to drain.
                 cond.wait()
             compiled = cache.get(key)
             if compiled is not None:
@@ -7475,7 +7571,7 @@ class LiveTPUv3Engine:
             pending = self._compiles_in_flight.get(pending_key)
             if pending is not None:
                 return pending, False
-            pending = Future()
+            pending = _CompileFuture()
             self._compiles_in_flight[pending_key] = pending
 
         def fail(exc):
@@ -7493,6 +7589,7 @@ class LiveTPUv3Engine:
                 fail(exc)
             else:
                 comp_ms = (time.perf_counter() - t_c0) * 1000.0
+                pending.compile_ms = comp_ms
                 with cond:
                     cache[key] = compiled
                     del self._compiles_in_flight[pending_key]
@@ -8621,6 +8718,21 @@ class LiveTPUv3Engine:
 
         return [r if r is not None else (0, None) for r in results]
 
+    def compile_cache_static_params(self) -> dict[str, Any]:
+        """Record the actual allocated dimensions, not the requested KV budget."""
+        depths = getattr(self, "_batch_draft_depths", None)
+        return {
+            "global_kv_pages": int(getattr(self, "global_kv_pages", 0)),
+            "max_slots": int(self.max_slots),
+            "max_context": int(self.max_context),
+            "kv_mode": str(getattr(self, "global_kv_mode", "unknown")),
+            "draft_depth": int(self.draft_depth),
+            "batch_draft_depths": dict(depths) if depths else None,
+            "has_dspark": self.dspark_weights is not None and self.draft_depth > 0,
+            "has_vision": getattr(self, "vision_encoder", None) is not None,
+            "page_size": BLOCKSPEC_PAGE_SIZE,
+        }
+
     def warmup_shapes(
         self,
         *,
@@ -8629,11 +8741,12 @@ class LiveTPUv3Engine:
         run_dummy_exec: bool = True,
         on_wave_done: Optional[Callable[[], None]] = None,
         include_vision: Optional[bool] = None,
+        warmup_spec: BenchmarkWarmupSpec | WarmupTier | None = None,
     ) -> dict[str, Any]:
         """Compile every program dispatch can reach at this engine's capacity, by tier.
 
         The shapes come from this engine's own buckets, slots and context through the
-        planner functions dispatch uses, so callers pass no shape lists. Run dummy
+        planner functions dispatch uses, unless a benchmark supplies its own tier. Run dummy
         kernels/helpers only before serving: compile-only warmup uses abstract sharded
         arguments captured at engine init and can run while live decode donates buffers.
         """
@@ -8643,13 +8756,16 @@ class LiveTPUv3Engine:
             if include_vision is None
             else bool(include_vision)
         )
-        plan = build_tiered_warmup_plan(
-            max_context=self.max_context,
-            max_slots=self.max_slots,
-            prefill_chunks=self.PREFILL_CHUNKS,
-            decode_batches=decode_batch_buckets(self.max_slots, self.BATCH_BUCKETS),
-            include_vision=eff_vision,
-        ).select(tier)
+        if warmup_spec is not None:
+            plan = warmup_spec.to_warmup_tier() if hasattr(warmup_spec, "to_warmup_tier") else warmup_spec
+        else:
+            plan = build_tiered_warmup_plan(
+                max_context=self.max_context,
+                max_slots=self.max_slots,
+                prefill_chunks=self.PREFILL_CHUNKS,
+                decode_batches=decode_batch_buckets(self.max_slots, self.BATCH_BUCKETS),
+                include_vision=eff_vision,
+            ).select(tier)
         if max_compile_workers is None:
             is_tpu = bool(self.devices and self.devices[0].platform == "tpu")
             default_workers = min(8, max(2, (os.cpu_count() or 4) // 8)) if is_tpu else 1
@@ -8666,6 +8782,7 @@ class LiveTPUv3Engine:
             return jax.ShapeDtypeStruct(shape, dtype, sharding=self._sharding_rep)
 
         requests = []
+        descriptions = []
         prefill_runs = []
         decode_runs = []
         commits = {}
@@ -8687,6 +8804,10 @@ class LiveTPUv3Engine:
                 key = key + ("vision",)
             request = self._prefill_program(key, args, executor)
             requests.append(request)
+            descriptions.append({
+                "program_kind": "prefill", "batch_bucket": b, "q_len": q,
+                "page_bucket": pb, "has_vision": has_vis, "logits_mode": shape.logits_mode,
+            })
             prefill_runs.append((shape, request[0]))
             return request
 
@@ -8699,6 +8820,7 @@ class LiveTPUv3Engine:
             )
             request = self._prefill_commit_program(b, q, args, executor)
             requests.append(request)
+            descriptions.append({"program_kind": "prefill_commit", "batch_bucket": b, "q_len": q})
             commits[(b, q)] = request[0]
             return request
 
@@ -8715,25 +8837,33 @@ class LiveTPUv3Engine:
                 has_dspark=has_dspark, args=args, executor=executor,
             )
             requests.append(request)
+            descriptions.append({
+                "program_kind": "plain_decode" if plain else "dspark_decode",
+                "batch_bucket": b, "q_len": vq_b, "page_bucket": pb,
+                "stochastic_mode": shape.stochastic_mode, "plain": plain,
+            })
             decode_runs.append((b, plain, width, request[0]))
             return request
 
-        decode_shapes = [
-            shape for shape in plan.decode if not (shape.plain and not fused_decode)
-        ]
-        commit_set = (
-            set(dict.fromkeys((s.batch_size, s.q_len) for s in plan.prefill))
-            if (has_dspark and self._dspark_commit_fn is not None)
-            else set()
-        )
+        decode_shapes = plan.decode
+        if not fused_decode:
+            # Without a drafter both modes lower to the same Q=1 program.
+            decode_shapes = tuple({
+                (s.batch_size, s.stochastic_mode): s for s in decode_shapes
+            }.values())
         commit_pairs = (
-            list(dict.fromkeys((s.batch_size, s.q_len) for s in plan.prefill))
-            if (has_dspark and self._dspark_commit_fn is not None)
-            else []
+            dict.fromkeys((s.batch_size, s.q_len) for s in plan.prefill)
+            if has_dspark and self._dspark_commit_fn is not None else {}
         )
         t_comp0 = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=max_compile_workers, thread_name_prefix="xla-warmup") as executor:
-            if on_wave_done is not None and not run_dummy_exec:
+        with (
+            _warmup_cache_diagnostics() as (diagnostics, enter_scope),
+            ThreadPoolExecutor(
+                max_workers=max_compile_workers, thread_name_prefix="xla-warmup",
+                initializer=enter_scope,
+            ) as executor,
+        ):
+            if on_wave_done is not None:
                 # Compile live multi-session `full_vocab` decode buckets (`B=4, 12, 2, 8, ...`) FIRST so
                 # concurrent traffic never pads to `B=32` (`K=4`) while secondary warmup is running;
                 # then pair each secondary prefill shape with its DSpark commit in the SAME wave,
@@ -8746,7 +8876,7 @@ class LiveTPUv3Engine:
                     paired_groups.append((lambda s=s: _submit_decode(s, executor),))
                 for s in plan.prefill:
                     bq = (s.batch_size, s.q_len)
-                    if bq in commit_set and bq not in seen_commits:
+                    if bq in commit_pairs and bq not in seen_commits:
                         seen_commits.add(bq)
                         paired_groups.append(
                             (
@@ -8768,11 +8898,15 @@ class LiveTPUv3Engine:
                     ):
                         wave_fns.extend(paired_groups[idx_g])
                         idx_g += 1
-                    wave_reqs = [fn() for fn in wave_fns]
-                    for program, _ in wave_reqs:
-                        _compiled_result(program)
-                    if idx_g < len(paired_groups):
-                        on_wave_done()
+                    with self._warmup_compile_wave():
+                        wave_reqs = [fn() for fn in wave_fns]
+                        for program, _ in wave_reqs:
+                            _compiled_result(program)
+                    on_wave_done()
+                if warm_helpers:
+                    with self._warmup_compile_wave():
+                        self._warmup_slot_page_helpers(has_dspark)
+                    on_wave_done()
             else:
                 for shape in plan.prefill:
                     _submit_prefill(shape, executor)
@@ -8846,6 +8980,24 @@ class LiveTPUv3Engine:
             jax.block_until_ready((self.gkv, self.slots, self.dkv))
 
         compiled = sum(owned for _, owned in requests)
+        if not diagnostics["cache_misses"]:
+            diagnostics["cache_misses"] = max(
+                0, diagnostics["compile_requests_use_cache"] - diagnostics["cache_hits"],
+            )
+        # JAX times compile_or_get_cached, including successful persistent
+        # lookups. Never count those as new backend compilations.
+        attempts = diagnostics["new_compilations"] or compiled
+        diagnostics["new_compilations"] = max(
+            diagnostics["cache_misses"], attempts - diagnostics["cache_hits"],
+        )
+        shapes = [
+            {
+                "shape": desc,
+                "compile_ms": program.compile_ms if isinstance(program, _CompileFuture) else 0.0,
+                "in_memory_hit": not owned and not isinstance(program, Future),
+            }
+            for desc, (program, owned) in zip(descriptions, requests, strict=True)
+        ]
         summary = {
             "tier": tier,
             "compiled": compiled,
@@ -8856,6 +9008,10 @@ class LiveTPUv3Engine:
             "ran_slot_page_helpers": warm_helpers,
         }
         print(f"[live_v3] Warmup {summary}", flush=True)
+        summary["shapes"] = shapes
+        summary["cache_diagnostics"] = {
+            **diagnostics, "static_buffer_params": self.compile_cache_static_params(),
+        }
         return summary
 
     def warmup_vision_prefill(
@@ -9036,6 +9192,21 @@ class LiveTPUv3Engine:
             setattr(self, attr, arr)
         return arr
 
+    def _resolve_warm_plain_bucket(
+        self, n_act: int, mode: str, pb: int | None = None,
+    ) -> int | None:
+        """Find a standalone Q=1 executable on an otherwise fused DSpark engine."""
+        cache = getattr(self, "_plain_decode_compiled", None)
+        if not cache:
+            return None
+        if pb is None:
+            pb = min(self.PAGE_BUCKETS[0], self.max_pages_per_seq)
+        return min((
+            b for b, pages, sampling, shared, has_dspark in cache
+            if b >= n_act and pages == pb and sampling == mode
+            and shared == uses_shared_prefix_program(b) and has_dspark
+        ), default=None)
+
     def _is_decode_key_warm(
         self,
         b_pad: int,
@@ -9043,8 +9214,9 @@ class LiveTPUv3Engine:
         stochastic_mode: str,
         *,
         plain: bool,
+        force_true_plain: bool = False,
     ) -> bool:
-        use_plain_prog = bool(plain) and not self._uses_folded_plain_dspark()
+        use_plain_prog = plain and (force_true_plain or not self._uses_folded_plain_dspark())
         cache = (
             getattr(self, "_plain_decode_compiled", None)
             if use_plain_prog
@@ -9135,9 +9307,14 @@ class LiveTPUv3Engine:
         pb: int,
         stochastic_mode: str,
         meta_j: jax.Array,
+        *,
+        force_true_plain: bool = False,
     ) -> tuple[Any, jax.Array]:
         """Dispatch one compiled Plain decode step asynchronously on TPU without blocking."""
-        if self._uses_folded_plain_dspark():
+        if (
+            self._uses_folded_plain_dspark() and not force_true_plain
+            and self._resolve_warm_plain_bucket(b_pad, stochastic_mode, pb) != b_pad
+        ):
             emitted8, _, next_meta = self._dispatch_dspark_meta(
                 b_pad, pb, stochastic_mode, meta_j, anchor_only=True,
             )
@@ -9172,6 +9349,7 @@ class LiveTPUv3Engine:
         top_p: float = 0.95,
         preallocate_lookahead: bool = True,
         ignore_eos: Sequence[bool] | None = None,
+        force_true_plain: bool = False,
     ) -> tuple[PipelineBatchSignature, Any, jax.Array]:
         """Pack metadata and dispatch a Plain decode step asynchronously (returns device futures)."""
         n_act = len(session_ids)
@@ -9181,7 +9359,13 @@ class LiveTPUv3Engine:
         stochastic_mode = decode_sampling_mode(temps, tps)
 
         active_sess = [self.sessions[sid] for sid in session_ids]
-        b_pad = self._resolve_warm_decode_bucket(active_sess, stochastic_mode, plain=True)
+        folded = self._uses_folded_plain_dspark()
+        warm_plain = self._resolve_warm_plain_bucket(n_act, stochastic_mode) if folded else None
+        if folded and (force_true_plain or warm_plain is not None):
+            b_pad = warm_plain or decode_batch_bucket(n_act, self.BATCH_BUCKETS)
+            folded = False
+        else:
+            b_pad = self._resolve_warm_decode_bucket(active_sess, stochastic_mode, plain=True)
         sess_list: list[LiveSession | None] = list(active_sess) + [None] * (b_pad - n_act)
         # Pass 1: satisfy EVERY mandatory page across the entire batch BEFORE optional lookahead
         # so an earlier row's lookahead can never steal a later row's mandatory page!
@@ -9198,7 +9382,9 @@ class LiveTPUv3Engine:
         if preallocate_lookahead:
             reserved_pf = self._reserved_prefill_pages()
             cur_pb = self._choose_page_bucket(sess_list)
-            cur_pb_warm = self._is_decode_key_warm(b_pad, cur_pb, stochastic_mode, plain=True)
+            cur_pb_warm = self._is_decode_key_warm(
+                b_pad, cur_pb, stochastic_mode, plain=True, force_true_plain=not folded,
+            )
             for i in range(n_act):
                 if len(self._free_pages) <= reserved_pf:
                     break
@@ -9209,7 +9395,7 @@ class LiveTPUv3Engine:
                     if cur_pb_warm:
                         la_pb = self._choose_page_bucket(sess_list, override_pages=la_need)
                         if la_pb > cur_pb and not self._is_decode_key_warm(
-                            b_pad, la_pb, stochastic_mode, plain=True
+                            b_pad, la_pb, stochastic_mode, plain=True, force_true_plain=not folded
                         ):
                             continue
                     try:
@@ -9218,7 +9404,7 @@ class LiveTPUv3Engine:
                         break
 
         pb = self._choose_page_bucket(sess_list)
-        if self._uses_folded_plain_dspark():
+        if folded:
             verify_q = self.verify_q_for_batch(b_pad)
             c_base, meta_hdr = dspark_meta_layout(verify_q)
             meta = np.zeros((b_pad, meta_hdr + pb), dtype=np.int32)
@@ -9304,7 +9490,9 @@ class LiveTPUv3Engine:
             use_adaptive=False,
         )
         meta_j = jax.device_put(meta, self._sharding_rep)
-        next_tokens, next_meta = self._dispatch_plain_meta(b_pad, pb, stochastic_mode, meta_j)
+        next_tokens, next_meta = self._dispatch_plain_meta(
+            b_pad, pb, stochastic_mode, meta_j, force_true_plain=not folded,
+        )
         return sig, next_tokens, next_meta
 
     @_serialize_engine_execution
@@ -9536,6 +9724,7 @@ class LiveTPUv3Engine:
         top_ps: list[float] | None = None,
         top_p: float = 0.95,
         ignore_eos: Sequence[bool] | None = None,
+        force_true_plain: bool = False,
     ) -> list[int]:
         """Single-dispatch batched 1-token decode across `B` sessions (1 packed host->TPU transfer!)."""
         n_act = len(session_ids)
@@ -9547,6 +9736,7 @@ class LiveTPUv3Engine:
             top_p=top_p,
             preallocate_lookahead=False,
             ignore_eos=ignore_eos,
+            force_true_plain=force_true_plain,
         )
         # Single tiny host sync: (b_pad,) int32 (4 bytes at B=1!)
         next_np = np.asarray(next_tokens)
