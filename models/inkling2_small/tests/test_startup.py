@@ -243,3 +243,112 @@ def test_blank_depth_override_preserves_production_depths():
     assert cfg.batch_draft_depths is None or cfg.batch_draft_depths[32] == 4
     assert parse_batch_draft_depths("  ")[32] == 4
     assert parse_batch_draft_depths({}) == {}
+
+
+@pytest.mark.parametrize("warmup", ["all", "none"])
+def test_matrix_publishes_new_keys_during_warmup_and_flushes_on_exit(boot, tmp_path, monkeypatch, warmup):
+    from contextlib import nullcontext
+    from threading import Event, get_ident
+
+    from models.inkling2_small.loader import sharded_checkpoint
+    from models.inkling2_small.serving import startup
+    from models.inkling2_small.serving.warmup_planner import build_benchmark_warmup_spec
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "other-tag").touch()
+    primary, export, mirror = ("gs://bucket/" + suffix for suffix in ("ckpt", "export", "mirror"))
+    config = replace(
+        cli.parse_server_args(["--model", primary], environ={}),
+        compile_cache_dir=str(cache), export_checkpoint=export,
+    )
+    monkeypatch.setenv("TORAD_TPU_COMPILE_CACHE_MIRRORS", f" {mirror}/, {primary}, {export}/, {mirror}")
+    spec = build_benchmark_warmup_spec(bench_batches=[1])
+    main_thread = get_ident()
+    uploads, vision_calls = [], []
+    first, second = Event(), Event()
+    params = {"global_kv_pages": 4096}
+    fingerprint = {"jax_version": "test"}
+    report = {"shapes": [], "cache_diagnostics": {"cache_hits": 1, "new_compilations": 2}}
+
+    def load(*args, restored_cache_keys, **kwargs):
+        (cache / "load").touch()
+        (cache / "restored").touch()
+        restored_cache_keys.add("restored")
+        return None, None, None, True
+
+    def warm(*, tier, run_dummy_exec, warmup_spec, on_wave_done):
+        assert warmup == "all" and tier == "all" and run_dummy_exec
+        assert warmup_spec is spec
+        (cache / "wave1").touch()
+        on_wave_done()
+        assert first.wait(10), "no publication during foreground compilation"
+        (cache / "wave2").touch()
+        on_wave_done()
+        assert second.wait(10)
+        return report
+
+    def make(*args):
+        (cache / "engine").touch()
+        engine = SimpleNamespace(
+            warmup_shapes=warm, compile_cache_static_params=lambda: params,
+            quiesce_compiles_for_cache_snapshot=nullcontext,
+        )
+        return engine, SimpleNamespace(warmup_buckets=vision_calls.append)
+
+    def upload(directory, prefix, *, cache_tag, only_keys, snapshot_quiesce_ctx, static_buffer_params):
+        assert get_ident() != main_thread
+        assert directory == cache and cache_tag.startswith("ctx")
+        assert snapshot_quiesce_ctx is nullcontext and static_buffer_params == params
+        uploads.append((prefix, only_keys))
+        if prefix == mirror:
+            if "wave1" in only_keys:
+                first.set()
+            if "wave2" in only_keys:
+                second.set()
+        return {"uploaded_keys": only_keys, "already_present_keys": []}
+
+    monkeypatch.setattr(startup, "_load_model", load)
+    monkeypatch.setattr(startup, "_make_engine", make)
+    monkeypatch.setattr(sharded_checkpoint, "upload_compile_cache_to_checkpoint", upload)
+    monkeypatch.setattr(sharded_checkpoint, "_runtime_compile_cache_fingerprint", lambda: fingerprint)
+    with startup.prepare_server(config, warmup=warmup, warmup_spec=spec) as runtime:
+        assert runtime.warmup_report == (report if warmup == "all" else None)
+        assert runtime.warmer.flush_cache_publications()
+        status = runtime.warmer.publication_status()
+        assert status["destinations"] == [primary, export, mirror]
+        assert status["fingerprint"] == fingerprint
+        assert status["static_buffer_params"] == params
+        assert status["compilation_complete"]
+        assert not vision_calls
+        (cache / "cell").touch()
+        (cache / "cell-atime").touch()
+
+    expected = [["engine", "load", "wave1"], ["wave2"]] if warmup == "all" else [["engine", "load"]]
+    assert uploads == [
+        (prefix, keys) for keys in [*expected, ["cell"]] for prefix in [primary, export, mirror]
+    ]
+    assert runtime.warmer.publication_status()["cache_publication_complete"]
+
+
+def test_scoped_warmup_failure_still_publishes_finished_executables(tmp_path, monkeypatch):
+    from models.inkling2_small.loader import sharded_checkpoint
+    from models.inkling2_small.serving import startup
+
+    uploads = []
+    monkeypatch.delenv("TORAD_TPU_COMPILE_CACHE_MIRRORS", raising=False)
+    config = cli.parse_server_args(["--model", "gs://test/model"], environ={})
+
+    def fail(*, tier, run_dummy_exec, on_wave_done):
+        (tmp_path / "completed").touch()
+        raise RuntimeError("later shape failed")
+
+    monkeypatch.setattr(
+        sharded_checkpoint, "upload_compile_cache_to_checkpoint",
+        lambda *args, **kw: uploads.append(kw["only_keys"]),
+    )
+    with pytest.raises(RuntimeError, match="later shape failed"):
+        startup._warm_engine(
+            config, SimpleNamespace(warmup_shapes=fail), None, True, tmp_path, "tag", mode="all",
+        )
+    assert uploads == [["completed"]]

@@ -1375,6 +1375,34 @@ class _InferenceMiddleware:
             )
 
 
+def _clamp_cached_tokens(prompt_tokens: int, cached_tokens: int) -> int:
+    return max(0, min(int(prompt_tokens), int(cached_tokens)))
+
+
+def _build_anthropic_usage_dict(
+    *,
+    total_prompt_tokens: int,
+    cached_tokens: int,
+    output_tokens: int,
+    anth_breakpoints: Any,
+    bp_plan: Any,
+    anthropic_cache_planner: Any,
+) -> dict[str, Any]:
+    if anth_breakpoints:
+        return anthropic_cache_planner.attribute_usage(
+            total_prompt_tokens=total_prompt_tokens,
+            matched_cached_tokens=cached_tokens,
+            token_plan=bp_plan,
+        ).to_anthropic_usage_dict(output_tokens)
+    cached_n = _clamp_cached_tokens(total_prompt_tokens, cached_tokens)
+    return {
+        "input_tokens": max(0, int(total_prompt_tokens) - cached_n),
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": cached_n,
+        "output_tokens": int(output_tokens),
+    }
+
+
 def _sse_event(event_name: str, data: dict[str, Any]) -> bytes:
     return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
 
@@ -1790,6 +1818,11 @@ class _ReleasesGILOnEncode:
         return getattr(self._tokenizer, name)
 
 
+def close_v3_app_resources(app: FastAPI) -> None:
+    """Release a v3 app's local resources when ASGI lifespan is not driven."""
+    app.state.close_app_resources()
+
+
 def build_v3_app(
     scheduler: LiveTPUv3Scheduler,
     tokenizer: Any,
@@ -1804,6 +1837,8 @@ def build_v3_app(
     default_temperature: float = V3_DEFAULT_TEMPERATURE,
     default_top_p: float = V3_DEFAULT_TOP_P,
     enable_preemption_watcher: bool = True,
+    enable_offline_batch_spooler: bool = True,
+    own_runtime: bool = True,
     preemption_probe_fn: Optional[Callable[[], Optional[bool]]] = None,
     clock_fn: Callable[[], float] = time.monotonic,
     background_warmer: Optional[BackgroundShapeWarmer] = None,
@@ -1829,6 +1864,7 @@ def build_v3_app(
     if admin_api_key == api_key:
         # Identical credentials cannot authorize separate trust levels.
         admin_api_key = None
+    _owned_hang_watchdog = hang_watchdog is None
     if hang_watchdog is None:
         hang_watchdog = SchedulerHangWatchdogV3(scheduler, clock_fn=clock_fn)
     else:
@@ -1842,10 +1878,12 @@ def build_v3_app(
         except (AttributeError, TypeError):
             pass
 
-    offline_batch_spooler = OfflineBatchIdleSpoolerV3(
-        spool_dir=(os.environ.get("TORAD_TPU_BATCH_SPOOL_DIR") or None),
-        clock=clock_fn,
-    )
+    offline_batch_spooler = None
+    if enable_offline_batch_spooler:
+        offline_batch_spooler = OfflineBatchIdleSpoolerV3(
+            spool_dir=(os.environ.get("TORAD_TPU_BATCH_SPOOL_DIR") or None),
+            clock=clock_fn,
+        )
 
     def _available_inference_capacity(*, fallback_slots: int = 32) -> Tuple[int, int, float]:
         eng = getattr(scheduler, "engine", None)
@@ -1934,14 +1972,35 @@ def build_v3_app(
                     pass
         return seeded_hbm_gib_box[0]
 
+    resources_closed = False
+
+    def close_app_resources() -> None:
+        """Close only this app's resources, even when the runtime is shared."""
+        nonlocal resources_closed
+        if resources_closed:
+            return
+        resources_closed = True
+        for component, method in (
+            (preempt_watcher, "stop"),
+            (offline_batch_spooler, "close"),
+            (hang_watchdog if _owned_hang_watchdog else None, "stop"),
+        ):
+            if component is not None:
+                try:
+                    getattr(component, method)()
+                except Exception:
+                    logging.getLogger(__name__).exception("Could not stop %s", type(component).__name__)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        nonlocal resources_closed
         batch_executor: Optional[asyncio.Task[Any]] = None
         try:
-            hang_watchdog.start()
+            if own_runtime or _owned_hang_watchdog:
+                hang_watchdog.start()
             if not bool(hang_watchdog.status()["stalled"]):
                 _read_or_seed_chip0_hbm_gib(stalled=False)
-            if callable(getattr(scheduler, "submit", None)):
+            if offline_batch_spooler is not None and callable(getattr(scheduler, "submit", None)):
                 batch_work_ready.set()  # Also process persisted jobs on startup.
                 batch_executor = asyncio.create_task(
                     _execute_offline_batches(), name="offline-batch-executor"
@@ -1952,32 +2011,36 @@ def build_v3_app(
             if batch_executor is not None:
                 batch_executor.cancel()
                 await asyncio.gather(batch_executor, return_exceptions=True)
-            eng_stop = getattr(scheduler, "engine", _eng_init)
-            snap_stop = getattr(eng_stop, "_async_snapshotter", None)
-            for component, method in (
-                (preempt_watcher, "stop"),
-                (numerical_canary, "stop"),
-                (background_warmer, "stop"),
-                (hang_watchdog, "stop"),
-                (scheduler, "stop"),
-                (getattr(eng_stop, "_async_turn_parker", None), "close"),
-                (snap_stop, "close"),
-                (getattr(eng_stop, "tiered_kv", None), "close"),
-                (offline_batch_spooler, "close"),
-            ):
-                stop = getattr(component, method, None)
-                if callable(stop):
-                    try:
-                        if component is scheduler and _supports_keyword(stop, "timeout"):
-                            await asyncio.to_thread(stop, timeout=30.0)
-                        elif component is snap_stop and snap_stop is not None:
-                            await asyncio.to_thread(stop, wait=False, timeout=5.0)
-                        else:
-                            await asyncio.to_thread(stop)
-                    except Exception:
-                        logging.getLogger(__name__).exception(
-                            "Could not stop %s", type(component).__name__
-                        )
+            if not own_runtime:
+                await asyncio.to_thread(close_app_resources)
+            else:
+                eng_stop = getattr(scheduler, "engine", _eng_init)
+                snap_stop = getattr(eng_stop, "_async_snapshotter", None)
+                for component, method in (
+                    (preempt_watcher, "stop"),
+                    (numerical_canary, "stop"),
+                    (background_warmer, "stop"),
+                    (hang_watchdog, "stop"),
+                    (scheduler, "stop"),
+                    (getattr(eng_stop, "_async_turn_parker", None), "close"),
+                    (snap_stop, "close"),
+                    (getattr(eng_stop, "tiered_kv", None), "close"),
+                    (offline_batch_spooler, "close"),
+                ):
+                    stop = getattr(component, method, None)
+                    if callable(stop):
+                        try:
+                            if component is scheduler and _supports_keyword(stop, "timeout"):
+                                await asyncio.to_thread(stop, timeout=30.0)
+                            elif component is snap_stop and snap_stop is not None:
+                                await asyncio.to_thread(stop, wait=False, timeout=5.0)
+                            else:
+                                await asyncio.to_thread(stop)
+                        except Exception:
+                            logging.getLogger(__name__).exception(
+                                "Could not stop %s", type(component).__name__
+                            )
+                resources_closed = True
 
     app = FastAPI(title="torad-tpu-serve v3 (Direct-GGUF 4-Chip TPU v5p-8)", lifespan=lifespan)
     trace_recorder = GenAITracePropagatorAndRecorderV3()
@@ -2002,6 +2065,7 @@ def build_v3_app(
     )
     app.state.activity_tracker = activity
     app.state.preemption_watcher = preempt_watcher
+    app.state.close_app_resources = close_app_resources
     slo_recorder = RollingSLORecorderV3(clock=clock_fn)
     app.state.slo_recorder = slo_recorder
     dspark_window = RollingDeltaWindow(window=64)
@@ -2104,7 +2168,9 @@ def build_v3_app(
     think_time_predictor = AgentThinkTimePredictorV3(clock=clock_fn)
     app.state.think_time_predictor = think_time_predictor
     app.state.offline_batch_spooler = offline_batch_spooler
-    anthropic_batches_adapter = AnthropicMessageBatchesAdapterV3(offline_batch_spooler)
+    anthropic_batches_adapter = (
+        AnthropicMessageBatchesAdapterV3(offline_batch_spooler) if offline_batch_spooler is not None else None
+    )
     app.state.anthropic_batches_adapter = anthropic_batches_adapter
     fork_coordinator = ParallelSampleForkCoordinatorV3(page_size=BLOCKSPEC_PAGE_SIZE)
     app.state.fork_coordinator = fork_coordinator
@@ -2263,7 +2329,12 @@ def build_v3_app(
             "chip0_hbm_gib": round(m_gib, 2),
         }
         if background_warmer is not None:
-            payload["warmup_stage"] = background_warmer.status()["stage"]
+            warmup = background_warmer.status()
+            payload["warmup_stage"] = warmup["stage"]
+            payload["compilation_complete"] = bool(
+                warmup.get("compilation_complete", warmup["stage"] == "complete")
+            )
+            payload["cache_publication_complete"] = bool(warmup.get("cache_publication_complete", False))
         if rollout_verdict is not None:
             payload["canary_gate"] = asdict(rollout_verdict)
         if not numerical_healthy and numerical_canary is not None:
@@ -2359,6 +2430,8 @@ def build_v3_app(
         out_metrics["hang_watchdog"] = hang_watchdog.status()
         if background_warmer is not None:
             out_metrics["warmup"] = background_warmer.status()
+            if hasattr(background_warmer, "publication_status"):
+                out_metrics["compile_cache_publication"] = background_warmer.publication_status()
         preempt_fn = getattr(scheduler, "preemption_stats", None)
         if callable(preempt_fn):
             out_metrics["live_preemption"] = preempt_fn()
@@ -2385,7 +2458,9 @@ def build_v3_app(
         out_metrics["pretokenization_guard"] = pretokenization_guard.stats()
         out_metrics["tool_loop_breaker"] = tool_loop_breaker.stats()
         out_metrics["think_time_predictor"] = think_time_predictor.stats()
-        out_metrics["offline_batches"] = offline_batch_spooler.stats()
+        out_metrics["offline_batches"] = (
+            offline_batch_spooler.stats() if offline_batch_spooler is not None else {"enabled": False}
+        )
         out_metrics["responses_bridge"] = responses_bridge.stats()
         out_metrics["kv_page_directory"] = kv_page_directory.stats()
         out_metrics["count_tokens_planner"] = count_tokens_planner.stats()
@@ -2702,11 +2777,19 @@ def build_v3_app(
             content={"type": "error", "error": error} if anthropic else {"error": error},
         )
 
-    @app.post("/v1/batches")
-    async def create_offline_batch(request: Request):
+    def _check_batch_access(request: Request, *, anthropic: bool = False) -> JSONResponse | None:
         auth_err = _check_api_key(request, api_key)
         if auth_err is not None:
             return auth_err
+        if offline_batch_spooler is None:
+            return _batch_unavailable(anthropic=anthropic)
+        return None
+
+    @app.post("/v1/batches")
+    async def create_offline_batch(request: Request):
+        error = _check_batch_access(request)
+        if error is not None:
+            return error
         ctype = (request.headers.get("content-type") or "").lower()
         batch_id: Optional[str] = None
         if "application/json" in ctype and "jsonl" not in ctype:
@@ -2742,9 +2825,9 @@ def build_v3_app(
 
     @app.post("/v1/batches/{batch_id}/cancel")
     async def cancel_offline_batch(batch_id: str, request: Request):
-        auth_err = _check_api_key(request, api_key)
-        if auth_err is not None:
-            return auth_err
+        error = _check_batch_access(request)
+        if error is not None:
+            return error
         try:
             summary = await asyncio.to_thread(offline_batch_spooler.cancel_batch, batch_id)
         except RuntimeError:
@@ -2758,9 +2841,9 @@ def build_v3_app(
 
     @app.get("/v1/batches/{batch_id}/results")
     async def export_offline_batch_results(batch_id: str, request: Request):
-        auth_err = _check_api_key(request, api_key)
-        if auth_err is not None:
-            return auth_err
+        error = _check_batch_access(request)
+        if error is not None:
+            return error
         try:
             jsonl_out = await asyncio.to_thread(offline_batch_spooler.export_results_jsonl, batch_id)
         except RuntimeError:
@@ -2774,9 +2857,9 @@ def build_v3_app(
 
     @app.post("/v1/messages/batches")
     async def create_anthropic_message_batch(request: Request):
-        auth_err = _check_api_key(request, api_key)
-        if auth_err is not None:
-            return auth_err
+        error = _check_batch_access(request, anthropic=True)
+        if error is not None:
+            return error
         body, body_err = await _parse_json_body(request, anthropic=True)
         if body_err is not None or body is None:
             return body_err
@@ -2794,9 +2877,9 @@ def build_v3_app(
 
     @app.get("/v1/messages/batches/{batch_id}")
     async def get_anthropic_message_batch(batch_id: str, request: Request):
-        auth_err = _check_api_key(request, api_key)
-        if auth_err is not None:
-            return auth_err
+        error = _check_batch_access(request, anthropic=True)
+        if error is not None:
+            return error
         try:
             return await asyncio.to_thread(anthropic_batches_adapter.get_message_batch, batch_id)
         except RuntimeError:
@@ -2809,9 +2892,9 @@ def build_v3_app(
 
     @app.post("/v1/messages/batches/{batch_id}/cancel")
     async def cancel_anthropic_message_batch(batch_id: str, request: Request):
-        auth_err = _check_api_key(request, api_key)
-        if auth_err is not None:
-            return auth_err
+        error = _check_batch_access(request, anthropic=True)
+        if error is not None:
+            return error
         try:
             return await asyncio.to_thread(anthropic_batches_adapter.cancel_message_batch, batch_id)
         except RuntimeError:
@@ -2824,9 +2907,9 @@ def build_v3_app(
 
     @app.get("/v1/messages/batches/{batch_id}/results")
     async def export_anthropic_message_batch_results(batch_id: str, request: Request):
-        auth_err = _check_api_key(request, api_key)
-        if auth_err is not None:
-            return auth_err
+        error = _check_batch_access(request, anthropic=True)
+        if error is not None:
+            return error
         try:
             jsonl_out = await asyncio.to_thread(
                 anthropic_batches_adapter.export_message_batch_results_jsonl, batch_id
@@ -4434,7 +4517,7 @@ def build_v3_app(
                                     vision_spans=vision_spans_c,
                                 )
                             )
-                            cached_n = int(item.get("cached_tokens", 0))
+                            cached_n = _clamp_cached_tokens(item["prompt_tokens"], item.get("cached_tokens") or 0)
                             call.finish(
                                 prompt_tokens=item["prompt_tokens"],
                                 cached_tokens=cached_n,
@@ -4569,7 +4652,7 @@ def build_v3_app(
             if branch == 0:
                 first_finish = finish_reason
                 prompt_n = done_item["prompt_tokens"]
-                cached_n = int(done_item.get("cached_tokens", 0))
+                cached_n = _clamp_cached_tokens(prompt_n, done_item.get("cached_tokens") or 0)
                 await asyncio.to_thread(
                     partial(
                         _maybe_record_turn_tokens,
@@ -5702,6 +5785,40 @@ def build_v3_app(
         await asyncio.to_thread(_maybe_observe_autopin, messages, tools, reasoning_effort, prompt_tokens)
         msg_id = f"msg_{req_id}"
 
+        async def _terminal_usage(prompt_n: int, cached_n: int, comp_n: int) -> dict[str, Any]:
+            # Resolve explicit breakpoints off-loop, only once we have the final prompt count.
+            bp_plan = None
+            if anth_breakpoints:
+                bp_iter = iter(anth_breakpoints)
+
+                def _enc_bp_len(pref_msgs: Sequence[dict[str, Any]], inc_tools: bool) -> int:
+                    spec_cur = next(bp_iter)
+                    sub_tools = (raw_tools_a[:spec_cur.tool_prefix_count] if raw_tools_a and inc_tools else None)
+                    if any(isinstance(m.get("content"), list) for m in pref_msgs):
+                        bp_toks = _render_and_encode_plan(
+                            list(pref_msgs), sub_tools, reasoning_effort, venc=venc_a
+                        )
+                        return len(bp_toks)
+                    rendered_bp = render_inkling2_prompt(
+                        list(pref_msgs), tools=sub_tools, reasoning_effort=reasoning_effort
+                    )
+                    return len(tokenizer.encode(rendered_bp, add_special_tokens=False).ids)
+
+                bp_plan = await asyncio.to_thread(
+                    anthropic_cache_planner.resolve_token_offsets,
+                    anth_breakpoints,
+                    encode_prefix_len_fn=_enc_bp_len,
+                    total_prompt_tokens=prompt_n,
+                )
+            return _build_anthropic_usage_dict(
+                total_prompt_tokens=prompt_n,
+                cached_tokens=cached_n,
+                output_tokens=comp_n,
+                anth_breakpoints=anth_breakpoints,
+                bp_plan=bp_plan,
+                anthropic_cache_planner=anthropic_cache_planner,
+            )
+
         if stream:
             stream_deadline_err_a = await _await_stream_admission(
                 call, deadline, admitted_fut_a, anthropic=True
@@ -5723,7 +5840,12 @@ def build_v3_app(
                                 "content": [],
                                 "stop_reason": None,
                                 "stop_sequence": None,
-                                "usage": {"input_tokens": len(prompt_tokens), "output_tokens": 0},
+                                "usage": {
+                                    "input_tokens": len(prompt_tokens),
+                                    "cache_creation_input_tokens": 0,
+                                    "cache_read_input_tokens": 0,
+                                    "output_tokens": 0,
+                                },
                             },
                         },
                     )
@@ -6037,14 +6159,16 @@ def build_v3_app(
                             {"type": "error", "error": {"type": "api_error", "message": "Assistant produced invalid tool-call arguments."}},
                         )
                         return
+                    prompt_n = int(terminal.get("prompt_tokens") or len(prompt_tokens))
+                    cached_n = int(terminal.get("cached_tokens") or 0)
                     comp_n = int(terminal["completion_tokens"])
                     matched_stop_a = terminal.get("stop_sequence")
                     stop_reason = (
                         "tool_use" if fr == "tool_calls" else ("max_tokens" if fr == "length" else "end_turn")
                     )
                     call.finish(
-                        prompt_tokens=terminal["prompt_tokens"],
-                        cached_tokens=int(terminal.get("cached_tokens", 0)),
+                        prompt_tokens=prompt_n,
+                        cached_tokens=cached_n,
                         completion_tokens=comp_n,
                         finish_reason=fr,
                         accounting=terminal.get("request_accounting"),
@@ -6077,7 +6201,7 @@ def build_v3_app(
                                 "stop_reason": ("stop_sequence" if matched_stop_a is not None else stop_reason),
                                 "stop_sequence": matched_stop_a,
                             },
-                            "usage": {"output_tokens": comp_n},
+                            "usage": await _terminal_usage(prompt_n, cached_n, comp_n),
                         },
                     )
                     yield _sse_event("message_stop", {"type": "message_stop"})
@@ -6120,8 +6244,8 @@ def build_v3_app(
                 return _scheduler_error_response(call, item, anthropic=True)
             if item.get("done"):
                 finish_reason = item["finish_reason"]
-                prompt_n = item["prompt_tokens"]
-                cached_n_a = int(item.get("cached_tokens", 0))
+                prompt_n = int(item.get("prompt_tokens") or len(prompt_tokens))
+                cached_n_a = int(item.get("cached_tokens") or 0)
                 comp_n = item["completion_tokens"]
                 gen_before_eos_a = item.get("generated_tokens_before_eos")
                 stopped_tid_a = item.get("stopped_token_id")
@@ -6216,35 +6340,7 @@ def build_v3_app(
             if finish_reason == "tool_calls"
             else ("max_tokens" if finish_reason == "length" else "end_turn")
         )
-        if anth_breakpoints:
-            bp_iter = iter(anth_breakpoints)
-
-            def _enc_bp_len(pref_msgs: Sequence[dict[str, Any]], inc_tools: bool) -> int:
-                spec_cur = next(bp_iter)
-                sub_tools = (raw_tools_a[:spec_cur.tool_prefix_count] if raw_tools_a and inc_tools else None)
-                if any(isinstance(m.get("content"), list) for m in pref_msgs):
-                    bp_toks = _render_and_encode_plan(
-                        list(pref_msgs), sub_tools, reasoning_effort, venc=venc_a
-                    )
-                    return len(bp_toks)
-                rendered_bp = render_inkling2_prompt(
-                    list(pref_msgs), tools=sub_tools, reasoning_effort=reasoning_effort
-                )
-                return len(tokenizer.encode(rendered_bp, add_special_tokens=False).ids)
-
-            bp_plan = await asyncio.to_thread(
-                anthropic_cache_planner.resolve_token_offsets,
-                anth_breakpoints,
-                encode_prefix_len_fn=_enc_bp_len,
-                total_prompt_tokens=prompt_n,
-            )
-            anth_usage = anthropic_cache_planner.attribute_usage(
-                total_prompt_tokens=prompt_n,
-                matched_cached_tokens=cached_n_a,
-                token_plan=bp_plan,
-            ).to_anthropic_usage_dict(comp_n)
-        else:
-            anth_usage = {"input_tokens": prompt_n, "output_tokens": comp_n}
+        anth_usage = await _terminal_usage(prompt_n, cached_n_a, comp_n)
         return {
             "id": msg_id,
             "type": "message",
@@ -6450,5 +6546,6 @@ __all__ = [
     "V3_DIRECT_GGUF_KV_MODES",
     "_UntrackedTurnTokenCache",
     "build_v3_app",
+    "close_v3_app_resources",
     "run_v3_gguf_server",
 ]
