@@ -662,6 +662,19 @@ class _PrefillJob:
     consecutive_page_exhaustions: int = 0
 
 
+def _account_prefill_chunk(job: _PrefillJob, session: Any, chunk_n: int, had_tier2: bool) -> None:
+    if getattr(session, "pending_tier2_hashes", ()):
+        return  # A paced restore reports progress, not device-prefilled tokens.
+    processed = max(0, int(chunk_n))
+    job.req.device_prefilled_tokens = int(getattr(job.req, "device_prefilled_tokens", 0)) + processed
+    if had_tier2 and session is not None:
+        # Only the final bind knows which staged pages had a compatible boundary.
+        restored = max(0, int(session.prefill_pos) - processed)
+        job.cached_tokens = restored
+        job.req.cached_tokens = restored
+        job.req.resumed = restored > 0
+
+
 @dataclass
 class _ActiveDecode:
     req: _PendingRequest
@@ -757,6 +770,7 @@ class AsyncLiveTPUv3Scheduler:
         tokenizer: Any,
         *,
         use_dspark: bool = True,
+        prefer_true_plain: bool = False,
         max_batch_size: int = 32,
         prefill_token_budget: Optional[int] = None,
         active_prefill_token_budget: Optional[int] = None,
@@ -768,6 +782,7 @@ class AsyncLiveTPUv3Scheduler:
         self.engine = engine
         self.tokenizer = tokenizer
         self.use_dspark = bool(use_dspark and (getattr(engine, "dspark_weights", None) is not None))
+        self.prefer_true_plain = bool(prefer_true_plain)
         engine_cap = int(getattr(engine, "max_slots", max_batch_size))
         self.max_batch_size = max(1, min(int(max_batch_size), engine_cap))
         if prefill_token_budget is None:
@@ -887,30 +902,30 @@ class AsyncLiveTPUv3Scheduler:
         self._engine_stop_token_ids: frozenset[int] = frozenset(
             int(t) for t in (getattr(engine, "stop_token_ids", ()) or ())
         )
-        def _fn_accepts_kw(fn: Any, kw_name: str) -> bool:
-            if not callable(fn):
-                return False
-            try:
-                import inspect as _inspect_kw
-                sig_p = _inspect_kw.signature(fn).parameters
-                return kw_name in sig_p or any(
-                    p.kind == _inspect_kw.Parameter.VAR_KEYWORD for p in sig_p.values()
-                )
-            except (TypeError, ValueError):
-                return False
 
-        self._submit_dspark_accepts_ignore_eos: bool = _fn_accepts_kw(
-            getattr(engine, "submit_dspark_step", None), "ignore_eos"
-        )
-        self._submit_plain_accepts_ignore_eos: bool = _fn_accepts_kw(
-            getattr(engine, "submit_plain_step", None), "ignore_eos"
-        )
-        self._decode_dspark_accepts_ignore_eos: bool = _fn_accepts_kw(
-            getattr(engine, "decode_step_dspark", None), "ignore_eos"
-        )
-        self._decode_plain_accepts_ignore_eos: bool = _fn_accepts_kw(
-            getattr(engine, "decode_step_plain", None), "ignore_eos"
-        )
+        def _decode_keywords(method: str) -> set[str]:
+            import inspect
+
+            fn = getattr(engine, method, None)
+            if not callable(fn):
+                return set()
+            try:
+                params = inspect.signature(fn).parameters.values()
+            except (TypeError, ValueError):
+                return set()
+            if any(p.kind == p.VAR_KEYWORD for p in params):
+                return {"ignore_eos", "force_true_plain"}
+            return {p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+
+        submit_plain = _decode_keywords("submit_plain_step")
+        decode_plain = _decode_keywords("decode_step_plain")
+        self._submit_dspark_accepts_ignore_eos = "ignore_eos" in _decode_keywords("submit_dspark_step")
+        self._decode_dspark_accepts_ignore_eos = "ignore_eos" in _decode_keywords("decode_step_dspark")
+        self._submit_plain_accepts_ignore_eos = "ignore_eos" in submit_plain
+        self._decode_plain_accepts_ignore_eos = "ignore_eos" in decode_plain
+        true_plain = self.prefer_true_plain and not self.use_dspark
+        self._submit_force_true_plain = true_plain and "force_true_plain" in submit_plain
+        self._decode_force_true_plain = true_plain and "force_true_plain" in decode_plain
         self._pipeline = AsyncDecodePipelineController(
             page_size=BLOCKSPEC_PAGE_SIZE,
             close_session_fn=self._try_close_engine_session,
@@ -1397,18 +1412,12 @@ class AsyncLiveTPUv3Scheduler:
         if act.req.state == "terminal":
             return
 
-        if entry.cancelled:
+        if entry.cancelled or entry.error_message is not None:
             act._detok_stopped = True
             act.async_stopped = True
+            act.req.cached_tokens = max(act.req.cached_tokens, int(act.cached_tokens))
             act.req.decoded_tokens = max(act.emitted_tokens, act.req.decoded_tokens)
-            act.req.finish_once()
-            return
-
-        if entry.error_message is not None:
-            act._detok_stopped = True
-            act.async_stopped = True
-            act.req.decoded_tokens = max(act.emitted_tokens, act.req.decoded_tokens)
-            act.req.finish_once({"error": entry.error_message})
+            act.req.finish_once(None if entry.cancelled else {"error": entry.error_message})
             return
 
         if not act._detok_stopped and entry.token_ids:
@@ -1453,7 +1462,8 @@ class AsyncLiveTPUv3Scheduler:
                 "done": True,
                 "finish_reason": final_reason,
                 "prompt_tokens": len(act.req.prompt_tokens),
-                "cached_tokens": act.cached_tokens,
+                "cached_tokens": int(act.cached_tokens),
+                "device_prefilled_tokens": int(act.req.device_prefilled_tokens),
                 "completion_tokens": act.emitted_tokens,
             }
             if entry.generated_tokens_before_eos is not None:
@@ -3290,17 +3300,7 @@ class AsyncLiveTPUv3Scheduler:
                 for j, had_t2_j, (chunk_n, first_tok) in zip(batch_jobs, had_t2_batch, batch_out):
                     j.consecutive_page_exhaustions = 0
                     spent += max(int(chunk_n), 1)
-                    sess_j = sess_map_after_b.get(j.session_id)
-                    still_t2_j = bool(getattr(sess_j, "pending_tier2_hashes", ())) if sess_j is not None else False
-                    if not still_t2_j:
-                        j.req.device_prefilled_tokens = int(getattr(j.req, "device_prefilled_tokens", 0)) + max(0, int(chunk_n))
-                        if had_t2_j and sess_j is not None:
-                            pos_after_j = int(getattr(sess_j, "prefill_pos", 0) or 0)
-                            restored_c = max(0, pos_after_j - max(0, int(chunk_n)))
-                            if restored_c > j.cached_tokens:
-                                j.cached_tokens = restored_c
-                                j.req.cached_tokens = restored_c
-                                j.req.resumed = True
+                    _account_prefill_chunk(j, sess_map_after_b.get(j.session_id), chunk_n, had_t2_j)
                     j.hol_skips = 0
                     j.last_slice_at = sliced_at
                     ts_b = getattr(j.req, "transition_state", None)
@@ -3412,16 +3412,7 @@ class AsyncLiveTPUv3Scheduler:
                 )
             spent += obs_n
             sess_after_pf = getattr(self.engine, "sessions", {}).get(job.session_id)
-            still_t2_single = bool(getattr(sess_after_pf, "pending_tier2_hashes", ())) if sess_after_pf is not None else False
-            if not still_t2_single:
-                job.req.device_prefilled_tokens = int(getattr(job.req, "device_prefilled_tokens", 0)) + max(0, int(chunk_n))
-                if had_t2_single and sess_after_pf is not None:
-                    pos_after_s = int(getattr(sess_after_pf, "prefill_pos", 0) or 0)
-                    restored_c = max(0, pos_after_s - max(0, int(chunk_n)))
-                    if restored_c > job.cached_tokens:
-                        job.cached_tokens = restored_c
-                        job.req.cached_tokens = restored_c
-                        job.req.resumed = True
+            _account_prefill_chunk(job, sess_after_pf, chunk_n, had_t2_single)
             job.last_slice_at = time.perf_counter()
             ts_s = getattr(job.req, "transition_state", None)
             if callable(ts_s):
@@ -4289,6 +4280,8 @@ class AsyncLiveTPUv3Scheduler:
                                     }
                                     if any(pl_ig) and self._submit_plain_accepts_ignore_eos:
                                         pl_kw["ignore_eos"] = pl_ig
+                                    if self._submit_force_true_plain:
+                                        pl_kw["force_true_plain"] = True
                                     try:
                                         self._beat_watchdog("decode")
                                         sig, tok_dev, next_meta_dev = self.engine.submit_plain_step(
@@ -4439,6 +4432,8 @@ class AsyncLiveTPUv3Scheduler:
                                         }
                                         if any(pl_ig_sync) and self._decode_plain_accepts_ignore_eos:
                                             pl_sync_kw["ignore_eos"] = pl_ig_sync
+                                        if self._decode_force_true_plain:
+                                            pl_sync_kw["force_true_plain"] = True
                                         next_toks = self.engine.decode_step_plain(
                                             plain_meta.session_ids,
                                             plain_meta.input_tokens,
