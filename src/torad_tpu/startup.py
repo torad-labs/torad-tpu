@@ -357,7 +357,7 @@ def _warm_engine(
         if "run_dummy_exec" in keyword_params:
             kwargs["run_dummy_exec"] = tier != "secondary"
         if "on_wave_done" in keyword_params:
-            kwargs["on_wave_done"] = warmer.enqueue_cache_publish
+            kwargs["on_wave_done"] = warmer.secondary_wave_done if tier == "secondary" else warmer.enqueue_cache_publish
         if tier == "secondary":
             kwargs["max_compile_workers"] = env.background_warmup_workers
         return warmup(**kwargs)

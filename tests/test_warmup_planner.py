@@ -950,3 +950,24 @@ def test_adaptive_verify_defaults_off_even_on_large_batches(tiny_engine):
     engine.enable_adaptive_verify = True
     engine.warmup_shapes(run_dummy_exec=False, max_compile_workers=1)
     assert {(key.batch, key.adaptive) for key in set(fused) - unset} == {(b, True) for b in (1, 2, 4, 8)}
+
+
+def test_a_stop_request_after_a_wave_admits_no_further_wave(tiny_engine, monkeypatch):
+    engine = tiny_engine
+    engine.max_context = 16
+    engine.max_slots = 2
+    engine.global_kv_pages = 1536
+    engine.global_kv_mode = "int8"
+    engine._init_batch_draft_depths({1: 7, 2: 4})
+    events = []
+    monkeypatch.setattr(engine, "_warmup_slot_page_helpers", lambda has_dspark: events.append("helpers"))
+
+    def wave_done():
+        events.append("wave")
+        return True  # shutdown requested
+
+    report = engine.warmup_shapes(on_wave_done=wave_done, max_compile_workers=2)
+    # The wave in flight finishes; the second wave and the helper wave are not admitted.
+    assert events == ["wave"]
+    assert report["stopped_early"] is True and report["ran_slot_page_helpers"] is False
+    assert 0 < report["compiled"] < 6

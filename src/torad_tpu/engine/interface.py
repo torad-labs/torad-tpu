@@ -180,6 +180,6 @@ class Engine(SessionEngine, DecodeEngine, PipelinedDecode, Protocol):
 
     def warmup_shapes(
         self, *, tier: str = "all", max_compile_workers: int | None = None,
-        run_dummy_exec: bool = True, on_wave_done: Callable[[], None] | None = None,
+        run_dummy_exec: bool = True, on_wave_done: Callable[[], bool | None] | None = None,
         include_vision: bool | None = None,
     ) -> dict[str, Any]: ...

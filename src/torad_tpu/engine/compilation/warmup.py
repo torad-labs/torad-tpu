@@ -143,6 +143,7 @@ class WarmupResult:
     compile_ms: float = 0.0
     requests: list[tuple[dict[str, Any], Executable, bool]] = field(default_factory=list)
     cache_diagnostics: dict[str, float] = field(default_factory=dict)
+    stopped_early: bool = False
 
     def record(self, request: Request, shape: dict[str, Any]) -> Executable:
         program, owned = request
@@ -245,7 +246,7 @@ class WarmupCompiler:
 
     def compile(
         self, plan: WarmupTier, page_buckets: Sequence[int], *, workers: int,
-        on_wave_done: Callable[[], None] | None = None, warm_helpers: Callable[[bool], None] | None = None,
+        on_wave_done: Callable[[], bool | None] | None = None, warm_helpers: Callable[[bool], None] | None = None,
         wave: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> WarmupResult:
         """Compile in waves of whole prefill/commit pairs, with full-vocab decode first.
@@ -297,9 +298,11 @@ class WarmupCompiler:
                     for program in programs:
                         if isinstance(program, Future):
                             program.result()
-                if on_wave_done is not None:
-                    on_wave_done()
-            if warm_helpers is not None and (staged or not waves):
+                if on_wave_done is not None and on_wave_done():
+                    # Shutdown was requested: XLA cannot be interrupted, so finish this wave and admit no more.
+                    result.stopped_early = True
+                    break
+            if warm_helpers is not None and (staged or not waves) and not result.stopped_early:
                 with admit():
                     warm_helpers(self.has_draft)
                 if on_wave_done is not None:

@@ -175,6 +175,12 @@ class BackgroundShapeWarmer:
             if not self._stopping:
                 self._enqueue_locked()
 
+    def secondary_wave_done(self) -> bool:
+        """Publish a finished background wave; true asks the compiler to admit no further wave."""
+        self.enqueue_cache_publish()
+        with self._cv:
+            return self._stopping
+
     def flush_cache_publications(self, timeout_s: float = 30.0) -> bool:
         """Attempt all outstanding keys once, including keys written since the last wave."""
         with self._cv:
@@ -292,10 +298,10 @@ class BackgroundShapeWarmer:
                 self._thread.start()
 
     def stop(self, timeout_s: float | None = None) -> None:
-        """Start no further tier and join before the engine and cache lock are released.
+        """Start no further tier or background wave and join before the engine and cache lock are released.
 
-        XLA compilation cannot be interrupted. A caller supplying a timeout retains
-        ownership until it joins again.
+        XLA compilation cannot be interrupted, so the wave in flight finishes. A caller supplying
+        a timeout retains ownership until it joins again.
         """
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
         with self._cv:
@@ -328,7 +334,7 @@ class BackgroundShapeWarmer:
         elapsed = self._clock() - started
         with self._cv:
             self._secondary_report = report
-            stopped = self._status["stage"] == "stopped"
+            stopped = self._stopping or self._status["stage"] == "stopped"
             self._status.update({
                 "compilation_complete": error is None and not stopped,
                 "background_elapsed_s": elapsed, "error": error,

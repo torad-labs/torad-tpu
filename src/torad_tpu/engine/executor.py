@@ -1134,12 +1134,12 @@ class LiveTPUv3Engine(
 
     def warmup_shapes(
         self, *, tier: str = "all", max_compile_workers: int | None = None, run_dummy_exec: bool = True,
-        on_wave_done: Callable[[], None] | None = None, include_vision: bool | None = None,
+        on_wave_done: Callable[[], bool | None] | None = None, include_vision: bool | None = None,
     ) -> dict[str, Any]:
         """Compile reachable shapes from abstract inputs. Only boot runs dummy programs and slot helpers.
 
         `on_wave_done` is called after each completed wave, in the foreground too, so new
-        executables can be published while later waves compile.
+        executables can be published while later waves compile. A true return admits no further wave.
         """
         started = time.perf_counter()
         workers = worker_count(max_compile_workers, is_tpu=bool(self.devices and self.devices[0].platform == "tpu"))
@@ -1160,7 +1160,8 @@ class LiveTPUv3Engine(
         summary = {
             "tier": tier, "compiled": programs.compiled, "skipped_cached": programs.skipped_cached,
             "elapsed_s": time.perf_counter() - started, "compile_elapsed_ms": round(programs.compile_ms, 2),
-            "workers": workers, "ran_slot_page_helpers": helpers,
+            "workers": workers, "ran_slot_page_helpers": helpers and not programs.stopped_early,
+            "stopped_early": programs.stopped_early,
         }
         print(f"[live_v3] Warmup {summary}", flush=True)
         summary["shapes"] = programs.shape_reports()
