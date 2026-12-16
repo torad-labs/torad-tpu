@@ -31,7 +31,7 @@ python3 -I scripts/prepare_claude_code_replay_inputs.py fetch --raw-dir $RAW --l
   --source nvidia:qwen38_flash_next/scale-swe/train-00000-of-00007.parquet \
   --source nvidia:qwen38_27b/swe-rebench-v2/train-00000-of-00008.parquet
 uv run --no-project --python 3.12 --with fastapi --with httpx --with jax --with numpy --with Pillow \
-  --with pypdfium2 --with pyyaml --with scipy --with tokenizers --with ml-dtypes --with pyarrow \
+  --with pypdfium2 --with pyyaml --with scipy --with "tokenizers>=0.20,<1.0" --with ml-dtypes --with pyarrow \
   python -I scripts/prepare_claude_code_replay_inputs.py build --raw-dir $RAW --tokenizer $RAW/tokenizer.json \
   --fetch-log $RAW.fetch-log.json --out-dir /tmp/torad-replay-pairs-NEW
 ```
