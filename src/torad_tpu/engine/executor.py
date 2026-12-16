@@ -874,8 +874,11 @@ class LiveTPUv3Engine(
         g = rng or np.random.default_rng()
         return int(g.choice(ids_s, p=probs_s))
 
-    def quiesce_compiles_for_cache_snapshot(self, timeout_s: float = 0.5):
-        """Yield whether it is safe for the snapshot reader to copy the XLA cache."""
+    def quiesce_compiles_for_cache_snapshot(self, timeout_s: float | None = None):
+        """Yield whether it is safe for the snapshot reader to copy the XLA cache.
+
+        By default a reader waits for the warmup wave in progress, never for live dispatch.
+        """
         return self._compiler.quiesce(timeout_s)
 
     def _prefill_program(self, key, args, executor=None):
@@ -1114,11 +1117,30 @@ class LiveTPUv3Engine(
                 self.dkv = result[2]
         jax.block_until_ready((self.gkv, self.slots, self.dkv) if update_draft else (self.gkv, self.slots))
 
+    def compile_cache_static_params(self) -> dict[str, Any]:
+        """The allocated dimensions the cached executables were built for, not the requested budget."""
+        depths = getattr(self, "_batch_draft_depths", None)
+        return {
+            "global_kv_pages": int(getattr(self, "global_kv_pages", 0)),
+            "max_slots": int(self.max_slots),
+            "max_context": int(self.max_context),
+            "kv_mode": str(getattr(self, "global_kv_mode", "unknown")),
+            "draft_depth": int(self.draft_depth),
+            "batch_draft_depths": dict(depths) if depths else None,
+            "has_dspark": self.dspark_weights is not None and self.draft_depth > 0,
+            "has_vision": getattr(self, "vision_encoder", None) is not None,
+            "page_size": BLOCKSPEC_PAGE_SIZE,
+        }
+
     def warmup_shapes(
         self, *, tier: str = "all", max_compile_workers: int | None = None, run_dummy_exec: bool = True,
         on_wave_done: Callable[[], None] | None = None, include_vision: bool | None = None,
     ) -> dict[str, Any]:
-        """Compile reachable shapes from abstract inputs. Only boot runs dummy programs and slot helpers."""
+        """Compile reachable shapes from abstract inputs. Only boot runs dummy programs and slot helpers.
+
+        `on_wave_done` is called after each completed wave, in the foreground too, so new
+        executables can be published while later waves compile.
+        """
         started = time.perf_counter()
         workers = worker_count(max_compile_workers, is_tpu=bool(self.devices and self.devices[0].platform == "tpu"))
         plan = build_tiered_warmup_plan(
@@ -1130,8 +1152,8 @@ class LiveTPUv3Engine(
         compiler = self._warmup_compiler()
         programs = compiler.compile(
             plan, (min(self.PAGE_BUCKETS[0], self.max_pages_per_seq),), workers=workers,
-            on_wave_done=None if run_dummy_exec else on_wave_done,
-            warm_helpers=self._warmup_slot_page_helpers if helpers else None,
+            on_wave_done=on_wave_done, warm_helpers=self._warmup_slot_page_helpers if helpers else None,
+            wave=self._compiler.wave,
         )
         if run_dummy_exec:
             self._exercise_warm_programs(programs, update_draft=compiler.has_draft)
@@ -1141,6 +1163,10 @@ class LiveTPUv3Engine(
             "workers": workers, "ran_slot_page_helpers": helpers,
         }
         print(f"[live_v3] Warmup {summary}", flush=True)
+        summary["shapes"] = programs.shape_reports()
+        summary["cache_diagnostics"] = {
+            **programs.cache_diagnostics, "static_buffer_params": self.compile_cache_static_params(),
+        }
         return summary
 
     def warmup_vision_prefill(

@@ -48,7 +48,7 @@ def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> di
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
-        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+        "prompt_tokens_details": {"cached_tokens": min(max(0, int(prompt_tokens)), max(0, int(cached_tokens)))},
     }
 
 

@@ -29,6 +29,7 @@ from torad_tpu.api.streaming.turns import (
     SSE_KEEPALIVE,
     OutputPoller,
     TurnOutput,
+    clamp_cached_tokens,
     drain_output,
     finish_call,
     StreamFailure,
@@ -204,15 +205,14 @@ async def _attribute_anthropic_usage(
             matched_cached_tokens=cached_tokens,
             token_plan=token_plan,
         ).to_anthropic_usage_dict(output_tokens)
-    if cached_tokens > 0:
-        cached = min(prompt_tokens, cached_tokens)
-        return {
-            "input_tokens": max(0, prompt_tokens - cached),
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": cached,
-            "output_tokens": output_tokens,
-        }
-    return {"input_tokens": prompt_tokens, "output_tokens": output_tokens}
+    # Claude Code reads the cache fields on every turn, including turns with no hit.
+    cached = clamp_cached_tokens(prompt_tokens, cached_tokens)
+    return {
+        "input_tokens": max(0, prompt_tokens - cached),
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": cached,
+        "output_tokens": output_tokens,
+    }
 
 
 async def complete_anthropic(

@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import jax
@@ -15,13 +19,69 @@ import jax.numpy as jnp
 import numpy as np
 
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
-from torad_tpu.engine.compilation.coordinator import Program
+from torad_tpu.engine.compilation.coordinator import CompileFuture, Program
 from torad_tpu.engine.compilation.shapes import DecodeShape, PrefillShape, WarmupTier
 from torad_tpu.models.inkling2_small.config import HIDDEN_SIZE
 from torad_tpu.models.inkling2_small.metadata import PLAIN_META_HDR, dspark_meta_layout
 
 Executable = Program | Future[Program]
 Request = tuple[Executable, bool]
+Submit = Callable[[ThreadPoolExecutor], Executable]
+
+logger = logging.getLogger(__name__)
+
+_CACHE_EVENTS = {
+    "/jax/compilation_cache/cache_hits": "cache_hits",
+    "/jax/compilation_cache/cache_misses": "cache_misses",
+    "/jax/compilation_cache/compile_requests_use_cache": "compile_requests_use_cache",
+    "/jax/core/compile/backend_compile_duration": "backend_compile_s",
+    "/jax/compilation_cache/cache_retrieval_time_sec": "cache_retrieval_s",
+}
+
+
+@contextmanager
+def _cache_diagnostics() -> Iterator[tuple[dict[str, float], Callable[[], None]]]:
+    """JAX listeners are process-wide. Count only threads that called the returned scope hook."""
+    counts: dict[str, float] = {
+        "cache_hits": 0, "cache_misses": 0, "compile_requests_use_cache": 0,
+        "backend_compile_s": 0.0, "cache_retrieval_s": 0.0, "new_compilations": 0,
+    }
+    scope = threading.local()
+    lock = threading.Lock()
+
+    def enter_scope() -> None:
+        scope.active = True
+
+    def observe(event: str, value: float = 1, **_metadata: Any) -> None:
+        key = _CACHE_EVENTS.get(event)
+        if key and getattr(scope, "active", False):
+            with lock:
+                counts[key] += value
+                if key == "backend_compile_s":
+                    counts["new_compilations"] += 1
+
+    enter_scope()
+    removers: list[Callable[[Callable[..., None]], None]] = []
+    try:
+        for register, unregister in (
+            ("register_event_listener", "unregister_event_listener"),
+            ("register_event_duration_secs_listener", "unregister_event_duration_listener"),
+        ):
+            # Diagnostics are optional; a JAX build without the listener API still warms.
+            try:
+                remove = getattr(jax.monitoring, unregister)
+                getattr(jax.monitoring, register)(observe)
+                removers.append(remove)
+            except Exception:
+                logger.debug("JAX %s unavailable", register, exc_info=True)
+        yield counts, enter_scope
+    finally:
+        scope.active = False
+        for remove in removers:
+            try:
+                remove(observe)
+            except Exception:
+                logger.debug("Could not remove a JAX warmup listener", exc_info=True)
 
 
 def worker_count(requested: int | None, *, is_tpu: bool) -> int:
@@ -81,14 +141,28 @@ class WarmupResult:
     compiled: int = 0
     skipped_cached: int = 0
     compile_ms: float = 0.0
+    requests: list[tuple[dict[str, Any], Executable, bool]] = field(default_factory=list)
+    cache_diagnostics: dict[str, float] = field(default_factory=dict)
 
-    def record(self, request: Request) -> Executable:
+    def record(self, request: Request, shape: dict[str, Any]) -> Executable:
         program, owned = request
         if owned:
             self.compiled += 1
         else:
             self.skipped_cached += 1
+        self.requests.append((shape, program, owned))
         return program
+
+    def shape_reports(self) -> list[dict[str, Any]]:
+        """Per program: its own compile time, or an in-memory hit that compiled nothing."""
+        return [
+            {
+                "shape": shape,
+                "compile_ms": program.compile_ms if isinstance(program, CompileFuture) else 0.0,
+                "in_memory_hit": not owned and not isinstance(program, Future),
+            }
+            for shape, program, owned in self.requests
+        ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +197,10 @@ class WarmupCompiler:
             spec(np.int32, b, pages), rows, tokens, tokens, spec(np.bool_, b, q), rows, *vision,
         )
         key = (q > 1, b, q, pages, shape.logits_mode, True) + (("vision",) if shape.has_vision else ())
-        program = result.record(self.prefill(key, args, executor))
+        program = result.record(self.prefill(key, args, executor), {
+            "program_kind": "prefill", "batch_bucket": b, "q_len": q, "page_bucket": pages,
+            "has_vision": shape.has_vision, "logits_mode": shape.logits_mode,
+        })
         result.prefill.append(PrefillRun(shape, pages, program))
         return program
 
@@ -139,7 +216,9 @@ class WarmupCompiler:
             tokens, spec(np.int32, b), spec(np.bool_, b, q), tokens, tokens,
             flag, flag,
         )
-        program = result.record(self.commit(b, q, args, executor))
+        program = result.record(
+            self.commit(b, q, args, executor), {"program_kind": "prefill_commit", "batch_bucket": b, "q_len": q},
+        )
         result.commits[b, q] = program
         return program
 
@@ -157,51 +236,82 @@ class WarmupCompiler:
         program = result.record(self.decode(
             plain=plain, batch=b, pages=pages, mode=shape.stochastic_mode,
             has_dspark=self.has_draft, args=args, executor=executor,
-        ))
+        ), {
+            "program_kind": "plain_decode" if plain else "dspark_decode", "batch_bucket": b,
+            "q_len": verify_q, "page_bucket": pages, "stochastic_mode": shape.stochastic_mode, "plain": plain,
+        })
         result.decode.append(DecodeRun(b, plain, width, verify_q, program))
         return program
 
     def compile(
         self, plan: WarmupTier, page_buckets: Sequence[int], *, workers: int,
         on_wave_done: Callable[[], None] | None = None, warm_helpers: Callable[[bool], None] | None = None,
+        wave: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> WarmupResult:
-        """Background waves publish only complete prefill/commit pairs, with full-vocab decode first."""
+        """Compile in waves of whole prefill/commit pairs, with full-vocab decode first.
+
+        With `on_wave_done`, each wave (and the slot/page helpers after them) runs inside `wave`,
+        which a cache snapshot waits behind, and is announced once all its programs exist.
+        """
         result = WarmupResult()
         decodes = [s for s in plan.decode if not s.plain or (self.has_draft and self.fused_decode)]
-        wave: list[Executable] = []
+        staged = on_wave_done is not None
+
+        def decode(shape: DecodeShape) -> tuple[Submit, ...]:
+            return (partial(self._submit_decode, shape, page_buckets[0], result=result),)
+
+        groups: list[tuple[Submit, ...]] = []
+        if staged:
+            groups += [decode(s) for s in decodes if s.stochastic_mode == "full_vocab"]
+        commits: set[tuple[int, int]] = set()
+        for pages in page_buckets:
+            for pf in plan.prefill:
+                b, q = pf.batch_size, pf.q_len
+                pair: list[Submit] = [partial(self._submit_prefill, pf, pages, result=result)]
+                if self.has_draft and self.commit is not None and (b, q) not in commits:
+                    commits.add((b, q))
+                    pair.append(partial(self._submit_commit, b, q, result=result))
+                groups.append(tuple(pair))
+        groups += [decode(s) for s in decodes if not staged or s.stochastic_mode != "full_vocab"]
+
+        capacity = max(4, workers)
+        waves: list[list[Submit]] = []
+        for group in groups:
+            if not waves or (staged and len(waves[-1]) + len(group) > capacity):
+                waves.append([])
+            waves[-1].extend(group)
+
+        def admit() -> AbstractContextManager[None]:
+            return wave() if staged and wave is not None else nullcontext()
+
         started = time.perf_counter()
-
-        def finish_wave() -> None:
-            for program in wave:
-                if isinstance(program, Future):
-                    program.result()
-            wave.clear()
-
-        def make_room(size: int) -> None:
-            if on_wave_done is not None and len(wave) + size > max(4, workers):
-                finish_wave()
-                on_wave_done()
-
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="xla-warmup") as executor:
-            if on_wave_done is not None:
-                for shape in decodes:
-                    if shape.stochastic_mode == "full_vocab":
-                        make_room(1)
-                        wave.append(self._submit_decode(shape, page_buckets[0], executor, result))
-            for pages in page_buckets:
-                for pf in plan.prefill:
-                    pair = (pf.batch_size, pf.q_len)
-                    commit = self.has_draft and self.commit is not None and pair not in result.commits
-                    make_room(2 if commit else 1)
-                    wave.append(self._submit_prefill(pf, pages, executor, result))
-                    if commit:
-                        wave.append(self._submit_commit(*pair, executor, result))
-            for shape in decodes:
-                if on_wave_done is None or shape.stochastic_mode != "full_vocab":
-                    make_room(1)
-                    wave.append(self._submit_decode(shape, page_buckets[0], executor, result))
-            if warm_helpers is not None:
-                warm_helpers(self.has_draft)
-            finish_wave()
+        with (
+            _cache_diagnostics() as (diagnostics, enter_scope),
+            ThreadPoolExecutor(max_workers=workers, thread_name_prefix="xla-warmup", initializer=enter_scope) as executor,
+        ):
+            for submits in waves:
+                with admit():
+                    programs = [submit(executor) for submit in submits]
+                    if warm_helpers is not None and not staged:
+                        warm_helpers(self.has_draft)  # Overlap with the single unstaged wave.
+                    for program in programs:
+                        if isinstance(program, Future):
+                            program.result()
+                if on_wave_done is not None:
+                    on_wave_done()
+            if warm_helpers is not None and (staged or not waves):
+                with admit():
+                    warm_helpers(self.has_draft)
+                if on_wave_done is not None:
+                    on_wave_done()
         result.compile_ms = (time.perf_counter() - started) * 1000.0
+        if not diagnostics["cache_misses"]:
+            diagnostics["cache_misses"] = max(
+                0, diagnostics["compile_requests_use_cache"] - diagnostics["cache_hits"],
+            )
+        # JAX times compile_or_get_cached, including successful persistent lookups.
+        # Never count those as new backend compilations.
+        attempts = diagnostics["new_compilations"] or result.compiled
+        diagnostics["new_compilations"] = max(diagnostics["cache_misses"], attempts - diagnostics["cache_hits"])
+        result.cache_diagnostics = diagnostics
         return result

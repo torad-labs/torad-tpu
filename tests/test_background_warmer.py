@@ -39,6 +39,7 @@ def server(monkeypatch, tmp_path):
         assert cache_tag == "ctx8192-int8-d0-b4"
         if compile_cache_dir is not None:
             (Path(compile_cache_dir) / "restored-cache").touch()
+            _kwargs["restored_cache_keys"].add("restored-cache")
         return (None, None, tmp_path / "tokenizer.json", {})
 
     monkeypatch.setattr(sharded_checkpoint, "load_sharded_checkpoint", fake_load)
@@ -200,7 +201,8 @@ def test_legacy_engine_blocks_once_and_upload_errors_are_nonfatal(server, write_
 
     run(warmup_shapes, run_uvicorn, upload)
     assert calls == [main_thread]
-    assert uploads == (["gs://test-bucket/checkpoint"] if write_new_file else [])
+    # A failed foreground upload is retried on the final exit flush.
+    assert uploads == (["gs://test-bucket/checkpoint"] * 2 if write_new_file else [])
 
 
 def test_opt_out_runs_all_before_uvicorn_and_uploads_both_destinations(server, monkeypatch):
@@ -296,6 +298,8 @@ def test_metrics_reports_exact_warmup_timings_and_upload_count(tmp_path: Path):
         "cache_uploads": 2,
         "cache_entries_before": 0,
         "cache_entries_after": 2,
+        "compilation_complete": True,
+        "cache_publication_complete": True,
     }
 
 
@@ -360,6 +364,7 @@ def test_background_warmer_ignores_atime_and_retains_watermark_on_partial_mirror
     # Subsequent quiescent call with no new entries must be a no-op.
     warmer.sync_completed_cache()
     assert len(uploaded_snapshots) == 2
+    warmer.stop()
 
 
 def test_compile_cache_tag_and_cross_region_mirrors(server, monkeypatch):
@@ -397,12 +402,117 @@ def test_compile_cache_tag_and_cross_region_mirrors(server, monkeypatch):
         client = TestClient(app)
         with client:
             assert client.get("/health").status_code == 200
-        # First sync: 2/3 succeeded (watermark retained); post-secondary retry: 3/3 succeeded -> 5 total.
-        assert client.get("/metrics").json()["warmup"]["cache_uploads"] == 5
+        # The two acknowledged destinations must not be re-uploaded on retry.
+        assert client.get("/metrics").json()["warmup"]["cache_uploads"] == 3
 
     run(warmup_shapes, run_uvicorn, upload)
-    assert set(uploads) == {
+    assert uploads == [
         "gs://test-bucket/checkpoint",
         "gs://mirror-bucket-a/ckpt",
         "gs://mirror-bucket-b/ckpt",
-    }
+        "gs://mirror-bucket-b/ckpt",
+    ]
+
+
+def test_compilation_is_complete_while_unstaged_publisher_is_still_running(tmp_path):
+    from threading import current_thread
+
+    from torad_tpu.engine.compilation.warmer import BackgroundShapeWarmer
+
+    entered, release = Event(), Event()
+    uploads = []
+
+    def publish(dest, keys):
+        uploads.append((dest, keys, current_thread().name))
+        entered.set()
+        assert release.wait(10)
+        return True
+
+    warmer = BackgroundShapeWarmer(
+        destinations=["primary"], publish_destination_fn=publish, compile_cache_dir=tmp_path,
+        fingerprint={"jax_version": "test"}, static_buffer_params={"global_kv_pages": 42},
+    )
+    report = {"cache_diagnostics": {"cache_hits": 3, "new_compilations": 1}}
+    try:
+        (tmp_path / "new").touch()
+        warmer.warm_essential(lambda: report)
+        warmer.start()
+        assert entered.wait(10)
+        assert warmer.warmup_report() == report
+        status = warmer.status()
+        assert status["stage"] == "publishing" and not status["background_done"]
+        assert status["compilation_complete"] and not status["cache_publication_complete"]
+        assert not warmer.flush_cache_publications(timeout_s=0)
+        release.set()
+        assert warmer.flush_cache_publications()
+        assert uploads == [("primary", ["new"], "torad-tpu-cache-publisher")]
+        pub = warmer.publication_status()
+        assert pub["cache_publication_complete"] and pub["last_publication_timestamp"] > 0
+        assert pub["fingerprint"] == {"jax_version": "test"}
+        assert pub["static_buffer_params"] == {"global_kv_pages": 42}
+        assert pub["cache_hits"] == 3 and pub["new_compilations"] == 1
+    finally:
+        release.set()
+        warmer.stop()
+
+
+@pytest.mark.parametrize("failed", ["primary", "mirror"])
+def test_publish_watermarks_retry_only_unacknowledged_keys_in_priority_order(tmp_path, failed):
+    from torad_tpu.engine.compilation.warmer import BackgroundShapeWarmer
+
+    uploads = []
+    main = get_ident()
+    reject = True
+
+    def publish(dest, keys):
+        assert get_ident() != main
+        uploads.append((dest, keys))
+        if reject and dest == failed:
+            if dest == "primary":
+                raise PermissionError("denied")
+            return False
+        return True
+
+    destinations = ["primary", "mirror"]
+    warmer = BackgroundShapeWarmer(
+        destinations=destinations, publish_destination_fn=publish, compile_cache_dir=tmp_path,
+    )
+    try:
+        (tmp_path / "a").touch()
+        warmer.warm_essential(lambda: None)
+        assert not warmer.flush_cache_publications()
+        status = warmer.publication_status()
+        assert status["compilation_complete"] and not status["cache_publication_complete"]
+        assert status["last_publication_error"] == ("denied" if failed == "primary" else "upload_unacknowledged")
+        assert status["pending_keys_by_destination"] == {d: int(d == failed) for d in destinations}
+        assert status["acknowledged_keys_by_destination"] == {d: int(d != failed) for d in destinations}
+        reject = False
+        (tmp_path / "b").touch()
+        uploads.clear()
+        assert warmer.flush_cache_publications()
+        assert uploads == [(d, ["a", "b"] if d == failed else ["b"]) for d in destinations]
+        assert warmer.flush_cache_publications() and len(uploads) == 2
+        assert warmer.publication_status()["last_publication_error"] is None
+        assert warmer.publication_status()["acknowledged_keys_by_destination"] == dict.fromkeys(destinations, 2)
+    finally:
+        warmer.stop()
+
+
+def test_staged_reports_include_secondary_diagnostics_even_with_no_cache():
+    from torad_tpu.engine.compilation.warmer import BackgroundShapeWarmer
+
+    done = Event()
+
+    def secondary():
+        done.set()
+        return {"cache_diagnostics": {"cache_hits": 4, "new_compilations": 2}}
+
+    warmer = BackgroundShapeWarmer(secondary_fn=secondary)
+    warmer.warm_essential(lambda: {"cache_diagnostics": {"cache_hits": 1, "new_compilations": 3}})
+    assert not warmer.status()["compilation_complete"]
+    warmer.start()
+    assert done.wait(10)
+    warmer.stop()
+    pub = warmer.publication_status()
+    assert pub["compilation_complete"] and pub["cache_publication_complete"]
+    assert pub["cache_hits"] == pub["new_compilations"] == 5

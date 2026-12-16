@@ -29,6 +29,7 @@ from torad_tpu.api.streaming.turns import (
     SSE_KEEPALIVE,
     OutputPoller,
     TurnOutput,
+    clamp_cached_tokens,
     drain_output,
     finish_call,
     record_stream_failure,
@@ -208,7 +209,7 @@ class _ChatCompletion:
         if branch == 0:
             self._first_finish = finish_reason
             self._prompt_tokens = done["prompt_tokens"]
-            self._cached_tokens = int(done.get("cached_tokens", 0))
+            self._cached_tokens = clamp_cached_tokens(self._prompt_tokens, done.get("cached_tokens"))
             await turn.prompt.record_completion(services, output, finish_reason, done)
         content = sanitize_utf8_text_strict("".join(output.content))
         reasoning = sanitize_utf8_text_strict("".join(output.reasoning))

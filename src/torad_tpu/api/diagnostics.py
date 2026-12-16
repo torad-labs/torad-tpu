@@ -178,6 +178,7 @@ def _collect_metrics_snapshot(
     out_metrics["hang_watchdog"] = services.runtime.hang_watchdog.status()
     if services.runtime.background_warmer is not None:
         out_metrics["warmup"] = services.runtime.background_warmer.status()
+        out_metrics["compile_cache_publication"] = services.runtime.background_warmer.publication_status()
     preempt_fn = getattr(services.runtime.scheduler, "preemption_stats", None)
     if callable(preempt_fn):
         out_metrics["live_preemption"] = preempt_fn()
@@ -359,7 +360,11 @@ def register_diagnostics(app: FastAPI, services: ApiServices) -> None:
             "chip0_hbm_gib": round(m_gib, 2),
         }
         if services.runtime.background_warmer is not None:
-            payload["warmup_stage"] = services.runtime.background_warmer.status()["stage"]
+            warmup = services.runtime.background_warmer.status()
+            payload["warmup_stage"] = warmup["stage"]
+            # Compiled programs serve this process; publication only shortens the next boot.
+            payload["compilation_complete"] = warmup["compilation_complete"]
+            payload["cache_publication_complete"] = warmup["cache_publication_complete"]
         if rollout_verdict is not None:
             payload["canary_gate"] = asdict(rollout_verdict)
         if not numerical_healthy and services.runtime.numerical_canary is not None:

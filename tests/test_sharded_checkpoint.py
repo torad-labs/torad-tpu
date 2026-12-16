@@ -703,8 +703,44 @@ def test_gcs_compile_cache_cas_merges_concurrent_boots_with_immutable_blobs(tmp_
     monkeypatch.setattr(checkpoint, "_read_small_object_with_generation", fake_read_gen)
     monkeypatch.setattr(checkpoint, "_write_object", fake_write)
 
-    merged = upload_compile_cache_to_checkpoint(cache_a, prefix, cache_tag=tag)
+    (cache_a / "foreign-key").write_bytes(b"other tag")
+    params = {"global_kv_pages": 1536, "batch_draft_depths": {1: 7, 32: 4}}
+    merged = upload_compile_cache_to_checkpoint(
+        cache_a, prefix, cache_tag=tag, only_keys=["shape-a", "missing", "../unsafe"],
+        static_buffer_params=params,
+    )
     assert set(merged["entry_keys"]) == {"shape-a", "shape-b"}
+    assert merged["uploaded_keys"] == ["shape-a"] and merged["already_present_keys"] == []
+    manifest = json.loads(store[meta_rel][0])
+    assert manifest["static_buffer_params"] == json.loads(json.dumps(params))
+    assert manifest["fingerprint"] == fp
+    assert manifest["published_at"] == merged["published_at"] > 0
+    assert "uploaded_keys" not in manifest
+    generation = store[meta_rel][1]
+    again = upload_compile_cache_to_checkpoint(
+        cache_a, prefix, cache_tag=tag, only_keys=["shape-a"], static_buffer_params=params,
+    )
+    assert again["already_present_keys"] == ["shape-a"] and not again["uploaded_keys"]
+    assert again["published_at"] == merged["published_at"] and store[meta_rel][1] == generation
     # Blob path must be content-addressed by full sha256 (immutable!).
     sha_a = hashlib.sha256(b"exec-a-v1").hexdigest()
     assert f"/{sha_a}/shape-a" in merged["entries"]["shape-a"]["path"]
+
+
+def test_incremental_restore_reports_only_checkpoint_keys(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "one").touch()
+    (source / "two").touch()
+    prefix = str(tmp_path / "store")
+    upload_compile_cache_to_checkpoint(source, prefix, cache_tag="a", only_keys=["one"])
+    second = upload_compile_cache_to_checkpoint(source, prefix, cache_tag="a", only_keys=["one", "two"])
+    assert second["uploaded_keys"] == ["two"] and second["already_present_keys"] == ["one"]
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "unrelated").touch()
+    restored = set()
+    assert maybe_restore_compile_cache_from_checkpoint(
+        prefix, target, cache_tag="a", restored_cache_keys=restored,
+    )
+    assert restored == {"one", "two"}

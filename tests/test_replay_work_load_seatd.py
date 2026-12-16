@@ -629,3 +629,13 @@ def test_spawn_client_omits_default_claude_config_dir_to_preserve_onboarding(mon
     custom_cfg = (tmp_path / "custom_claude_cfg").resolve()
     assert rw._spawn_client("seat-2", tmp_path, "m", "http://127.0.0.1:8118", "high", None, "id-2", "k", tmp_path / "claude", custom_cfg)
     assert captured[-1]["env"]["CLAUDE_CONFIG_DIR"] == str(custom_cfg)  # type: ignore[index]
+
+
+def test_relative_read_path_counts_as_the_assigned_file(tmp_path):
+    work_dir = tmp_path / "work"
+    expected = work_dir / "src" / "pkg" / "loop.py"
+    assert rw._read_targets("src/pkg/loop.py", expected, work_dir)
+    assert rw._read_targets("./src/pkg/../pkg/loop.py", expected, work_dir)
+    assert rw._read_targets(str(expected), expected, work_dir)
+    assert not rw._read_targets("src/pkg/other.py", expected, work_dir)
+    assert not rw._read_targets(None, expected, work_dir)

@@ -143,10 +143,15 @@ def record_stream_failure(call: GenerationCall, item: dict[str, Any] | None) -> 
     )
 
 
+def clamp_cached_tokens(prompt_tokens: int, cached_tokens: int | None) -> int:
+    """Report at most this request's prompt as cached, and never a negative count."""
+    return max(0, min(int(prompt_tokens), int(cached_tokens or 0)))
+
+
 def finish_call(call: GenerationCall, terminal: dict[str, Any]) -> None:
     call.finish(
         prompt_tokens=terminal["prompt_tokens"],
-        cached_tokens=int(terminal.get("cached_tokens", 0)),
+        cached_tokens=clamp_cached_tokens(terminal["prompt_tokens"], terminal.get("cached_tokens")),
         completion_tokens=terminal["completion_tokens"],
         finish_reason=terminal["finish_reason"],
         accounting=terminal.get("request_accounting"),

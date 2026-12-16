@@ -1166,10 +1166,26 @@ def _send_turn_and_wait(
     )
 
 
+def _read_targets(path: object, expected: Path, work_dir: Path | None) -> bool:
+    """Whether a Read tool path names the assigned file.
+
+    Claude Code resolves a relative `file_path` against the seat's working directory, so a
+    relative path that lands on the assigned file is the same successful read as an absolute one.
+    """
+    if not isinstance(path, str) or not path:
+        return False
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        base = work_dir if work_dir is not None else Path.cwd()
+        candidate = base / candidate
+    return os.path.normpath(candidate) == os.path.normpath(expected)
+
+
 def parse_transcript_stats(
     transcript_path: Path, *, after_iso: str, turn_marker: str | None = None,
     expected_attachment: PublicTranscript | None = None,
     expected_read: Path | None = None,
+    work_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Read deduplicated live API usages, unique tool calls, and failed tool results.
 
@@ -1266,7 +1282,7 @@ def parse_transcript_stats(
                         failed_tool_ids.add(tid or f"err_{row_idx}_{blk_idx}")
                     elif tid and tool_names_by_id.get(tid) == "Read" and _extract_content_text(blk.get("content")).strip():
                         path = tool_inputs_by_id.get(tid, {}).get("file_path")
-                        if expected_read is None or (isinstance(path, str) and Path(path) == expected_read):
+                        if expected_read is None or _read_targets(path, expected_read, work_dir):
                             successful_reads.add(tid)
             continue
         if rec_type != "assistant":
@@ -2265,6 +2281,7 @@ def run_replay(args: argparse.Namespace) -> int:
                     turn_marker=marker,
                     expected_attachment=attachments.get(spec.name),
                     expected_read=work_dir / coding_source(spec, 0),
+                    work_dir=work_dir,
                 )
                 tm.completed_reads = usage["completed_reads"]
                 if usage["min_prompt_tokens"] < MIN_INPUT_TOKENS or usage["compact_boundaries"]:
@@ -2352,6 +2369,7 @@ def run_replay(args: argparse.Namespace) -> int:
                     Path(lr.transcript_path), after_iso=storm_start_iso, turn_marker=marker,
                     expected_attachment=send_attachment,
                     expected_read=work_dir / coding_source(spec, turn_seq),
+                    work_dir=work_dir,
                 )
                 tm.completed_reads = usage["completed_reads"]
                 if usage["min_prompt_tokens"] < MIN_INPUT_TOKENS or usage["compact_boundaries"]:

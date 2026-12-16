@@ -21,6 +21,15 @@ if TYPE_CHECKING:
 Program = Callable[..., Any]
 Key = tuple[Any, ...]
 
+# After a warmup wave boundary, a snapshot reader gives live compiles this long to finish.
+_BOUNDARY_TIMEOUT_S = 0.5
+
+
+class CompileFuture(Future[Program]):
+    """The shared outcome of one compilation and how long its owner spent compiling it."""
+
+    compile_ms: float = 0.0
+
 
 class CompileCoordinator:
     """One in-flight compilation per cache and shape; no engine or device state."""
@@ -29,20 +38,51 @@ class CompileCoordinator:
         self._auditor = auditor
         self._condition = Condition()
         self._pending: dict[tuple[int, Key], Future[Program]] = {}
+        # Readers block new compiles. A reader waiting for a wave boundary only blocks new waves,
+        # so live dispatch never waits behind background warmup.
         self._readers = 0
+        self._wave_waiters = 0
+        self._waves = 0
 
     @property
     def busy(self) -> bool:
         return bool(self._pending)
 
     @contextmanager
-    def quiesce(self, timeout_s: float) -> Iterator[bool]:
-        """Prevent new writes while the snapshot reader waits for existing compiles to finish."""
+    def wave(self) -> Iterator[None]:
+        """Admit one whole warmup wave. A reader waiting for a boundary reads before the next wave."""
         with self._condition:
+            self._condition.wait_for(lambda: not self._readers and not self._wave_waiters)
+            self._waves += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._waves -= 1
+                self._condition.notify_all()
+
+    @contextmanager
+    def quiesce(self, timeout_s: float | None = None) -> Iterator[bool]:
+        """Prevent new writes while the snapshot reader waits for existing compiles to finish.
+
+        Without a timeout the reader first waits for the warmup wave in progress, then gives
+        in-flight compiles `_BOUNDARY_TIMEOUT_S`. Yields False if they are still running.
+        """
+        with self._condition:
+            if timeout_s is None:
+                self._wave_waiters += 1
+                try:
+                    self._condition.wait_for(lambda: not self._waves)
+                finally:
+                    self._wave_waiters -= 1
+                    self._condition.notify_all()
+                timeout_s = _BOUNDARY_TIMEOUT_S
             self._readers += 1
         try:
             with self._condition:
-                idle = self._condition.wait_for(lambda: not self._pending, timeout=max(0.0, timeout_s))
+                idle = self._condition.wait_for(
+                    lambda: not self._pending and not self._waves, timeout=max(0.0, timeout_s),
+                )
             yield idle
         finally:
             with self._condition:
@@ -65,7 +105,11 @@ class CompileCoordinator:
         *,
         shape_desc: XLAShapeDescriptor,
     ) -> tuple[Program | Future[Program], bool]:
-        """Lower on the requesting thread. Joiners share the outcome, including cancellation."""
+        """Lower on the requesting thread. Joiners share the outcome, including cancellation.
+
+        Warmup submissions inside an admitted wave never wait for a timed reader: the reader
+        reports a busy cache instead of stranding the rest of the wave.
+        """
         pending_key = (id(cache), key)
         with self._condition:
             while True:
@@ -77,19 +121,20 @@ class CompileCoordinator:
                 current = self._pending.get(pending_key)
                 if current is not None:
                     return current, False
-                if not self._readers:
+                if not self._readers or (executor is not None and self._waves):
                     break
                 self._condition.wait()
-            shared: Future[Program] = Future()
+            shared = CompileFuture()
             self._pending[pending_key] = shared
 
         def compile_program() -> Program:
             start = time.perf_counter()
             program = lowered.compile()
+            shared.compile_ms = (time.perf_counter() - start) * 1000.0
             if self._auditor is not None:
                 # An optional coverage report must not invalidate a usable executable.
                 with suppress(Exception):
-                    self._auditor.mark_warm(shape_desc, compile_ms=(time.perf_counter() - start) * 1000.0)
+                    self._auditor.mark_warm(shape_desc, compile_ms=shared.compile_ms)
             return program
 
         def publish(work: Future[Program]) -> None:

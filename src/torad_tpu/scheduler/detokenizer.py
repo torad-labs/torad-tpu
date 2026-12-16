@@ -106,18 +106,13 @@ class Detokenizer:
         if act.req.state == "terminal":
             return
 
-        if entry.cancelled:
+        if entry.cancelled or entry.error_message is not None:
             act._detok_stopped = True
             act.async_stopped = True
+            # An interrupted turn still reused its matched prefix; account for it.
+            act.req.cached_tokens = max(act.req.cached_tokens, int(act.cached_tokens))
             act.req.decoded_tokens = max(act.emitted_tokens, act.req.decoded_tokens)
-            act.req.finish_once()
-            return
-
-        if entry.error_message is not None:
-            act._detok_stopped = True
-            act.async_stopped = True
-            act.req.decoded_tokens = max(act.emitted_tokens, act.req.decoded_tokens)
-            act.req.finish_once({"error": entry.error_message})
+            act.req.finish_once(None if entry.cancelled else {"error": entry.error_message})
             return
 
         if not act._detok_stopped and entry.token_ids:
@@ -161,7 +156,7 @@ class Detokenizer:
                 "done": True,
                 "finish_reason": final_reason,
                 "prompt_tokens": len(act.req.prompt_tokens),
-                "cached_tokens": act.cached_tokens,
+                "cached_tokens": int(act.cached_tokens),
                 "completion_tokens": act.emitted_tokens,
             }
             if entry.generated_tokens_before_eos is not None:

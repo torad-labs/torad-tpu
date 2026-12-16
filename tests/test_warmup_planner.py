@@ -358,6 +358,95 @@ def test_cancelled_warmup_releases_live_waiters_and_snapshot_barrier(tiny_engine
     assert owner and retried.result()() == "ready"
 
 
+def test_foreground_compile_waves_publish_and_report_cache_diagnostics(tiny_engine, monkeypatch):
+    import jax
+
+    engine = tiny_engine
+    engine.max_context = 16  # one prefill width
+    engine.max_slots = 2  # decode buckets 1 and 2, no coalesced prefill
+    engine.global_kv_pages = 1536
+    engine.global_kv_mode = "int8"
+    engine._init_batch_draft_depths({1: 7, 2: 4})
+    listeners, durations, waves = [], [], []
+    monkeypatch.setattr(jax, "monitoring", SimpleNamespace(
+        register_event_listener=listeners.append, unregister_event_listener=listeners.remove,
+        register_event_duration_secs_listener=durations.append,
+        unregister_event_duration_listener=durations.remove,
+    ))
+
+    def helpers(has_dspark):
+        assert has_dspark
+        for name in ("cache_hits", "cache_misses", "compile_requests_use_cache"):
+            listeners[0]("/jax/compilation_cache/" + name)
+        durations[0]("/jax/core/compile/backend_compile_duration", 0.125)
+        durations[0]("/jax/compilation_cache/cache_retrieval_time_sec", 0.025)
+        waves.append("helpers")
+
+    def wave():
+        # Every program of the announced wave exists, so a snapshot can publish all of it.
+        assert not engine._compiler.busy
+        waves.append("wave")
+
+    monkeypatch.setattr(engine, "_warmup_slot_page_helpers", helpers)
+    # Full-vocab decode and the prefill/commit pair fill the first wave of four, top-p the second.
+    report = engine.warmup_shapes(on_wave_done=wave, max_compile_workers=2)
+    assert waves == ["wave", "wave", "helpers", "wave"]
+    assert not listeners and not durations
+    assert engine._plain_decode_compiled == {}
+    assert report["compiled"] == len(report["shapes"]) == 6
+    assert all(s["compile_ms"] > 0 and not s["in_memory_hit"] for s in report["shapes"])
+    assert {s["shape"]["program_kind"] for s in report["shapes"]} == {"prefill", "prefill_commit", "dspark_decode"}
+    diag = report["cache_diagnostics"]
+    assert diag["cache_hits"] == diag["cache_misses"] == diag["compile_requests_use_cache"] == 1
+    assert diag["backend_compile_s"] == 0.125 and diag["cache_retrieval_s"] == 0.025
+    params = diag["static_buffer_params"]
+    assert (params["batch_draft_depths"][1], params["batch_draft_depths"][2]) == (7, 4)
+    assert params["global_kv_pages"] == 1536 and params["kv_mode"] == "int8" and params["has_dspark"]
+    monkeypatch.setattr(jax, "monitoring", None)
+    again = engine.warmup_shapes(run_dummy_exec=False)
+    assert again["skipped_cached"] == 6
+    assert all(s["in_memory_hit"] and s["compile_ms"] == 0 for s in again["shapes"])
+    assert again["cache_diagnostics"]["new_compilations"] == 0
+
+
+def test_publisher_waits_for_the_whole_wave_without_blocking_live_compiles(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    coordinator = CompileCoordinator()
+    waiting = Event()
+    cond = coordinator._condition
+    wait = cond.wait
+
+    def signal_wait(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(cond, "wait", signal_wait)
+
+    def snapshot():
+        with coordinator.quiesce() as acquired:
+            assert not coordinator.busy
+            return acquired
+
+    def lowered(value):
+        return lambda: SimpleNamespace(compile=lambda: value)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with coordinator.wave():
+            reader = pool.submit(snapshot)
+            assert waiting.wait(10)
+            # A reader waiting for the boundary strands neither the rest of this wave nor live dispatch.
+            warm, owned = coordinator.compile_once({}, ("warm",), lowered(42), pool, shape_desc=None)
+            assert owned and warm.result(timeout=10) == 42
+            live, owned = coordinator.compile_once({}, ("live",), lowered(7), shape_desc=None)
+            assert owned and live.result() == 7
+            assert not reader.done()
+            with coordinator.quiesce(timeout_s=0) as acquired:
+                assert not acquired
+        assert reader.result(timeout=10)
+
+
 def test_live_decode_joins_an_in_flight_compile_while_other_shapes_compile(tiny_engine, monkeypatch):
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
