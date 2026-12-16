@@ -1004,7 +1004,9 @@ def test_scheduler_async_1step_pipelined_dspark_and_on_device_eos_commit_turn(sc
             self.chained_calls += 1
             return self._make_step_outputs(sig.session_ids)
 
-        def commit_dspark_materialized(self, session_ids, anchor_tokens, emitted_tokens, *, b_pad=None):
+        def commit_dspark_materialized(
+            self, session_ids, anchor_tokens, emitted_tokens, *, b_pad=None, submitted_at=None,
+        ):
             if scenario == "failed-commit":
                 committed.extend(anchor_tokens)
                 raise TypeError("commit failed after consuming anchors")

@@ -11,7 +11,7 @@ nibble layout are owned here, below both, and neither side has to import the oth
 from __future__ import annotations
 
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
-from torad_tpu.models.inkling2_small.config import HEAD_DIM
+from torad_tpu.kernels.defaults import HEAD_DIM
 
 V3_PAGE_SIZE: int = BLOCKSPEC_PAGE_SIZE  # 1024
 V3_PACKED_HEAD_DIM: int = HEAD_DIM // 2  # 64 uint8 bytes for 128 INT4 nibbles

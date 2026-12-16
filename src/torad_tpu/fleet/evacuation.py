@@ -55,7 +55,7 @@ def _nonnegative_int(name: str, value: int) -> int:
 
 
 def _ordered_hashes(hashes: tuple[bytes | str, ...]) -> tuple[str, ...]:
-    ordered = {}
+    ordered: dict[str, None] = {}
     for page in hashes:
         if isinstance(page, str):
             try:
@@ -106,13 +106,13 @@ def _pack_pages(
                 session.session_id, session.prompt_tokens, pages, _QOS_WEIGHTS[session.qos_tier] * len(pages),
             ))
 
-    selected_ids = []
-    pushed = {}  # Insertion order is the wire order; membership deduplicates across sessions.
+    selected_ids: list[str] = []
+    pushed: dict[str, None] = {}  # Insertion order is the wire order; membership deduplicates across sessions.
     saved_logical_pages = 0
     while remaining:
         best_index = -1
         best_rank = None
-        best_missing = ()
+        best_missing: tuple[str, ...] = ()
         for index, item in enumerate(remaining):
             missing = tuple(page for page in item.pages if page not in pushed)
             total_pages = len(pushed) + len(missing)
@@ -197,7 +197,9 @@ class SpotPreemptionEvacuatorV3:
                 evacuable.append(candidate)
 
         transfer_budget = max(0.0, self._deadline - max_finish - self._warm_export)
-        evacuate_ids, pages, saved_logical_pages = (), (), 0
+        evacuate_ids: tuple[str, ...] = ()
+        pages: tuple[str, ...] = ()
+        saved_logical_pages = 0
         if peer is not None and capacity != 0 and transfer_budget >= self._page_transfer:
             evacuate_ids, pages, saved_logical_pages = _pack_pages(
                 evacuable, transfer_budget, self._page_transfer, capacity,

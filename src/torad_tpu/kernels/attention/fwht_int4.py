@@ -36,7 +36,7 @@ from torad_tpu.kernels.attention.common import (
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
 from torad_tpu.kernels.quantization.kv_fwht_int4 import dequant_unpack_int4_v3
 from torad_tpu.kernels.quantization.kv_layout import V3_PACKED_HEAD_DIM, V3_PAGE_SIZE
-from torad_tpu.models.inkling2_small.config import HEAD_DIM, REL_EXTENT
+from torad_tpu.kernels.defaults import HEAD_DIM, REL_EXTENT
 
 __all__ = [
     "adaptive_near_int8_far_fwht_int4_v3",

@@ -189,7 +189,7 @@ def register_admin(app: FastAPI, services: ApiServices) -> None:
         ds_guard = getattr(eng, "dspark_speedup_guard", None) if eng is not None else None
         ds_drift = bool(ds_guard.stats().get("global_drift_alert", False)) if ds_guard is not None else False
         total_p = int(getattr(eng, "global_kv_pages", 0) or 0)
-        free_p = eng.capacity().free_pages if hasattr(eng, "capacity") else 0
+        free_p = eng.capacity().free_pages if (eng is not None and hasattr(eng, "capacity")) else 0
         hbm_util = ((total_p - free_p) / total_p) if total_p > 0 else 0.0
         canary_ok = 1.0 if (services.runtime.numerical_canary is None or bool(services.runtime.numerical_canary.healthy)) else 0.0
         rep_id = services.config.replica_id
@@ -228,6 +228,9 @@ def register_admin(app: FastAPI, services: ApiServices) -> None:
             return PlainTextResponse(format_topology_markdown(report))
         return asdict(report)
 
+
+
+def register_model_discovery(app: FastAPI, services: ApiServices) -> None:
     @app.get("/v1/models")
     async def list_models(request: Request):
         auth_err = _check_api_key(request, services.config.api_key)

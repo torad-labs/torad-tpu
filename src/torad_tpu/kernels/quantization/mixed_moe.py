@@ -57,7 +57,7 @@ from torad_tpu.kernels.moe.w4a8_layout import (
     pack_tp4_gu_weights_jax,
     pad_w4a8_scales_to_8,
 )
-from torad_tpu.models.inkling2_small.config import HIDDEN_SIZE
+from torad_tpu.kernels.defaults import HIDDEN_SIZE
 
 
 W3_MSE_CLIP_FACTORS: tuple[float, ...] = (1.0, 0.95, 0.90, 0.85, 0.80, 0.75)
@@ -435,7 +435,6 @@ def quantize_tp4_cold_experts_w3_hadamard_gptq(
 ) -> W3A8TP4ColdExpertWeights:
     """Quantize a bank of `E_cold` TP=4 cold experts `(E_cold, K, I_loc)` / `(E_cold, I_loc, D)` to W3."""
     e_cold, k_dim, i_loc = w_gate.shape
-    d_dim = w_down.shape[-1]
     w_gu_list = []
     w_gu_sc_list = []
     w_dn_list = []

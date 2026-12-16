@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 
 from torad_tpu.kernels.attention.common import LOG2E, NEG_INF, _compute_rel_bias_fast
-from torad_tpu.models.inkling2_small.config import REL_EXTENT
+from torad_tpu.kernels.defaults import REL_EXTENT
 
 
 # ---------------------------------------------------------------------------

@@ -56,7 +56,7 @@ from torad_tpu.kernels.moe.w4a8_pallas import (
     _tp4_situ_from_packed_gu,
 )
 from torad_tpu.kernels.moe.w4a8_reference import situ_activation
-from torad_tpu.models.inkling2_small.config import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
+from torad_tpu.kernels.defaults import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
 
 
 def _tp4_accum_gu_w3a8_streamed(

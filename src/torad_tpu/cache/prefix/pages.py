@@ -268,6 +268,7 @@ class PrefixMatch:
     page_hashes: list[bytes]
     phys_pages: list[int]
     snapshot: Optional[BoundarySnapshot] = None
+    first_diverging_page: Optional[int] = None
 
 
 class V3PagePrefixCache:
@@ -331,6 +332,8 @@ class V3PagePrefixCache:
         # Telemetry counters
         self._hits: int = 0
         self._misses: int = 0
+        self._page0_misses: int = 0
+        self._last_first_diverging_page: Optional[int] = None
         self._pinned_pages: int = 0
         self._evictions: int = 0
         self._stop_or_expired_evictions: int = 0
@@ -655,23 +658,29 @@ class V3PagePrefixCache:
             chain: list[PrefixCacheEntry] = []
             best_len = 0
             expected_parent: Optional[bytes] = None
+            first_div = len(cand_hashes)
             for idx, h in enumerate(cand_hashes):
                 entry = self._entries.get(h)
                 if entry is None or entry.parent_hash != expected_parent:
+                    first_div = idx
                     break
                 chain.append(entry)
                 if entry.snapshot is not None:
                     best_len = idx + 1
                 expected_parent = h
 
+            self._last_first_diverging_page = first_div
             if best_len <= 0:
                 self._misses += 1
+                if first_div == 0 and self._entries:
+                    self._page0_misses += 1
                 return PrefixMatch(
                     matched_tokens=0,
                     matched_pages=0,
                     page_hashes=[],
                     phys_pages=[],
                     snapshot=None,
+                    first_diverging_page=first_div,
                 )
 
             now = float(self._clock())
@@ -704,6 +713,7 @@ class V3PagePrefixCache:
                 page_hashes=matched_hashes,
                 phys_pages=matched_phys,
                 snapshot=boundary_entry.snapshot,
+                first_diverging_page=first_div,
             )
 
     def insert_or_pin_page(
@@ -1279,6 +1289,10 @@ class V3PagePrefixCache:
             return {
                 "hits": self._hits,
                 "misses": self._misses,
+                "page0_misses": self._page0_misses,
+                "last_first_diverging_page": (
+                    -1 if self._last_first_diverging_page is None else self._last_first_diverging_page
+                ),
                 "hit_rate": hit_rate,
                 "cached_pages": cached_pages,
                 "pinned_pages": self._pinned_pages,

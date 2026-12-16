@@ -6,6 +6,8 @@ The host packer, warmup and these programs use the same metadata layout.
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
@@ -240,6 +242,7 @@ def _make_plain_decode_step_fn(
 
     sh = P("tp")
     rep = P()
+    in_specs: tuple[Any, ...]
     if has_dspark:
         def _body_d(
             token_embd, token_embd_norm, output_res_query, output_norm, lm_head_i8, lm_head_sc,

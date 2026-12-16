@@ -15,6 +15,8 @@ from typing import Callable, Mapping, Optional, Sequence
 
 from torad_tpu import format_version_string
 from torad_tpu.config.cache import (
+    AUTO_KV_MIN_BATCH,
+    AUTO_KV_MIN_CONTEXT,
     DEFAULT_COMPACT_SNAPSHOTS,
     DEFAULT_GLOBAL_KV_PAGES,
     DEFAULT_HICACHE_WRITE_THROUGH,
@@ -27,7 +29,11 @@ from torad_tpu.config.cache import (
     clamp_host_kv_gb_to_available_ram,
     resolve_kv_mode,
 )
-from torad_tpu.config.context import DEFAULT_ADVERTISED_CONTEXT
+from torad_tpu.config.context import (
+    DEFAULT_ADVERTISED_CONTEXT,
+    DEFAULT_COMPACTION_HEADROOM,
+    MIN_CONTEXT_FOR_HEADROOM,
+)
 from torad_tpu.config.engine import (
     DEFAULT_MAX_BATCH_SIZE,
     DEFAULT_MAX_CONTEXT,
@@ -131,9 +137,10 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         default=env.get("TORAD_TPU_KV_MODE") or None,
         help=(
             f"Global KV cache precision/layout mode {KV_MODES} or 'auto' "
-            "(env TORAD_TPU_KV_MODE). Omitted: int8, or auto for mixed W3/W4. "
-            "Auto selects k8v4_for (mixed) or hybrid_int4 (other) for long contexts "
-            "and large batches, otherwise int8."
+            f"(env TORAD_TPU_KV_MODE). At batch capacity >= {AUTO_KV_MIN_BATCH} and "
+            f"context >= {AUTO_KV_MIN_CONTEXT}, omitted or auto selects k8v4_for for "
+            "recognized mixed W3/W4 models. For other models at those sizes, omitted "
+            "selects int8 and auto selects hybrid_int4. Below either threshold both select int8."
         ),
     )
     parser.add_argument(
@@ -152,8 +159,10 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         type=int,
         default=env_text(env, "TORAD_TPU_ADVERTISED_CONTEXT") or 0,
         help=(
-            f"Context window advertised on /v1/models (env TORAD_TPU_ADVERTISED_CONTEXT, "
-            f"default 0 = auto {DEFAULT_ADVERTISED_CONTEXT} when --max-context > {DEFAULT_ADVERTISED_CONTEXT})."
+            "Context window advertised on /v1/models (env TORAD_TPU_ADVERTISED_CONTEXT). "
+            f"Default 0 uses --max-context minus {DEFAULT_COMPACTION_HEADROOM} tokens at "
+            f"{MIN_CONTEXT_FOR_HEADROOM} or above, otherwise the full window. "
+            "Positive values are capped at --max-context."
         ),
     )
     parser.add_argument(
@@ -277,7 +286,8 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
         default=defaults.mmproj,
         help=(
             "Optional path, HTTPS URL, or gs:// URI to Inkling2v mmproj .gguf vision weights "
-            "(env TORAD_MMPROJ_PATH; auto-resolves default R2 mmproj unless --no-mmproj is set)."
+            "(env TORAD_MMPROJ_PATH). Without an override, use the checkpoint projector "
+            "if available, then the default hosted projector. --no-mmproj disables loading."
         ),
     )
     parser.add_argument(

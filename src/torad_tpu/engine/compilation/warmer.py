@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Callable, TypedDict
 
 _LOG = logging.getLogger(__name__)
 
@@ -17,6 +17,17 @@ def _is_compile_cache_entry(rel: Path) -> bool:
         rel.name.endswith(("-atime", ".lock"))
         or any(part.startswith(".") for part in rel.parts)
     )
+
+
+class WarmupStatus(TypedDict):
+    stage: str
+    essential_elapsed_s: float | None
+    background_elapsed_s: float | None
+    background_done: bool
+    error: str | None
+    cache_uploads: int
+    cache_entries_before: int | None
+    cache_entries_after: int | None
 
 
 class BackgroundShapeWarmer:
@@ -31,7 +42,7 @@ class BackgroundShapeWarmer:
     def __init__(
         self,
         *,
-        secondary_fn: Callable[[], None] | None = None,
+        secondary_fn: Callable[[], object] | None = None,
         compile_cache_dir: Path | None = None,
         on_cache_dirty_fn: Callable[[], int | None] | None = None,
         clock_fn: Callable[[], float] = time.perf_counter,
@@ -47,10 +58,10 @@ class BackgroundShapeWarmer:
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._stopping = threading.Event()
-        self._thread = None
+        self._thread: threading.Thread | None = None
         self._entries = self._cache_entries()
         entry_count = len(self._entries) if self._entries is not None else None
-        self._status = {
+        self._status: WarmupStatus = {
             "stage": "idle",
             "essential_elapsed_s": None,
             "background_elapsed_s": None,
@@ -77,7 +88,7 @@ class BackgroundShapeWarmer:
             essential_fn()
         except Exception as exc:
             with self._lock:
-                self._status.update(stage="failed", error=str(exc), background_done=True)
+                self._status.update({"stage": "failed", "error": str(exc), "background_done": True})
             raise
         finally:
             with self._lock:
@@ -94,7 +105,9 @@ class BackgroundShapeWarmer:
                   or self._status["essential_elapsed_s"] is None):
                 raise RuntimeError("Essential warmup must finish before starting the worker")
             if self._secondary_fn is None:
-                self._status.update(stage="complete", background_elapsed_s=0.0, background_done=True)
+                self._status.update({
+                    "stage": "complete", "background_elapsed_s": 0.0, "background_done": True,
+                })
             else:
                 self._status["stage"] = "ready_background_warming"
             self._thread = threading.Thread(
@@ -102,14 +115,14 @@ class BackgroundShapeWarmer:
             )
             self._thread.start()
 
-    def status(self) -> dict[str, Any]:
+    def status(self) -> WarmupStatus:
         with self._lock:
             return self._status.copy()
 
-    def stop(self, timeout_s: float = 1.0) -> None:
-        """Do not start another tier; wait at most timeout_s for work already running.
+    def stop(self, timeout_s: float | None = None) -> None:
+        """Join before the engine and cache lock are released. XLA cannot be interrupted.
 
-        XLA compilation itself cannot be interrupted here.
+        A caller supplying a timeout retains ownership until it joins again.
         """
         with self._lock:
             self._stopping.set()
@@ -181,9 +194,9 @@ class BackgroundShapeWarmer:
         # Keep any new executables even if a later shape failed to compile.
         self._sync_cache_if_dirty()
         with self._lock:
-            self._status.update(
-                stage="complete" if error is None else "failed",
-                background_elapsed_s=elapsed,
-                background_done=True,
-                error=error,
-            )
+            self._status.update({
+                "stage": "complete" if error is None else "failed",
+                "background_elapsed_s": elapsed,
+                "background_done": True,
+                "error": error,
+            })

@@ -14,7 +14,7 @@ from torad_tpu.engine.pipeline import (
     AsyncDecodePipelineController,
     InFlightDecodeHandle,
 )
-from torad_tpu.scheduler.admission import partition_batch_by_sampling_regime_v3
+from torad_tpu.scheduler.decode import sampling_partitions
 from torad_tpu.scheduler.fairness import BatchAwareDraftControllerV3
 from torad_tpu.scheduler.requests import PackedDecodeStepMeta, _ActiveDecode
 
@@ -28,6 +28,12 @@ class DecodeGroup:
     inputs: list[int]
     sampling: dict[str, Any]
     speculative: bool
+    budgeted_bucket: int | None = None
+
+    def draft_options(self) -> dict[str, Any]:
+        if self.budgeted_bucket is None:
+            return self.sampling
+        return dict(self.sampling, budgeted_bucket=self.budgeted_bucket)
 
 
 @dataclass(slots=True)
@@ -68,38 +74,46 @@ class DecodeDispatcher:
         longest = max((len(sessions[sid].token_ids) for sid in session_ids if sid in sessions), default=1)
         return self.drafts.select(len(session_ids), max(1, longest)) == 0
 
+    def select_drafting(
+        self, draft: PackedDecodeStepMeta, plain: PackedDecodeStepMeta,
+    ) -> tuple[PackedDecodeStepMeta, PackedDecodeStepMeta]:
+        """Choose logical widths before reserving pages, including a draft-off decision."""
+        if not self._draft_disabled(draft.session_ids):
+            return draft, plain
+        return PackedDecodeStepMeta.empty(), PackedDecodeStepMeta(
+            acts=plain.acts + draft.acts,
+            session_ids=plain.session_ids + draft.session_ids,
+            input_tokens=plain.input_tokens + draft.input_tokens,
+            temperatures=plain.temperatures + draft.temperatures,
+            top_ps=plain.top_ps + draft.top_ps,
+            has_stochastic=plain.has_stochastic or draft.has_stochastic,
+        )
+
     def groups(self, draft: PackedDecodeStepMeta, plain: PackedDecodeStepMeta) -> list[DecodeGroup]:
         groups = []
-        if self._draft_disabled(draft.session_ids):
-            plain = PackedDecodeStepMeta(
-                acts=plain.acts + draft.acts,
-                session_ids=plain.session_ids + draft.session_ids,
-                input_tokens=plain.input_tokens + draft.input_tokens,
-                temperatures=plain.temperatures + draft.temperatures,
-                top_ps=plain.top_ps + draft.top_ps,
-                has_stochastic=plain.has_stochastic or draft.has_stochastic,
-            )
-        elif draft.acts:
-            for group in partition_batch_by_sampling_regime_v3(draft.acts).groups:
-                acts = group.items
-                greedy = group.stochastic_mode == "greedy"
+        for meta, speculative in ((draft, True), (plain, False)):
+            if not meta.acts:
+                continue
+            for group in meta.partitions or sampling_partitions(meta):
+                greedy = group.mode == "greedy"
+                acts = [meta.acts[i] for i in group.indices]
                 groups.append(DecodeGroup(
-                    acts, [a.session_id for a in acts], [a.next_input_token for a in acts],
-                    _sampling(acts, None if greedy else list(group.temperatures), None if greedy else list(group.top_ps)),
-                    speculative=True,
+                    acts,
+                    [meta.session_ids[i] for i in group.indices],
+                    [meta.input_tokens[i] for i in group.indices],
+                    _sampling(acts, None if greedy else [meta.temperatures[i] for i in group.indices],
+                              None if greedy else [meta.top_ps[i] for i in group.indices]),
+                    speculative=speculative, budgeted_bucket=group.bucket,
                 ))
-        if plain.acts:
-            groups.append(DecodeGroup(
-                plain.acts, plain.session_ids, plain.input_tokens,
-                _sampling(plain.acts, plain.temperatures, plain.top_ps), speculative=False,
-            ))
         return groups
 
     def synchronous(self, group: DecodeGroup) -> DecodedBatch:
         # Non-pipelined engines expose no submit signature. Ask the same warm-bucket
         # selector used for page budgeting when the backend provides one.
         resolve = getattr(self.engine, "resolve_warm_decode_bucket", None)
-        if resolve is None:
+        if group.budgeted_bucket is not None:
+            padded = group.budgeted_bucket
+        elif resolve is None:
             padded = decode_batch_bucket(len(group.acts))
         else:
             mode = decode_sampling_mode(
@@ -112,13 +126,15 @@ class DecodeDispatcher:
 
         draft_for_batch = getattr(self.engine, "draft_k_for_batch", None)
         depth = draft_for_batch(padded) if draft_for_batch is not None else self.engine.draft_depth
-        tokens = self.engine.decode_step_dspark(group.session_ids, group.inputs, **group.sampling)
+        tokens = self.engine.decode_step_dspark(group.session_ids, group.inputs, **group.draft_options())
         adaptive = getattr(self.engine, "uses_adaptive_verify", None)
         enabled = adaptive() if adaptive is not None else getattr(self.engine, "enable_adaptive_verify", False)
         return DecodedBatch(group.acts, tokens, padded, max(1, int(depth)), bool(enabled))
 
     def submit(self, group: DecodeGroup, *, preallocate_lookahead: bool = True) -> InFlightDecodeHandle:
-        sampling = group.sampling if preallocate_lookahead else dict(group.sampling, preallocate_lookahead=False)
+        sampling = group.draft_options() if group.speculative else group.sampling
+        if not preallocate_lookahead:
+            sampling = dict(sampling, preallocate_lookahead=False)
         if group.speculative:
             sig, emitted, accepts, meta = self.engine.submit_dspark_step(
                 group.session_ids, group.inputs, **sampling,
@@ -161,6 +177,7 @@ class DecodeDispatcher:
         if sig.mode == "dspark":
             self.engine.commit_dspark_materialized(
                 sig.session_ids, result.input_tokens, result.emitted_tokens, b_pad=sig.b_pad,
+                submitted_at=current.submitted_at,
             )
             return DecodedBatch(acts, result.emitted_tokens, sig.b_pad, sig.verify_q - 1, sig.use_adaptive)
         self.engine.commit_plain_materialized(sig.session_ids, result.input_tokens, result.emitted_tokens)

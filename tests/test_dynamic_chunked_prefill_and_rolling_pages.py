@@ -56,14 +56,15 @@ class TestQuadraticDynamicChunkSizing:
             (0, 1, 2048),
             (16_384, 16, 2048),
             (32_767, 16, 2048),
-            (32_768, 1, 1024),
-            (65_536, 12, 1024),
+            (32_768, 1, 2048),
+            (65_536, 12, 2048),
             (98_303, 16, 1024),
-            (98_304, 1, 512),
+            (98_304, 1, 2048),
+            (98_304, 8, 1024),
             (150_000, 16, 512),
             (196_607, 16, 512),
-            (196_608, 1, 512),
-            (196_608, 4, 512),
+            (196_608, 1, 2048),
+            (196_608, 4, 2048),
             (250_000, 12, 512),
             (196_608, 13, 256),
             (250_000, 16, 256),
@@ -205,7 +206,8 @@ class TestStormGuardDynamicChunkingAndToolLane:
             (10_000, 16, 2048),
             (64_000, 16, 1024),
             (150_000, 16, 512),
-            (250_000, 4, 512),
+            (250_000, 4, 2048),
+            (250_000, 8, 512),
             (250_000, 16, 256),
         ):
             sel = choose_prefill_pass_indices(
@@ -427,15 +429,24 @@ class TestDynamicRaggedPrefillPacking:
         assert active_batch.session_slices[0].completes_prompt is False
         assert active_batch.segment_causal_mask.shape == (256, 256)
 
-        # Low concurrency (B=4) at L=250K allows 512
+        # Low concurrency (B=4) at L=250K keeps full 2048 budget; moderate (B=8) clamps to 512
         low_b_batch = pack_ragged_prefill_chunks_v3(
             [deep_req],
             has_active_decode=True,
             active_decode_count=4,
             allow_chunk_truncation=True,
         )
-        assert low_b_batch.padded_chunk == 512
-        assert low_b_batch.n_valid_total == 512
+        assert low_b_batch.padded_chunk == 1024
+        assert low_b_batch.n_valid_total == 1024
+
+        mod_b_batch = pack_ragged_prefill_chunks_v3(
+            [deep_req],
+            has_active_decode=True,
+            active_decode_count=8,
+            allow_chunk_truncation=True,
+        )
+        assert mod_b_batch.padded_chunk == 512
+        assert mod_b_batch.n_valid_total == 512
 
 
 # ---------------------------------------------------------------------------

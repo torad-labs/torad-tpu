@@ -138,7 +138,9 @@ class ThinkingBlockSignatureCodecV3:
         if block.get("type") != "thinking":
             raise ValueError("expected a thinking block")
         result = deepcopy(dict(block))
-        result["signature"] = self.sign_thinking(result.get("thinking"), model_id=model_id, block_index=block_index)
+        result["signature"] = self.sign_thinking(
+            str(result.get("thinking") or ""), model_id=model_id, block_index=block_index
+        )
         return result
 
     def audit_messages_thinking_blocks(

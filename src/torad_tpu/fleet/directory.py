@@ -140,7 +140,7 @@ class ReplicaKVDigestV3:
         minimum = _bits_per_page(fpr, num_hashes)
         capacity = math.floor(raw_limit * 8 / minimum)
         truncated = False
-        pages = set()
+        pages: set[bytes] = set()
         for page_hash in page_hashes:
             raw = _page_bytes(page_hash)
             if raw not in pages and len(pages) >= capacity:

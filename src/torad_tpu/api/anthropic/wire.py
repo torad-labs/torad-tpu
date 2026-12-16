@@ -106,7 +106,16 @@ class AnthropicStreamEncoder:
     def _tool_use(tool_id: Any, name: Any) -> dict[str, Any]:
         return {"type": "tool_use", "id": _tool_use_id(tool_id), "name": name, "input": {}}
 
-    def message_start(self) -> bytes:
+    @staticmethod
+    def ping() -> bytes:
+        return _sse_event("ping", {"type": "ping"})
+
+    def message_start(self, *, usage: dict[str, Any] | None = None) -> bytes:
+        start_usage = (
+            {**usage, "output_tokens": 0}
+            if usage is not None
+            else {"input_tokens": self._input_tokens, "output_tokens": 0}
+        )
         return _sse_event(
             "message_start",
             {
@@ -119,7 +128,7 @@ class AnthropicStreamEncoder:
                     "content": [],
                     "stop_reason": None,
                     "stop_sequence": None,
-                    "usage": {"input_tokens": self._input_tokens, "output_tokens": 0},
+                    "usage": start_usage,
                 },
             },
         )
@@ -248,16 +257,28 @@ class AnthropicStreamEncoder:
             )
             yield self._stop(self._index)
 
-    def message_end(self, finish_reason: str, matched_stop: str | None, output_tokens: int) -> Iterator[bytes]:
+    def message_end(
+        self,
+        finish_reason: str,
+        matched_stop: str | None,
+        output_tokens: int,
+        *,
+        usage: dict[str, Any] | None = None,
+    ) -> Iterator[bytes]:
         closing = self.close_open()
         if closing:
             yield closing
+        delta_usage = (
+            {**usage, "output_tokens": output_tokens}
+            if usage is not None
+            else {"output_tokens": output_tokens}
+        )
         yield _sse_event(
             "message_delta",
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason_for(finish_reason, matched_stop), "stop_sequence": matched_stop},
-                "usage": {"output_tokens": output_tokens},
+                "usage": delta_usage,
             },
         )
         yield _sse_event("message_stop", {"type": "message_stop"})

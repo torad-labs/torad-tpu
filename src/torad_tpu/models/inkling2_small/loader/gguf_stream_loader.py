@@ -25,7 +25,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import http.client
 import json
-import math
 from pathlib import Path
 import ssl
 import struct
@@ -58,13 +57,11 @@ from torad_tpu.kernels.primitives.fused import (
 )
 from torad_tpu.models.inkling2_small.loader.ggml_dequant import (
     GGMLType,
-    GGML_TYPE_INFO,
     _Q3_K_DTYPE,
     _Q4_K_DTYPE,
     _Q5_K_DTYPE,
     _Q6_K_DTYPE,
     dequantize_tensor,
-    ggml_row_nbytes,
     ggml_tensor_nbytes,
 )
 from torad_tpu.kernels.moe.placement import (
@@ -1646,7 +1643,6 @@ def load_tuned_dspark_v3(
     index = parse_gguf_index(str(local_path))
     md = index.metadata
     n_layers = int(md.get("dflash.block_count", 5))
-    hidden = int(md.get("dflash.embedding_length", 4608))
     inter = int(md.get("dflash.feed_forward_length", 18432))
     rank = int(md.get("dflash.dspark.markov_rank", 256))
     vocab = int(md.get("dflash.vocab_size", 201024))

@@ -137,7 +137,7 @@ def _parse_batch(
         raise ValueError("batch payload must be a JSONL string")
     if len(text.encode("utf-8")) > max_bytes:
         raise ValueError(f"batch payload exceeds {max_bytes} bytes")
-    items = []
+    items: list[tuple[str, str, str, int]] = []
     seen: set[str] = set()
     for line_number, line in enumerate(text.split("\n"), start=1):
         if not line.strip():

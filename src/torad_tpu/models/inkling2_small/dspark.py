@@ -87,6 +87,8 @@ def _dspark_commit_core(
     write_page_offs: jax.Array,
     *,
     rope_freq_base: float,
+    commit_global: jax.Array | bool = True,
+    commit_local: jax.Array | bool = True,
 ) -> DSparkSlotKVStateV3:
     """Per-chip DSpark split KV commit (1024 SWA ring + full-context paged INT8 Layer 2) + `last_f_rnn`."""
     bsz, n_t, _, _ = taps.shape
@@ -94,98 +96,170 @@ def _dspark_commit_core(
     swa_ctx = dkv.k_ctx_swa.shape[3]
     b_idx = jnp.arange(bsz, dtype=jnp.int32)
 
-    # Local layers (0, 1, 3, 4): 1024-slot ring
-    slot_pos_swa = positions % swa_ctx  # (B, N_tok)
-    k_ctx_swa = dkv.k_ctx_swa
-    v_ctx_swa = dkv.v_ctx_swa
-    ctx_pos_swa = dkv.ctx_pos_swa
-    k_pages_glob = dkv.k_pages_glob
-    v_pages_glob = dkv.v_pages_glob
-    k_scales_glob = dkv.k_scales_glob
-    v_scales_glob = dkv.v_scales_glob
-
-    s_2d = slot_ids[:, None]
-    valid_swa = dspark_swa_ring_valid_mask(valid_mask, ring_size=swa_ctx)
-    pos_swa_safe = jnp.where(valid_swa, slot_pos_swa, jnp.int32(swa_ctx))
-    ctx_pos_swa = ctx_pos_swa.at[s_2d, pos_swa_safe].set(positions, mode="drop")
-
-    # Single MXU BF16->FP32 matmul over all 5 DSpark layers
     taps_bf16 = taps if taps.dtype == jnp.bfloat16 else taps.astype(jnp.bfloat16)  # (B, N_tok, 8, D)
-    all_mixed = jnp.einsum(
-        "lt,bntd->lbnd",
-        dw.fuse_alpha[:5].astype(jnp.bfloat16),
-        taps_bf16,
-        preferred_element_type=jnp.float32,
-    )
+    s_2d = slot_ids[:, None]
     s_idx = slot_ids[:, None, None]                         # (B, 1, 1)
     h2_idx = jnp.arange(2, dtype=jnp.int32)[None, :, None]  # (1, 2, 1)
-    p_idx_swa = pos_swa_safe[:, None, :]                    # (B, 1, N_tok)
-    for il in range(5):
-        ctx_h = _rms_norm(all_mixed[il], dw.dflare_norm[il], RMS_NORM_EPS)  # (B, N_tok, D)
-        # Fused Pallas W8A8 KV context projection: [w_k_ctx(256), w_v_ctx(256)] -> 512
-        kv_c = w8a8_dense_pallas_v3(ctx_h, dw.w_kv_ctx_i8, dw.w_kv_ctx_sc, layer_idx=il)
-        k_c = kv_c[..., 0:256].reshape(bsz, n_t, 2, HEAD_DIM)
-        v_c = kv_c[..., 256:512].reshape(bsz, n_t, 2, HEAD_DIM)
-        k_c = dspark_rms_rope_v3(k_c, dw.k_ctx_norm[il], positions, freq_base=rope_freq_base, eps=RMS_NORM_EPS)
-        if il in _DSPARK_LOCAL_IDX:
-            swa_i = _DSPARK_LOCAL_IDX[il]
+
+    def _run_global_commit(_):
+        glob_mixed = jnp.einsum(
+            "t,bntd->bnd",
+            dw.fuse_alpha[2].astype(jnp.bfloat16),
+            taps_bf16,
+            preferred_element_type=jnp.float32,
+        )
+        ctx_h_g = _rms_norm(glob_mixed, dw.dflare_norm[2], RMS_NORM_EPS)  # (B, N_tok, D)
+        kv_c_g = w8a8_dense_pallas_v3(ctx_h_g, dw.w_kv_ctx_i8, dw.w_kv_ctx_sc, layer_idx=2)
+        k_c_g = kv_c_g[..., 0:256].reshape(bsz, n_t, 2, HEAD_DIM)
+        v_c_g = kv_c_g[..., 256:512].reshape(bsz, n_t, 2, HEAD_DIM)
+        k_c_g = dspark_rms_rope_v3(k_c_g, dw.k_ctx_norm[2], positions, freq_base=rope_freq_base, eps=RMS_NORM_EPS)
+        gkq, gksc, gvq, gvsc = quantize_kv_tokens(k_c_g, v_c_g, dtype=jnp.int8)
+        gksc = jnp.where(jnp.isfinite(gksc), gksc, jnp.zeros_like(gksc))
+        gvsc = jnp.where(jnp.isfinite(gvsc), gvsc, jnp.zeros_like(gvsc))
+        gkq_5 = gkq[None, ...]
+        gvq_5 = gvq[None, ...]
+        gksc_5 = gksc[None, ...]
+        gvsc_5 = gvsc[None, ...]
+        if n_tok <= 256:
+            return update_global_kv_pages_v3(
+                dkv.k_pages_glob,
+                dkv.v_pages_glob,
+                dkv.k_scales_glob,
+                dkv.v_scales_glob,
+                gkq_5,
+                gvq_5,
+                write_phys_pages,
+                write_page_offs,
+                valid_mask,
+                k_new_sc=gksc_5,
+                v_new_sc=gvsc_5,
+            )
+        return scatter_global_kv_masked(
+            dkv.k_pages_glob,
+            dkv.v_pages_glob,
+            dkv.k_scales_glob,
+            dkv.v_scales_glob,
+            gkq_5,
+            gvq_5,
+            gksc_5,
+            gvsc_5,
+            write_phys_pages,
+            write_page_offs,
+            valid_mask,
+        )
+
+    if isinstance(commit_global, (bool, int)):
+        if commit_global:
+            k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = _run_global_commit(None)
+        else:
+            k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = (
+                dkv.k_pages_glob,
+                dkv.v_pages_glob,
+                dkv.k_scales_glob,
+                dkv.v_scales_glob,
+            )
+    else:
+        k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = jax.lax.cond(
+            jnp.asarray(commit_global, dtype=jnp.bool_),
+            _run_global_commit,
+            lambda _: (dkv.k_pages_glob, dkv.v_pages_glob, dkv.k_scales_glob, dkv.v_scales_glob),
+            None,
+        )
+
+    def _run_local_commit(_):
+        k_swa = dkv.k_ctx_swa
+        v_swa = dkv.v_ctx_swa
+        c_pos = dkv.ctx_pos_swa
+        f_rnn = dkv.last_f_rnn
+        # Local layers (0, 1, 3, 4): 1024-slot ring. When a prefill chunk exceeds `swa_ctx`,
+        # slice to the trailing `swa_ctx` valid tokens BEFORE fuse_alpha/norm/W8A8/RoPE.
+        if n_t > swa_ctx:
+            q_iota = jnp.arange(n_t, dtype=jnp.int32)[None, :]
+            last_valid_swa = jnp.max(jnp.where(valid_mask, q_iota, jnp.int32(-1)), axis=1)  # (B,)
+            win_start = jnp.clip(last_valid_swa + 1 - swa_ctx, 0, n_t - swa_ctx)            # (B,)
+            if bsz == 1:
+                ws0 = win_start[0]
+                taps_swa = jax.lax.dynamic_slice_in_dim(taps_bf16, ws0, swa_ctx, axis=1)
+                pos_swa = jax.lax.dynamic_slice_in_dim(positions, ws0, swa_ctx, axis=1)
+                valid_swa = jax.lax.dynamic_slice_in_dim(valid_mask, ws0, swa_ctx, axis=1)
+            else:
+                taps_swa = jax.vmap(
+                    lambda a, ws: jax.lax.dynamic_slice_in_dim(a, ws, swa_ctx, axis=0),
+                    in_axes=(0, 0),
+                )(taps_bf16, win_start)
+                pos_swa = jax.vmap(
+                    lambda a, ws: jax.lax.dynamic_slice_in_dim(a, ws, swa_ctx, axis=0),
+                    in_axes=(0, 0),
+                )(positions, win_start)
+                valid_swa = jax.vmap(
+                    lambda a, ws: jax.lax.dynamic_slice_in_dim(a, ws, swa_ctx, axis=0),
+                    in_axes=(0, 0),
+                )(valid_mask, win_start)
+            n_t_swa = swa_ctx
+        else:
+            taps_swa = taps_bf16
+            pos_swa = positions
+            valid_swa = dspark_swa_ring_valid_mask(valid_mask, ring_size=swa_ctx)
+            n_t_swa = n_t
+
+        slot_pos_swa = pos_swa % swa_ctx  # (B, n_t_swa)
+        pos_swa_safe = jnp.where(valid_swa, slot_pos_swa, jnp.int32(swa_ctx))
+        c_pos = c_pos.at[s_2d, pos_swa_safe].set(pos_swa, mode="drop")
+
+        local_idx = jnp.asarray((0, 1, 3, 4), dtype=jnp.int32)
+        local_mixed = jnp.einsum(
+            "lt,bntd->lbnd",
+            dw.fuse_alpha[local_idx].astype(jnp.bfloat16),
+            taps_swa,
+            preferred_element_type=jnp.float32,
+        )
+        p_idx_swa = pos_swa_safe[:, None, :]  # (B, 1, n_t_swa)
+        for il, swa_i in _DSPARK_LOCAL_IDX.items():
+            ctx_h = _rms_norm(local_mixed[swa_i], dw.dflare_norm[il], RMS_NORM_EPS)  # (B, n_t_swa, D)
+            kv_c = w8a8_dense_pallas_v3(ctx_h, dw.w_kv_ctx_i8, dw.w_kv_ctx_sc, layer_idx=il)
+            k_c = kv_c[..., 0:256].reshape(bsz, n_t_swa, 2, HEAD_DIM)
+            v_c = kv_c[..., 256:512].reshape(bsz, n_t_swa, 2, HEAD_DIM)
+            k_c = dspark_rms_rope_v3(k_c, dw.k_ctx_norm[il], pos_swa, freq_base=rope_freq_base, eps=RMS_NORM_EPS)
             kc_t = k_c.transpose(0, 2, 1, 3)
             vc_t = v_c.transpose(0, 2, 1, 3)
-            k_ctx_swa = k_ctx_swa.at[swa_i, s_idx, h2_idx, p_idx_swa].set(kc_t, mode="drop")
-            v_ctx_swa = v_ctx_swa.at[swa_i, s_idx, h2_idx, p_idx_swa].set(vc_t, mode="drop")
-        else:
-            gkq, gksc, gvq, gvsc = quantize_kv_tokens(k_c, v_c, dtype=jnp.int8)
-            gksc = jnp.where(jnp.isfinite(gksc), gksc, jnp.zeros_like(gksc))
-            gvsc = jnp.where(jnp.isfinite(gvsc), gvsc, jnp.zeros_like(gvsc))
-            gkq_5 = gkq[None, ...]
-            gvq_5 = gvq[None, ...]
-            gksc_5 = gksc[None, ...]
-            gvsc_5 = gvsc[None, ...]
-            if n_tok <= 256:
-                k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = update_global_kv_pages_v3(
-                    k_pages_glob,
-                    v_pages_glob,
-                    k_scales_glob,
-                    v_scales_glob,
-                    gkq_5,
-                    gvq_5,
-                    write_phys_pages,
-                    write_page_offs,
-                    valid_mask,
-                    k_new_sc=gksc_5,
-                    v_new_sc=gvsc_5,
-                )
-            else:
-                k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = scatter_global_kv_masked(
-                    k_pages_glob,
-                    v_pages_glob,
-                    k_scales_glob,
-                    v_scales_glob,
-                    gkq_5,
-                    gvq_5,
-                    gksc_5,
-                    gvsc_5,
-                    write_phys_pages,
-                    write_page_offs,
-                    valid_mask,
-                )
+            k_swa = k_swa.at[swa_i, s_idx, h2_idx, p_idx_swa].set(kc_t, mode="drop")
+            v_swa = v_swa.at[swa_i, s_idx, h2_idx, p_idx_swa].set(vc_t, mode="drop")
 
-    # Update per-slot `last_f_rnn` ONLY on the single last valid position (up to 2048x less work on prefill!)
-    any_valid = jnp.any(valid_mask, axis=1)                        # (B,)
-    last_pos_idx = jnp.max(
-        jnp.where(valid_mask, jnp.arange(n_t, dtype=jnp.int32)[None, :], jnp.int32(0)),
-        axis=1,
-    )
-    last_taps = taps_bf16[b_idx, last_pos_idx]                     # (B, 8, D) bf16
-    last_mix = jnp.einsum(
-        "t,btd->bd",
-        dw.fuse_alpha[5].astype(jnp.bfloat16),
-        last_taps,
-        preferred_element_type=jnp.float32,
-    )
-    new_f_rnn = _rms_norm(last_mix, dw.dspark_norm, RMS_NORM_EPS)  # (B, D) bf16
-    safe_sids = jnp.where(any_valid, slot_ids, jnp.int32(dkv.last_f_rnn.shape[0]))
-    last_f_rnn = dkv.last_f_rnn.at[safe_sids].set(new_f_rnn, mode="drop")
+        # Update per-slot `last_f_rnn` ONLY on the single last valid position.
+        any_valid = jnp.any(valid_mask, axis=1)                        # (B,)
+        last_pos_idx = jnp.max(
+            jnp.where(valid_mask, jnp.arange(n_t, dtype=jnp.int32)[None, :], jnp.int32(0)),
+            axis=1,
+        )
+        last_taps = taps_bf16[b_idx, last_pos_idx]                     # (B, 8, D) bf16
+        last_mix = jnp.einsum(
+            "t,btd->bd",
+            dw.fuse_alpha[5].astype(jnp.bfloat16),
+            last_taps,
+            preferred_element_type=jnp.float32,
+        )
+        new_f_rnn = _rms_norm(last_mix, dw.dspark_norm, RMS_NORM_EPS)  # (B, D) bf16
+        safe_sids = jnp.where(any_valid, slot_ids, jnp.int32(f_rnn.shape[0]))
+        f_rnn = f_rnn.at[safe_sids].set(new_f_rnn, mode="drop")
+        return k_swa, v_swa, c_pos, f_rnn
+
+    if isinstance(commit_local, (bool, int)):
+        if commit_local:
+            k_ctx_swa, v_ctx_swa, ctx_pos_swa, last_f_rnn = _run_local_commit(None)
+        else:
+            k_ctx_swa, v_ctx_swa, ctx_pos_swa, last_f_rnn = (
+                dkv.k_ctx_swa,
+                dkv.v_ctx_swa,
+                dkv.ctx_pos_swa,
+                dkv.last_f_rnn,
+            )
+    else:
+        k_ctx_swa, v_ctx_swa, ctx_pos_swa, last_f_rnn = jax.lax.cond(
+            jnp.asarray(commit_local, dtype=jnp.bool_),
+            _run_local_commit,
+            lambda _: (dkv.k_ctx_swa, dkv.v_ctx_swa, dkv.ctx_pos_swa, dkv.last_f_rnn),
+            None,
+        )
 
     return DSparkSlotKVStateV3(
         k_ctx_swa=k_ctx_swa,
@@ -202,7 +276,10 @@ def _dspark_commit_core(
 def _make_dspark_commit_fn(mesh: Mesh, *, rope_freq_base: float):
     """Commit target hidden-state taps `(B, N_tok, 8, D)` into DSpark's 5-layer KV cache & `last_f_rnn`."""
 
-    def _body(dw, dkv, taps, positions, slot_ids, valid_mask, write_phys_pages, write_page_offs):
+    def _body(
+        dw, dkv, taps, positions, slot_ids, valid_mask, write_phys_pages, write_page_offs,
+        commit_global, commit_local,
+    ):
         dw = jax.tree.map(lambda a: a[0], dw)
         dkv = jax.tree.map(lambda a: a[0], dkv)
         new_dkv = _dspark_commit_core(
@@ -215,13 +292,15 @@ def _make_dspark_commit_fn(mesh: Mesh, *, rope_freq_base: float):
             write_phys_pages,
             write_page_offs,
             rope_freq_base=rope_freq_base,
+            commit_global=commit_global,
+            commit_local=commit_local,
         )
         return jax.tree.map(lambda a: a[None, ...], new_dkv)
 
     return jax.jit(
         jax.shard_map(
             _body, mesh=mesh,
-            in_specs=(P("tp"), P("tp"), P(), P(), P(), P(), P(), P()),
+            in_specs=(P("tp"), P("tp"), P(), P(), P(), P(), P(), P(), P(), P()),
             out_specs=P("tp"),
             check_vma=False,
         ),

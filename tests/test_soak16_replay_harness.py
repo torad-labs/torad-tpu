@@ -1,4 +1,4 @@
-"""Unit tests for `--mode soak16` in `benchmarks/replay_work_load_seatd.py` and `benchmarks/bench_batch_draft_depths_v3.py`."""
+"""Historical artifact coverage for `benchmarks/legacy_soak.py` and `benchmarks/bench_batch_draft_depths_v3.py`."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 
-from torad_tpu.models.inkling2_small.chat import render_inkling2_prompt
 from torad_tpu.cache.prefix.pages import compute_page_hashes
 from torad_tpu.scheduler.policy.queue import StarvationFreeQoSAdmissionQueueV3
 from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
@@ -25,6 +24,7 @@ from torad_tpu.config.speculation import (
     resolve_draft_k_for_batch,
 )
 from benchmarks import bench_batch_draft_depths_v3 as bdd
+from benchmarks import legacy_soak as legacy
 from benchmarks import replay_work_load_seatd as rw
 
 
@@ -250,134 +250,9 @@ def test_bench_k1_reset_pinned_pages_k2_effective_k_k4_dryrun_paths_k5_geomean(t
     assert rec_k5[8] == 3
 
 
-def test_real_cold_fork_session_builder_exact_sizing_zero_filler_and_zero_page_overlap(tmp_path: Path) -> None:
-    """Verify `S1` & `S8`: 115K-200K cold-fork JSONL uses real torad-tpu files, exact token counter sizing, zero BLAKE2b surrogate, and 0% conversation page overlap."""
-    tok = _DeterministicInklingTokenizer()
-
-    def _exact_counter(messages: list[dict[str, Any]]) -> int:
-        # Render into real Inkling 2 chat format and count exact tokens
-        flat_msgs = []
-        for m in messages:
-            content = m.get("content", "")
-            if isinstance(content, list):
-                parts = []
-                for blk in content:
-                    if isinstance(blk, dict):
-                        if blk.get("type") == "thinking":
-                            parts.append(str(blk.get("thinking", "")))
-                        elif blk.get("type") == "tool_use":
-                            parts.append(json.dumps(blk.get("input", {})))
-                        elif blk.get("type") == "tool_result":
-                            parts.append(str(blk.get("content", "")))
-                        elif blk.get("type") == "text":
-                            parts.append(str(blk.get("text", "")))
-                content = "\n".join(parts)
-            flat_msgs.append({"role": m["role"], "content": str(content)})
-        rendered = render_inkling2_prompt(flat_msgs, reasoning_effort="high")
-        return len(tok.encode(rendered, add_special_tokens=False).ids)
-
-    tpath_a = tmp_path / "fork_a.jsonl"
-    tpath_b = tmp_path / "fork_b.jsonl"
-    sid_a = "11111111-aaaa-4444-bbbb-111111111111"
-    sid_b = "22222222-aaaa-4444-bbbb-222222222222"
-
-    meta_a = rw.build_real_cold_fork_session_jsonl(
-        tpath_a,
-        session_id=sid_a,
-        cwd=tmp_path / "clone_a",
-        repo_root=rw.REPO_ROOT,
-        model_id=rw.DEFAULT_SPLICE_MODEL,
-        target_cold_tokens=130_000,
-        run_nonce="nonce-alpha-0001",
-        lane_index=0,
-        rotation_index=0,
-        count_tokens_fn=_exact_counter,
-    )
-    meta_b = rw.build_real_cold_fork_session_jsonl(
-        tpath_b,
-        session_id=sid_b,
-        cwd=tmp_path / "clone_a",
-        repo_root=rw.REPO_ROOT,
-        model_id=rw.DEFAULT_SPLICE_MODEL,
-        target_cold_tokens=130_000,
-        run_nonce="nonce-bravo-0002",
-        lane_index=0,
-        rotation_index=0,
-        count_tokens_fn=_exact_counter,
-    )
-
-    assert meta_a["exact_tokens_counted"] is True
-    assert meta_b["exact_tokens_counted"] is True
-    assert 125_000 <= meta_a["estimated_tokens"] <= 135_000
-    assert 125_000 <= meta_b["estimated_tokens"] <= 135_000
-
-    # S8: Surrogate BLAKE2b / regex word-hash machinery must be completely absent
-    assert "blake2b_1280_page_hashes" not in meta_a
-    assert not hasattr(rw, "_TOKEN_SPLIT_RE")
-    assert not hasattr(rw, "SOAK16_PAGE_SIZE")
-
-    expected_core_files = {
-        "src/torad_tpu/engine/executor.py",
-        "src/torad_tpu/scheduler/loop.py",
-        "src/torad_tpu/api/app.py",
-        "src/torad_tpu/models/inkling2_small/loader/sharded_checkpoint.py",
-        "src/torad_tpu/kernels/moe/w4a8.py",
-        "src/torad_tpu/kernels/attention/dispatch.py",
-    }
-    assert expected_core_files.issubset(set(meta_a["files_included"]))
-
-    raw_a = tpath_a.read_text(encoding="utf-8")
-    for forbidden in ("lorem ipsum", "synthetic_pad", "token_filler", "asyncio/base_events.py"):
-        assert forbidden not in raw_a.lower()
-    assert "LiveTPUv3Engine" in raw_a
-
-    records_a = [json.loads(ln) for ln in raw_a.splitlines()]
-    records_b = [json.loads(ln) for ln in tpath_b.read_text(encoding="utf-8").splitlines()]
-    assert records_a[0]["type"] == "user"
-    assert "nonce-alpha-0001" in records_a[0]["message"]["content"]
-    assert records_a[-1]["type"] == "assistant"
-    assert records_a[-1]["message"]["stop_reason"] == "end_turn"
-    assert rw._count_completed_assistant_turns(tpath_a) == 0
-
-    first_tool_result = next(
-        blk["content"]
-        for rec in records_a
-        if rec["type"] == "user" and isinstance(rec["message"].get("content"), list)
-        for blk in rec["message"]["content"]
-        if blk.get("type") == "tool_result"
-    )
-    assert "cold-fork-nonce: nonce-alpha-0001" in first_tool_result.splitlines()[0]
-
-    # Verify production 1024-token chained SHA-256 page hashes (`prefix_cache.compute_page_hashes`)
-    # have 0% overlap across conversation pages once the shared system prefix ends!
-    sys_msg = {"role": "system", "content": "Shared Claude Code system prompt. " * 180}
-    sys_only_ids = tok.encode(render_inkling2_prompt([sys_msg], reasoning_effort="high")).ids
-    sys_full_pages = len(sys_only_ids) // 1024
-    assert sys_full_pages >= 1
-
-    def _encode_fork_with_sys(recs: list[dict[str, Any]]) -> list[int]:
-        msgs = [sys_msg]
-        for r in recs[:12]:
-            m = r["message"]
-            c = m.get("content", "")
-            txt = c if isinstance(c, str) else json.dumps(c)
-            msgs.append({"role": m["role"], "content": txt})
-        return tok.encode(render_inkling2_prompt(msgs, reasoning_effort="high")).ids
-
-    full_ids_a = _encode_fork_with_sys(records_a)
-    full_ids_b = _encode_fork_with_sys(records_b)
-    sha_a = compute_page_hashes(full_ids_a, page_size=1024)
-    sha_b = compute_page_hashes(full_ids_b, page_size=1024)
-    assert sha_a[:sys_full_pages] == sha_b[:sys_full_pages]
-    conv_pages_a = sha_a[sys_full_pages:]
-    conv_pages_b = sha_b[sys_full_pages:]
-    assert len(conv_pages_a) >= 10 and len(conv_pages_b) >= 10
-    assert set(conv_pages_a).isdisjoint(set(conv_pages_b))
-
-
 def test_soak16_lane_specs_prompts_and_seatd_only_commands(tmp_path: Path) -> None:
     """Verify exact 10 active + 6 cold-fork lane composition (`[120K, 184K]` history), real multi-turn prompts, and zero `claude -p`."""
-    specs = rw.build_soak16_lane_specs(seat_prefix="soak-test", concurrency=16)
+    specs = legacy.build_soak16_lane_specs(seat_prefix="soak-test", concurrency=16)
     assert len(specs) == 16
 
     roles = [s.role for s in specs]
@@ -404,16 +279,16 @@ def test_soak16_lane_specs_prompts_and_seatd_only_commands(tmp_path: Path) -> No
 
     for spec in specs:
         is_cold = spec.role == "soak_cold_fork"
-        d_cmd, l_cmd = rw.build_seatd_commands(
+        d_cmd, l_cmd = legacy.build_seatd_commands(
             spec,
             work_dir=clone_info["clone_dir"],
-            model_selector=rw.DEFAULT_SPLICE_MODEL,
+            model_selector=legacy.DEFAULT_SPLICE_MODEL,
             session_id="aaaaaaaa-bbbb-4444-cccc-dddddddddddd",
             work_label="soak16-test",
             effort="high",
             resume_seeded=is_cold,
-            allowed_tools=rw.SOAK16_ALLOWED_TOOLS,
-            disallowed_tools=rw.SOAK16_DISALLOWED_TOOLS,
+            allowed_tools=legacy.SOAK16_ALLOWED_TOOLS,
+            disallowed_tools=legacy.SOAK16_DISALLOWED_TOOLS,
         )
         # Strictly seatd commands in `--permission-mode auto` — NEVER headless `claude -p`, `codex exec`, or `acceptEdits`!
         assert d_cmd[0] == "seatd" and d_cmd[1] == "declare"
@@ -422,24 +297,24 @@ def test_soak16_lane_specs_prompts_and_seatd_only_commands(tmp_path: Path) -> No
         pm_idx = d_cmd.index("--permission-mode")
         assert d_cmd[pm_idx + 1] == "auto"
         assert "acceptEdits" not in d_cmd
-        assert "Edit" in rw.SOAK16_ALLOWED_TOOLS and "Agent" in rw.SOAK16_ALLOWED_TOOLS
+        assert "Edit" in legacy.SOAK16_ALLOWED_TOOLS and "Agent" in legacy.SOAK16_ALLOWED_TOOLS
         if is_cold:
             assert l_cmd[:3] == ["seatd", "resume", spec.seat_name]
         else:
             assert l_cmd[:3] == ["seatd", "start", spec.seat_name]
 
     pe_spec = next(s for s in specs if s.role == "soak_pagesedit")
-    p0 = rw.soak16_prompt_for_turn(pe_spec, 0, clone_info, lane_index=0)
-    p3 = rw.soak16_prompt_for_turn(pe_spec, 3, clone_info, lane_index=0)
+    p0 = legacy.soak16_prompt_for_turn(pe_spec, 0, clone_info, lane_index=0)
+    p3 = legacy.soak16_prompt_for_turn(pe_spec, 3, clone_info, lane_index=0)
     assert "Write" in p0 and "Read" in p0
     assert "Step 4/10" in p3 and "Edit" in p3 and "Read" in p3
 
     cmp_spec = next(s for s in specs if s.role == "soak_compaction")
-    assert rw.soak16_prompt_for_turn(cmp_spec, 0, clone_info).startswith("Read each of these")
-    assert rw.soak16_prompt_for_turn(cmp_spec, 6, clone_info).startswith("/compact ")
+    assert legacy.soak16_prompt_for_turn(cmp_spec, 0, clone_info).startswith("Read each of these")
+    assert legacy.soak16_prompt_for_turn(cmp_spec, 6, clone_info).startswith("/compact ")
 
     sub_spec = next(s for s in specs if s.role == "soak_subagents")
-    sub_p0 = rw.soak16_prompt_for_turn(sub_spec, 0, clone_info)
+    sub_p0 = legacy.soak16_prompt_for_turn(sub_spec, 0, clone_info)
     assert "three subagents in parallel" in sub_p0
     for rel in ("scheduler/loop.py", "scheduler/admission.py", "cache/transcript/continuity.py"):
         assert f"src/torad_tpu/{rel}" in sub_p0
@@ -447,8 +322,8 @@ def test_soak16_lane_specs_prompts_and_seatd_only_commands(tmp_path: Path) -> No
 
     # Multimodal prompt MUST ask for both canaries WITHOUT leaking their secret values!
     mm_spec = next(s for s in specs if s.role == "soak_multimodal")
-    mm_p0 = rw.soak16_prompt_for_turn(mm_spec, 0, clone_info)
-    mm_p1 = rw.soak16_prompt_for_turn(mm_spec, 1, clone_info)
+    mm_p0 = legacy.soak16_prompt_for_turn(mm_spec, 0, clone_info)
+    mm_p1 = legacy.soak16_prompt_for_turn(mm_spec, 1, clone_info)
     assert ".png" in mm_p0 and ".pdf" in mm_p0 and "config/speculation.py" in mm_p0
     assert "VISUAL CANARY" in mm_p0 and "PDF CANARY" in mm_p0
     assert "11223344" not in mm_p0 and "55667788" not in mm_p0
@@ -459,8 +334,8 @@ def test_multimodal_png_and_multipage_pdf_pixel_only_canaries(tmp_path: Path) ->
     """Verify `S7`: PNG and 3-page PDF embed independent per-run pixel-only canaries absent from extracted text."""
     png_canary = "V5PIMG-CAFE1234"
     pdf_canary = "V5PPDF-BEEF5678"
-    png_path = rw.write_soak16_architecture_png(tmp_path / "arch.png", visual_canary=png_canary)
-    pdf_path = rw.write_soak16_technical_pdf(tmp_path / "report.pdf", document_canary=pdf_canary)
+    png_path = legacy.write_soak16_architecture_png(tmp_path / "arch.png", visual_canary=png_canary)
+    pdf_path = legacy.write_soak16_technical_pdf(tmp_path / "report.pdf", document_canary=pdf_canary)
 
     png_bytes = png_path.read_bytes()
     assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
@@ -812,23 +687,23 @@ def test_soak16_gates_with_real_slo_and_queue_producers_and_all_regressions() ->
     assert fx["end_metrics"]["slo"]["cached_ttft_ms"]["max"] == pytest.approx(34_000.0)
     assert fx["end_metrics"]["slo"]["warm_ttft_ms"]["p95"] < 4_000.0
 
-    sc = rw.evaluate_soak16_gates(**fx)
+    sc = legacy.evaluate_soak16_gates(**fx)
     assert sc["overall_pass"] is True, [c for c in sc["checks"] if not c["ok"]]
     assert sc["sustained_decode_tok_s_at_ge10"] == pytest.approx(850.0)
     assert sc["diagnostic_peak_decode_tok_s_at_ge10"] == pytest.approx(860.0)
     assert sc["pending_max_age_s"] == pytest.approx(3.8)
-    md = rw.format_soak16_markdown_report(sc, fx["lane_results"])
+    md = legacy.format_soak16_markdown_report(sc, fx["lane_results"])
     assert "Soak16 Real Claude Code Replay Report (`PASS`)" in md
     assert "`dspark_by_batch`" in md and '"draft_depth": 3' in md
 
     # Gate 1 regression: HTTP 502 or server restart (counter rollback)
     fx_502 = copy.deepcopy(fx)
     fx_502["http_5xx_count"] = 1
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_502)["checks"] if c["name"] == "gate1_zero_failures_5xx_restarts")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_502)["checks"] if c["name"] == "gate1_zero_failures_5xx_restarts")["ok"]
 
     fx_restart = copy.deepcopy(fx)
     fx_restart["end_metrics"]["total_decode_tokens"] = 500
-    sc_restart = rw.evaluate_soak16_gates(**fx_restart)
+    sc_restart = legacy.evaluate_soak16_gates(**fx_restart)
     assert sc_restart["server_restarts"] >= 1
     assert not next(c for c in sc_restart["checks"] if c["name"] == "gate1_zero_failures_5xx_restarts")["ok"]
 
@@ -838,50 +713,50 @@ def test_soak16_gates_with_real_slo_and_queue_producers_and_all_regressions() ->
     fx_freeze["freeze_incidents"] = [
         rw.FreezeIncident(ts=102.5, elapsed_s=2.5, endpoint="/health", latency_ms=12_100.0, status_code=200)
     ]
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_freeze)["checks"] if c["name"] == "gate2_freeze_catcher_health_latency")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_freeze)["checks"] if c["name"] == "gate2_freeze_catcher_health_latency")["ok"]
 
     # Gate 3 regression: live cold XLA compile stall during serving!
     fx_compile = copy.deepcopy(fx)
     fx_compile["end_metrics"]["warmup_auditor"]["unexpected_compile_misses"] = 2
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_compile)["checks"] if c["name"] == "gate3_zero_live_compile_stalls")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_compile)["checks"] if c["name"] == "gate3_zero_live_compile_stalls")["ok"]
 
     # Gate 4 / S3 regression: real `max_current_wait_ms` >= 15s (even while `prefilling_sessions > 0`), or fabricated key!
     fx_qwait = copy.deepcopy(fx)
     q_bad, slo_ok = _build_real_slo_and_queue_telemetry(queue_wait_s=16.5)
     fx_qwait["metrics_samples"][0].metrics["qos_admission_queue"] = q_bad
     fx_qwait["end_metrics"]["qos_admission_queue"] = q_bad
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_qwait)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_qwait)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
 
     fx_fake_qkey = copy.deepcopy(fx)
     for m_d in (fx_fake_qkey["metrics_samples"][0].metrics, fx_fake_qkey["metrics_samples"][1].metrics, fx_fake_qkey["end_metrics"]):
         m_d["qos_admission_queue"] = {"max_pending_age_s": 1.0}  # nonexistent key must NOT pass!
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_fake_qkey)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_fake_qkey)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
 
     # Gate 4 / S2 regression: heavy cold prefill >= 60s OR warm (<4K uncached) p99 >= 10s
     fx_starve = copy.deepcopy(fx)
     _, slo_starve = _build_real_slo_and_queue_telemetry(heavy_cold_ttft_ms=666_000.0)
     fx_starve["end_metrics"]["slo"] = slo_starve
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_starve)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_starve)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
 
     fx_warm_p95_slow = copy.deepcopy(fx)
     _, slo_warm_p95 = _build_real_slo_and_queue_telemetry(warm_p95_ttft_ms=6_800.0)
     fx_warm_p95_slow["end_metrics"]["slo"] = slo_warm_p95
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_warm_p95_slow)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_warm_p95_slow)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
 
     fx_warm_slow = copy.deepcopy(fx)
     _, slo_warm_slow = _build_real_slo_and_queue_telemetry(warm_p99_ttft_ms=14_500.0)
     fx_warm_slow["end_metrics"]["slo"] = slo_warm_slow
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_warm_slow)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_warm_slow)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
 
     # Gate 4 / S1 regression: cold fork outside [115K, 200K] (both <115K and >200K) OR nonzero conversation cache reuse!
     for bad_uncached in (108_000, 203_000):
         fx_oob = copy.deepcopy(fx)
         fx_oob["lane_results"][-1].cold_rotations[0].turn1_uncached_tokens = bad_uncached
-        assert not next(c for c in rw.evaluate_soak16_gates(**fx_oob)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
+        assert not next(c for c in legacy.evaluate_soak16_gates(**fx_oob)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
 
     fx_conv_cached = copy.deepcopy(fx)
     fx_conv_cached["lane_results"][-1].cold_rotations[0].turn1_cached_tokens = 16_512  # +512 cached conv tokens -> FAIL!
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_conv_cached)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_conv_cached)["checks"] if c["name"] == "gate4_cold_prefill_and_warm_ttft_bounded")["ok"]
 
     # Gate 5 / S4 regression: (a) single transient 5s high-batch burst followed by slow decode MUST FAIL;
     # (b) single transient 5s burst followed by low occupancy MUST FAIL!
@@ -889,7 +764,7 @@ def test_soak16_gates_with_real_slo_and_queue_producers_and_all_regressions() ->
     fx_burst_then_slow["metrics_samples"][0].metrics["total_decode_tokens"] = 104_500  # 900 tok/s peak in first 5s
     fx_burst_then_slow["metrics_samples"][1].metrics["total_decode_tokens"] = 106_500  # 400 tok/s in second 5s -> sustained 650 < 750!
     fx_burst_then_slow["end_metrics"]["total_decode_tokens"] = 106_500
-    sc_burst_slow = rw.evaluate_soak16_gates(**fx_burst_then_slow)
+    sc_burst_slow = legacy.evaluate_soak16_gates(**fx_burst_then_slow)
     assert sc_burst_slow["diagnostic_peak_decode_tok_s_at_ge10"] == pytest.approx(900.0)
     assert sc_burst_slow["sustained_decode_tok_s_at_ge10"] == pytest.approx(650.0)
     assert not next(c for c in sc_burst_slow["checks"] if c["name"] == "gate5_aggregate_box_decode_scaling")["ok"]
@@ -897,23 +772,23 @@ def test_soak16_gates_with_real_slo_and_queue_producers_and_all_regressions() ->
     fx_single_burst = copy.deepcopy(fx)
     fx_single_burst["metrics_samples"][1].metrics["active_decode_sessions"] = 4
     fx_single_burst["end_metrics"]["active_decode_sessions"] = 4
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_single_burst)["checks"] if c["name"] == "gate5_aggregate_box_decode_scaling")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_single_burst)["checks"] if c["name"] == "gate5_aggregate_box_decode_scaling")["ok"]
 
     # Gate 6 / S7 regression: generic repo words without exact PNG & PDF per-run canaries MUST FAIL!
     fx_mm_generic = copy.deepcopy(fx)
     fx_mm_generic["lane_results"][3].assistant_reply_corpus = (
         "Read both files: BLOCKSPEC_PAGE_SIZE=1024, 1280 pages, dspark, hbm3, ddr5, nvme, prefill."
     )
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_mm_generic)["checks"] if c["name"] == "gate6_multimodal_png_and_pdf_grounded")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_mm_generic)["checks"] if c["name"] == "gate6_multimodal_png_and_pdf_grounded")["ok"]
 
     # Gate 7 / S6 regression: missing `--effort high` thinking blocks or missing subagent/compaction/follow-up turns MUST FAIL!
     fx_no_think = copy.deepcopy(fx)
     fx_no_think["lane_results"][0].thinking_blocks_observed = 0
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_no_think)["checks"] if c["name"] == "gate7_workload_and_reasoning_fidelity")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_no_think)["checks"] if c["name"] == "gate7_workload_and_reasoning_fidelity")["ok"]
 
     fx_no_followup = copy.deepcopy(fx)
     fx_no_followup["lane_results"][-1].cold_rotations[0].followup_turns_ok = 0
-    assert not next(c for c in rw.evaluate_soak16_gates(**fx_no_followup)["checks"] if c["name"] == "gate7_workload_and_reasoning_fidelity")["ok"]
+    assert not next(c for c in legacy.evaluate_soak16_gates(**fx_no_followup)["checks"] if c["name"] == "gate7_workload_and_reasoning_fidelity")["ok"]
 
 
 def test_soak16_dry_run_and_bench_batch_draft_depths_dry_run(

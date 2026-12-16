@@ -402,14 +402,13 @@ def choose_moe_max_tiles(
 
 
 def _choose_tp4_tile_rows(n_tokens: int) -> int:
-    """Select hardware-optimal TP=4 tile rows (`16` for decode/verify <= 256, `32` for 512..2048 prefill, `128` for >= 4096).
+    """Select hardware-optimal TP=4 tile rows (`16` for decode/verify <= 256, `32` for 512..8192 prefill, `128` for > 8192).
 
-    Silicon-verified on TPU v5p (T=512..2048, E=384, K=D=4608, I_loc=576): `tile_rows=32` with
-    single-key unstable `fast_pack_tp4_tiles_with_inv` and vectorized XLA gather-reduce is
-    `1.134x-1.199x` faster (`-22.1 ms/48L` at `T=2048`) with `0.0` bit-exact diff vs `tile_rows=64`
-    + SparseCore gather-reduce.
+    Silicon-verified on TPU v5p (T=2048 & T=4096, E=384, K=D=4608, I_loc=576): `tile_rows=32` beats
+    `tile_rows=64` by `-39.7 ms/44L` at `T=2048` and `-25.2 ms/44L` at `T=4096` because Zipf routing
+    across 384 experts wastes fewer padded rows at `bm=32` (while paired 2-tile inner execution gets `M=64` MXU density).
     """
-    if n_tokens >= 4096:
+    if n_tokens > 8192:
         return 128
     if n_tokens >= 512:
         return 32
@@ -425,11 +424,23 @@ def fast_pack_tp4_tiles_with_inv(
     n_experts: int,
     max_tiles: int,
     tile_rows: int,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Single-key unstable `lax.sort` + zero-`where` padded gather packer for TP=4 prefill MoE.
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """Single-key unstable `lax.sort` + 4-byte `uint32` gather packer for TP=4 prefill MoE.
 
     Replaces the 2-key stable sort + dual `jnp.where` masking in `pack_ep_ragged_tiles_with_inv`
-    when `n_tok * k_top <= 65535` and `n_experts <= 32767` (all `Q=512..4096` prefill chunks).
+    when `n_tok * k_top <= 0xFFFFF` and `n_experts <= 0x3FF` (all `Q=512..8192` prefill chunks).
     """
     n_tok, k_dim = int(x_i8.shape[0]), int(x_i8.shape[1])
     k_top = int(topk_ids.shape[1])
@@ -440,15 +451,15 @@ def fast_pack_tp4_tiles_with_inv(
     valid = (raw_rw > 0.0) & (raw_exp >= 0) & (raw_exp < n_experts)
     eff_exp = jnp.where(valid, raw_exp, jnp.int32(n_experts))
     route_idx = jnp.arange(n_assign, dtype=jnp.int32)
-    sort_key = (eff_exp << jnp.int32(16)) | route_idx
+    sort_key = (eff_exp << jnp.int32(20)) | route_idx
     sorted_key, sorted_rw = jax.lax.sort(
         [sort_key, jnp.where(valid, raw_rw, jnp.float32(0.0))],
         dimension=0,
         is_stable=False,
         num_keys=1,
     )
-    sorted_exp = sorted_key >> jnp.int32(16)
-    order = sorted_key & jnp.int32(0xFFFF)
+    sorted_exp = sorted_key >> jnp.int32(20)
+    order = sorted_key & jnp.int32(0xFFFFF)
     sorted_tok = order // jnp.int32(k_top)
     sorted_valid = sorted_exp < jnp.int32(n_experts)
 
@@ -471,15 +482,19 @@ def fast_pack_tp4_tiles_with_inv(
     total_slots = max_tiles * tile_rows
     flat_dst = jnp.where(keep, tile_idx * tile_rows + row_in_tile, jnp.int32(total_slots))
 
-    dst_tok = (
-        jnp.full((total_slots,), n_tok, dtype=jnp.int32)
-        .at[flat_dst]
-        .set(sorted_tok, mode="drop")
-    )
+    # Spread unused slots across distinct rows `0..n_tok-1` (eliminating single-sink HBM
+    # bank conflict) and zero `dst_xsc` / `dst_rw` on unused rows so padded rows contribute exact 0.
+    spread_tok = jnp.arange(total_slots, dtype=jnp.int32) % jnp.int32(max(1, n_tok))
+    dst_tok = spread_tok.at[flat_dst].set(sorted_tok, mode="drop")
     dst_rw = (
         jnp.zeros((total_slots,), dtype=jnp.float32)
         .at[flat_dst]
         .set(sorted_rw, mode="drop")
+    )
+    dst_xsc = (
+        jnp.zeros((total_slots,), dtype=jnp.float32)
+        .at[flat_dst]
+        .set(x_sc[sorted_tok], mode="drop")
     )
 
     active_e_mask = exp_counts > 0
@@ -491,10 +506,8 @@ def fast_pack_tp4_tiles_with_inv(
     u_t0 = jnp.zeros((n_experts,), dtype=jnp.int32).at[dst_run].set(exp_tile_start, mode="drop")
     u_cnt = jnp.zeros((n_experts,), dtype=jnp.int32).at[dst_run].set(exp_tiles, mode="drop")
 
-    x_i8_pad = jnp.pad(x_i8, ((0, 1), (0, 0)))
-    x_sc_pad = jnp.pad(x_sc, ((0, 1),))
-    tile_x_i8 = x_i8_pad[dst_tok].reshape(max_tiles, tile_rows, k_dim)
-    tile_x_sc = x_sc_pad[dst_tok].reshape(max_tiles, tile_rows)
+    tile_x_i8 = x_i8[dst_tok].reshape(max_tiles, tile_rows, k_dim)
+    tile_x_sc = dst_xsc.reshape(max_tiles, tile_rows)
     tile_rw = dst_rw.reshape(max_tiles, tile_rows)
 
     inv_raw = (

@@ -10,7 +10,7 @@ axis here, or better, find a way to run it in a program that already exists.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from torad_tpu.config.speculation import (
     DEFAULT_BATCH_DRAFT_DEPTHS as DEFAULT_BATCH_DRAFT_DEPTHS,
@@ -44,10 +44,10 @@ DEFAULT_MAX_SLOTS = DEFAULT_MAX_BATCH_SIZE
 # possible. Until the narrower prefill widths finish compiling in the background, live
 # B=1 prefill pads each chunk up to the widest one, which every chunk fits
 # (`LiveTPUv3Engine.prefill_one_chunk`).
-ESSENTIAL_PREFILL_CHUNKS = (2048,)
+ESSENTIAL_PREFILL_CHUNKS = (4096,)
 ESSENTIAL_DECODE_BUCKETS = (1, 32)
 # Background compile order: the widths and batches live traffic reaches most come first.
-_SECONDARY_PREFILL_PRIORITY = (1024, 512, 256, 64, 16)
+_SECONDARY_PREFILL_PRIORITY = (2048, 1024, 512, 256, 64, 16)
 _SECONDARY_DECODE_PRIORITY = (4, 12, 2, 8, 16, 24)
 
 

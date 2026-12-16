@@ -94,8 +94,8 @@ def select_coalesced_prefill_group(
 
 def build_multi_session_padded_prefill_batch(
     slices: Sequence[SessionPrefillSlicePlan],
-    prompt_tokens_by_sid: dict[str, Sequence[int]],
-    page_tables_by_sid: dict[str, Sequence[int]],
+    prompt_tokens_by_sid: dict[str, Sequence[int] | np.ndarray],
+    page_tables_by_sid: dict[str, Sequence[int] | np.ndarray],
     *,
     page_bucket: int,
     b_pad: int = COALESCED_BATCH_SIZE,

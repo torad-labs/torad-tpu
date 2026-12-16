@@ -44,11 +44,9 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-import functools
 import time
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 from torad_tpu.models.inkling2_small.config import (

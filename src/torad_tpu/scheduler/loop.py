@@ -29,6 +29,7 @@ from torad_tpu.scheduler import prefill
 from torad_tpu.scheduler.admission import (
     KVPagePoolExhausted,
     PrefixAwareAdmissionControllerV3,
+    V3_GREEDY_TEMP_EPS,
     decompose_engine_page_pool_v3,
     engine_tracks_kv_pages_v3,
     page_counts,
@@ -549,6 +550,20 @@ class AsyncLiveTPUv3Scheduler:
     def _abort_engine_session(self, session_id: str) -> None:
         self._try_close_engine_session(session_id, commit_turn=False)
 
+    def _salvage_or_abort_prefill_session(self, session_id: str) -> None:
+        park_fn = getattr(self.engine, "park_incomplete_prefill_to_host", None)
+        sess_map = getattr(self.engine, "sessions", None)
+        sess = sess_map.get(session_id) if isinstance(sess_map, dict) else None
+        pf_pos = int(getattr(sess, "prefill_pos", 0) or 0) if sess is not None else 0
+        if callable(park_fn) and pf_pos >= BLOCKSPEC_PAGE_SIZE:
+            try:
+                park_fn(session_id)
+                self._note_capacity_wake()
+                return
+            except Exception:
+                pass
+        self._abort_engine_session(session_id)
+
     def _try_close_engine_session(self, session_id: str, *, commit_turn: bool) -> None:
         try:
             self._close_engine_session(session_id, commit_turn=commit_turn)
@@ -583,18 +598,7 @@ class AsyncLiveTPUv3Scheduler:
         self, req: _PendingRequest, session_id: Optional[str], reason: str
     ) -> None:
         if session_id is not None:
-            park_fn = getattr(self.engine, "park_incomplete_prefill_to_host", None)
-            sess_map = getattr(self.engine, "sessions", None)
-            sess = sess_map.get(session_id) if isinstance(sess_map, dict) else None
-            pf_pos = int(getattr(sess, "prefill_pos", 0) or 0) if sess is not None else 0
-            if callable(park_fn) and pf_pos >= BLOCKSPEC_PAGE_SIZE:
-                try:
-                    park_fn(session_id)
-                    self._note_capacity_wake()
-                except Exception:
-                    self._abort_engine_session(session_id)
-            else:
-                self._abort_engine_session(session_id)
+            self._salvage_or_abort_prefill_session(session_id)
         self._notify_unadmitted(req)
         _finish_req_once(
             req,
@@ -663,7 +667,8 @@ class AsyncLiveTPUv3Scheduler:
 
     def _discard_paused(self, session_id: str) -> None:
         try:
-            if self._preemptor.discard_paused(self.engine, session_id):
+            swap_eng: Any = self.engine
+            if self._preemptor.discard_paused(swap_eng, session_id):
                 self._note_capacity_wake()
         except Exception as exc:
             print(f"[tpu-v3-scheduler] Paused session {session_id} cleanup error: {exc}", file=sys.stderr)
@@ -705,8 +710,9 @@ class AsyncLiveTPUv3Scheduler:
     def _suspend_decode_to_host(self, act: _ActiveDecode, *, page_pressure: bool = False) -> None:
         self._beat_watchdog("offload")
         try:
+            swap_eng: Any = self.engine
             self._preemptor.suspend_active_decode(
-                self.engine, act, vtc=self._vtc, page_pressure=page_pressure
+                swap_eng, act, vtc=self._vtc, page_pressure=page_pressure
             )
         except Exception:
             if act.session_id in self.engine.sessions:
@@ -985,8 +991,9 @@ class AsyncLiveTPUv3Scheduler:
         if self._watchdog_beat_fn is not None:
             self._beat_watchdog("offload", active_work=self._watchdog_active_work() + 1)
         try:
+            swap_eng: Any = self.engine
             resumed = self._preemptor.pop_and_resume_next(
-                self.engine, vtc=self._vtc, active_decode_count=len(self._active),
+                swap_eng, vtc=self._vtc, active_decode_count=len(self._active),
                 headroom_pages=headroom_pages,
             )
         except Exception as exc:
@@ -1103,7 +1110,14 @@ class AsyncLiveTPUv3Scheduler:
                     continue
                 if cached is not None:
                     prefill.charge_prefill(req, cached, self._vtc)
-                self._prefilling.append(_PrefillJob(req=req, session_id=sid, cached_tokens=req.cached_tokens))
+                self._prefilling.append(
+                    _PrefillJob(
+                        req=req,
+                        session_id=sid,
+                        cached_tokens=req.cached_tokens,
+                        admitted_at=time.perf_counter(),
+                    )
+                )
                 req.transition_state("prefilling")
             except SessionSlotUnavailable as exc:
                 # No physical slot changed hands. This is temporary capacity
@@ -1126,7 +1140,7 @@ class AsyncLiveTPUv3Scheduler:
     ) -> None:
         self._note_capacity_wake()
         if job.req.cancelled.is_set():
-            self._abort_engine_session(job.session_id)
+            self._salvage_or_abort_prefill_session(job.session_id)
             job.req.finish_once()
             return
         ti = int(first_tok)
@@ -1144,7 +1158,7 @@ class AsyncLiveTPUv3Scheduler:
             parser=Inkling2StreamParser(
                 stop_on_control_strings=(not job.req.ignore_eos and not bool(self._stop_token_ids))
             ),
-            is_stochastic=(job.req.temperature > 1e-5),
+            is_stochastic=(job.req.temperature > V3_GREEDY_TEMP_EPS),
             cached_tokens=job.cached_tokens,
             tpu_emitted_tokens=1,
             in_thinking_block=(
@@ -1297,7 +1311,7 @@ class AsyncLiveTPUv3Scheduler:
             for job in tuple(self._prefilling):
                 if job.req.cancelled.is_set():
                     self._prefilling.remove(job)
-                    self._abort_engine_session(job.session_id)
+                    self._salvage_or_abort_prefill_session(job.session_id)
                     job.req.finish_once()
             if not self._prefilling:
                 break
@@ -1511,6 +1525,7 @@ class AsyncLiveTPUv3Scheduler:
         self._active, draft, plain = pack_decode_step(
             self.engine, self._active, self.use_dspark, self._abort_engine_session, max_ctx, entries,
         )
+        draft, plain = self._dispatch.select_drafting(draft, plain)
         draft, plain, deferred = self._partition_decode_by_page_budget(draft, plain)
         groups = self._dispatch.groups(draft, plain)
         survivors: list[_ActiveDecode] = []
@@ -1639,7 +1654,8 @@ class AsyncLiveTPUv3Scheduler:
 
         for paused in self._preemptor.paused_sessions:
             try:
-                self._preemptor.discard_paused(self.engine, paused.session_id)
+                swap_eng_stop: Any = self.engine
+                self._preemptor.discard_paused(swap_eng_stop, paused.session_id)
             except Exception:
                 pass
             _finish_req_once(paused.req)

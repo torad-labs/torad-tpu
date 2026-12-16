@@ -247,7 +247,7 @@ class AnthropicDocumentAndCitationsBridgeV3:
             result: dict[str, Any] = {"type": "text", "text": quote}
             document = enabled.get(match[2].lstrip("0") or "0") if match[2] else None
             start = document[1].full_text.find(quote) if document is not None and quote else -1
-            if start >= 0:
+            if document is not None and start >= 0:
                 index, doc = document
                 result["citations"] = [{
                     "type": "char_location",

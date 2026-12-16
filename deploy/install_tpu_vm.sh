@@ -43,7 +43,7 @@ fi
 echo "[torad-tpu] Installing jax[tpu]==0.12.1 and serving runtime packages..."
 uv pip install --python "$VENV_DIR/bin/python" \
   "jax[tpu]==0.12.1" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html \
-  numpy ml_dtypes tokenizers fastapi uvicorn httpx anyio Pillow pypdfium2
+  numpy ml_dtypes "tokenizers>=0.20,<1.0" fastapi uvicorn httpx anyio Pillow pypdfium2
 
 TMP_TAR="$(mktemp /tmp/torad-tpu-serve.XXXXXX.tar.gz)"
 trap 'rm -f "$TMP_TAR"' EXIT

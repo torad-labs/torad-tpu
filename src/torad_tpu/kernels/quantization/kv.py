@@ -67,6 +67,8 @@ __all__ = [
     "TRUNK_TOKEN_BUCKETS",
     "V3_PACKED_HEAD_DIM",
     "V3_PAGE_SIZE",
+    "_far_splitk_fwht_int4_partials_pallas",
+    "_local_causal_rel_sink_attention",
     "adaptive_near_int8_far_fwht_int4_v3",
     "blockspec_far_splitk_fwht_int4_v3",
     "dequant_kv_fwht_int4_v3",

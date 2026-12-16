@@ -46,7 +46,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import numpy as np
 
-from torad_tpu.models.inkling2_small.config import (
+from torad_tpu.kernels.defaults import (
     D_REL,
     HEAD_DIM,
     KV_HEADS_PER_CHIP,
@@ -546,6 +546,251 @@ def _attn_res_mix_norm_compact_m1_kernel(
             out_ref[m, :, :] = y_m
 
 
+def _attn_res_mix_norm_large_prefill_kernel(
+    *refs,
+    n_stack: int,
+    q_m: int,
+    apply_norm: bool,
+    dynamic_has_attn_res: bool,
+    eps: float,
+    out_is_2d: bool,
+):
+    """Large-token (`T >= 256, T % 128 == 0`) dual-TC MXU + dynamic-DMA AttnRes + RMSNorm kernel.
+
+    - Streams only the `eff_n_blks` (`0..8`) committed `blocks_normed` slots from HBM via
+      double-buffered `1.125 MiB` async DMAs (`fori_loop(0, eff_n_blks)`), skipping all
+      `8 - eff_n_blks` uncommitted zero slots (`-12.39 GiB/chip` HBM traffic per `Q=4096` chunk).
+    - Scores all `q_m` queries across `cur_norm` and `0..eff_n_blks-1` on the MXU using a 3-slice
+      24-bit FP32 `[q_hi, q_mid, q_lo]` BF16 decomposition (`(128, 256) @ (256, 128)`), eliminating
+      `~1.0M` XLU cross-lane tree reductions per chunk.
+    - Mixes only `0..eff_n_blks-1` in paired `(128, 128)` (`16`-VREG, zero-spill) VREG strips while
+      accumulating `ss_out` in registers (`mix_m_vmem` written once and read once).
+    """
+    idx = 0
+    nb_smem = refs[idx]
+    idx += 1
+    har_smem = None
+    if dynamic_has_attn_res:
+        har_smem = refs[idx]
+        idx += 1
+    blocks_hbm_ref = refs[idx]
+    cur_ref = refs[idx + 1]
+    q_mxu_ref = refs[idx + 2]
+    idx += 3
+    nw_ref = None
+    if apply_norm:
+        nw_ref = refs[idx]
+        idx += 1
+    out_ref = refs[idx]
+    blk_cache_vmem = refs[idx + 1]
+    cur_norm_vmem = refs[idx + 2]
+    mix_m_vmem = refs[idx + 3]
+    scores_blk_vmem = refs[idx + 4]
+    w_blk_vmem = refs[idx + 5]
+    blk_sem = refs[idx + 6]
+
+    d = cur_ref.shape[1]
+    inv_d = jnp.float32(1.0 / d)
+    eps_f32 = jnp.float32(eps)
+    pid_t = pl.program_id(0)
+    t_start = pid_t * 128
+
+    raw_nb = jnp.clip(nb_smem[0], 0, n_stack)
+    if dynamic_has_attn_res:
+        assert har_smem is not None
+        do_mix = har_smem[0] != 0
+        eff_n_blks = jax.lax.select(do_mix, raw_nb, jnp.int32(0))
+        mix_mult = jax.lax.select(do_mix, jnp.float32(1.0), jnp.float32(0.0))
+        cur_mult = jax.lax.select(do_mix, jnp.float32(0.0), jnp.float32(1.0))
+    else:
+        eff_n_blks = raw_nb
+        mix_mult = jnp.float32(1.0)
+        cur_mult = jnp.float32(0.0)
+
+    def _dma_start(s_idx):
+        sem_slot = s_idx & 1
+        pltpu.make_async_copy(
+            src_ref=blocks_hbm_ref.at[s_idx, pl.ds(t_start, 128), :],
+            dst_ref=blk_cache_vmem.at[s_idx],
+            sem=blk_sem.at[sem_slot],
+        ).start()
+
+    def _dma_wait(s_idx):
+        sem_slot = s_idx & 1
+        pltpu.make_async_copy(
+            src_ref=blocks_hbm_ref.at[s_idx, pl.ds(t_start, 128), :],
+            dst_ref=blk_cache_vmem.at[s_idx],
+            sem=blk_sem.at[sem_slot],
+        ).wait()
+
+    # 1. Kick off slot 0 HBM->VMEM DMA immediately when at least one block is active
+    @pl.when(eff_n_blks > 0)
+    def _kick_s0():
+        _dma_start(jnp.int32(0))
+
+    # 2. Overlap `scores_blk_vmem` init + `cur_norm` + MXU `scores_cur` behind slot 0's DMA
+    neg_tile = jnp.full((128, 128), NEG_INF, dtype=jnp.float32)
+    for s in range(n_stack):
+        scores_blk_vmem[s, :, :] = neg_tile
+
+    ss_cur = jnp.zeros((128, 1), dtype=jnp.float32)
+    for c0 in range(0, d, 256):
+        xc = cur_ref[:, c0 : c0 + 256].astype(jnp.float32)
+        ss_cur = ss_cur + jnp.sum(xc * xc, axis=-1, keepdims=True)
+    cur_rstd = jax.lax.rsqrt(ss_cur * inv_d + eps_f32)
+
+    acc_cur = jnp.zeros((128, 128), dtype=jnp.float32)
+    for c0 in range(0, d, 256):
+        xc = cur_ref[:, c0 : c0 + 256].astype(jnp.float32)
+        cn_bf16 = (xc * cur_rstd).astype(jnp.bfloat16)
+        cur_norm_vmem[:, c0 : c0 + 256] = cn_bf16
+        q_strip = q_mxu_ref[c0 : c0 + 256, :]
+        acc_cur = acc_cur + jax.lax.dot_general(
+            cn_bf16,
+            q_strip,
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+    scores_cur = (
+        acc_cur
+        + pltpu.roll(acc_cur, 128 - q_m, axis=1)
+        + pltpu.roll(acc_cur, 128 - 2 * q_m, axis=1)
+    )
+
+    # 3. Double-buffered async DMA + MXU scoring over ONLY active blocks `0..eff_n_blks-1`
+    def _score_blk_body(s, _):
+        nxt = s + 1
+
+        @pl.when(nxt < eff_n_blks)
+        def _kick_next():
+            _dma_start(nxt)
+
+        _dma_wait(s)
+
+        acc_s = jnp.zeros((128, 128), dtype=jnp.float32)
+        for c0 in range(0, d, 256):
+            xs_bf16 = blk_cache_vmem.at[s][:, c0 : c0 + 256]
+            q_strip = q_mxu_ref[c0 : c0 + 256, :]
+            acc_s = acc_s + jax.lax.dot_general(
+                xs_bf16,
+                q_strip,
+                dimension_numbers=(((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+        scores_blk_vmem.at[s][...] = (
+            acc_s
+            + pltpu.roll(acc_s, 128 - q_m, axis=1)
+            + pltpu.roll(acc_s, 128 - 2 * q_m, axis=1)
+        )
+        return None
+
+    jax.lax.fori_loop(jnp.int32(0), eff_n_blks, _score_blk_body, None)
+
+    # 4. Vectorized `(128, 128)` softmax across `n_stack + 1` streams for all `q_m` queries
+    m_max = scores_cur
+    s_list = []
+    for s in range(n_stack):
+        sc_s = jnp.where(
+            jnp.int32(s) < eff_n_blks,
+            scores_blk_vmem[s, :, :],
+            jnp.float32(NEG_INF),
+        )
+        s_list.append(sc_s)
+        m_max = jnp.maximum(m_max, sc_s)
+
+    e_cur = jnp.exp(scores_cur - m_max)
+    denom = e_cur
+    e_blks = []
+    for s in range(n_stack):
+        es = jnp.where(
+            jnp.int32(s) < eff_n_blks,
+            jnp.exp(s_list[s] - m_max),
+            jnp.float32(0.0),
+        )
+        e_blks.append(es)
+        denom = denom + es
+    inv_denom = jnp.float32(1.0) / denom
+    w_cur_all = e_cur * inv_denom
+    for s in range(n_stack):
+        w_blk_vmem[s, :, :] = e_blks[s] * inv_denom
+
+    # 5. Per-query in-VREG paired `(128, 128)` strip mixing over `0..eff_n_blks-1` + fused RMSNorm
+    for m in range(q_m):
+        w_cur_m = (
+            w_cur_all[:, 0:1]
+            if m == 0
+            else pltpu.roll(w_cur_all, 128 - m, axis=1)[:, 0:1]
+        )
+        ss_out = jnp.zeros((128, 1), dtype=jnp.float32)
+
+        for c0 in range(0, d, 256):
+            cn0 = cur_norm_vmem[:, c0 : c0 + 128].astype(jnp.float32)
+            cn1 = cur_norm_vmem[:, c0 + 128 : c0 + 256].astype(jnp.float32)
+            if dynamic_has_attn_res:
+                xc0 = cur_ref[:, c0 : c0 + 128].astype(jnp.float32)
+                xc1 = cur_ref[:, c0 + 128 : c0 + 256].astype(jnp.float32)
+                acc0_init = (w_cur_m * cn0) * mix_mult + xc0 * cur_mult
+                acc1_init = (w_cur_m * cn1) * mix_mult + xc1 * cur_mult
+            else:
+                acc0_init = w_cur_m * cn0
+                acc1_init = w_cur_m * cn1
+
+            def _mix_pair_body(s, acc_pair, _c0=c0, _m=m):
+                a0, a1 = acc_pair
+                ws_all = w_blk_vmem.at[s][...]
+                ws_m = (
+                    ws_all[:, 0:1]
+                    if _m == 0
+                    else pltpu.roll(ws_all, 128 - _m, axis=1)[:, 0:1]
+                )
+                xs0 = blk_cache_vmem.at[s][:, _c0 : _c0 + 128].astype(jnp.float32)
+                a0 = a0 + ws_m * xs0
+                xs1 = blk_cache_vmem.at[s][:, _c0 + 128 : _c0 + 256].astype(jnp.float32)
+                a1 = a1 + ws_m * xs1
+                return (a0, a1)
+
+            acc0, acc1 = jax.lax.fori_loop(
+                jnp.int32(0), eff_n_blks, _mix_pair_body, (acc0_init, acc1_init)
+            )
+
+            if apply_norm:
+                ss_out = (
+                    ss_out
+                    + jnp.sum(acc0 * acc0, axis=-1, keepdims=True)
+                    + jnp.sum(acc1 * acc1, axis=-1, keepdims=True)
+                )
+                mix_m_vmem[:, c0 : c0 + 128] = acc0
+                mix_m_vmem[:, c0 + 128 : c0 + 256] = acc1
+            else:
+                y0 = acc0.astype(jnp.bfloat16)
+                y1 = acc1.astype(jnp.bfloat16)
+                if out_is_2d:
+                    out_ref[:, c0 : c0 + 128] = y0
+                    out_ref[:, c0 + 128 : c0 + 256] = y1
+                else:
+                    out_ref[m, :, c0 : c0 + 128] = y0
+                    out_ref[m, :, c0 + 128 : c0 + 256] = y1
+
+        if apply_norm:
+            assert nw_ref is not None
+            out_rstd = jax.lax.rsqrt(ss_out * inv_d + eps_f32)
+            for c0 in range(0, d, 256):
+                nw0_8 = nw_ref[:, c0 : c0 + 128]
+                nw0 = (nw0_8 if m == 0 else pltpu.roll(nw0_8, 8 - m, axis=0))[0:1, :]
+                y0 = (mix_m_vmem[:, c0 : c0 + 128] * out_rstd * nw0).astype(jnp.bfloat16)
+
+                nw1_8 = nw_ref[:, c0 + 128 : c0 + 256]
+                nw1 = (nw1_8 if m == 0 else pltpu.roll(nw1_8, 8 - m, axis=0))[0:1, :]
+                y1 = (mix_m_vmem[:, c0 + 128 : c0 + 256] * out_rstd * nw1).astype(jnp.bfloat16)
+
+                if out_is_2d:
+                    out_ref[:, c0 : c0 + 128] = y0
+                    out_ref[:, c0 + 128 : c0 + 256] = y1
+                else:
+                    out_ref[m, :, c0 : c0 + 128] = y0
+                    out_ref[m, :, c0 + 128 : c0 + 256] = y1
+
+
 def _is_tpu_interpret_active() -> bool:
     getter = getattr(pltpu, "get_tpu_interpret_mode_state", None)
     if callable(getter):
@@ -571,15 +816,26 @@ def _mosaic_cparams(
     *,
     interpret: bool = False,
     vmem_limit_bytes: int | None = None,
+    disable_semaphore_checks: bool = False,
 ) -> pltpu.CompilerParams:
     is_interp = bool(interpret) or _is_tpu_interpret_active()
     kw: dict[str, Any] = {"dimension_semantics": dimension_semantics}
     if vmem_limit_bytes is not None:
         kw["vmem_limit_bytes"] = int(vmem_limit_bytes)
+    if disable_semaphore_checks:
+        try:
+            return pltpu.CompilerParams(
+                **kw,
+                disable_bounds_checks=(not is_interp),
+                disable_semaphore_checks=(not is_interp),
+            )
+        except TypeError:
+            pass
     try:
         return pltpu.CompilerParams(**kw, disable_bounds_checks=(not is_interp))
     except TypeError:
-        return pltpu.CompilerParams(dimension_semantics=dimension_semantics)
+        base_kw: dict[str, Any] = {"dimension_semantics": dimension_semantics}
+        return pltpu.CompilerParams(**base_kw)
 
 
 def attn_res_mix_norm_pallas_v3(
@@ -664,6 +920,116 @@ def attn_res_mix_norm_pallas_v3(
         return out_trim.reshape((q_m,) + lead_shape + (d,))
 
     is_compact = _is_compact_m1_blocks(blocks_normed, cur)
+    dynamic_has_ar = has_attn_res is not None and not _is_static_python_bool(has_attn_res)
+    nb_1d = jnp.asarray(n_blocks, dtype=jnp.int32).reshape((1,))
+    scalar_args: list[jax.Array] = [nb_1d]
+    if dynamic_has_ar:
+        scalar_args.append(jnp.asarray(has_attn_res, dtype=jnp.int32).reshape((1,)))
+
+    # Large prefill fast path (`T >= 256, T % 128 == 0`): dynamic-slot async DMA + MXU scoring!
+    if (
+        bt is None
+        and (not is_compact)
+        and _is_tpu_backend()
+        and (not _is_tpu_interpret_active())
+        and t_orig >= 256
+        and (t_orig % 128 == 0)
+        and n_stack == 8
+        and d >= 256
+        and (d % 256 == 0)
+        and 1 <= q_m <= 8
+    ):
+        bt_lg = 128
+        num_tiles_lg = t_orig // bt_lg
+        blocks_lg = blocks_normed.astype(jnp.bfloat16).reshape(n_stack, t_orig, d)
+        inv_sqrt_d_f32 = jnp.float32(1.0 / math.sqrt(float(d)))
+        q_scaled_t = (q_2d.astype(jnp.float32) * inv_sqrt_d_f32).T  # (d, q_m) f32
+        q_hi = q_scaled_t.astype(jnp.bfloat16)
+        q_rem1 = q_scaled_t - q_hi.astype(jnp.float32)
+        q_mid = q_rem1.astype(jnp.bfloat16)
+        q_rem2 = q_rem1 - q_mid.astype(jnp.float32)
+        q_lo = q_rem2.astype(jnp.bfloat16)
+        q_tri = jnp.concatenate([q_hi, q_mid, q_lo], axis=1)
+        q_mxu = jnp.pad(q_tri, ((0, 0), (0, 128 - 3 * q_m)))  # (d, 128) bf16
+
+        in_specs_lg: list[pl.BlockSpec] = [
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec((bt_lg, d), lambda i, *_: (i, 0)),
+            pl.BlockSpec((d, 128), lambda i, *_: (0, 0)),
+        ]
+        vmem_args_lg: list[jax.Array] = [blocks_lg, cur_flat, q_mxu]
+        if apply_norm:
+            assert nw_2d is not None
+            nw_pad8 = (
+                nw_2d.astype(jnp.float32)
+                if q_m == 8
+                else jnp.pad(nw_2d.astype(jnp.float32), ((0, 8 - q_m), (0, 0)))
+            )
+            in_specs_lg.append(pl.BlockSpec((8, d), lambda i, *_: (0, 0)))
+            vmem_args_lg.append(nw_pad8)
+
+        if out_is_2d:
+            o_shape_lg = jax.ShapeDtypeStruct((t_orig, d), jnp.bfloat16)
+            o_spec_lg = pl.BlockSpec((bt_lg, d), lambda i, *_: (i, 0))
+        else:
+            o_shape_lg = jax.ShapeDtypeStruct((q_m, t_orig, d), jnp.bfloat16)
+            o_spec_lg = pl.BlockSpec((q_m, bt_lg, d), lambda i, *_: (0, i, 0))
+
+        scratch_lg: list[Any] = [
+            pltpu.VMEM((n_stack, bt_lg, d), jnp.bfloat16),
+            pltpu.VMEM((bt_lg, d), jnp.bfloat16),
+            pltpu.VMEM((bt_lg, d), jnp.float32),
+            pltpu.VMEM((n_stack, bt_lg, 128), jnp.float32),
+            pltpu.VMEM((n_stack, bt_lg, 128), jnp.float32),
+            pltpu.SemaphoreType.DMA((2,)),
+        ]
+        grid_spec_lg = pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=len(scalar_args),
+            grid=(num_tiles_lg,),
+            in_specs=in_specs_lg,
+            out_specs=o_spec_lg,
+            scratch_shapes=scratch_lg,
+        )
+        # Average active blocks across 48 layers is ~4.5 out of 8
+        avg_blk_bytes = (n_stack // 2 + 1) * t_orig * d * 2
+        cost_est_lg = pl.CostEstimate(
+            flops=int(q_m * t_orig * (n_stack + 2) * 4 * d),
+            transcendentals=int(q_m * t_orig * (n_stack + 2)),
+            bytes_accessed=int(
+                avg_blk_bytes
+                + (t_orig * d * 2)
+                + (d * 128 * 2)
+                + (8 * d * 4 if apply_norm else 0)
+                + (q_m * t_orig * d * 2)
+            ),
+        )
+        out_lg = pl.pallas_call(
+            functools.partial(
+                _attn_res_mix_norm_large_prefill_kernel,
+                n_stack=n_stack,
+                q_m=q_m,
+                apply_norm=apply_norm,
+                dynamic_has_attn_res=dynamic_has_ar,
+                eps=eps,
+                out_is_2d=out_is_2d,
+            ),
+            out_shape=o_shape_lg,
+            grid_spec=grid_spec_lg,
+            compiler_params=_mosaic_cparams(
+                ("parallel",),
+                vmem_limit_bytes=32 * 1024 * 1024,
+                disable_semaphore_checks=True,
+            ),
+            cost_estimate=cost_est_lg,
+            name=f"inkling2_v5p_attn_res_mix_norm_lg128_q{q_m}",
+        )(*scalar_args, *vmem_args_lg)
+
+        if out_is_2d:
+            if squeeze_single:
+                return out_lg.reshape(lead_shape + (d,))
+            return out_lg.reshape((1,) + lead_shape + (d,))
+        return out_lg.reshape((q_m,) + lead_shape + (d,))
+
     if is_compact:
         blocks_in = blocks_normed.astype(jnp.bfloat16)  # (8, d)
         cur_in = cur_flat                               # (8, d)
@@ -680,11 +1046,6 @@ def attn_res_mix_norm_pallas_v3(
             cur_in = cur_flat
 
     # Pass full `(q_m, d)` arrays directly (block shape == array shape -> ZERO HBM concat/temp!)
-    dynamic_has_ar = has_attn_res is not None and not _is_static_python_bool(has_attn_res)
-    nb_1d = jnp.asarray(n_blocks, dtype=jnp.int32).reshape((1,))
-    scalar_args: list[jax.Array] = [nb_1d]
-    if dynamic_has_ar:
-        scalar_args.append(jnp.asarray(has_attn_res, dtype=jnp.int32).reshape((1,)))
 
     q_is_1d = query.ndim == 1
     nw_is_1d = (norm_weight is not None) and (norm_weight.ndim == 1 or norm_weight.shape == (1, d))

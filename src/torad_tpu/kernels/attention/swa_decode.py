@@ -11,7 +11,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from torad_tpu.kernels.attention.common import LOG2E, NEG_INF, _mosaic_cparams
-from torad_tpu.models.inkling2_small.config import SLIDING_WINDOW_SIZE
+from torad_tpu.kernels.defaults import SLIDING_WINDOW_SIZE
 
 
 def swa_ring_m1_pallas_v3(
@@ -53,7 +53,7 @@ def swa_ring_m1_pallas_v3(
     scale_log2 = float((1.0 / math.sqrt(head_dim)) * LOG2E)
     is_5d = k_ring.ndim == 5
     use_rev_t = rel_bias_rev_t is not None
-    rev_t_is_3d = use_rev_t and (rel_bias_rev_t.ndim == 3)
+    rev_t_is_3d = (rel_bias_rev_t is not None) and (rel_bias_rev_t.ndim == 3)
     has_gate = gate is not None
 
     qp0 = q_positions[0, 0]
@@ -114,7 +114,7 @@ def swa_ring_m1_pallas_v3(
 
     def kernel_fn(*all_refs):
         idx = 0
-        ly_s, sl_s, sh_s = all_refs[0], all_refs[1], all_refs[2]
+        _ly_s, _sl_s, sh_s = all_refs[0], all_refs[1], all_refs[2]
         idx = 3
         q_ref = all_refs[idx]; r_ref = all_refs[idx + 1]; sk_ref = all_refs[idx + 2]; rbw_ref = all_refs[idx + 3]
         idx += 4

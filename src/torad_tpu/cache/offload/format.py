@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Sequence
+from dataclasses import dataclass
+from typing import Any
 import numpy as np
 
 try:
@@ -28,7 +28,6 @@ except ImportError:  # pragma: no cover - exercised only in jax-less environment
     P = None  # type: ignore[assignment]
     _HAVE_JAX = False
 
-from torad_tpu.cache.prefix.pages import BoundarySnapshot
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 
 GLOBAL_NUM_LAYERS: int = 8

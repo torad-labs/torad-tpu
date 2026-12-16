@@ -14,3 +14,5 @@ vllm-torchtpu/
 *.log
 *.xplane.pb
 reports/xprof/
+reports/native-live*/
+reports/public-context-inventory.json

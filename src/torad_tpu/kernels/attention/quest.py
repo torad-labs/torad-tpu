@@ -47,7 +47,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from torad_tpu.models.inkling2_small.config import HEAD_DIM, KV_HEADS_PER_CHIP
+from torad_tpu.kernels.defaults import HEAD_DIM, KV_HEADS_PER_CHIP
 
 QUEST_SINK_SCORE = jnp.float32(1e30)
 QUEST_NEG_INF = jnp.float32(-1e30)

@@ -18,6 +18,7 @@ from jax.sharding import Mesh
 from torad_tpu.cache.prefix.pages import (
     BoundarySnapshot,
     PrefixMatch,
+    StoredBoundarySnapshot,
     V3PagePrefixCache,
 )
 from torad_tpu.engine.sessions.transfers import (
@@ -339,7 +340,7 @@ class AsyncBoundarySnapshotter:
         page_hash: bytes,
         *,
         timeout: float | None = None,
-    ) -> BoundarySnapshot | None:
+    ) -> StoredBoundarySnapshot | None:
         """Race-free lookup: await in-flight D2H if pending, else read from `V3PagePrefixCache`."""
         with self._cond:
             inflight = self._inflight.get(page_hash)

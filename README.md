@@ -24,7 +24,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh && export PATH="$HOME/.local/bin
 uv venv --python 3.12 ~/tpu_venv
 uv pip install --python ~/tpu_venv/bin/python \
   "jax[tpu]==0.12.1" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html \
-  numpy ml_dtypes tokenizers fastapi uvicorn httpx anyio Pillow pypdfium2
+  numpy ml_dtypes "tokenizers>=0.20,<1.0" fastapi uvicorn httpx anyio Pillow pypdfium2
 
 # 2. Download & verify prebuilt torad-tpu-serve binary (5e0783a, GLIBC <= 2.35)
 curl -fsSL -o torad-tpu-serve-5e0783a-linux-x86_64.tar.gz \
@@ -61,9 +61,10 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions \
 ## Long-context Claude Code acceptance
 
 Only real Claude Code sessions against the target TPU count. The [runner](benchmarks/replay_work_load_seatd.py)
-counts repository history before launch, then checks the minimum input reported by the live client,
-including cache reads and writes. Missing counts, compaction or any request under 200,000 tokens
-invalidate the result. Run single-session and concurrent workloads separately using the
+can start fresh clients with distinct public [Open-SWE-Traces](https://huggingface.co/datasets/nvidia/Open-SWE-Traces)
+transcripts or fork explicitly approved long-context histories. The isolated server rejects inputs under
+200,000 tokens before inference. Acceptance requires a matching deployment, successful tools on
+every turn and measured overlapping decode for concurrent runs. Run single-session and concurrent workloads separately using the
 [acceptance guide](CONTRIBUTING.md#long-context-claude-code-acceptance).
 Historical HTTP and kernel measurements are not Claude Code results.
 
@@ -105,7 +106,7 @@ uv pip install -e ".[dev,build]"
 
 # Serve directly from source with the same flags and defaults as torad-tpu-serve
 python -u scripts/serve.py \
-  --host 127.0.0.1 --port 8090 \
+  --host 127.0.0.1 --port 8090 --model-id Inkling-2-Small \
   --model "https://models.torad.ai/models/inkling2/inkling-2-small/official-14f2cb29a5/tpu-v5p-mixed-w3w4-cptq-p1-odd4-400k-20261210" \
   --kv-mode k8v4_for --max-context 442368 --max-batch-size 32 --draft-depth 7
 

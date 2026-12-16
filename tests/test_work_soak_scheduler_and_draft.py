@@ -1300,3 +1300,25 @@ def test_warm_4k_bypass_deep_cold_srtf_and_chunked_tier2_restore(stepped_schedul
     sched._step_prefill_chunk(2048)
     assert chosen_sids == ["deep_short"]
 
+    # Once `deep_short` finishes and a fresh 150K deep prompt arrives alongside an elder
+    # deep job that has waited >= 25s in `_prefilling`, the elder deep job becomes sticky
+    # leader until completion instead of being leapfrogged by shorter arrivals!
+    chosen_sids.clear()
+    eng.sessions.pop("deep_short", None)
+    eng.sessions["deep_fresh"] = _FakeSess(150_000)
+    j_long.admitted_at = now_p - 30.0
+    j_long.last_slice_at = now_p - 0.2  # Even right after receiving a slice, elder stays leader!
+    j_fresh = sched_mod._PrefillJob(
+        req=sched_mod._PendingRequest(
+            req_id="rF", prompt_tokens=[1] * 150_000, max_tokens=4, temperature=0.0, top_p=1.0,
+            stop_strings=(), out_queue=sched_mod._AsyncOutQueue(), loop=None, created_at=now_p - 30.0,
+        ),
+        session_id="deep_fresh",
+        cached_tokens=0,
+        admitted_at=now_p - 0.5,
+    )
+    sched._prefilling.clear()
+    sched._prefilling.extend([j_long, j_fresh])
+    sched._step_prefill_chunk(2048)
+    assert chosen_sids == ["deep_long"]
+

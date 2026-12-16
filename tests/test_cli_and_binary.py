@@ -249,7 +249,9 @@ def test_bundle_wheel_and_skip_tarball_contracts(tmp_path: Path, monkeypatch: py
         p.write_bytes(b"\x7fELF-launcher")
         return p
 
-    monkeypatch.setattr(bb, "compile_cython_modules", lambda *_a, **_kw: {"m": {"path": "lib_so/m.so", "bytes": 8, "sha256": "00"}})
+    monkeypatch.setattr(bb, "compile_cython_modules", lambda *_a, **_kw: (
+        {"m": {"path": "lib_so/m.so", "bytes": 8, "sha256": "00"}}, "0" * 64,
+    ))
     monkeypatch.setattr(bb, "build_native_launcher", _fake_launcher)
     monkeypatch.setattr(bb, "_verify_source_free_bundle", lambda _b: None)
 

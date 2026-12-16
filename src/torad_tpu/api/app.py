@@ -10,9 +10,10 @@ import inspect
 import logging
 import os
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 from fastapi import FastAPI
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
+from torad_tpu.config.speculation import parse_batch_draft_depths
 from torad_tpu.api.streaming.coalescing import AdaptiveSSECoalescerPolicyV3
 from torad_tpu.api.loops import AgentToolLoopBreakerV3
 from torad_tpu.api.anthropic.tokens import AnthropicCountTokensPlannerV3
@@ -71,6 +72,7 @@ from torad_tpu.config.engine import (
 from torad_tpu.config.http import (
     DEFAULT_BATCH_POLL_INTERVAL_S,
     DEFAULT_SSE_HEARTBEAT_S,
+    HttpSettings,
     resolve_http_settings,
 )
 from torad_tpu.config.server import LaunchEnvironment, ServerConfig
@@ -99,7 +101,7 @@ from torad_tpu.api.services import (
     Telemetry,
 )
 from torad_tpu.api.diagnostics import _read_or_seed_chip0_hbm_gib, register_diagnostics
-from torad_tpu.api.admin import register_admin
+from torad_tpu.api.admin import register_admin, register_model_discovery
 from torad_tpu.api.batches import _execute_offline_batches, register_batches
 from torad_tpu.api.handoff import register_handoff
 from torad_tpu.api.prompts import _active_vision_encoder, _render_and_encode_guarded
@@ -142,6 +144,9 @@ def build_v3_app(
     admin_api_key: Optional[str] = None,
     batch_poll_interval_s: float = DEFAULT_BATCH_POLL_INTERVAL_S,
     boot_bench: Optional[dict[str, Any]] = None,
+    manifest_sha256: str | None = None,
+    tokenizer_sha256: str | None = None,
+    http_settings: HttpSettings | None = None,
     default_temperature: float = V3_DEFAULT_TEMPERATURE,
     default_top_p: float = V3_DEFAULT_TOP_P,
     enable_preemption_watcher: bool = True,
@@ -156,7 +161,10 @@ def build_v3_app(
     vision_encoder: Optional[Any] = None,
     sse_heartbeat_s: Optional[float] = None,
 ) -> FastAPI:
-    http = resolve_http_settings(
+    from uuid import uuid4
+    from torad_tpu import get_build_sha
+
+    http = http_settings or resolve_http_settings(
         os.environ, model_id=model_id, api_key=api_key, admin_api_key=admin_api_key,
         batch_poll_interval_s=batch_poll_interval_s, sse_heartbeat_s=sse_heartbeat_s,
     )
@@ -171,7 +179,7 @@ def build_v3_app(
         attach_watchdog(hang_watchdog)
     else:
         try:
-            scheduler.hang_watchdog = hang_watchdog
+            setattr(scheduler, "hang_watchdog", hang_watchdog)
         except (AttributeError, TypeError):
             pass
 
@@ -188,11 +196,11 @@ def build_v3_app(
         batch_executor: Optional[asyncio.Task[Any]] = None
         try:
             hang_watchdog.start()
-            if numerical_canary is not None:
+            if numerical_canary is not None and not http.min_message_input_tokens:
                 numerical_canary.start()
             if not bool(hang_watchdog.status()["stalled"]):
                 _read_or_seed_chip0_hbm_gib(services, stalled=False)
-            if callable(getattr(scheduler, "submit", None)):
+            if not http.min_message_input_tokens and callable(getattr(scheduler, "submit", None)):
                 batch_work_ready.set()  # Also process persisted jobs on startup.
                 batch_executor = asyncio.create_task(
                     _execute_offline_batches(services), name="offline-batch-executor"
@@ -407,8 +415,10 @@ def build_v3_app(
     sse_heartbeat_s = http.sse_heartbeat_s
     app.state.sse_heartbeat_s = sse_heartbeat_s
 
+    submit_fn = getattr(scheduler, "submit", None)
+    submit_parameters: Mapping[str, inspect.Parameter]
     try:
-        submit_parameters = inspect.signature(getattr(scheduler, "submit", None)).parameters
+        submit_parameters = inspect.signature(submit_fn).parameters if callable(submit_fn) else {}
     except (ValueError, TypeError):
         submit_parameters = {}
     submit_keywords = {
@@ -437,6 +447,11 @@ def build_v3_app(
             batch_poll_interval_s=http.batch_poll_interval_s,
             enforce_rate_limits=http.enforce_rate_limits,
             request_log_enabled=http.request_log_enabled,
+            min_message_input_tokens=http.min_message_input_tokens,
+            manifest_sha256=manifest_sha256,
+            tokenizer_sha256=tokenizer_sha256,
+            build_sha=get_build_sha(allow_checkout=not http.min_message_input_tokens),
+            instance_id=uuid4().hex,
         ),
         runtime=RuntimeServices(
             scheduler=scheduler,
@@ -514,13 +529,18 @@ def build_v3_app(
     app.state.vision_encoder = _active_vision_encoder(services)
 
     register_diagnostics(app, services)
+    register_model_discovery(app, services)
+    register_messages(app, services)
+    if http.min_message_input_tokens:
+        # Only Messages goes through both the input floor and the completed-ID ledger.
+        return app
+
     register_admin(app, services)
     register_batches(app, services)
     register_handoff(app, services)
     register_chat(app, services)
     register_completions(app, services)
     register_responses(app, services)
-    register_messages(app, services)
 
     from torad_tpu.api.qgre import mount_qgre_backend_contract_v1
 
@@ -593,7 +613,12 @@ def run_v3_gguf_server(
         advertised_context=advertised_context or 0,
         global_kv_pages=global_kv_pages,
         kv_mode=kv_mode,
-        draft_depth=draft_depth, batch_draft_depths=batch_draft_depths,
+        draft_depth=draft_depth,
+        batch_draft_depths=(
+            parse_batch_draft_depths(batch_draft_depths)
+            if isinstance(batch_draft_depths, str)
+            else batch_draft_depths
+        ),
         idle_offload_ttl_s=idle_offload_ttl_s, host_kv_gb=host_kv_gb,
         kv_disk_cache_dir=kv_disk_cache_dir, kv_disk_gb=kv_disk_gb,
         system_prefix_file=system_prefix_file, export_checkpoint=export_checkpoint,

@@ -45,7 +45,7 @@ ENV PATH="/root/.local/bin:${PATH}"
 RUN uv venv --python 3.12 /opt/tpu_venv \
     && uv pip install --python /opt/tpu_venv/bin/python \
        "jax[tpu]==0.12.1" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html \
-       numpy ml_dtypes tokenizers fastapi uvicorn httpx anyio Pillow pypdfium2 \
+       numpy ml_dtypes "tokenizers>=0.20,<1.0" fastapi uvicorn httpx anyio Pillow pypdfium2 \
     && rm -rf /root/.cache
 
 COPY --from=builder /out/torad-tpu-serve /opt/torad-tpu-serve

@@ -27,7 +27,7 @@ export PATH="$HOME/.local/bin:$PATH"
 uv venv --python 3.12 ~/tpu_venv
 uv pip install --python ~/tpu_venv/bin/python \
   "jax[tpu]==0.12.1" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html \
-  numpy ml_dtypes tokenizers fastapi uvicorn httpx anyio Pillow pypdfium2
+  numpy ml_dtypes "tokenizers>=0.20,<1.0" fastapi uvicorn httpx anyio Pillow pypdfium2
 ```
 
 Verify JAX sees all 4 TPU v5p chips:

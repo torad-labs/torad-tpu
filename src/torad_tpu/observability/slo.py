@@ -166,10 +166,6 @@ class RollingSLORecorderV3:
         while self._samples and self._samples[0][0] < cutoff:
             self._samples.popleft()
 
-    def _window_locked(self, now: float) -> list[dict[str, Any]]:
-        self._prune_locked(now)
-        return [rec for _, rec in self._samples]
-
     # ------------------------------------------------------------------ #
     # Jain's fairness index
     # ------------------------------------------------------------------ #
@@ -189,18 +185,17 @@ class RollingSLORecorderV3:
     # ------------------------------------------------------------------ #
     # Snapshot
     # ------------------------------------------------------------------ #
-    def snapshot(self, now: Optional[float] = None) -> dict[str, Any]:
+    def snapshot(self, now: Optional[float] = None, *, since: float | None = None) -> dict[str, Any]:
+        """Limit the rolling window to completions after a previous snapshot's server time."""
         ts_now = float(self._clock() if now is None else now)
         with self._lock:
-            window = self._window_locked(ts_now)
-            span = self._span_locked(ts_now)
+            self._prune_locked(ts_now)
+            window = [rec for ts, rec in self._samples if since is None or ts > since]
+            start = self._samples[0][0] if self._samples else ts_now - self.window_s
+        if since is not None:
+            start = max(start, since)
+        span = max(0.0, min(self.window_s, ts_now - start))
         return self._build_snapshot(window, span, ts_now)
-
-    def _span_locked(self, now: float) -> float:
-        if not self._samples:
-            return self.window_s
-        oldest = self._samples[0][0]
-        return max(0.0, min(self.window_s, now - oldest))
 
     def _build_snapshot(
         self, window: list[dict[str, Any]], span_s: float, now: float

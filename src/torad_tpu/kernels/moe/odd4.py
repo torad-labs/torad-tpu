@@ -18,7 +18,7 @@ from torad_tpu.kernels.moe.w3_layout import (
     transcode_w3_bitplane_to_odd4_u32_jax,
 )
 from torad_tpu.kernels.moe.w4a8_layout import W4A8_DEFAULT_GROUP_SIZE, W4A8TP4ExpertWeights
-from torad_tpu.models.inkling2_small.config import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
+from torad_tpu.kernels.defaults import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
 
 
 def mixed_w3w4_odd4_tp4_forward(

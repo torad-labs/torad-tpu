@@ -15,7 +15,7 @@ from torad_tpu.kernels.moe.w3_layout import (
 )
 from torad_tpu.kernels.moe.w3_reference import w3a8_moe_tp4_ref
 from torad_tpu.kernels.moe.w4a8_pallas import _is_tpu_backend
-from torad_tpu.models.inkling2_small.config import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
+from torad_tpu.kernels.defaults import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
 
 
 def w3a8_moe_tp4_fast_forward(

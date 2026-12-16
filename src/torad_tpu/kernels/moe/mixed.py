@@ -44,7 +44,7 @@ from torad_tpu.kernels.quantization.mixed_moe import (
     quantize_w3_bank_jax,
     quantize_w3_hadamard_gptq_np,
 )
-from torad_tpu.models.inkling2_small.config import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
+from torad_tpu.kernels.defaults import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
 
 
 def _should_use_fast_w3(use_fast_w3: bool | None) -> bool:
@@ -217,7 +217,7 @@ def moe_tp4_mixed_w3w4_stacked_forward(
             group_size=group_size_w4,
             max_tiles=max_tiles,
             tile_rows=tile_rows,
-            axis_name=axis_name,
+            axis_name=None,
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             use_pallas=use_pallas,
@@ -227,7 +227,7 @@ def moe_tp4_mixed_w3w4_stacked_forward(
 
     def _run_middle(_):
         if hasattr(weights.w3_cold, "w_gu_u32"):
-            out_loc = mixed_w3w4_odd4_tp4_forward(
+            return mixed_w3w4_odd4_tp4_forward(
                 x,
                 topk_ids,
                 topk_weights,
@@ -245,9 +245,6 @@ def moe_tp4_mixed_w3w4_stacked_forward(
                 return_padded8=(bool(return_padded8) and n_tok == 1),
                 interpret=(bool(interpret) or not eff_pallas),
             )
-            if axis_name is not None:
-                return jax.lax.psum(out_loc, axis_name=axis_name)
-            return out_loc
 
         is_hot = (topk_ids >= 0) & (topk_ids < e_hot)
         is_cold = topk_ids >= e_hot
@@ -322,11 +319,12 @@ def moe_tp4_mixed_w3w4_stacked_forward(
         out_loc = jax.lax.cond(has_cold, _add_cold, lambda _: out_hot, None)
         if return_padded8 and n_tok == 1:
             out_loc = jnp.pad(out_loc, ((0, 7), (0, 0)))
-        if axis_name is not None:
-            return jax.lax.psum(out_loc, axis_name=axis_name)
         return out_loc
 
-    return jax.lax.cond(is_boundary, _run_boundary, _run_middle, None)
+    out_all = jax.lax.cond(is_boundary, _run_boundary, _run_middle, None)
+    if axis_name is not None:
+        return jax.lax.psum(out_all, axis_name=axis_name)
+    return out_all
 
 
 __all__ = [

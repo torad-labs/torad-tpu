@@ -18,7 +18,7 @@ from torad_tpu.kernels.attention.common import (
     _mosaic_cparams,
     _should_use_pallas,
 )
-from torad_tpu.models.inkling2_small.config import HEAD_DIM
+from torad_tpu.kernels.defaults import HEAD_DIM
 
 
 # ---------------------------------------------------------------------------

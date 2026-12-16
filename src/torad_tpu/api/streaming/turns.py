@@ -1,5 +1,5 @@
 # cython: annotation_typing=False
-"""State and operations the chat and messages response paths share."""
+"""Scheduler output handling shared by all streaming and whole-response protocols."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi.responses import Response
 
-from torad_tpu.api.admission import _scheduler_error_response
+from torad_tpu.api.admission import _scheduler_error_response, _scheduler_is_alive
 from torad_tpu.api.middleware.http import _is_overloaded_error
 from torad_tpu.api.prompts import _maybe_observe_autopin, _maybe_record_turn_tokens
 from torad_tpu.api.services import ApiServices
@@ -103,6 +103,15 @@ class OutputPoller:
         assert pending is not None
         return pending.result()
 
+    async def next_event(self, call: GenerationCall) -> dict[str, Any] | StreamFailure | None:
+        """Return an item, a recorded failure, or a heartbeat without replacing a pending read."""
+        if not await self.wait(self._services.config.sse_heartbeat_s):
+            if _scheduler_is_alive(self._services):
+                return None
+            call.record_error("scheduler_stopped")
+            return StreamFailure("scheduler_stopped", "Scheduler thread stopped unexpectedly", False)
+        return stream_event(call, self.take())
+
     def close(self) -> None:
         if self._pending is not None and not self._pending.done():
             self._pending.cancel()
@@ -113,6 +122,13 @@ class StreamFailure:
     code: str
     message: str
     overloaded: bool
+
+
+def stream_event(call: GenerationCall, item: dict[str, Any] | None) -> dict[str, Any] | StreamFailure:
+    """Classify both polled and already-consumed queue items before protocol encoding."""
+    if item is None or "error" in item:
+        return record_stream_failure(call, item)
+    return item
 
 
 def record_stream_failure(call: GenerationCall, item: dict[str, Any] | None) -> StreamFailure:
@@ -150,6 +166,7 @@ async def drain_output(
     *,
     anthropic: bool = False,
     on_terminal: Callable[[dict[str, Any]], None] | None = None,
+    on_delta: Callable[[dict[str, Any]], None] | None = None,
 ) -> DrainedOutput | Response:
     """Collect one whole generation, or return the scheduler's error as its HTTP response."""
     services = call.services
@@ -167,5 +184,8 @@ async def drain_output(
                 on_terminal(item)
             continue
         call.on_chunk()
-        output.absorb(item)
+        if on_delta is None:
+            output.absorb(item)
+        else:
+            on_delta(item)
     return DrainedOutput(output, terminal)

@@ -13,7 +13,7 @@ from torad_tpu.kernels.moe.w4a8_layout import (
     dynamic_quantize_activations_i8,
     unpack_tp4_gu_weights_jax,
 )
-from torad_tpu.models.inkling2_small.config import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
+from torad_tpu.kernels.defaults import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
 
 
 def w8a8_dense_linear(x: jax.Array, weight: W8A8DenseWeight) -> jax.Array:

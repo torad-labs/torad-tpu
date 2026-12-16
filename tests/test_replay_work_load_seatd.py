@@ -9,11 +9,12 @@ import zipfile
 
 import pytest
 
+from benchmarks import legacy_soak as legacy
 from benchmarks import replay_work_load_seatd as rw
 
 
 def test_parse_work_snapshot_from_zip_and_fallback(tmp_path: Path) -> None:
-    fallback = rw.parse_work_snapshot(tmp_path / "does-not-exist.zip")
+    fallback = legacy.parse_work_snapshot(tmp_path / "does-not-exist.zip")
     assert fallback.binary_sha == "806d5c9"
     assert fallback.cold_9k_ttft_ms == pytest.approx(199_056.0)
 
@@ -50,7 +51,7 @@ def test_parse_work_snapshot_from_zip_and_fallback(tmp_path: Path) -> None:
         zf.writestr("snap/metrics-2.json", json.dumps(m2))
         zf.writestr("snap/gateway-last20.csv", csv_rows)
 
-    parsed = rw.parse_work_snapshot(zpath)
+    parsed = legacy.parse_work_snapshot(zpath)
     assert parsed.decode_tok_s == pytest.approx(70.0)
     assert parsed.prefill_tok_s == pytest.approx(280.0)
     assert parsed.dspark_avg_accepted == pytest.approx(3.42)
@@ -60,50 +61,11 @@ def test_parse_work_snapshot_from_zip_and_fallback(tmp_path: Path) -> None:
     assert parsed.host_only_pages == 412
 
 
-def test_write_seeded_claude_transcript_schema_and_sizing(tmp_path: Path) -> None:
-    chunks = [("mod_a.py", "def f(x):\n    return x + 1\n" * 60)]
-    corpus = rw.prepare_sandbox_corpus(tmp_path, chunks)
-    tpath = tmp_path / "seeded.jsonl"
-    sid = "11111111-2222-3333-4444-555555555555"
-
-    est = rw.write_seeded_claude_transcript(
-        tpath,
-        session_id=sid,
-        cwd=tmp_path,
-        model_id=rw.DEFAULT_SPLICE_MODEL,
-        target_history_tokens=10_000,
-        chunks=chunks,
-        corpus_files=corpus["small_files"],
-        lane_seed=3,
-    )
-    assert 9_000 <= est <= 13_000
-
-    records = [json.loads(ln) for ln in tpath.read_text(encoding="utf-8").splitlines()]
-    assert len(records) >= 4
-    assert records[0]["type"] == "user"
-    assert records[0]["parentUuid"] is None
-    assert records[-1]["type"] == "assistant"
-    assert records[-1]["message"]["stop_reason"] == "end_turn"
-
-    seen_uuids: set[str] = set()
-    open_tool_ids: set[str] = set()
-    for i, rec in enumerate(records):
-        assert rec["sessionId"] == sid
-        assert rec["cwd"] == str(tmp_path)
-        assert rec["uuid"] not in seen_uuids
-        if i > 0:
-            assert rec["parentUuid"] == records[i - 1]["uuid"]
-        seen_uuids.add(rec["uuid"])
-        content = rec["message"].get("content")
-        if isinstance(content, list):
-            for blk in content:
-                if blk.get("type") == "tool_use":
-                    open_tool_ids.add(blk["id"])
-                elif blk.get("type") == "tool_result":
-                    assert blk["tool_use_id"] in open_tool_ids
-                    open_tool_ids.remove(blk["tool_use_id"])
-    assert not open_tool_ids
-    assert rw._count_completed_assistant_turns(tpath) == 0
+def test_live_command_refuses_missing_or_reused_history():
+    sid = "11111111-2222-4333-8444-555555555555"
+    assert rw.main(["--model", "inkling"]) == 2
+    assert rw.main(["--model", "inkling", "--concurrency", "2",
+                    "--approved-session", sid, "--approved-session", sid]) == 2
 
 
 @pytest.mark.parametrize("count", [1, 31, 32])
@@ -111,7 +73,9 @@ def test_real_client_plan_starts_every_session_at_long_context(count):
     lanes = rw.build_lane_specs(concurrency=count)
     assert len(lanes) == len({lane.seat_name for lane in lanes}) == count
     for lane in lanes:
-        assert lane.seeded_history_tokens >= 200_000
+        assert lane.target_total_tokens >= 200_000
+        assert lane.seeded_history_tokens == 0
+        assert lane.warmup_needed is True
         assert lane.turns >= 2
         assert "Read" in rw.coding_prompt(lane, 0)
 
@@ -128,10 +92,10 @@ def test_build_seatd_commands_seeded_vs_cold(tmp_path: Path) -> None:
     cold_spec = rw.LaneSpec("cold-9k", "replay-cold", "cold_victim", 26_000, 0, 5.0, 1, 0.0, inline_prompt_tokens=8_650)
     sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
-    d_seed, l_seed = rw.build_seatd_commands(
+    d_seed, l_seed = legacy.build_seatd_commands(
         seeded_spec,
         work_dir=tmp_path,
-        model_selector=rw.DEFAULT_SPLICE_MODEL,
+        model_selector=legacy.DEFAULT_SPLICE_MODEL,
         session_id=sid,
         work_label="tpu-work-replay",
         resume_seeded=True,
@@ -146,10 +110,10 @@ def test_build_seatd_commands_seeded_vs_cold(tmp_path: Path) -> None:
     assert "--session-id" not in d_seed
     assert l_seed == ["seatd", "resume", "replay-hot", "--session", sid, "--json"]
 
-    d_cold, l_cold = rw.build_seatd_commands(
+    d_cold, l_cold = legacy.build_seatd_commands(
         cold_spec,
         work_dir=tmp_path,
-        model_selector=rw.DEFAULT_SPLICE_MODEL,
+        model_selector=legacy.DEFAULT_SPLICE_MODEL,
         session_id=sid,
         work_label="tpu-work-replay",
         seat_group="tpu-slice",
@@ -167,8 +131,11 @@ def test_build_seatd_commands_seeded_vs_cold(tmp_path: Path) -> None:
 
 def test_benchmark_never_approves_a_trust_dialog(monkeypatch):
     def run(cmd, **_kwargs):
-        assert cmd[1] in ("status", "read-screen")
-        return subprocess.CompletedProcess(cmd, 0, "Yes, I trust this folder", "")
+        assert cmd[1] in ("status", "submit-draft")
+        assert "--draft" not in cmd
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, '{"result":{"activity":{"state":"waiting"}}}', "")
+        return subprocess.CompletedProcess(cmd, 5, '{"ok":false,"error":"DIALOG_OPEN"}', "")
 
     monkeypatch.setattr(rw, "_run_cmd", run)
     ok, _ = rw._wait_seat_ready("seat-a")
@@ -603,8 +570,8 @@ def test_chaos_scorecard_enforces_real_compact_cold_uncached_overlap_and_server_
     # Splice routing verification: matching vs mismatched server URL
     splice_cfg = tmp_path / "splice.toml"
     splice_cfg.write_text('[providers.inkling-tpu]\nbase_url = "http://127.0.0.1:8104/v1"\n', encoding="utf-8")
-    ok_r, _ = rw.verify_seatd_routing("claude-inkling-tpu--Inkling-2-Small", "http://127.0.0.1:8104", splice_toml_path=splice_cfg)
-    bad_r, _ = rw.verify_seatd_routing("claude-inkling-tpu--Inkling-2-Small", "http://127.0.0.1:9999", splice_toml_path=splice_cfg)
+    ok_r, _ = legacy.verify_seatd_routing("claude-inkling-tpu--Inkling-2-Small", "http://127.0.0.1:8104", splice_toml_path=splice_cfg)
+    bad_r, _ = legacy.verify_seatd_routing("claude-inkling-tpu--Inkling-2-Small", "http://127.0.0.1:9999", splice_toml_path=splice_cfg)
     assert ok_r is True and bad_r is False
     sc_bad_route = rw.evaluate_scorecard(
         baseline, start_m, end_m, samples, _mk_chaos_lanes(), 50.0, storm_start_ts=150.0, routing_verified=False, routing_detail="mismatch"
@@ -615,3 +582,50 @@ def test_chaos_scorecard_enforces_real_compact_cold_uncached_overlap_and_server_
 def test_dry_run_exits_cleanly() -> None:
     rc = rw.main(["--model", "inkling", "--dry-run"])
     assert rc == 0
+
+
+def test_client_timeout_env_scales_past_default_600s_stream_clamp() -> None:
+    short_env = rw._client_timeout_env(300.0)
+    assert short_env == {
+        "API_TIMEOUT_MS": "600000",
+        "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "600000",
+    }
+    long_env = rw._client_timeout_env(2700.0)
+    assert long_env == {
+        "API_TIMEOUT_MS": "2700000",
+        "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "2700000",
+        "API_FORCE_IDLE_TIMEOUT": "0",
+    }
+
+
+def test_warmup_concurrency_default_and_idle_boundary_helper() -> None:
+    parsed = rw.parse_args(["--model", "inkling"])
+    assert parsed.warmup_concurrency == 4
+    assert rw._server_is_busy({"inflight_requests": 1, "message_window": {"scheduler_busy": False}}) is True
+    assert rw._server_is_busy({"inflight_requests": 0, "message_window": {"scheduler_busy": True}}) is True
+    assert rw._server_is_busy({
+        "inflight_requests": 0,
+        "pending_requests": 0,
+        "active_decode_sessions": 0,
+        "prefilling_sessions": 0,
+        "message_window": {"scheduler_busy": False},
+    }) is False
+
+
+def test_spawn_client_omits_default_claude_config_dir_to_preserve_onboarding(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    captured: list[dict[str, object]] = []
+
+    def fake_run(cmd: list[str], *, input_text: str | None = None, **_kw: object) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["seatd", "spawn", "--json"]
+        assert input_text is not None
+        captured.append(json.loads(input_text))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(rw, "_run_cmd", fake_run)
+    default_cfg = (Path.home() / ".claude").resolve()
+    assert rw._spawn_client("seat-1", tmp_path, "m", "http://127.0.0.1:8118", "high", None, "id-1", "k", tmp_path / "claude", default_cfg)
+    assert "CLAUDE_CONFIG_DIR" not in captured[-1]["env"]  # type: ignore[operator]
+
+    custom_cfg = (tmp_path / "custom_claude_cfg").resolve()
+    assert rw._spawn_client("seat-2", tmp_path, "m", "http://127.0.0.1:8118", "high", None, "id-2", "k", tmp_path / "claude", custom_cfg)
+    assert captured[-1]["env"]["CLAUDE_CONFIG_DIR"] == str(custom_cfg)  # type: ignore[index]

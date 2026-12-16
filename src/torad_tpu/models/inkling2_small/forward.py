@@ -20,7 +20,7 @@ programs with `jax.lax.scan`; one core serves decode `B x 1`, verify `B x 8` and
 from __future__ import annotations
 
 import inspect
-from typing import Callable
+from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
@@ -61,7 +61,6 @@ from torad_tpu.kernels.quantization.kv import (
 from torad_tpu.kernels.collectives.overlap import psum_scatter_depthwise_conv_allgather_v3
 from torad_tpu.kernels.primitives.router import (
     router_matmul_sigmoid_topk_pallas_v3,
-    router_sigmoid_topk_v3,
     update_global_kv_pages_v3,
     update_shortconv_slots_v3,
     update_swa_ring_v3,
@@ -70,6 +69,7 @@ from torad_tpu.kernels.collectives.wire import ici_lowbit_psum_v3
 from torad_tpu.kernels.collectives.gather import all_gather_f32_i32_tp
 from torad_tpu.kernels.primitives.prefill import (
     extract_last_valid_hidden,
+    extract_trailing_conv_from_inputs,
     extract_trailing_conv_state,
     mask_padded_moe_tokens,
     scatter_global_kv_masked,
@@ -335,8 +335,6 @@ def _target_forward_core(
     rank = jax.lax.axis_index("tp")
     bsz, q_len = tok_ids.shape
     n_tok = bsz * q_len
-    # Real 4-chip TPU v5p-8 sweep (M=1..2048): single native bf16 psum beats c2/c4 & fp8 wire at all M!
-    o_psum_chunks = 1
 
     def _psum_tp(arr: jax.Array) -> jax.Array:
         if ici_wire_mode == "bf16" or (ici_wire_mode == "auto" and n_tok < 32):
@@ -431,6 +429,39 @@ def _target_forward_core(
         jnp.broadcast_to(valid_batch[:, None], (bsz, q_len))
         if valid_tok_mask is None
         else (valid_batch[:, None] & valid_tok_mask.astype(jnp.bool_))
+    )
+    swa_ring_size_cur = int(swa_kr_ro.shape[3])
+    trim_swa_kv_in_layer = bool(update_swa_slots and q_len > swa_ring_size_cur)
+    if trim_swa_kv_in_layer:
+        swa_q_iota = jnp.arange(q_len, dtype=jnp.int32)[None, :]
+        swa_last_valid = jnp.max(jnp.where(tok_mask_2d, swa_q_iota, jnp.int32(-1)), axis=1)
+        swa_ws_vec = jnp.clip(
+            swa_last_valid + 1 - swa_ring_size_cur, 0, q_len - swa_ring_size_cur
+        )
+        swa_win_start: jax.Array | None = swa_ws_vec
+        swa_delta_q_len = swa_ring_size_cur
+        if bsz == 1:
+            swa_qpos_scatter = jax.lax.dynamic_slice_in_dim(
+                q_positions, swa_ws_vec[0], swa_ring_size_cur, axis=1
+            )
+            swa_mask_scatter = jax.lax.dynamic_slice_in_dim(
+                tok_mask_2d, swa_ws_vec[0], swa_ring_size_cur, axis=1
+            )
+        else:
+            _sl_swa_2d = jax.vmap(
+                lambda a, ws: jax.lax.dynamic_slice_in_dim(a, ws, swa_ring_size_cur, axis=0),
+                in_axes=(0, 0),
+                out_axes=0,
+            )
+            swa_qpos_scatter = _sl_swa_2d(q_positions, swa_ws_vec)
+            swa_mask_scatter = _sl_swa_2d(tok_mask_2d, swa_ws_vec)
+    else:
+        swa_win_start = None
+        swa_delta_q_len = q_len
+        swa_qpos_scatter = q_positions
+        swa_mask_scatter = tok_mask_2d
+    _chunked_prefill_accepts_n_valid = bool(
+        is_prefill and ("n_valid_tokens" in inspect.signature(chunked_prefill_attention_v3).parameters)
     )
     if pad_m1_to_8:
         v0_m1 = valid_batch[0] & (
@@ -544,6 +575,12 @@ def _target_forward_core(
         and (glob_w.attn_post_conv.ndim == 3 and glob_w.attn_post_conv.shape[-2] == 8 and glob_w.attn_post_conv.shape[-1] == HIDDEN_SIZE)
         and (glob_w.ffn_post_conv.ndim == 3 and glob_w.ffn_post_conv.shape[-2] == 8 and glob_w.ffn_post_conv.shape[-1] == HIDDEN_SIZE)
     )
+    _pconv_shapes_ok = bool(
+        (swa_w.attn_post_conv.ndim == 3 and tuple(swa_w.attn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
+        and (swa_w.ffn_post_conv.ndim == 3 and tuple(swa_w.ffn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
+        and (glob_w.attn_post_conv.ndim == 3 and tuple(glob_w.attn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
+        and (glob_w.ffn_post_conv.ndim == 3 and tuple(glob_w.ffn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
+    )
     use_fused_post_conv_q8 = bool(
         (not pad_m1_to_8)
         and (not is_prefill)
@@ -551,18 +588,13 @@ def _target_forward_core(
         and save_conv_win
         and (not post_conv_is_sharded)
         and is_tpu_exec
-        and (swa_w.attn_post_conv.ndim == 3 and tuple(swa_w.attn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
-        and (swa_w.ffn_post_conv.ndim == 3 and tuple(swa_w.ffn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
-        and (glob_w.attn_post_conv.ndim == 3 and tuple(glob_w.attn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
-        and (glob_w.ffn_post_conv.ndim == 3 and tuple(glob_w.ffn_post_conv.shape[-2:]) in ((8, HIDDEN_SIZE), (HIDDEN_SIZE, 4)))
+        and _pconv_shapes_ok
     )
     if use_fused_post_conv_m1:
         cap_b_8: jax.Array | None = jnp.pad(cap_b[:, 0], ((0, 0), (0, 5), (0, 0)))
         cfp_b_8: jax.Array | None = jnp.pad(cfp_b[:, 0], ((0, 0), (0, 5), (0, 0)))
         swa_ap_w8: jax.Array | None = swa_w.attn_post_conv
-        swa_fp_w8: jax.Array | None = swa_w.ffn_post_conv
         glob_ap_w8: jax.Array | None = glob_w.attn_post_conv
-        glob_fp_w8: jax.Array | None = glob_w.ffn_post_conv
     elif use_fused_post_conv_q8:
         cap_b_8 = jnp.pad(cap_b, ((0, 0), (0, 0), (0, 5), (0, 0)))
         cfp_b_8 = jnp.pad(cfp_b, ((0, 0), (0, 0), (0, 5), (0, 0)))
@@ -573,11 +605,9 @@ def _target_forward_core(
             return jnp.pad(jnp.swapaxes(w_pc.astype(jnp.float32), 1, 2), ((0, 0), (0, 4), (0, 0)))
 
         swa_ap_w8 = _norm_pconv_8d(swa_w.attn_post_conv)
-        swa_fp_w8 = _norm_pconv_8d(swa_w.ffn_post_conv)
         glob_ap_w8 = _norm_pconv_8d(glob_w.attn_post_conv)
-        glob_fp_w8 = _norm_pconv_8d(glob_w.ffn_post_conv)
     else:
-        cap_b_8 = cfp_b_8 = swa_ap_w8 = swa_fp_w8 = glob_ap_w8 = glob_fp_w8 = None
+        cap_b_8 = cfp_b_8 = swa_ap_w8 = glob_ap_w8 = None
 
     def _conv_out(win):
         if save_conv_win:
@@ -585,6 +615,11 @@ def _target_forward_core(
         if n_valid_tokens is not None:
             return extract_trailing_conv_state(win, n_valid_tokens)
         return win[:, q_len : q_len + 3, :]
+
+    def _conv_delta_from_inputs(past_in, x_new):
+        if save_conv_win:
+            return x_new.astype(jnp.bfloat16)
+        return extract_trailing_conv_from_inputs(past_in, x_new, n_valid_tokens)
 
     # Helper: shared MoE + post-conv + residual add for layer `il` (read-only on hoisted `cfp_b`)
     def _run_moe_ffn(
@@ -618,49 +653,20 @@ def _target_forward_core(
         else:
             x_ffn_8 = None
             x_ffn_masked, valid_tok_moe = mask_padded_moe_tokens(x_ffn, valid_batch, valid_tok_mask)
+            x_router_flat = x_ffn.reshape(n_tok, HIDDEN_SIZE)
             x_flat = x_ffn_masked.reshape(n_tok, HIDDEN_SIZE)
-            if n_tok <= 256 and jax.default_backend() == "tpu":
-                _rw_sc_kw = {"router_w_sc": router_w_sc_stack} if router_w_sc_stack is not None else {}
-                topk_ids, topk_w = router_matmul_sigmoid_topk_pallas_v3(
-                    x_flat,
-                    router_w_stack,
-                    router_b_stack,
-                    valid_tok=valid_tok_moe,
-                    layer_idx=jnp.int32(router_l_idx),
-                    topk=NUM_EXPERTS_PER_TOK,
-                    route_scale=route_scale,
-                    invalid_expert_id=-1,
-                    **_rw_sc_kw,
-                )
-            else:
-                # Large-T (`T > 256`): XLA matmul reads `router_w` once (native INT8xINT8->INT32 when quantized) + sort-free top-8!
-                if router_w_stack.dtype == jnp.int8 and router_w_sc_stack is not None:
-                    xf = x_flat.astype(jnp.float32)
-                    xam = jnp.max(jnp.abs(xf), axis=-1, keepdims=True)
-                    xsc = jnp.where(xam > 0.0, xam * jnp.float32(1.0 / 127.0), jnp.float32(0.0))
-                    xinv = jnp.where(xsc > 0.0, jnp.float32(1.0) / jnp.maximum(xsc, jnp.float32(1e-12)), jnp.float32(0.0))
-                    xi8 = jnp.clip(jnp.rint(xf * xinv), jnp.float32(-127.0), jnp.float32(127.0)).astype(jnp.int8)
-                    acc_i32 = jax.lax.dot_general(
-                        xi8,
-                        router_w_stack[router_l_idx],
-                        dimension_numbers=(((1,), (0,)), ((), ())),
-                        preferred_element_type=jnp.int32,
-                    )
-                    r_logits = acc_i32.astype(jnp.float32) * (xsc * router_w_sc_stack[router_l_idx].astype(jnp.float32)[None, :])
-                else:
-                    r_logits = jnp.dot(
-                        x_flat.astype(jnp.bfloat16),
-                        router_w_stack[router_l_idx].astype(jnp.bfloat16),
-                        preferred_element_type=jnp.float32,
-                    )  # (T, E_total) f32
-                topk_ids, topk_w = router_sigmoid_topk_v3(
-                    r_logits,
-                    router_b_stack[router_l_idx],
-                    valid_tok=valid_tok_moe,
-                    topk=NUM_EXPERTS_PER_TOK,
-                    route_scale=route_scale,
-                    invalid_expert_id=-1,
-                )
+            _rw_sc_kw = {"router_w_sc": router_w_sc_stack} if router_w_sc_stack is not None else {}
+            topk_ids, topk_w = router_matmul_sigmoid_topk_pallas_v3(
+                x_router_flat,
+                router_w_stack,
+                router_b_stack,
+                valid_tok=valid_tok_moe,
+                layer_idx=jnp.int32(router_l_idx),
+                topk=NUM_EXPERTS_PER_TOK,
+                route_scale=route_scale,
+                invalid_expert_id=-1,
+                **_rw_sc_kw,
+            )
 
         if post_conv_is_sharded:
             moe_axis = None
@@ -803,11 +809,13 @@ def _target_forward_core(
                 axis_name="tp",
                 tp_size=tp_post,
             )
+            fp_delta = _conv_out(fp_win)
         else:
             if moe_axis is None:
                 moe_raw = _psum_tp(moe_raw)
             moe_out = moe_raw.reshape(bsz, q_len, HIDDEN_SIZE)
-            ffn_out, fp_win = _short_conv_1d(moe_out, past_fp, ffn_pconv_w, None)
+            ffn_out, _ = _short_conv_1d(moe_out, past_fp, ffn_pconv_w, None, return_window=False)
+            fp_delta = _conv_delta_from_inputs(past_fp, moe_out)
         if pad_m1_to_8:
             assert row0_mask_8_f32 is not None
             cur_next = (
@@ -816,7 +824,7 @@ def _target_forward_core(
             ).astype(jnp.bfloat16)
         else:
             cur_next = (res_ffn.astype(jnp.float32) + ffn_out.astype(jnp.float32)).astype(jnp.bfloat16)
-        return cur_next, _conv_out(fp_win), calib_pkt
+        return cur_next, fp_delta, calib_pkt
 
     # ---- SWA layer body (runs 5 times per AttnRes block; tiny carry!) ----
     def _swa_layer(carry, sub_idx):
@@ -934,10 +942,10 @@ def _target_forward_core(
             # K/V Static ShortConv (hoisted slot slices -> 0 per-layer gather_fusion!)
             past_k = ck_b[il]
             past_v = cv_b[il]
-            k_c, k_win = _short_conv_1d(k_p, past_k, swa_w.k_conv[swa_i], None)
-            v_c, v_win = _short_conv_1d(v_p, past_v, swa_w.v_conv[swa_i], None)
-            k_conv_delta = _conv_out(k_win)
-            v_conv_delta = _conv_out(v_win)
+            k_c, _ = _short_conv_1d(k_p, past_k, swa_w.k_conv[swa_i], None, return_window=False)
+            v_c, _ = _short_conv_1d(v_p, past_v, swa_w.v_conv[swa_i], None, return_window=False)
+            k_conv_delta = _conv_delta_from_inputs(past_k, k_p)
+            v_conv_delta = _conv_delta_from_inputs(past_v, v_p)
 
             # Q/K/R L2-clip & V gamma-free RMSNorm
             q_h = _l2_clip(q_p.reshape(bsz, q_len, 12, HEAD_DIM), swa_w.q_clip[swa_i], qk_clip)
@@ -949,10 +957,30 @@ def _target_forward_core(
             kq, ksc, vq, vsc = quantize_kv_tokens(k_h, v_h, dtype=jnp.int8)  # (B, Q, 2, 128), (B, Q, 2)
             k_new_q = kq.astype(jnp.bfloat16) * ksc.astype(jnp.bfloat16)[..., None]  # (B, Q, 2, 128) bf16
             v_new_q = vq.astype(jnp.bfloat16) * vsc.astype(jnp.bfloat16)[..., None]  # (B, Q, 2, 128) bf16
-            kq_t = kq.transpose(0, 2, 1, 3)  # (B, 2, Q, 128)
-            vq_t = vq.transpose(0, 2, 1, 3)
-            ks_t = ksc.transpose(0, 2, 1)    # (B, 2, Q)
-            vs_t = vsc.transpose(0, 2, 1)
+            if trim_swa_kv_in_layer:
+                assert swa_win_start is not None
+                if bsz == 1:
+                    _ws0 = swa_win_start[0]
+                    kq_s = jax.lax.dynamic_slice_in_dim(kq, _ws0, swa_ring_size_cur, axis=1)
+                    vq_s = jax.lax.dynamic_slice_in_dim(vq, _ws0, swa_ring_size_cur, axis=1)
+                    ksc_s = jax.lax.dynamic_slice_in_dim(ksc, _ws0, swa_ring_size_cur, axis=1)
+                    vsc_s = jax.lax.dynamic_slice_in_dim(vsc, _ws0, swa_ring_size_cur, axis=1)
+                else:
+                    _sl_swa_kv = jax.vmap(
+                        lambda a, ws: jax.lax.dynamic_slice_in_dim(a, ws, swa_ring_size_cur, axis=0),
+                        in_axes=(0, 0),
+                        out_axes=0,
+                    )
+                    kq_s = _sl_swa_kv(kq, swa_win_start)
+                    vq_s = _sl_swa_kv(vq, swa_win_start)
+                    ksc_s = _sl_swa_kv(ksc, swa_win_start)
+                    vsc_s = _sl_swa_kv(vsc, swa_win_start)
+            else:
+                kq_s, vq_s, ksc_s, vsc_s = kq, vq, ksc, vsc
+            kq_t = kq_s.transpose(0, 2, 1, 3)  # (B, 2, swa_delta_q_len, 128)
+            vq_t = vq_s.transpose(0, 2, 1, 3)
+            ks_t = ksc_s.transpose(0, 2, 1)    # (B, 2, swa_delta_q_len)
+            vs_t = vsc_s.transpose(0, 2, 1)
 
             if pad_m1_to_8 and swa_kr_ro.shape[-2] == SLIDING_WINDOW_SIZE and swa_w.rel_bias.shape[1] == SLIDING_WINDOW_SIZE:
                 gated = swa_ring_m1_pallas_v3(
@@ -981,6 +1009,7 @@ def _target_forward_core(
                     rbw_aligned=(swa_rbw_aligned_all[swa_i] if swa_rbw_aligned_all is not None else None),
                     valid_f32=swa_valid_f32_hoisted,
                     ring_is_modulo=True,
+                    n_valid_tokens=n_valid_tokens,
                     gate=g_p,
                 )  # (B, Q, 12, 128) — fused VMEM sigmoid(gate)!
                 gated = attn_out.reshape(bsz, q_len, 1536)
@@ -1053,11 +1082,12 @@ def _target_forward_core(
                     axis_name="tp",
                     tp_size=tp_post,
                 )
+                ap_conv_delta = _conv_out(ap_win)
             else:
                 o_loc_1 = o_loc[0:1].reshape(1, 1, HIDDEN_SIZE) if (pad_m1_to_8 and o_loc.ndim == 2) else o_loc
                 o_sum = _psum_tp(o_loc_1)
-                o_conv, ap_win = _short_conv_1d(o_sum, past_ap, swa_w.attn_post_conv[swa_i], None)
-            ap_conv_delta = _conv_out(ap_win)
+                o_conv, _ = _short_conv_1d(o_sum, past_ap, swa_w.attn_post_conv[swa_i], None, return_window=False)
+                ap_conv_delta = _conv_delta_from_inputs(past_ap, o_sum)
 
             # Exact 6-layer block commit (`inkling2.cpp` L908-915):
             # sub_idx == 0 <=> il % 6 == 0: commit `res` onto `blocks_n[blk_idx]` & start new stream!
@@ -1201,8 +1231,10 @@ def _target_forward_core(
 
         past_k = ck_b[il]
         past_v = cv_b[il]
-        k_c, k_win = _short_conv_1d(k_p, past_k, glob_w.k_conv[blk_idx], k_dyn)
-        v_c, v_win = _short_conv_1d(v_p, past_v, glob_w.v_conv[blk_idx], v_dyn)
+        k_c, _ = _short_conv_1d(k_p, past_k, glob_w.k_conv[blk_idx], k_dyn, return_window=False)
+        v_c, _ = _short_conv_1d(v_p, past_v, glob_w.v_conv[blk_idx], v_dyn, return_window=False)
+        g_k_conv_delta = _conv_delta_from_inputs(past_k, k_p)
+        g_v_conv_delta = _conv_delta_from_inputs(past_v, v_p)
 
         q_h = _l2_clip(q_p.reshape(bsz, q_len, 12, HEAD_DIM), glob_w.q_clip[blk_idx], qk_clip)
         k_h = _l2_clip(k_c.reshape(bsz, q_len, 2, HEAD_DIM), None, qk_clip)
@@ -1306,9 +1338,7 @@ def _target_forward_core(
 
         # Global Paged Attention (strictly read-only on 5D `g_kp_ro/g_vp_ro` + quantized `k_new_q/v_new_q`!)
         if is_prefill:
-            _accepts_n_valid = (
-                "n_valid_tokens" in inspect.signature(chunked_prefill_attention_v3).parameters
-            )
+            _accepts_n_valid = _chunked_prefill_accepts_n_valid
             if bsz == 1:
                 _nv_kw = (
                     {
@@ -1462,10 +1492,11 @@ def _target_forward_core(
                     axis_name="tp",
                     tp_size=tp_post,
                 )
+                g_ap_delta = _conv_out(ap_win)
             else:
                 o_sum = _psum_tp(o_loc)
-                o_conv, ap_win = _short_conv_1d(o_sum, past_ap, glob_w.attn_post_conv[blk_idx], None)
-            g_ap_delta = _conv_out(ap_win)
+                o_conv, _ = _short_conv_1d(o_sum, past_ap, glob_w.attn_post_conv[blk_idx], None, return_window=False)
+                g_ap_delta = _conv_delta_from_inputs(past_ap, o_sum)
 
             if pad_m1_to_8:
                 assert row0_mask_8_f32 is not None
@@ -1487,7 +1518,7 @@ def _target_forward_core(
             swa_deltas,
             gkq, gvq, gksc, gvsc, gvm_upd,
             nkq_t, nvq_t, nks_t, nvs_t,
-            _conv_out(k_win), _conv_out(v_win), g_ap_delta, fp_out, glob_cal,
+            g_k_conv_delta, g_v_conv_delta, g_ap_delta, fp_out, glob_cal,
         )
         return (cur_next, blocks_n, n_blks, taps_arr), blk_delta
 
@@ -1518,10 +1549,10 @@ def _target_forward_core(
         all_swa_kq, all_swa_vq, all_swa_ks, all_swa_vs,
         all_swa_ck, all_swa_cv, all_swa_cap, all_swa_cfp, all_swa_cal,
     ) = all_swa_deltas
-    swa_kq_40 = all_swa_kq.reshape(n_swa_layers, bsz, 2, q_len, HEAD_DIM)
-    swa_vq_40 = all_swa_vq.reshape(n_swa_layers, bsz, 2, q_len, HEAD_DIM)
-    swa_ks_40 = all_swa_ks.reshape(n_swa_layers, bsz, 2, q_len)
-    swa_vs_40 = all_swa_vs.reshape(n_swa_layers, bsz, 2, q_len)
+    swa_kq_40 = all_swa_kq.reshape(n_swa_layers, bsz, 2, swa_delta_q_len, HEAD_DIM)
+    swa_vq_40 = all_swa_vq.reshape(n_swa_layers, bsz, 2, swa_delta_q_len, HEAD_DIM)
+    swa_ks_40 = all_swa_ks.reshape(n_swa_layers, bsz, 2, swa_delta_q_len)
+    swa_vs_40 = all_swa_vs.reshape(n_swa_layers, bsz, 2, swa_delta_q_len)
     cur, blocks_normed, n_blks, taps = final_carry
 
     # ---- Donated in-place KV & ShortConv updates AFTER scan (zero read-before-write HBM gathers!) ----
@@ -1530,11 +1561,11 @@ def _target_forward_core(
     #    - Small decode (`n_tok <= 16`, B=1..2): aliased Pallas DMA (1.3-1.8x faster on v5p).
     #    - Batched decode / prefill (`n_tok > 16`): donated XLA scatter (+2ms at B=24, +44ms at Q=2048).
     if update_swa_slots:
-        if n_tok <= 16:
+        if n_tok <= 16 and not trim_swa_kv_in_layer:
             swa_kr, swa_vr, swa_ks, swa_vs, swa_ring_pos = update_swa_ring_v3(
                 swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro,
                 swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40,
-                slot_ids, q_positions, tok_mask_2d,
+                slot_ids, swa_qpos_scatter, swa_mask_scatter,
                 swa_ring_pos=swa_ring_pos_ro,
             )
             if has_hybrid_near:
@@ -1557,7 +1588,8 @@ def _target_forward_core(
             swa_kr, swa_vr, swa_ks, swa_vs, swa_ring_pos = scatter_swa_ring_masked(
                 swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro, swa_ring_pos_ro,
                 swa_kq_40, swa_vq_40, swa_ks_40, swa_vs_40,
-                slot_ids, q_positions, tok_mask_2d,
+                slot_ids, swa_qpos_scatter, swa_mask_scatter,
+                ring_size=swa_ring_size_cur,
             )
             if has_hybrid_near:
                 assert (
@@ -1575,7 +1607,7 @@ def _target_forward_core(
                 )
             else:
                 g_nkr, g_nvr, g_nks, g_nvs, g_nrp = None, None, None, None, None
-        swa_kv_deltas = None
+        swa_kv_deltas: tuple[Any, ...] | None = None
     else:
         swa_kr, swa_vr, swa_ks, swa_vs, swa_ring_pos = (
             swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro, swa_ring_pos_ro,
@@ -1923,6 +1955,7 @@ def _make_sharded_forward_fn(
     in_specs = base_in_specs + (rep_spec, rep_spec) if use_padded_prefill else base_in_specs
     if has_vision:
         in_specs = in_specs + (rep_spec,)
+    out_specs: tuple[Any, ...]
     if logits_mode == "none":
         out_specs = (sharded_spec, sharded_spec, rep_spec, rep_spec)
     else:

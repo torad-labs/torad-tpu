@@ -17,6 +17,10 @@ from torad_tpu.scheduler.interleave import (
     choose_prefill_pass_indices,
 )
 from torad_tpu.scheduler.fairness import VirtualTokenCounterSchedulerV3
+from torad_tpu.scheduler.policy.chunking import (
+    SOLO_WARM_PREFILL_BUCKETS,
+    WARM_PREFILL_CHUNK_BUCKETS,
+)
 from torad_tpu.scheduler.requests import _PendingRequest, _PrefillJob
 
 
@@ -87,13 +91,15 @@ def interleave_budget(
             return max(interactive, min(idle, 2048))
         return interactive
     budget = backlog if active else idle
-    if normal >= 2048 and (multiple or sum(remaining_prefill_tokens(engine, j) for j in jobs) >= 4096):
-        return max(budget, 4096)
+    if normal >= 2048 and (multiple or sum(remaining_prefill_tokens(engine, j) for j in jobs) >= (4096 if active else 2049)):
+        return max(budget, 4096 if active else 16384)
     return budget
 
 
 _SHORT_SUFFIX = 512
 _MAX_COALESCED = 4
+_DEEP_UNDERWAY_COMMIT_TOKENS = 16_384
+_DEEP_LEADER_AGE_S = 25.0
 
 
 def _select_indices(
@@ -110,13 +116,26 @@ def _select_indices(
 
     waits = [now - (j.req.created_at if j.last_slice_at is None else j.last_slice_at) for j in jobs]
     skips = [j.hol_skips for j in jobs]
-    # Don't alternate huge cold forks on every fairness timeout. Keep the shortest
-    # running, but restore the ordinary starvation rule after 25 seconds.
+    # Run one committed deep cold prefill to completion rather than alternating chunks
+    # or letting newly admitted shorter deep prompts leapfrog an elder waiter forever:
+    #   1. Finish any deep job already underway (>= 16K device tokens invested).
+    #   2. Next, promote any deep job waiting >= 25s in `_prefilling` in FIFO order.
+    #   3. Otherwise pick Shortest-Remaining-Tokens-First among fresh deep arrivals.
     deep = [i for i, n in enumerate(remaining) if n > DEFAULT_FAST_COLD_TOKENS_THRESHOLD]
     if len(deep) >= 2:
-        leader = min(deep, key=remaining.__getitem__)
+        def _deep_leader_key(i: int) -> tuple[int, int, float, int]:
+            job = jobs[i]
+            device_done = max(0, positions[i] - int(job.cached_tokens))
+            if device_done >= _DEEP_UNDERWAY_COMMIT_TOKENS:
+                return (0, 0, 0.0, remaining[i])
+            admitted_at = job.req.created_at if job.admitted_at is None else job.admitted_at
+            in_prefill_s = max(0.0, now - float(admitted_at))
+            aged = 0 if in_prefill_s >= _DEEP_LEADER_AGE_S else 1
+            return (1, aged, (-in_prefill_s if aged == 0 else 0.0), remaining[i])
+
+        leader = min(deep, key=_deep_leader_key)
         for i in deep:
-            if i != leader and waits[i] < 25.0:
+            if i != leader:
                 skips[i], waits[i] = 0, 0.0
     return choose_prefill_pass_indices(
         remaining, has_active_decode=bool(active), active_decode_count=active,
@@ -125,6 +144,7 @@ def _select_indices(
         coalesced_max_chunk=_SHORT_SUFFIX, coalesced_batch_size=_MAX_COALESCED,
         job_hol_skips=skips, job_wait_s=waits, max_job_chunk_wait_s=DEFAULT_MAX_JOB_CHUNK_WAIT_S,
         prefix_positions=positions,
+        warm_buckets=(WARM_PREFILL_CHUNK_BUCKETS if active else SOLO_WARM_PREFILL_BUCKETS),
     )
 
 

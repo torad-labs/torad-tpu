@@ -11,7 +11,6 @@ from typing import Any
 from fastapi.responses import Response
 from starlette.requests import ClientDisconnect
 
-from torad_tpu.api.admission import _scheduler_is_alive
 from torad_tpu.api.anthropic.turn import AnthropicAdmission, AnthropicTurn
 from torad_tpu.api.anthropic.wire import (
     AnthropicStreamEncoder,
@@ -20,7 +19,7 @@ from torad_tpu.api.anthropic.wire import (
 )
 from torad_tpu.api.generation import GenerationCall, GenerationResult
 from torad_tpu.api.middleware.http import _exception_is_overloaded
-from torad_tpu.api.prompts import _render_and_encode_plan
+from torad_tpu.api.prompts import _render_and_encode_plan, _warm_prefix_tokens
 from torad_tpu.api.services import ApiServices
 from torad_tpu.api.streaming.response import (
     _GenerationStream,
@@ -32,7 +31,7 @@ from torad_tpu.api.streaming.turns import (
     TurnOutput,
     drain_output,
     finish_call,
-    record_stream_failure,
+    StreamFailure,
 )
 from torad_tpu.api.streaming.utf8 import sanitize_utf8_text_strict
 from torad_tpu.models.inkling2_small.chat import render_inkling2_prompt
@@ -55,23 +54,30 @@ class _AnthropicStream:
         self._output = TurnOutput()
 
     async def events(self) -> AsyncGenerator[bytes, None]:
-        call, services, encoder = self._call, self._services, self._encoder
+        call, encoder = self._call, self._encoder
         try:
-            yield encoder.message_start()
+            prompt_len = len(self._turn.prompt.prompt_tokens)
+            est_cached = _warm_prefix_tokens(
+                self._services,
+                self._turn.prompt.prompt_tokens,
+                precomputed_hashes=self._turn.prompt.page_hashes,
+            )
+            start_usage = await _attribute_anthropic_usage(
+                self._services,
+                self._turn,
+                prompt_tokens=prompt_len,
+                cached_tokens=est_cached,
+                output_tokens=0,
+            )
+            yield encoder.message_start(usage=start_usage)
             while True:
-                if not await self._poller.wait(services.config.sse_heartbeat_s):
-                    if not _scheduler_is_alive(services):
-                        call.record_error("scheduler_stopped")
-                        for frame in encoder.failure("api_error", "Scheduler thread stopped unexpectedly"):
-                            yield frame
-                        return
-                    yield SSE_KEEPALIVE
+                item = await self._poller.next_event(call)
+                if item is None:
+                    yield SSE_KEEPALIVE + encoder.ping()
                     continue
-                item = self._poller.take()
-                if item is None or "error" in item:
-                    failure = record_stream_failure(call, item)
+                if isinstance(item, StreamFailure):
                     for frame in encoder.failure(
-                        "overloaded_error" if failure.overloaded else "api_error", failure.message
+                        "overloaded_error" if item.overloaded else "api_error", item.message
                     ):
                         yield frame
                     return
@@ -119,9 +125,22 @@ class _AnthropicStream:
             call.record_error("tool_call_invalid", item=terminal)
             return self._encoder.failure("api_error", "Assistant produced invalid tool-call arguments.")
         completion_tokens = int(terminal["completion_tokens"])
+        prompt_tokens = int(terminal.get("prompt_tokens", len(turn.prompt.prompt_tokens)))
+        cached_tokens = int(terminal.get("cached_tokens", 0))
         finish_call(call, terminal)
         await turn.prompt.record_completion(self._services, output, finish_reason, terminal)
-        return list(self._encoder.message_end(finish_reason, terminal.get("stop_sequence"), completion_tokens))
+        usage = await _attribute_anthropic_usage(
+            self._services,
+            turn,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            output_tokens=completion_tokens,
+        )
+        return list(
+            self._encoder.message_end(
+                finish_reason, terminal.get("stop_sequence"), completion_tokens, usage=usage
+            )
+        )
 
 
 def stream_anthropic(call: GenerationCall, turn: AnthropicTurn, admission: AnthropicAdmission) -> Response:
@@ -140,7 +159,19 @@ class _PrefixTokenCounter:
         services, turn = self._services, self._turn
         spec = next(self._specs)
         tools = turn.raw_tools[: spec.tool_prefix_count] if turn.raw_tools and include_tools else None
+        if (
+            len(prefix_messages) == len(turn.prompt.messages)
+            and tools == turn.prompt.tools
+            and list(prefix_messages) == turn.prompt.messages
+        ):
+            return len(turn.prompt.prompt_tokens)
         if any(isinstance(m.get("content"), list) for m in prefix_messages):
+            return len(
+                _render_and_encode_plan(
+                    services, list(prefix_messages), tools, turn.prompt.reasoning_effort, venc=turn.vision_encoder,
+                )
+            )
+        if services.prompts.end_sampling_id is not None:
             return len(
                 _render_and_encode_plan(
                     services, list(prefix_messages), tools, turn.prompt.reasoning_effort, venc=turn.vision_encoder,
@@ -150,6 +181,38 @@ class _PrefixTokenCounter:
             list(prefix_messages), tools=tools, reasoning_effort=turn.prompt.reasoning_effort
         )
         return len(services.prompts.tokenizer.encode(rendered, add_special_tokens=False).ids)
+
+
+async def _attribute_anthropic_usage(
+    services: ApiServices,
+    turn: AnthropicTurn,
+    *,
+    prompt_tokens: int,
+    cached_tokens: int,
+    output_tokens: int,
+) -> dict[str, Any]:
+    planner = services.protocols.anthropic_cache_planner
+    if turn.breakpoints:
+        token_plan = await asyncio.to_thread(
+            planner.resolve_token_offsets,
+            turn.breakpoints,
+            encode_prefix_len_fn=_PrefixTokenCounter(services, turn),
+            total_prompt_tokens=prompt_tokens,
+        )
+        return planner.attribute_usage(
+            total_prompt_tokens=prompt_tokens,
+            matched_cached_tokens=cached_tokens,
+            token_plan=token_plan,
+        ).to_anthropic_usage_dict(output_tokens)
+    if cached_tokens > 0:
+        cached = min(prompt_tokens, cached_tokens)
+        return {
+            "input_tokens": max(0, prompt_tokens - cached),
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": cached,
+            "output_tokens": output_tokens,
+        }
+    return {"input_tokens": prompt_tokens, "output_tokens": output_tokens}
 
 
 async def complete_anthropic(
@@ -201,21 +264,13 @@ async def complete_anthropic(
         tool_calls, _ = services.policy.tool_call_healer.validate_and_heal_batch(tool_calls, turn.prompt.tools)
     blocks.extend(tool_use_block(tc) for tc in tool_calls)
 
-    planner = services.protocols.anthropic_cache_planner
-    if turn.breakpoints:
-        token_plan = await asyncio.to_thread(
-            planner.resolve_token_offsets,
-            turn.breakpoints,
-            encode_prefix_len_fn=_PrefixTokenCounter(services, turn),
-            total_prompt_tokens=prompt_tokens,
-        )
-        usage = planner.attribute_usage(
-            total_prompt_tokens=prompt_tokens,
-            matched_cached_tokens=cached_tokens,
-            token_plan=token_plan,
-        ).to_anthropic_usage_dict(completion_tokens)
-    else:
-        usage = {"input_tokens": prompt_tokens, "output_tokens": completion_tokens}
+    usage = await _attribute_anthropic_usage(
+        services,
+        turn,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        output_tokens=completion_tokens,
+    )
     return message_body(
         message_id=admission.message_id,
         model=services.config.model_id,

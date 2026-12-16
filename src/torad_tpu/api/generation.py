@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import threading
 from typing import Any, Awaitable, Callable, Optional, Sequence, Tuple
@@ -37,6 +38,7 @@ class GenerationCall:
         headers: Any = None,
         request: Optional[Request] = None,
         request_state: Any = None,
+        started_at: float | None = None,
         large_body: bool = False,
         track_activity: bool = True,
         enforce_rate_limits: bool = True,
@@ -52,7 +54,7 @@ class GenerationCall:
         self.track_activity = track_activity
         self.enforce_rate_limits = enforce_rate_limits
         self._clock = self.services.runtime.clock_fn
-        self.t0 = float(self.services.runtime.clock_fn())
+        self.t0 = float(self._clock()) if started_at is None else started_at
         self.cancelled = threading.Event()
         self.error_code: Optional[str] = None
         self.reservation_id: Optional[str] = None
@@ -71,6 +73,7 @@ class GenerationCall:
         self._previous_prefill_tokens = 0
         self.accounting: Optional[dict[str, Any]] = None
         self.span: Optional[_SLOSpan] = None
+        self.sampling: tuple[float, float] | None = None
         self.activity_entered: bool = False
         self._ever_entered_activity: bool = False
         self._accounting_recorded: bool = False
@@ -145,6 +148,7 @@ class GenerationCall:
                 self.tenant_id,
                 self.services.telemetry.slo_recorder,
                 self.services.runtime.clock_fn,
+                started_at=self.t0,
                 flight_recorder=self.services.telemetry.flight_recorder,
                 qos_shaper=self.services.policy.qos_shaper,
                 quota_ledger=self.services.policy.quota_ledger,
@@ -202,6 +206,8 @@ class GenerationCall:
         )
         # On interrupted forks, charge completed branches plus the current physical request.
         self._branch_request_id = request_id
+        if self.services.config.min_message_input_tokens:
+            self.sampling = (float(temperature), float(top_p))
         self.accounting = None
         self._previous_output_tokens = self.output_tokens
         self._previous_prefill_tokens = self.device_prefilled_tokens
@@ -295,10 +301,18 @@ class GenerationCall:
                 completion_tokens=comp,
                 finish_reason=finish_reason,
                 device_prefilled_tokens=dev_pf,
+                scheduler_accounting=acct if self.sampling else None,
+                sampling=self.sampling,
                 is_error=False,
             )
         if not self._accounting_recorded:
             self._accounting_recorded = True
+            if self.services.config.min_message_input_tokens:
+                # Match a window of interleaved completions without retaining request IDs.
+                counters = self.services.counters
+                digest = hashlib.sha256(f"msg_{self.request_id}".encode()).digest()
+                counters.completed_message_digest ^= int.from_bytes(digest, "big")
+                counters.completed_message_count += 1
             self.services.telemetry.client_counters.record(
                 self.client,
                 prompt_tokens=p_toks,
@@ -440,6 +454,7 @@ async def _dispatch_generation(
     generate: GenerationHandler,
     *,
     anthropic: bool = False,
+    started_at: float | None = None,
 ) -> Response:
     tenant, qos = classify_qos_tier(request.headers, body)
     call = GenerationCall(services,
@@ -449,6 +464,7 @@ async def _dispatch_generation(
         request=request,
         request_state=getattr(request, "state", None),
         large_body=len(await request.body()) > 32 * 1024,
+        started_at=started_at,
     )
     streaming = False
 
@@ -544,11 +560,14 @@ async def handle_generation(
         reason = None
         message = "Scheduler thread is not running"
     else:
+        started_at = float(runtime.clock_fn())
         body, error = await _parse_json_body(request, anthropic=anthropic)
         if error is not None:
             return error
         assert body is not None
-        return await _dispatch_generation(services, request, body, generate, anthropic=anthropic)
+        return await _dispatch_generation(
+            services, request, body, generate, anthropic=anthropic, started_at=started_at,
+        )
 
     if anthropic:
         content = {"type": "error", "error": {"type": "overloaded_error", "message": message}}

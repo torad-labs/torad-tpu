@@ -35,7 +35,6 @@ Cloud TPU `v5p-8` (`TP=4 / EP=4`):
 from __future__ import annotations
 
 import functools
-import math
 
 import jax
 import jax.numpy as jnp
@@ -43,7 +42,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from torad_tpu.kernels.quantization.kv_tokens import quantize_kv_tokens
-from torad_tpu.models.inkling2_small.config import N_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOK, ROUTE_SCALE
+from torad_tpu.kernels.defaults import NUM_EXPERTS_PER_TOK
 
 # Clamp floor strictly above float32 min (-3.4028235e38) so masked-out columns
 # never tie with clamped NaN/-inf entries (mirrors `vllm_torchtpu/kernels/router_topk.py`).
@@ -563,6 +562,209 @@ def router_matmul_sigmoid_topk_pallas_v3(
             is_interp = False
 
     bk = 1536 if (d_dim % 1536 == 0) else (1024 if (d_dim % 1024 == 0) else (512 if (d_dim % 512 == 0) else d_dim))
+    can_pallas_large = (
+        (jax.default_backend() == "tpu")
+        and (not is_interp)
+        and use_int8_rw
+        and (t_orig > 256)
+        and (t_orig <= 8192)
+        and (t_orig % 128 == 0)
+        and (e_dim % TPU_LANES == 0)
+        and (d_dim % TPU_LANES == 0)
+        and (bk % TPU_LANES == 0)
+        and (d_dim % bk == 0)
+        and (topk <= TPU_LANES)
+    )
+    if can_pallas_large:
+        assert router_w_sc is not None
+        block_t_lg = 64
+        n_blks_lg = t_orig // block_t_lg
+        my_blks_lg = n_blks_lg // 2
+        n_k_stages_lg = d_dim // bk
+        x_lg = x_bf16.astype(jnp.bfloat16)
+        v_smem_lg = (
+            valid_tok.reshape(t_orig).astype(jnp.int32)
+            if valid_tok is not None
+            else jnp.ones((t_orig,), dtype=jnp.int32)
+        )
+        l_arr_lg = jnp.asarray([0 if layer_idx is None else layer_idx], dtype=jnp.int32)
+        rb_f32_lg = router_b.astype(jnp.float32)
+        wsc_f32_lg = router_w_sc.astype(jnp.float32)
+        rb_chunk8_lg = bool(is_3d and (int(rb_f32_lg.shape[0]) % TPU_SUBLANES == 0))
+        if rb_chunk8_lg:
+            rb_in_lg = rb_f32_lg
+            wsc_in_lg = wsc_f32_lg
+            rb_spec_lg = pl.BlockSpec((TPU_SUBLANES, e_dim), lambda _tc, ly, _v: (ly[0] // TPU_SUBLANES, 0))
+        else:
+            rb_row_lg = rb_f32_lg[layer_idx] if is_3d else rb_f32_lg
+            wsc_row_lg = wsc_f32_lg[layer_idx] if is_3d else wsc_f32_lg
+            rb_in_lg = jnp.broadcast_to(rb_row_lg[None, :], (TPU_SUBLANES, e_dim))
+            wsc_in_lg = jnp.broadcast_to(wsc_row_lg[None, :], (TPU_SUBLANES, e_dim))
+            rb_spec_lg = pl.BlockSpec((TPU_SUBLANES, e_dim), lambda _tc, _ly, _v: (0, 0))
+
+        def _kfn_large(
+            ly_s, v_s, x_hbm, rw_hbm, rb_ref, wsc_ref, ids_hbm, w_hbm,
+            w_vmem, x_buf, out_ids_buf, out_w_buf, sem_w, sem_x, sem_o1, sem_o2,
+        ):
+            tc = pl.program_id(0)
+            l_i = ly_s[0]
+            rw_src = rw_hbm.at[l_i] if is_3d else rw_hbm
+            pltpu.make_async_copy(rw_src, w_vmem, sem_w).start()
+            if rb_chunk8_lg:
+                row_iota = jax.lax.broadcasted_iota(jnp.int32, (TPU_SUBLANES, e_dim), 0)
+                row_sel = row_iota == (l_i & (TPU_SUBLANES - 1))
+                b_row = jnp.sum(jnp.where(row_sel, rb_ref[...].astype(jnp.float32), jnp.float32(0.0)), axis=0, keepdims=True)
+                wsc_row = jnp.sum(jnp.where(row_sel, wsc_ref[...].astype(jnp.float32), jnp.float32(0.0)), axis=0, keepdims=True)
+            else:
+                b_row = rb_ref[0:1, :].astype(jnp.float32)
+                wsc_row = wsc_ref[0:1, :].astype(jnp.float32)
+            iota = jax.lax.broadcasted_iota(jnp.int32, (block_t_lg, e_dim), 1)
+            neg = jnp.float32(ROUTER_CLAMP_NEG)
+            masked = jnp.finfo(jnp.float32).min
+            sc_f32 = jnp.float32(route_scale)
+
+            pltpu.make_async_copy(x_hbm.at[pl.ds(tc * block_t_lg, block_t_lg)], x_buf.at[0], sem_x.at[0]).start()
+            pltpu.make_async_copy(rw_src, w_vmem, sem_w).wait()
+
+            def _body(st, carry):
+                cb, prev_b = carry
+                bi = st * jnp.int32(2) + tc
+                nb = jnp.int32(1) - cb
+
+                @pl.when(st + jnp.int32(1) < jnp.int32(my_blks_lg))
+                def _px():
+                    pltpu.make_async_copy(
+                        x_hbm.at[pl.ds((bi + jnp.int32(2)) * block_t_lg, block_t_lg)],
+                        x_buf.at[nb],
+                        sem_x.at[nb],
+                    ).start()
+
+                pltpu.make_async_copy(
+                    x_hbm.at[pl.ds(bi * block_t_lg, block_t_lg)], x_buf.at[cb], sem_x.at[cb]
+                ).wait()
+                if valid_tok is not None:
+                    row_base = bi * jnp.int32(block_t_lg)
+                    row_v_i32 = jnp.stack([v_s[row_base + r] for r in range(block_t_lg)], axis=0)
+                    row_valid_1d = row_v_i32 != 0
+                    row_valid_2d: jax.Array | None = row_v_i32[:, None] != 0
+                else:
+                    row_valid_1d = None
+                    row_valid_2d = None
+
+                xf = x_buf.at[cb][...].astype(jnp.float32)
+                if row_valid_2d is not None:
+                    xf = jnp.where(row_valid_2d, xf, jnp.float32(0.0))
+                xam = jnp.max(jnp.abs(xf), axis=1, keepdims=True)
+                xsc = jnp.where(xam > 0.0, xam * jnp.float32(1.0 / 127.0), jnp.float32(0.0))
+                xinv = jnp.where(xsc > 0.0, jnp.float32(1.0) / jnp.maximum(xsc, jnp.float32(1e-12)), jnp.float32(0.0))
+                x_i8 = jnp.clip(jnp.rint(xf * xinv), jnp.float32(-127.0), jnp.float32(127.0)).astype(jnp.int8)
+
+                acc_i32 = jnp.zeros((block_t_lg, e_dim), dtype=jnp.int32)
+                for ks in range(n_k_stages_lg):
+                    acc_i32 = acc_i32 + jax.lax.dot(
+                        x_i8[:, ks * bk : (ks + 1) * bk],
+                        w_vmem[pl.ds(ks * bk, bk), :],
+                        preferred_element_type=jnp.int32,
+                    )
+                acc = acc_i32.astype(jnp.float32) * (xsc * wsc_row)
+                if row_valid_2d is not None:
+                    acc = jnp.where(row_valid_2d, acc, jnp.float32(0.0))
+
+                probs = jax.nn.sigmoid(acc)
+                sel = probs + b_row
+                sel = jnp.where(sel > neg, sel, neg)
+                w_sum = jnp.zeros((block_t_lg,), dtype=jnp.float32)
+                w_cols: list[jax.Array] = []
+                ids_cols: list[jax.Array] = []
+                for _j in range(topk):
+                    m = jnp.max(sel, axis=1, keepdims=True)
+                    idx = jnp.min(jnp.where(sel == m, iota, jnp.int32(e_dim - 1)), axis=1)
+                    hit = iota == idx[:, None]
+                    p_j = jnp.sum(jnp.where(hit, probs, jnp.float32(0.0)), axis=1)
+                    sel = jnp.where(hit, masked, sel)
+                    w_sum = w_sum + p_j
+                    w_cols.append(p_j)
+                    ids_cols.append(
+                        jnp.where(row_valid_1d, idx, jnp.int32(invalid_expert_id))
+                        if row_valid_1d is not None
+                        else idx
+                    )
+                denom = jnp.maximum(w_sum, jnp.float32(1e-12))
+                w_stack = jnp.stack(
+                    [
+                        jnp.where(row_valid_1d, (wc / denom) * sc_f32, jnp.float32(0.0))
+                        if row_valid_1d is not None
+                        else (wc / denom) * sc_f32
+                        for wc in w_cols
+                    ],
+                    axis=1,
+                )
+                ids_stack = jnp.stack(ids_cols, axis=1)
+
+                @pl.when(prev_b >= jnp.int32(0))
+                def _wo():
+                    pltpu.make_async_copy(
+                        out_ids_buf.at[nb], ids_hbm.at[pl.ds(prev_b * block_t_lg, block_t_lg)], sem_o1.at[nb]
+                    ).wait()
+                    pltpu.make_async_copy(
+                        out_w_buf.at[nb], w_hbm.at[pl.ds(prev_b * block_t_lg, block_t_lg)], sem_o2.at[nb]
+                    ).wait()
+
+                out_ids_buf.at[cb][:, 0:topk] = ids_stack
+                out_w_buf.at[cb][:, 0:topk] = w_stack
+                pltpu.make_async_copy(
+                    out_ids_buf.at[cb], ids_hbm.at[pl.ds(bi * block_t_lg, block_t_lg)], sem_o1.at[cb]
+                ).start()
+                pltpu.make_async_copy(
+                    out_w_buf.at[cb], w_hbm.at[pl.ds(bi * block_t_lg, block_t_lg)], sem_o2.at[cb]
+                ).start()
+                return (nb, bi)
+
+            last_nb, last_bi = jax.lax.fori_loop(
+                jnp.int32(0), jnp.int32(my_blks_lg), _body, (jnp.int32(0), jnp.int32(-1))
+            )
+            lb = jnp.int32(1) - last_nb
+            pltpu.make_async_copy(
+                out_ids_buf.at[lb], ids_hbm.at[pl.ds(last_bi * block_t_lg, block_t_lg)], sem_o1.at[lb]
+            ).wait()
+            pltpu.make_async_copy(
+                out_w_buf.at[lb], w_hbm.at[pl.ds(last_bi * block_t_lg, block_t_lg)], sem_o2.at[lb]
+            ).wait()
+
+        hbm_lg = pl.BlockSpec(memory_space=pltpu.HBM)
+        cost_est_lg = pl.CostEstimate(
+            flops=int(2 * t_orig * d_dim * e_dim + 10 * t_orig * e_dim * topk),
+            transcendentals=int(t_orig * e_dim),
+            bytes_accessed=int(2 * d_dim * e_dim + t_orig * d_dim * 2 + e_dim * 8 + t_orig * topk * 8),
+        )
+        ids128, w128 = pl.pallas_call(
+            _kfn_large,
+            out_shape=[
+                jax.ShapeDtypeStruct((t_orig, TPU_LANES), jnp.int32),
+                jax.ShapeDtypeStruct((t_orig, TPU_LANES), jnp.float32),
+            ],
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                grid=(2,),
+                in_specs=[hbm_lg, hbm_lg, rb_spec_lg, rb_spec_lg],
+                out_specs=[hbm_lg, hbm_lg],
+                scratch_shapes=[
+                    pltpu.VMEM((d_dim, e_dim), jnp.int8),
+                    pltpu.VMEM((2, block_t_lg, d_dim), jnp.bfloat16),
+                    pltpu.VMEM((2, block_t_lg, TPU_LANES), jnp.int32),
+                    pltpu.VMEM((2, block_t_lg, TPU_LANES), jnp.float32),
+                    pltpu.SemaphoreType.DMA(()),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ],
+            ),
+            compiler_params=_mosaic_cparams(("parallel",), interpret=False),
+            cost_estimate=cost_est_lg,
+            name="inkling2_v5p_fused_router_matmul_topk_i8_prefill",
+        )(l_arr_lg, v_smem_lg, x_lg, router_w, rb_in_lg, wsc_in_lg)
+        return ids128[:, :topk], w128[:, :topk]
+
     can_pallas = (
         (jax.default_backend() == "tpu" or is_interp)
         and (t_orig <= 256)
@@ -613,7 +815,7 @@ def router_matmul_sigmoid_topk_pallas_v3(
             else jnp.ones((t_pad,), jnp.int32)
         )
     else:
-        vi = valid_tok.astype(jnp.int32)
+        vi = valid_tok.reshape(t_orig).astype(jnp.int32)
         v_smem = jnp.pad(vi, (0, pad_t)) if pad_t else vi
     l_arr = jnp.asarray([0 if layer_idx is None else layer_idx], dtype=jnp.int32)
     rw_in = router_w if use_int8_rw else router_w.astype(jnp.bfloat16)
@@ -675,6 +877,16 @@ def router_matmul_sigmoid_topk_pallas_v3(
             b_row = rb_ref[0:1, :].astype(jnp.float32)  # (1, E) f32
             wsc_row = wsc_ref[0:1, :].astype(jnp.float32) if (use_int8_rw and wsc_ref is not None) else None
 
+        if need_valid:
+            row_base = pid * block_t
+            row_v_i32 = jnp.stack([v_s[row_base + r] for r in range(block_t)], axis=0)
+            row_valid_1d = row_v_i32 != 0
+            row_valid_2d: jax.Array | None = row_v_i32[:, None] != 0
+            x_t = jnp.where(row_valid_2d, x_t, jnp.bfloat16(0.0))
+        else:
+            row_valid_1d = None
+            row_valid_2d = None
+
         if use_int8_rw:
             assert wsc_row is not None
             xf = x_t.astype(jnp.float32)
@@ -707,14 +919,8 @@ def router_matmul_sigmoid_topk_pallas_v3(
                     preferred_element_type=jnp.float32,
                 )
 
-        if need_valid:
-            row_base = pid * block_t
-            row_v_i32 = jnp.stack([v_s[row_base + r] for r in range(block_t)], axis=0)
-            row_valid_1d = row_v_i32 != 0
-            row_valid_2d = row_v_i32[:, None] != 0
+        if row_valid_2d is not None:
             acc = jnp.where(row_valid_2d, acc, jnp.float32(0.0))
-        else:
-            row_valid_1d = None
 
         probs = jax.nn.sigmoid(acc)
         sel = probs + b_row

@@ -240,6 +240,7 @@ class _PrefillJob:
     cached_tokens: int = 0
     hol_skips: int = 0
     last_slice_at: Optional[float] = None
+    admitted_at: Optional[float] = None
     consecutive_page_exhaustions: int = 0
 
 
@@ -278,6 +279,15 @@ class _ActiveDecode:
     _matched_stop_sequence: Optional[str] = None
 
 
+@dataclass(frozen=True, slots=True)
+class DecodePartition:
+    """Rows in a sampling group, with its exact bucket when a page budget was applied."""
+
+    indices: tuple[int, ...]
+    mode: str
+    bucket: int | None = None
+
+
 @dataclass(frozen=True)
 class PackedDecodeStepMeta:
     """Single-pass packed metadata for one batched TPU decode dispatch (DSpark or Plain)."""
@@ -288,6 +298,7 @@ class PackedDecodeStepMeta:
     temperatures: list[float]
     top_ps: list[float]
     has_stochastic: bool
+    partitions: tuple[DecodePartition, ...] = ()
 
     @classmethod
     def empty(cls) -> "PackedDecodeStepMeta":

@@ -16,19 +16,28 @@ from torad_tpu.kernels.attention.common import (
     LOG2E, NEG_INF, _is_tpu_interpret_active, _mosaic_cparams, _should_use_pallas,
 )
 from torad_tpu.kernels.attention.far import _far_splitk_ref
-from torad_tpu.models.inkling2_small.config import HEAD_DIM
+from torad_tpu.kernels.defaults import HEAD_DIM
 
 
 # ---------------------------------------------------------------------------
-# MaxKernel TPU v5p Long-Context Far-Page Prefill Pallas Kernel (1.33x @ 128K)
+# MaxKernel TPU v5p Long-Context Far-Page Prefill Pallas Kernel
 # ---------------------------------------------------------------------------
-# Autotuned on live TPU v5p (MaxKernel run_73273689 iter2 + 200K/360K Q=2048 sweep):
-#   Q=2048 (12288 rows), 200/360 active pages:
-#   7.281 ms vs 8.822 ms (1.212x @ 200K) and 12.914 ms vs 15.700 ms (1.216x @ 360K), 0.0 bit-exact diff.
-_LONG_CTX_FAR_MAX_BQ = 4096
+# Silicon-verified v5p optimal tiling (`E_i8_bq8192_sub256_bk1024`, 15.82 ms/L @ Q=4096, 240p):
+# - Native INT8xINT8->INT32 MXU QK (918 TOPS, matching decode Stage-2 `_quantize_q_i8`)
+#   when `k_pages.dtype == jnp.int8` (`k8v4_for` & `int8` modes), eliminating `k_bf16_scr`
+#   and per-page K `int8 -> bf16` VPU conversion.
+# - Full-page `bk_sub=1024` avoids splitting a 1024-token page into multiple online-softmax
+#   rescalings (which would double XLU `exp2` and VMEM `out_ref * alpha` traffic).
+# - `bq=8192` + `bq_sub=256` with statically unrolled cross-`u` `QK_u + PV_{u-1}` overlaps
+#   MXU QK, MXU PV, and XLU `exp2` while halving KV page DMA & V-dequant passes at Q=4096.
+_LONG_CTX_FAR_MAX_BQ_4K_I8 = 8192
+_LONG_CTX_FAR_MAX_BQ_4K_BF16 = 4096
+_LONG_CTX_FAR_MAX_BQ_2K = 4096
 _LONG_CTX_FAR_SHORT_MAX_BQ = 512
 _LONG_CTX_FAR_LARGE_Q_GRP_MIN = 8192  # Q >= 2048 @ G=6 (preserve fine n_valid tail-tile skipping for Q <= 1024)
-_LONG_CTX_FAR_BQ_SUB = 128
+_LONG_CTX_FAR_I8_SUB256_Q_GRP_MIN = 1536  # Q >= 256 @ G=6 (exact multiple of 512: 2x MXU M-tile + half n_sub)
+_LONG_CTX_FAR_BQ_SUB_I8_LARGE = 256
+_LONG_CTX_FAR_BQ_SUB_DEFAULT = 128
 _LONG_CTX_FAR_BK_SUB = 1024
 
 
@@ -38,13 +47,26 @@ def _choose_long_ctx_far_tiling(
     page_size: int,
     *,
     max_bq: int | None = None,
-    bq_sub: int = _LONG_CTX_FAR_BQ_SUB,
+    bq_sub: int | None = None,
     bk_sub: int = _LONG_CTX_FAR_BK_SUB,
+    int8_qk: bool = False,
 ) -> tuple[int, int, int, int]:
     """Compute TPU-aligned `(q_pad, bq, bq_sub, bk_sub)` for `long_ctx_far_prefill_pallas`."""
     if max_bq is None:
-        max_bq = _LONG_CTX_FAR_MAX_BQ if q_grp >= _LONG_CTX_FAR_LARGE_Q_GRP_MIN else _LONG_CTX_FAR_SHORT_MAX_BQ
-    q_pad = ((q_grp + 127) // 128) * 128
+        if q_grp >= 24576:
+            max_bq = _LONG_CTX_FAR_MAX_BQ_4K_I8 if int8_qk else _LONG_CTX_FAR_MAX_BQ_4K_BF16
+        elif q_grp >= _LONG_CTX_FAR_LARGE_Q_GRP_MIN:
+            max_bq = _LONG_CTX_FAR_MAX_BQ_2K
+        else:
+            max_bq = _LONG_CTX_FAR_SHORT_MAX_BQ
+    if bq_sub is None:
+        bq_sub = (
+            _LONG_CTX_FAR_BQ_SUB_I8_LARGE
+            if (int8_qk and q_grp >= _LONG_CTX_FAR_I8_SUB256_Q_GRP_MIN and max_bq >= 256)
+            else _LONG_CTX_FAR_BQ_SUB_DEFAULT
+        )
+    align = max(128, bq_sub)
+    q_pad = ((q_grp + align - 1) // align) * align
     effective_bq_sub = min(bq_sub, max_bq, q_pad)
 
     effective_max_bq = max_bq
@@ -93,13 +115,20 @@ def _long_ctx_far_prefill_impl(
     l_scr,
     k_bf16_scr,
     v_bf16_scr,
+    q_i8_scr,
+    q_sc_scr,
     *,
     bq_sub: int,
     bk_sub: int,
     conv_chunk: int,
     scale_log2: float,
+    int8_qk: bool,
 ):
-    """Single-basic-block statically unrolled software-pipelined `QK_t + PV_{t-1}` TPU v5p kernel."""
+    """Cross-`u` pipelined (`QK_u + PV_{u-1}`) TPU v5p far-page prefill kernel.
+
+    Uses 2D `(bq, head_dim)` VMEM tiles with statically unrolled cross-subtile pipelining
+    at `bk_sub=1024`, keeping MXU QK, MXU PV, and XLU `exp2` overlapped with minimal rescaling.
+    """
     del bt_smem, layer_smem
 
     bq, head_dim = q_ref.shape
@@ -114,70 +143,99 @@ def _long_ctx_far_prefill_impl(
 
     @pl.when(p_idx == 0)
     def _init():
-        zero_128 = jnp.zeros((128, head_dim), dtype=jnp.float32)
-        neginf_128 = jnp.full((128, head_dim), NEG_INF, dtype=jnp.float32)
-        for e in range(bq // 128):
-            e0 = e * 128
-            e1 = e0 + 128
-            out_ref[e0:e1, :] = zero_128
-            m_scr[e0:e1, :] = neginf_128
-            l_scr[e0:e1, :] = zero_128
+        zero_t = jnp.zeros((bq_sub, head_dim), dtype=jnp.float32)
+        neginf_t = jnp.full((bq_sub, head_dim), NEG_INF, dtype=jnp.float32)
+        for u in range(n_sub):
+            u0 = u * bq_sub
+            u1 = u0 + bq_sub
+            out_ref[u0:u1, :] = zero_t
+            m_scr[u0:u1, :] = neginf_t
+            l_scr[u0:u1, :] = zero_t
+
+        if int8_qk:
+            assert q_i8_scr is not None and q_sc_scr is not None
+
+            @pl.when(nfar > 0)
+            def _quant_q():
+                for u in range(n_sub):
+                    u0 = u * bq_sub
+                    u1 = u0 + bq_sub
+                    qf = q_ref[u0:u1, :].astype(jnp.float32)
+                    am = jnp.max(jnp.abs(qf), axis=1, keepdims=True)
+                    qsc = jnp.where(am > 0.0, am * jnp.float32(1.0 / 127.0), jnp.float32(0.0))
+                    qinv = jnp.where(
+                        qsc > 0.0,
+                        jnp.float32(1.0) / jnp.maximum(qsc, jnp.float32(1e-12)),
+                        jnp.float32(0.0),
+                    )
+                    q_i8_scr[u0:u1, :] = jnp.clip(
+                        jnp.rint(qf * qinv), jnp.float32(-127.0), jnp.float32(127.0)
+                    ).astype(jnp.int8)
+                    q_sc_scr[u0:u1, :] = jnp.broadcast_to(
+                        qsc * jnp.float32(scale_log2), (bq_sub, head_dim)
+                    )
 
     @pl.when(p_idx < nfar)
     def _body():
-        tasks = [(u, k) for k in range(n_k) for u in range(n_sub)]
-        num_tasks = len(tasks)
         vm_row = vm_ref[0:1, :].astype(jnp.float32) if vm_ref is not None else None
 
-        k_converted: set[int] = set()
-        v_converted: set[int] = set()
-        ks_cache: dict[int, jax.Array] = {}
-        vs_cache: dict[int, jax.Array] = {}
+        # Convert V (and K only on BF16-QK path) once per page for all `n_sub` query tiles.
+        if not int8_qk:
+            assert k_bf16_scr is not None
+            for c0 in range(0, page_size, conv_chunk):
+                c1 = c0 + conv_chunk
+                k_bf16_scr[c0:c1, :] = k_ref[c0:c1, :].astype(jnp.bfloat16)
+        for c0 in range(0, page_size, conv_chunk):
+            c1 = c0 + conv_chunk
+            v_bf16_scr[c0:c1, :] = v_ref[c0:c1, :].astype(jnp.bfloat16)
 
-        def _ensure_k(k_idx: int) -> None:
-            if k_idx not in k_converted:
-                k_converted.add(k_idx)
+        ks_chunks: list[jax.Array] = []
+        vs_chunks: list[jax.Array] = []
+        if ks_ref.shape[-1] == 128 and page_size == 1024:
+            ks_full = ks_ref[:, :].astype(jnp.float32)  # (8, 128) -> 1 VREG
+            vs_full = vs_ref[:, :].astype(jnp.float32)  # (8, 128) -> 1 VREG
+            for k_idx in range(n_k):
                 k0 = k_idx * bk_sub
                 k1 = k0 + bk_sub
-                for c0 in range(k0, k1, conv_chunk):
-                    c1 = c0 + conv_chunk
-                    k_bf16_scr[c0:c1, :] = k_ref[c0:c1, :].astype(jnp.bfloat16)
-                if ks_ref.shape[-1] == 128 and page_size == 1024:
-                    ks_full = ks_ref[:, :].astype(jnp.float32)  # (8, 128) -> 1 VREG
-                    ks_1d = jnp.concatenate([ks_full[r : r + 1, :] for r in range(k0 // 128, k1 // 128)], axis=1)
-                    ks_cache[k_idx] = ks_1d * jnp.float32(scale_log2)
-                else:
-                    ks_tile_f32 = ks_ref[:, k0:k1].astype(jnp.float32)
-                    ks_cache[k_idx] = ks_tile_f32[0:1, :] * jnp.float32(scale_log2)
-
-        def _ensure_v(k_idx: int) -> None:
-            if k_idx not in v_converted:
-                v_converted.add(k_idx)
-                k0 = k_idx * bk_sub
-                k1 = k0 + bk_sub
-                for c0 in range(k0, k1, conv_chunk):
-                    c1 = c0 + conv_chunk
-                    v_bf16_scr[c0:c1, :] = v_ref[c0:c1, :].astype(jnp.bfloat16)
-                if vs_ref.shape[-1] == 128 and page_size == 1024:
-                    vs_full = vs_ref[:, :].astype(jnp.float32)  # (8, 128) -> 1 VREG
-                    vs_cache[k_idx] = jnp.concatenate(
+                ks_1d = jnp.concatenate(
+                    [ks_full[r : r + 1, :] for r in range(k0 // 128, k1 // 128)], axis=1
+                )
+                ks_chunks.append(ks_1d if int8_qk else ks_1d * jnp.float32(scale_log2))
+                vs_chunks.append(
+                    jnp.concatenate(
                         [vs_full[r : r + 1, :] for r in range(k0 // 128, k1 // 128)], axis=1
                     )
-                else:
-                    vs_tile_f32 = vs_ref[:, k0:k1].astype(jnp.float32)
-                    vs_cache[k_idx] = vs_tile_f32[0:1, :]
+                )
+        else:
+            for k_idx in range(n_k):
+                k0 = k_idx * bk_sub
+                k1 = k0 + bk_sub
+                ks_1d = ks_ref[0:1, k0:k1].astype(jnp.float32)
+                ks_chunks.append(ks_1d if int8_qk else ks_1d * jnp.float32(scale_log2))
+                vs_chunks.append(vs_ref[0:1, k0:k1].astype(jnp.float32))
 
-        def _dot_qk(u_idx: int, k_idx: int) -> jax.Array:
-            u0 = u_idx * bq_sub
+        def _dot_qk(u: int, k_idx: int) -> jax.Array:
+            u0 = u * bq_sub
             u1 = u0 + bq_sub
             k0 = k_idx * bk_sub
             k1 = k0 + bk_sub
-            return jax.lax.dot_general(
+            if int8_qk:
+                assert q_i8_scr is not None and q_sc_scr is not None
+                raw = jax.lax.dot_general(
+                    q_i8_scr[u0:u1, :],
+                    k_ref[k0:k1, :],
+                    dimension_numbers=(((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.int32,
+                ).astype(jnp.float32)
+                return (raw * q_sc_scr[u0:u1, 0:1]) * ks_chunks[k_idx]
+            assert k_bf16_scr is not None
+            raw = jax.lax.dot_general(
                 q_ref[u0:u1, :],
                 k_bf16_scr[k0:k1, :],
                 dimension_numbers=(((1,), (1,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
+            return raw * ks_chunks[k_idx]
 
         def _dot_pv(p_bf16: jax.Array, k_idx: int) -> jax.Array:
             k0 = k_idx * bk_sub
@@ -189,70 +247,64 @@ def _long_ctx_far_prefill_impl(
                 preferred_element_type=jnp.float32,
             )
 
-        def _online_softmax(
-            s_tile: jax.Array,
-            u_idx: int,
+        def _softmax_step(
+            u: int,
             k_idx: int,
+            logits: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            u0 = u_idx * bq_sub
+            u0 = u * bq_sub
             u1 = u0 + bq_sub
-            logits = s_tile * ks_cache[k_idx]
-            p_max = jnp.max(logits, axis=1, keepdims=True)
             m_prev = m_scr[u0:u1, 0:1]
+            l_prev = l_scr[u0:u1, 0:1]
+            p_max = jnp.max(logits, axis=1, keepdims=True)
             m_new = jnp.maximum(m_prev, p_max)
-            m_scr[u0:u1, :] = jnp.broadcast_to(m_new, (bq_sub, head_dim))
             alpha = jnp.exp2(m_prev - m_new)
             probs = jnp.exp2(logits - m_new)
-            # Reduce `p_sum` BEFORE `(probs * vs).astype(bf16)` so `probs` dies before PV.
             p_sum = jnp.sum(probs, axis=1, keepdims=True)
-            p_bf16 = (probs * vs_cache[k_idx]).astype(jnp.bfloat16)
-            l_prev = l_scr[u0:u1, 0:1]
+            p_bf16 = (probs * vs_chunks[k_idx]).astype(jnp.bfloat16)
             l_new = l_prev * alpha + p_sum
+            m_scr[u0:u1, :] = jnp.broadcast_to(m_new, (bq_sub, head_dim))
             l_scr[u0:u1, :] = jnp.broadcast_to(l_new, (bq_sub, head_dim))
             return p_bf16, alpha, p_sum
 
-        def _update_acc(u_idx: int, alpha: jax.Array, pv: jax.Array, p_sum: jax.Array) -> None:
-            u0 = u_idx * bq_sub
-            u1 = u0 + bq_sub
-            if vm_row is not None:
-                out_ref[u0:u1, :] = out_ref[u0:u1, :] * alpha + pv + p_sum * vm_row
-            else:
-                out_ref[u0:u1, :] = out_ref[u0:u1, :] * alpha + pv
+        tasks = [(u, k_idx) for k_idx in range(n_k) for u in range(n_sub)]
+        u0_t, k0_t = tasks[0]
+        lg_0 = _dot_qk(u0_t, k0_t)
+        p_prev, al_prev, ps_prev = _softmax_step(u0_t, k0_t, lg_0)
 
-        u_0, k_0 = tasks[0]
-        _ensure_k(k_0)
-        s_prev = _dot_qk(u_0, k_0)
-        _ensure_v(k_0)
-        if num_tasks > 1:
-            _ensure_k(tasks[1][1])
-        p_prev, alpha_prev, psum_prev = _online_softmax(s_prev, u_0, k_0)
-
-        for t in range(1, num_tasks):
-            u_cur, k_cur = tasks[t]
-            u_prev, k_prev = tasks[t - 1]
-            s_cur = _dot_qk(u_cur, k_cur)
+        for t_idx in range(1, len(tasks)):
+            u_cur, k_cur = tasks[t_idx]
+            u_prev, k_prev = tasks[t_idx - 1]
+            up0 = u_prev * bq_sub
+            up1 = up0 + bq_sub
+            lg_cur = _dot_qk(u_cur, k_cur)
             pv_prev = _dot_pv(p_prev, k_prev)
-            _ensure_v(k_cur)
-            if t + 1 < num_tasks:
-                _ensure_k(tasks[t + 1][1])
-            _update_acc(u_prev, alpha_prev, pv_prev, psum_prev)
-            p_prev, alpha_prev, psum_prev = _online_softmax(s_cur, u_cur, k_cur)
+            if vm_row is not None:
+                out_ref[up0:up1, :] = out_ref[up0:up1, :] * al_prev + pv_prev + ps_prev * vm_row
+            else:
+                out_ref[up0:up1, :] = out_ref[up0:up1, :] * al_prev + pv_prev
+            p_prev, al_prev, ps_prev = _softmax_step(u_cur, k_cur, lg_cur)
 
         u_last, k_last = tasks[-1]
+        ul0 = u_last * bq_sub
+        ul1 = ul0 + bq_sub
         pv_last = _dot_pv(p_prev, k_last)
-        _update_acc(u_last, alpha_prev, pv_last, psum_prev)
+        if vm_row is not None:
+            out_ref[ul0:ul1, :] = out_ref[ul0:ul1, :] * al_prev + pv_last + ps_prev * vm_row
+        else:
+            out_ref[ul0:ul1, :] = out_ref[ul0:ul1, :] * al_prev + pv_last
 
     @pl.when(p_idx == last_p)
     def _epilogue():
         inv_log2e = jnp.float32(1.0 / LOG2E)
-        for e in range(bq // 128):
-            e0 = e * 128
-            e1 = e0 + 128
-            acc_e = out_ref[e0:e1, :]
-            m_e = m_scr[e0:e1, :]
-            l_e = l_scr[e0:e1, :]
+        for u in range(n_sub):
+            u0 = u * bq_sub
+            u1 = u0 + bq_sub
+            acc_e = out_ref[u0:u1, :]
+            m_e = m_scr[u0:u1, :]
+            l_e = l_scr[u0:u1, :]
             valid = l_e > jnp.float32(0.0)
-            out_ref[e0:e1, :] = jnp.where(
+            out_ref[u0:u1, :] = jnp.where(
                 valid,
                 acc_e / jnp.maximum(l_e, jnp.float32(1e-12)),
                 jnp.float32(0.0),
@@ -262,7 +314,7 @@ def _long_ctx_far_prefill_impl(
                 m_e * inv_log2e + jnp.log(jnp.maximum(l_e, jnp.float32(1e-30))),
                 jnp.float32(NEG_INF),
             )
-            lse_ref[:, e0:e1] = lse_e.T[:8, :]
+            lse_ref[:, u0:u1] = lse_e.T[:8, :]
 
 
 def _long_ctx_far_prefill_kernel(
@@ -274,8 +326,8 @@ def _long_ctx_far_prefill_kernel(
     _long_ctx_far_prefill_impl(
         bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
         q_ref, k_ref, v_ref, ks_ref, vs_ref, None,
-        out_ref, lse_ref, m_scr, l_scr, k_bf16_scr, v_bf16_scr,
-        bq_sub=bq_sub, bk_sub=bk_sub, conv_chunk=conv_chunk, scale_log2=scale_log2,
+        out_ref, lse_ref, m_scr, l_scr, k_bf16_scr, v_bf16_scr, None, None,
+        bq_sub=bq_sub, bk_sub=bk_sub, conv_chunk=conv_chunk, scale_log2=scale_log2, int8_qk=False,
     )
 
 
@@ -288,8 +340,36 @@ def _long_ctx_far_prefill_kernel_vm(
     _long_ctx_far_prefill_impl(
         bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
         q_ref, k_ref, v_ref, ks_ref, vs_ref, vm_ref,
-        out_ref, lse_ref, m_scr, l_scr, k_bf16_scr, v_bf16_scr,
-        bq_sub=bq_sub, bk_sub=bk_sub, conv_chunk=conv_chunk, scale_log2=scale_log2,
+        out_ref, lse_ref, m_scr, l_scr, k_bf16_scr, v_bf16_scr, None, None,
+        bq_sub=bq_sub, bk_sub=bk_sub, conv_chunk=conv_chunk, scale_log2=scale_log2, int8_qk=False,
+    )
+
+
+def _long_ctx_far_prefill_kernel_i8(
+    bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
+    q_ref, k_ref, v_ref, ks_ref, vs_ref,
+    out_ref, lse_ref, m_scr, l_scr, v_bf16_scr, q_i8_scr, q_sc_scr,
+    *, bq_sub: int, bk_sub: int, conv_chunk: int, scale_log2: float,
+):
+    _long_ctx_far_prefill_impl(
+        bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
+        q_ref, k_ref, v_ref, ks_ref, vs_ref, None,
+        out_ref, lse_ref, m_scr, l_scr, None, v_bf16_scr, q_i8_scr, q_sc_scr,
+        bq_sub=bq_sub, bk_sub=bk_sub, conv_chunk=conv_chunk, scale_log2=scale_log2, int8_qk=True,
+    )
+
+
+def _long_ctx_far_prefill_kernel_i8_vm(
+    bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
+    q_ref, k_ref, v_ref, ks_ref, vs_ref, vm_ref,
+    out_ref, lse_ref, m_scr, l_scr, v_bf16_scr, q_i8_scr, q_sc_scr,
+    *, bq_sub: int, bk_sub: int, conv_chunk: int, scale_log2: float,
+):
+    _long_ctx_far_prefill_impl(
+        bt_smem, nfar_qb_smem, active_pages_smem, layer_smem,
+        q_ref, k_ref, v_ref, ks_ref, vs_ref, vm_ref,
+        out_ref, lse_ref, m_scr, l_scr, None, v_bf16_scr, q_i8_scr, q_sc_scr,
+        bq_sub=bq_sub, bk_sub=bk_sub, conv_chunk=conv_chunk, scale_log2=scale_log2, int8_qk=True,
     )
 
 
@@ -380,7 +460,9 @@ def long_ctx_far_prefill_pallas(
             mf = m_s[0, 0, :, :q_grp]
             lf = l_s[0, 0, :, :q_grp]
         if n_valid_q_rows is not None:
-            q_pad_t, bq_t, _, _ = _choose_long_ctx_far_tiling(h_kv, q_grp, page_size)
+            q_pad_t, bq_t, _, _ = _choose_long_ctx_far_tiling(
+                h_kv, q_grp, page_size, int8_qk=(k_pages.dtype == jnp.int8 and head_dim == HEAD_DIM)
+            )
             del q_pad_t
             nv_r = jnp.clip(jnp.asarray(n_valid_q_rows, dtype=jnp.int32).reshape(()), 0, q_grp)
             active_lim = ((nv_r + bq_t - 1) // bq_t) * bq_t
@@ -392,7 +474,10 @@ def long_ctx_far_prefill_pallas(
         lse_far = jnp.where(lf > 0.0, mf + jnp.log(jnp.maximum(lf, 1e-30)), NEG_INF).astype(jnp.float32)
         return out_far, lse_far
 
-    q_pad, bq, bq_sub, bk_sub = _choose_long_ctx_far_tiling(h_kv, q_grp, page_size)
+    use_int8_qk = (k_pages.dtype == jnp.int8) and (head_dim == HEAD_DIM)
+    q_pad, bq, bq_sub, bk_sub = _choose_long_ctx_far_tiling(
+        h_kv, q_grp, page_size, int8_qk=use_int8_qk
+    )
     n_q_blocks = q_pad // bq
     conv_chunk = 256 if (bk_sub % 256 == 0 and k_pages.dtype != jnp.float32) else 128
     scale_log2 = float(scale * LOG2E)
@@ -470,11 +555,38 @@ def long_ctx_far_prefill_pallas(
     call_args: tuple[Any, ...] = (
         bt_i32, nfar_per_qb, active_pages_arr, layer_arr, q_in, k_pages, v_pages, k_scales, v_scales
     )
-    k_fn = _long_ctx_far_prefill_kernel
-    if v_means_rot is not None:
-        in_specs_list.append(pl.BlockSpec(vm_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM))
-        call_args = call_args + (v_means_rot,)
-        k_fn = _long_ctx_far_prefill_kernel_vm
+    if use_int8_qk:
+        k_fn = _long_ctx_far_prefill_kernel_i8
+        scratch_shapes = [
+            pltpu.VMEM((bq, head_dim), jnp.float32),
+            pltpu.VMEM((bq, head_dim), jnp.float32),
+            pltpu.VMEM((page_size, head_dim), jnp.bfloat16),
+            pltpu.VMEM((bq, head_dim), jnp.int8),
+            pltpu.VMEM((bq, head_dim), jnp.float32),
+        ]
+        if v_means_rot is not None:
+            in_specs_list.append(pl.BlockSpec(vm_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM))
+            call_args = call_args + (v_means_rot,)
+            k_fn = _long_ctx_far_prefill_kernel_i8_vm
+    else:
+        k_fn = _long_ctx_far_prefill_kernel
+        scratch_shapes = [
+            pltpu.VMEM((bq, head_dim), jnp.float32),
+            pltpu.VMEM((bq, head_dim), jnp.float32),
+            pltpu.VMEM((page_size, head_dim), jnp.bfloat16),
+            pltpu.VMEM((page_size, head_dim), jnp.bfloat16),
+        ]
+        if v_means_rot is not None:
+            in_specs_list.append(pl.BlockSpec(vm_blk, _kv_idx, memory_space=pltpu.MemorySpace.VMEM))
+            call_args = call_args + (v_means_rot,)
+            k_fn = _long_ctx_far_prefill_kernel_vm
+
+    vmem_budget = 56 * 1024 * 1024 if bq >= 8192 else 48 * 1024 * 1024
+    k_name = (
+        ("inkling2_v5p_long_ctx_far_prefill_i8_for" if v_means_rot is not None else "inkling2_v5p_long_ctx_far_prefill_i8")
+        if use_int8_qk
+        else ("inkling2_v5p_long_ctx_far_prefill_for" if v_means_rot is not None else "inkling2_v5p_long_ctx_far_prefill")
+    )
 
     out_far_pad, lse_pad = pl.pallas_call(
         functools.partial(
@@ -496,17 +608,13 @@ def long_ctx_far_prefill_pallas(
                 pl.BlockSpec((None, bq, head_dim), _out_idx, memory_space=pltpu.MemorySpace.VMEM),
                 pl.BlockSpec((None, 8, bq), _lse_idx, memory_space=pltpu.MemorySpace.VMEM),
             ),
-            scratch_shapes=[
-                pltpu.VMEM((bq, head_dim), jnp.float32),
-                pltpu.VMEM((bq, head_dim), jnp.float32),
-                pltpu.VMEM((page_size, head_dim), jnp.bfloat16),
-                pltpu.VMEM((page_size, head_dim), jnp.bfloat16),
-            ],
+            scratch_shapes=scratch_shapes,
         ),
         compiler_params=_mosaic_cparams(
             ("parallel", "parallel", "arbitrary"),
             interpret=interpret,
-            vmem_limit_bytes=(None if interpret else 48 * 1024 * 1024),
+            vmem_limit_bytes=(None if interpret else vmem_budget),
+            disable_semaphore_checks=True,
         ),
         cost_estimate=pl.CostEstimate(
             flops=est_flops,
@@ -514,7 +622,7 @@ def long_ctx_far_prefill_pallas(
             bytes_accessed=est_bytes,
         ),
         interpret=pallas_interp,
-        name=("inkling2_v5p_long_ctx_far_prefill_for" if v_means_rot is not None else "inkling2_v5p_long_ctx_far_prefill"),
+        name=k_name,
     )(*call_args)
 
     out_far = out_far_pad if q_pad == q_grp else out_far_pad[:, :q_grp, :]

@@ -107,6 +107,8 @@ class SessionEngine(Protocol):
 
 class DecodeEngine(Protocol):
     @property
+    def dspark_weights(self) -> object | None: ...
+    @property
     def draft_depth(self) -> int: ...
     @property
     def supports_stochastic_dspark(self) -> bool: ...
@@ -129,6 +131,7 @@ class DecodeEngine(Protocol):
         self, session_ids: list[str], anchor_tokens: list[int], *,
         temperatures: list[float] | None = None, top_ps: list[float] | None = None,
         top_p: float = 0.95, ignore_eos: Sequence[bool] | None = None,
+        budgeted_bucket: int | None = None,
     ) -> list[list[int]]: ...
 
 
@@ -147,7 +150,7 @@ class PipelinedDecode(Protocol):
         self, session_ids: list[str], anchor_tokens: list[int], *,
         temperatures: list[float] | None = None, top_ps: list[float] | None = None,
         top_p: float = 0.95, preallocate_lookahead: bool = True,
-        ignore_eos: Sequence[bool] | None = None,
+        ignore_eos: Sequence[bool] | None = None, budgeted_bucket: int | None = None,
     ) -> tuple[PipelineBatchSignature, jax.Array, jax.Array, jax.Array]: ...
 
     def submit_plain_step_from_meta(
@@ -166,6 +169,7 @@ class PipelinedDecode(Protocol):
     def commit_dspark_materialized(
         self, session_ids: tuple[str, ...] | list[str], anchor_tokens: tuple[int, ...] | list[int],
         emitted_tokens: tuple[tuple[int, ...], ...] | list[tuple[int, ...]], *, b_pad: int | None = None,
+        submitted_at: float | None = None,
     ) -> None: ...
 
 

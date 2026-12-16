@@ -20,10 +20,10 @@ from torad_tpu.api.middleware.http import (
     _check_api_key,
     _exception_is_overloaded,
     _invalid_request,
-    _is_overloaded_error,
     _supports_keyword,
 )
 from torad_tpu.api.streaming.response import _GenerationStream, _finalize_stream_tool_calls
+from torad_tpu.api.streaming.turns import SSE_KEEPALIVE, OutputPoller, StreamFailure, drain_output, finish_call
 from torad_tpu.api.services import ApiServices
 from torad_tpu.api.prompts import (
     _active_vision_encoder,
@@ -38,8 +38,6 @@ from torad_tpu.api.admission import (
     _make_deadline_gate,
     _prefill_budget_error,
     _sampling_submission_args,
-    _scheduler_error_response,
-    _scheduler_is_alive,
 )
 from torad_tpu.api.generation import GenerationCall, GenerationResult, handle_generation
 
@@ -204,7 +202,7 @@ async def _generate_responses(body: dict[str, Any], call: GenerationCall) -> Gen
         )
 
         async def _responses_sse_gen() -> AsyncGenerator[bytes, None]:
-            pending_get_r: Optional[asyncio.Task[Any]] = None
+            poller = OutputPoller(services, out_q_r, loop_r)
             sr_reason: list[str] = []
             sr_content: list[str] = []
             sr_tools: list[dict[str, Any]] = []
@@ -213,31 +211,15 @@ async def _generate_responses(body: dict[str, Any], call: GenerationCall) -> Gen
                 for frame in assembler_r.open_stream():
                     yield frame.encode_sse()
                 while True:
-                    if pending_get_r is None:
-                        pending_get_r = asyncio.ensure_future(services.stream_item(out_q_r, loop_r))
-                    done_set, _ = await asyncio.wait({pending_get_r}, timeout=services.config.sse_heartbeat_s)
-                    if not done_set:
-                        if not _scheduler_is_alive(services):
-                            call.record_error("scheduler_stopped")
-                            for frame in assembler_r.fail("server_error", "Scheduler thread stopped unexpectedly"):
-                                yield frame.encode_sse()
-                            return
-                        yield b": keepalive\n\n"
+                    item = await poller.next_event(call)
+                    if item is None:
+                        yield SSE_KEEPALIVE
                         continue
-                    item = pending_get_r.result()
-                    pending_get_r = None
-                    if item is None or "error" in item:
-                        err_code_r = (
-                            "generation_incomplete"
-                            if item is None
-                            else str(item.get("error_code") or "scheduler_error")
-                        )
-                        call.record_error(err_code_r, item=item)
-                        err_r = "Generation ended without a terminal result." if item is None else item["error"]
-                        evt_status = item.get("http_status") if isinstance(item, dict) else None
-                        evt_code = str(item.get("error_code") or "") if isinstance(item, dict) else ""
-                        r_type = "overloaded_error" if _is_overloaded_error(http_status=evt_status, code=evt_code) else "api_error"
-                        for frame in assembler_r.fail(r_type, str(err_r)):
+                    if isinstance(item, StreamFailure):
+                        r_type = "overloaded_error" if item.overloaded else "api_error"
+                        if item.code == "scheduler_stopped":
+                            r_type = "server_error"
+                        for frame in assembler_r.fail(r_type, str(item.message)):
                             yield frame.encode_sse()
                         return
                     if item.get("done"):
@@ -350,52 +332,27 @@ async def _generate_responses(body: dict[str, Any], call: GenerationCall) -> Gen
                 for frame in assembler_r.fail(d_type, str(exc) or type(exc).__name__):
                     yield frame.encode_sse()
             finally:
-                if pending_get_r is not None and not pending_get_r.done():
-                    pending_get_r.cancel()
+                poller.close()
 
         return _GenerationStream(_responses_sse_gen(), call)
 
-    r_reason: list[str] = []
-    r_content: list[str] = []
-    r_tools: list[dict[str, Any]] = []
-    r_finish = "stop"
-    r_prompt_n = len(prompt_tokens_r)
-    r_cached_n = 0
-    r_comp_n = 0
-    r_gen_before_eos: Any = None
-    r_stopped_tid: Optional[int] = None
-    while True:
-        item = await services.stream_item(out_q_r, loop_r)
-        if item is None:
-            break
-        if "error" in item:
-            return _scheduler_error_response(call, item)
-        if item.get("done"):
-            r_finish = item["finish_reason"]
-            r_prompt_n = item["prompt_tokens"]
-            r_cached_n = int(item.get("cached_tokens", 0))
-            r_comp_n = item["completion_tokens"]
-            r_gen_before_eos = item.get("generated_tokens_before_eos")
-            r_stopped_tid = item.get("stopped_token_id")
-            call.finish(
-                prompt_tokens=r_prompt_n,
-                cached_tokens=r_cached_n,
-                completion_tokens=r_comp_n,
-                finish_reason=r_finish,
-                accounting=item.get("request_accounting"),
-            )
-            continue
-        call.on_chunk()
-        if item.get("reasoning"):
-            r_reason.append(item["reasoning"])
-        if item.get("content"):
-            r_content.append(item["content"])
-        if item.get("tool_calls"):
-            r_tools.extend(item["tool_calls"])
-
+    drained = await drain_output(call, out_q_r, loop_r, on_terminal=partial(finish_call, call))
+    if isinstance(drained, Response):
+        return drained
     incomplete = call.incomplete_response()
     if incomplete is not None:
         return incomplete
+
+    terminal = drained.terminal or {}
+    r_reason = drained.output.reasoning
+    r_content = drained.output.content
+    r_tools = drained.output.tool_calls
+    r_finish = terminal.get("finish_reason", "stop")
+    r_prompt_n = terminal.get("prompt_tokens", len(prompt_tokens_r))
+    r_cached_n = int(terminal.get("cached_tokens", 0))
+    r_comp_n = terminal.get("completion_tokens", 0)
+    r_gen_before_eos = terminal.get("generated_tokens_before_eos")
+    r_stopped_tid = terminal.get("stopped_token_id")
 
     def _post_responses_sync() -> dict[str, Any]:
         _maybe_record_turn_tokens(services,

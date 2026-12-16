@@ -371,7 +371,7 @@ class TenantCostLedgerV3:
 
     def render_prometheus(self) -> str:
         tenants = self.stats()["tenants"]
-        lines = []
+        lines: list[str] = []
         for key, description in (
             ("weighted_units", "Completed weighted TPU compute units"),
             ("soft_downgrades", "Admissions downgraded at soft quota"),

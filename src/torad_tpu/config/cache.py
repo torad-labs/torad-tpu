@@ -29,8 +29,8 @@ DEFAULT_QUEST_MIN_CONTEXT_TOKENS = 65_536
 DEFAULT_HOST_RAM_RESERVE_GIB = 48.0
 _MIN_CLAMPED_HOST_KV_GB = 8.0
 _MIN_HOST_RAM_FOR_AUTO_CLAMP_GIB = 64.0
-_AUTO_HYBRID_MIN_BATCH = 12
-_AUTO_HYBRID_MIN_CONTEXT = 131_072
+AUTO_KV_MIN_BATCH = 12
+AUTO_KV_MIN_CONTEXT = 131_072
 
 
 @dataclass(frozen=True, repr=False)
@@ -185,7 +185,7 @@ def resolve_kv_mode(
     if norm in KV_MODES:
         return norm
     if norm is None or norm == "auto":
-        if max_batch_size < _AUTO_HYBRID_MIN_BATCH or max_context < _AUTO_HYBRID_MIN_CONTEXT:
+        if max_batch_size < AUTO_KV_MIN_BATCH or max_context < AUTO_KV_MIN_CONTEXT:
             return "int8"
         if _is_mixed_w3w4_model_source(model):
             return "k8v4_for"

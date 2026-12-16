@@ -22,7 +22,7 @@ from torad_tpu.kernels.attention.common import (
     LOG2E, NEG_INF, _is_tpu_interpret_active, _should_use_pallas, global_num_far_pages_v3,
 )
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
-from torad_tpu.models.inkling2_small.config import D_REL, HEAD_DIM, REL_EXTENT, SLIDING_WINDOW_SIZE
+from torad_tpu.kernels.defaults import D_REL, HEAD_DIM, REL_EXTENT
 
 # Eight packed + eight unpacked pages cost 2.25 + 4.50 MiB. A 48-row
 # physical subtile also allows the odd tail without padding to 96 rows.

@@ -65,7 +65,7 @@ from torad_tpu.kernels.attention.swa_paths import (
 )
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
 from torad_tpu.kernels.quantization.kv_tokens import quantize_kv_tokens
-from torad_tpu.models.inkling2_small.config import D_REL, HEAD_DIM, REL_EXTENT, SLIDING_WINDOW_SIZE
+from torad_tpu.kernels.defaults import D_REL, HEAD_DIM, REL_EXTENT, SLIDING_WINDOW_SIZE
 
 
 __all__ = [
@@ -438,13 +438,8 @@ def swa_ring_attention_v3(
                 n_valid_tokens=n_valid_tokens, interpret=eff_interp,
             )
 
-        if nv_max is not None:
-            return jax.lax.cond(
-                nv_max > 0,
-                _run_swa_flash,
-                lambda _: jnp.zeros((bsz, q_len, h_q, head_dim), dtype=jnp.bfloat16),
-                None,
-            )
+        # `prefill_flash_band_pallas_v3` natively zeros inactive tiles (`qt * 128 >= n_valid_tokens`),
+        # including `n_valid_tokens == 0`, so avoid wrapping every SWA layer in a `kConditional` barrier.
         return _run_swa_flash(None)
 
     verify_width = (1 < q_len <= 8) or (q_len == 1 and (bsz >= 2 or eff_interp))
@@ -749,13 +744,8 @@ def chunked_prefill_attention_v3(
                 interpret=interpret,
             )[0]
 
-        if n_valid_i32 is not None:
-            return jax.lax.cond(
-                n_valid_i32 > 0,
-                _run_flash_pf,
-                lambda _: jnp.zeros((q_len, h_q, head_dim), dtype=jnp.bfloat16),
-                None,
-            )
+        # `prefill_flash_band_pallas_v3` natively zeros inactive tiles (`qt * 128 >= n_valid_i32`),
+        # so avoid an extra `kConditional` barrier on every Global layer.
         return _run_flash_pf(None)
 
     def _attend_prior_context(state, q_sub, r_b, q_pos_b, q_pos_g, tile_offset=None):

@@ -17,6 +17,7 @@ __all__ = [
     "DEPTH_TIER_DEEP_TOKENS",
     "DEPTH_TIER_MEDIUM_TOKENS",
     "DEPTH_TIER_SHALLOW_TOKENS",
+    "FULL_CHUNK_DECODE_CONCURRENCY_MAX",
     "LOW_DECODE_CONCURRENCY_MAX",
     "PrefillCandidate",
     "PrefillDispatchPlanV3",
@@ -37,15 +38,16 @@ __all__ = [
 _QOS_RANK = {"interactive": 0, "standard": 1, "background": 2}
 _EMA_ALPHA = 0.2
 
-# Warm hardware prefill buckets (ascending) and SGLang quadratic context-depth policy defaults
-# calibrated for Inkling 2 Small on 4-chip Cloud TPU v5p-8 (40 full-attention layers, 250ms ITL SLO).
+# Warm hardware prefill buckets (ascending) and context-depth policy defaults calibrated for
+# Inkling 2 Small on 4-chip Cloud TPU v5p-8 (8 global paged-attention + 40 SWA layers, 48 MoE layers).
 WARM_PREFILL_CHUNK_BUCKETS: tuple[int, ...] = (16, 64, 128, 256, 512, 1024, 2048)
-SOLO_WARM_PREFILL_BUCKETS: tuple[int, ...] = (16, 64, 256, 512, 1024, 2048)
+SOLO_WARM_PREFILL_BUCKETS: tuple[int, ...] = (16, 64, 256, 512, 1024, 2048, 4096)
 DEFAULT_DYNAMIC_CHUNK_SMOOTH_FACTOR: float = 0.75
 
 DEPTH_TIER_SHALLOW_TOKENS: int = 32_768
 DEPTH_TIER_MEDIUM_TOKENS: int = 98_304
 DEPTH_TIER_DEEP_TOKENS: int = 196_608
+FULL_CHUNK_DECODE_CONCURRENCY_MAX: int = 4
 LOW_DECODE_CONCURRENCY_MAX: int = 12
 
 # Principled v5p-8 SGLang quadratic attention defaults:
@@ -106,26 +108,46 @@ def context_depth_chunk_cap(
 ) -> int:
     """Return the warm hardware chunk ceiling for context depth `prefix_pos` on v5p-8.
 
-    - Idle decode (`has_active_decode=False`): full largest warm bucket (`2048`) for max MFU.
-    - Active decode:
+    Inkling 2 Small has only 8 global paged-attention layers (+ 40 O(1) SWA layers) and 48
+    weight-streamed MoE layers, so clamping to `Q=512` at low decode concurrency (`<= 4`)
+    cuts MoE + far-KV prefill throughput ~2.4x without meaningfully helping ITL (`Q=2048`
+    is ~270-335 ms across 0..280K).
+
+    - Idle decode (`has_active_decode=False`): full largest warm bucket (`ordered[-1]`).
+    - Low active decode (`1 <= dec <= 4`): full `2048` across all depths (`bq=4096` far path).
+    - Moderate active decode (`5 <= dec <= 12`):
+        * `L < 98,304`:          up to `2048`
+        * `98,304 <= L < 196,608`: up to `1024`
+        * `L >= 196,608`:        up to `512`
+    - Heavy active decode (`dec > 12`):
         * `L < 32,768`:          up to `2048`
         * `32,768 <= L < 98,304`: up to `1024`
         * `98,304 <= L < 196,608`: up to `512`
-        * `L >= 196,608`:        up to `256` (or `512` when `active_decode_count <= 4`)
+        * `L >= 196,608`:        up to `256`
     """
     ordered = _normalize_buckets(warm_buckets)
     if not has_active_decode:
         return ordered[-1]
     pos = max(0, int(prefix_pos))
     dec = max(0, int(active_decode_count))
-    if pos < DEPTH_TIER_SHALLOW_TOKENS:
+    if dec <= FULL_CHUNK_DECODE_CONCURRENCY_MAX:
         raw_cap = 2048
-    elif pos < DEPTH_TIER_MEDIUM_TOKENS:
-        raw_cap = 1024
-    elif pos < DEPTH_TIER_DEEP_TOKENS:
-        raw_cap = 512
+    elif dec <= LOW_DECODE_CONCURRENCY_MAX:
+        if pos < DEPTH_TIER_MEDIUM_TOKENS:
+            raw_cap = 2048
+        elif pos < DEPTH_TIER_DEEP_TOKENS:
+            raw_cap = 1024
+        else:
+            raw_cap = 512
     else:
-        raw_cap = 512 if dec <= LOW_DECODE_CONCURRENCY_MAX else 256
+        if pos < DEPTH_TIER_SHALLOW_TOKENS:
+            raw_cap = 2048
+        elif pos < DEPTH_TIER_MEDIUM_TOKENS:
+            raw_cap = 1024
+        elif pos < DEPTH_TIER_DEEP_TOKENS:
+            raw_cap = 512
+        else:
+            raw_cap = 256
     return align_chunk_to_warm_bucket(raw_cap, warm_buckets=ordered, mode="floor")
 
 
@@ -194,7 +216,7 @@ def estimate_fallback_prefix_position(
     """
     rem = max(0, int(remaining_tokens))
     dec = max(0, int(active_decode_count))
-    if dec <= LOW_DECODE_CONCURRENCY_MAX:
+    if dec <= FULL_CHUNK_DECODE_CONCURRENCY_MAX:
         return 0
     return min(max(0, int(max_context)), rem // 2)
 
@@ -901,15 +923,18 @@ class RooflineChunkedPrefillPlannerV3:
                     "idle_hold", (), (), 0, 0.0, held, False, "no eligible prefill",
                 )
             else:
-                plan = self._batch(eligible, headroom, held, shared_targets)
-                if plan is None:
-                    plan = self._solo(
+                batched = self._batch(eligible, headroom, held, shared_targets)
+                plan = (
+                    batched
+                    if batched is not None
+                    else self._solo(
                         eligible[0],
                         headroom,
                         held,
                         shared_targets,
                         active_decode_sessions=active_decode_sessions,
                     )
+                )
 
             self._stats["plans_issued"] += 1
             self._stats["coalesced_batches"] += int(plan.mode == "coalesced_batch")

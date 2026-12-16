@@ -118,6 +118,7 @@ def _clean_tracestate(fields: list[str]) -> str:
 
 
 def _otlp_attribute(key: str, value: str | bool | int | float) -> dict[str, Any]:
+    typed: dict[str, Any]
     if isinstance(value, str):
         typed = {"stringValue": value}
     elif isinstance(value, bool):

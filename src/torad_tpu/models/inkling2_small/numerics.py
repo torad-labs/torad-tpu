@@ -87,16 +87,22 @@ def _short_conv_1d(
     past: jax.Array,
     w_static: jax.Array,
     dyn_taps: jax.Array | None = None,
+    *,
+    return_window: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Exact ShortConv (`inkling2.cpp` L578-624) for batched `(B, Q_len, C)` sequences.
 
     Args:
-        x_in:     `(B, Q_len, C)` bf16
-        past:     `(B, 3, C)` bf16 (`[t-3, t-2, t-1]`)
-        w_static: `(C, 4)` f32 (`[:, 0]` multiplies `t-3`, `[:, 3]` multiplies `t`)
-        dyn_taps: optional `(B, Q_len, H_kv, 4)` bf16 (already reversed to `[t-3..t]`)
+        x_in:          `(B, Q_len, C)` bf16
+        past:          `(B, 3, C)` bf16 (`[t-3, t-2, t-1]`)
+        w_static:      `(C, 4)` f32 (`[:, 0]` multiplies `t-3`, `[:, 3]` multiplies `t`)
+        dyn_taps:      optional `(B, Q_len, H_kv, 4)` bf16 (already reversed to `[t-3..t]`)
+        return_window: when `False` and `Q_len >= 16` (`Q_len % 8 == 0`), avoids allocating
+                       the sublane-unaligned `(B, 3 + Q_len, C)` concatenation in HBM by
+                       slicing the 8-row boundary head + 8-sublane-aligned main body directly.
     Returns:
-        `(out: (B, Q_len, C) bf16, x_win: (B, 3 + Q_len, C) bf16)`
+        `(out: (B, Q_len, C) bf16, x_win: (B, 3 + Q_len, C) bf16)` (dummy `(B, 0, C)` when
+        `return_window=False`).
         New past after accepting `n_acc` tokens is `x_win[:, n_acc : n_acc + 3, :]`!
     """
     bsz, q_len, chans = x_in.shape
@@ -107,7 +113,6 @@ def _short_conv_1d(
         w0, w1, w2, w3 = ws[:, 0], ws[:, 1], ws[:, 2], ws[:, 3]
     p_bf16 = past.astype(jnp.bfloat16)
     x_bf16 = x_in.astype(jnp.bfloat16)
-    x_win = jnp.concatenate([p_bf16, x_bf16], axis=1)  # (B, 3+Q, C)
     if q_len == 1 and dyn_taps is None:
         # Compute directly from `past` slices + `x_in` so critical-path `out` does NOT wait on `concatenate`!
         out = (
@@ -117,7 +122,9 @@ def _short_conv_1d(
             + x_bf16.astype(jnp.float32) * w3[None, None, :]
         )
         res = (x_bf16.astype(jnp.float32) + out) * (1.0 / math.sqrt(5.0))
-        return res.astype(jnp.bfloat16), x_win
+        x_win_1 = jnp.concatenate([p_bf16, x_bf16], axis=1) if return_window else x_bf16[:, :0, :]
+        return res.astype(jnp.bfloat16), x_win_1
+    x_win = jnp.concatenate([p_bf16, x_bf16], axis=1)  # (B, 3+Q, C)
     xf = x_win.astype(jnp.float32)
     out = (
         xf[:, 0:q_len, :] * w0[None, None, :]
@@ -142,7 +149,7 @@ def _short_conv_1d(
         scale = 1.0 / math.sqrt(5.0)  # 1 / sqrt(4 + 1)
 
     res = (x_in.astype(jnp.float32) + out) * scale
-    return res.astype(jnp.bfloat16), x_win
+    return res.astype(jnp.bfloat16), (x_win if return_window else x_bf16[:, :0, :])
 
 
 def _rope_neox(x: jax.Array, positions: jax.Array, freq_base: float = 1_000_000.0) -> jax.Array:

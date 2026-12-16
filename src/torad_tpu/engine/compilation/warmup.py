@@ -133,9 +133,11 @@ class WarmupCompiler:
         assert self.commit is not None
         spec = self._spec
         tokens = spec(np.int32, b, q)
+        flag = spec(np.bool_)
         args = (
             self.state[3], self.state[4], spec(jnp.bfloat16, b, q, 8, HIDDEN_SIZE),
             tokens, spec(np.int32, b), spec(np.bool_, b, q), tokens, tokens,
+            flag, flag,
         )
         program = result.record(self.commit(b, q, args, executor))
         result.commits[b, q] = program

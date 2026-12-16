@@ -16,6 +16,7 @@ from torad_tpu.api.streaming.utf8 import sanitize_utf8_text_strict
 from torad_tpu.scheduler.interface import OutputQueue
 from torad_tpu.api.middleware.http import _invalid_request
 from torad_tpu.api.streaming.response import _GenerationStream
+from torad_tpu.api.streaming.turns import SSE_KEEPALIVE, OutputPoller, StreamFailure, drain_output, stream_event
 from torad_tpu.api.services import ApiServices
 from torad_tpu.api.admission import (
     _await_stream_admission,
@@ -23,8 +24,6 @@ from torad_tpu.api.admission import (
     _make_deadline_gate,
     _prefill_budget_error,
     _sampling_submission_args,
-    _scheduler_error_response,
-    _scheduler_is_alive,
 )
 from torad_tpu.api.generation import GenerationCall, GenerationResult, handle_generation
 
@@ -174,7 +173,7 @@ async def _generate_legacy(body_l: dict[str, Any], call: GenerationCall) -> Gene
         if stream_deadline_err_l is not None:
             return stream_deadline_err_l
         async def _legacy_sse_gen() -> AsyncGenerator[bytes, None]:
-            pending_get_l: Optional[asyncio.Task[Any]] = None
+            poller = OutputPoller(services, out_q_l, loop_l)
             text_offset = len(echo_text_l)
             try:
                 if echo_text_l:
@@ -186,34 +185,16 @@ async def _generate_legacy(body_l: dict[str, Any], call: GenerationCall) -> Gene
                         logprobs_payload=await asyncio.to_thread(legacy_logprobs, echo_text_l, 0),
                     )
                 else:
-                    yield b": keepalive\n\n"
+                    yield SSE_KEEPALIVE
                 seen_first = False
                 carried: list[dict[str, Any] | None] = []
                 while True:
-                    if carried:
-                        item_l = carried.pop()
-                    else:
-                        if pending_get_l is None:
-                            pending_get_l = asyncio.ensure_future(services.stream_item(out_q_l, loop_l))
-                        done_set_l, _ = await asyncio.wait({pending_get_l}, timeout=services.config.sse_heartbeat_s)
-                        if not done_set_l:
-                            if not _scheduler_is_alive(services):
-                                call.record_error("scheduler_stopped")
-                                yield b'data: {"error": {"message": "Scheduler thread stopped unexpectedly"}}\n\n'
-                                return
-                            yield b": keepalive\n\n"
-                            continue
-                        item_l = pending_get_l.result()
-                        pending_get_l = None
-                    if item_l is None or "error" in item_l:
-                        err_code_l = (
-                            "generation_incomplete"
-                            if item_l is None
-                            else str(item_l.get("error_code") or "scheduler_error")
-                        )
-                        call.record_error(err_code_l, item=item_l)
-                        err_l = "Generation ended without a terminal result." if item_l is None else item_l["error"]
-                        yield f"data: {json.dumps({'error': {'message': err_l}})}\n\n".encode("utf-8")
+                    item_l = stream_event(call, carried.pop()) if carried else await poller.next_event(call)
+                    if item_l is None:
+                        yield SSE_KEEPALIVE
+                        continue
+                    if isinstance(item_l, StreamFailure):
+                        yield f"data: {json.dumps({'error': {'message': item_l.message}})}\n\n".encode("utf-8")
                         return
                     if empty_lp_l is None and not item_l.get("done") and not item_l.get("tool_calls"):
                         if seen_first:
@@ -263,43 +244,35 @@ async def _generate_legacy(body_l: dict[str, Any], call: GenerationCall) -> Gene
                         text_offset += len(piece_l)
                 yield b"data: [DONE]\n\n"
             finally:
-                if pending_get_l is not None and not pending_get_l.done():
-                    pending_get_l.cancel()
+                poller.close()
 
         return _GenerationStream(_legacy_sse_gen(), call)
 
     token_logprobs_l: list[Any] = []
     text_parts_l: list[str] = []
-    finish_reason_l = "stop"
-    prompt_n_l = len(prompt_tokens_l)
-    cached_n_l = 0
-    comp_n_l = 0
-    while True:
-        item_l = await services.stream_item(out_q_l, loop_l)
-        if item_l is None:
-            break
-        if "error" in item_l:
-            return _scheduler_error_response(call, item_l)
-        if item_l.get("done"):
-            finish_reason_l = str(item_l.get("finish_reason") or "stop")
-            prompt_n_l = int(item_l.get("prompt_tokens", len(prompt_tokens_l)))
-            cached_n_l = int(item_l.get("cached_tokens", 0))
-            comp_n_l = int(item_l.get("completion_tokens", 0))
-            call.finish(
-                prompt_tokens=prompt_n_l,
-                cached_tokens=cached_n_l,
-                completion_tokens=comp_n_l,
-                finish_reason=finish_reason_l,
-                accounting=item_l.get("request_accounting"),
-            )
-            continue
-        call.on_chunk()
-        token_logprobs_l.extend(item_l.get("token_logprobs") or ())
-        if item_l.get("reasoning"):
-            text_parts_l.append(item_l["reasoning"])
-        if item_l.get("content"):
-            text_parts_l.append(item_l["content"])
+    def collect_delta(item: dict[str, Any]) -> None:
+        # Legacy text preserves the original interleaving of reasoning and content.
+        token_logprobs_l.extend(item.get("token_logprobs") or ())
+        for key in ("reasoning", "content"):
+            if item.get(key):
+                text_parts_l.append(item[key])
 
+    drained = await drain_output(call, out_q_l, loop_l, on_delta=collect_delta)
+    if isinstance(drained, Response):
+        return drained
+    terminal = drained.terminal or {}
+    finish_reason_l = str(terminal.get("finish_reason") or "stop")
+    prompt_n_l = int(terminal.get("prompt_tokens", len(prompt_tokens_l)))
+    cached_n_l = int(terminal.get("cached_tokens", 0))
+    comp_n_l = int(terminal.get("completion_tokens", 0))
+    if drained.terminal is not None:
+        call.finish(
+            prompt_tokens=prompt_n_l,
+            cached_tokens=cached_n_l,
+            completion_tokens=comp_n_l,
+            finish_reason=finish_reason_l,
+            accounting=terminal.get("request_accounting"),
+        )
     incomplete = call.incomplete_response()
     if incomplete is not None:
         return incomplete

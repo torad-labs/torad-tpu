@@ -42,7 +42,6 @@ import urllib.request
 import jax
 import jax.lax as lax
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 from torad_tpu.kernels.primitives.fused import (
@@ -60,7 +59,6 @@ from torad_tpu.kernels.moe.w4a8_layout import (
 )
 from torad_tpu.models.inkling2_small.loader.ggml_dequant import dequantize_tensor
 from torad_tpu.models.inkling2_small.loader.gguf_stream_loader import (
-    Inkling2WeightsV3,
     StackedGlobalDenseV3,
     StackedSWADenseV3,
     TUNED_DSPARK_GGUF_URL,
@@ -68,8 +66,6 @@ from torad_tpu.models.inkling2_small.loader.gguf_stream_loader import (
     _get_gcs_bearer_token,
     _http_fetch_range,
     _is_remote_source,
-    _put_replicated_stack,
-    _put_sharded,
     _q_i8_np,
     download_file_parallel,
     fetch_bytes_parallel,
@@ -86,9 +82,7 @@ from torad_tpu.models.inkling2_small.loader.sharded_checkpoint import (
     QUANTIZER_REVISION,
     TOKENIZER_FILENAME,
     _DSPARK_SCALAR_FIELDS,
-    _MAIN_SCALAR_FIELDS,
     _choose_axis0_slices,
-    _dtype_to_name,
     _packed_byte_shape_and_size,
     _split_gcs_uri,
     _write_object,

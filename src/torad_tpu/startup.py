@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -22,6 +23,12 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from torad_tpu.engine.compilation.warmer import BackgroundShapeWarmer
 from torad_tpu.config.cache import DEFAULT_GLOBAL_KV_PAGES, clamp_host_kv_gb_to_available_ram
+from torad_tpu.config.http import HttpSettings, resolve_http_settings
+from torad_tpu.config.speculation import (
+    DEFAULT_BATCH_DRAFT_DEPTHS,
+    format_batch_draft_depths_spec,
+    parse_batch_draft_depths,
+)
 from torad_tpu.config.server import ServerConfig, StartupEnvironment
 from torad_tpu.config import platform as prefill_ici
 from torad_tpu.engine.interface import Engine
@@ -40,6 +47,9 @@ class ServingRuntime:
     tokenizer: Tokenizer
     vision_encoder: Inkling2vEncoder | None
     warmer: BackgroundShapeWarmer
+    http: HttpSettings
+    manifest_sha256: str | None = None
+    tokenizer_sha256: str | None = None
 
 
 def _build_compile_cache_tag(
@@ -51,9 +61,15 @@ def _build_compile_cache_tag(
     quest_topk_pages: int = 0,
     quest_min_context_tokens: int = 0,
     libtpu_init_args: Optional[str] = None,
+    batch_draft_depths: Mapping[int, int] | None = None,
 ) -> str:
     """Build a deterministic compile-cache tag covering static HLO shapes and XLA flags."""
-    parts = [f"ctx{int(max_context)}", str(kv_mode), f"d{int(draft_depth)}", f"b{int(max_batch_size)}"]
+    parts = [f"ctx{int(max_context)}", kv_mode, f"d{int(draft_depth)}", f"b{int(max_batch_size)}"]
+    if draft_depth > 0 and batch_draft_depths:
+        default_depths = parse_batch_draft_depths(DEFAULT_BATCH_DRAFT_DEPTHS, max_draft_depth=draft_depth)
+        if dict(batch_draft_depths) != default_depths:
+            policy = format_batch_draft_depths_spec(batch_draft_depths)
+            parts.append("k" + hashlib.sha256(policy.encode()).hexdigest()[:12])
     if int(quest_topk_pages) > 0:
         parts.append(f"q{int(quest_topk_pages)}")
         if quest_min_context_tokens:
@@ -132,7 +148,10 @@ def _compile_cache(directory: str) -> Iterator[Path | None]:
             compile_cache_lock_fh.close()
 
 
-def _load_model(config: ServerConfig, cache_dir: Path, compile_cache_path: Path | None, cache_tag: str):
+def _load_model(
+    config: ServerConfig, model_source: str, cache_dir: Path, compile_cache_path: Path | None, cache_tag: str,
+    *, verify_sha256: bool, record_digests: bool = False, compile_cache_mirrors: tuple[str, ...] = (),
+):
     from tokenizers import Tokenizer
 
     from torad_tpu.models.inkling2_small.loader.gguf_stream_loader import (
@@ -145,18 +164,27 @@ def _load_model(config: ServerConfig, cache_dir: Path, compile_cache_path: Path 
         compute_weights_digest,
         is_sharded_checkpoint_source,
         load_sharded_checkpoint,
+        maybe_restore_compile_cache_from_checkpoint,
         save_sharded_checkpoint,
     )
 
-    model_source = config.model
-    sharded_source = config.sharded_checkpoint or is_sharded_checkpoint_source(model_source)
+    # Carry the selected checkpoint location, not a flag that would require downstream
+    # consumers to reinterpret the optional launch argument.
+    sharded_source = model_source if config.sharded_checkpoint or is_sharded_checkpoint_source(model_source) else None
     if sharded_source and config.verify_export:
         raise ValueError("--verify-export requires a GGUF input model")
+    if compile_cache_path is not None and compile_cache_mirrors:
+        for mirror in compile_cache_mirrors:
+            maybe_restore_compile_cache_from_checkpoint(
+                mirror, compile_cache_path, cache_tag=cache_tag,
+            )
     ckpt_tok_path = None
+    load_report = None
     if sharded_source:
-        weights, dspark_w, ckpt_tok_path, _ = load_sharded_checkpoint(
+        weights, dspark_w, ckpt_tok_path, load_report = load_sharded_checkpoint(
             model_source,
             load_dspark=config.draft_depth > 0,
+            verify_sha256=verify_sha256,
             tokenizer_dst=None if config.tokenizer else cache_dir / "tokenizer.json",
             compile_cache_dir=compile_cache_path,
             cache_tag=cache_tag,
@@ -167,13 +195,27 @@ def _load_model(config: ServerConfig, cache_dir: Path, compile_cache_path: Path 
         tok_path = download_file_parallel(str(tok_src), cache_dir / "tokenizer.json", max_workers=8)
     else:
         tok_path = Path(tok_src).expanduser()
-    tokenizer = Tokenizer.from_file(str(tok_path))
+    tokenizer_sha = None
+    if verify_sha256 or (record_digests and tok_path.is_file()):
+        # Identify exactly the bytes consumed, including overrides and cached downloads.
+        tokenizer_bytes = tok_path.read_bytes()
+        tokenizer_sha = hashlib.sha256(tokenizer_bytes).hexdigest()
+        if hasattr(Tokenizer, "from_buffer"):
+            tokenizer = Tokenizer.from_buffer(tokenizer_bytes)
+        else:
+            tokenizer = Tokenizer.from_file(str(tok_path))
+        del tokenizer_bytes
+    else:
+        tokenizer = Tokenizer.from_file(str(tok_path))
 
     if not sharded_source:
         weights, dspark_w = stream_load_inkling2_v3(model_source), None
 
     if config.dspark and dspark_w is None and config.draft_depth > 0:
         dspark_w = load_tuned_dspark_v3(config.dspark, cache_path=cache_dir / "dspark_tuned.gguf")
+        # A target-only manifest cannot identify this combined deployment.
+        # A verified export/reload below can establish a new joint manifest.
+        load_report = None
 
     if config.export_checkpoint and not sharded_source:
         if config.verify_export:
@@ -191,17 +233,18 @@ def _load_model(config: ServerConfig, cache_dir: Path, compile_cache_path: Path 
                     leaf.delete()
             del weights, dspark_w
             gc.collect()
-            weights, dspark_w, _, _ = load_sharded_checkpoint(
+            weights, dspark_w, _, load_report = load_sharded_checkpoint(
                 config.export_checkpoint, load_dspark=config.draft_depth > 0, verify_sha256=True,
             )
             if compute_weights_digest(weights, dspark_w) != ref_digest:
                 raise RuntimeError("Exported checkpoint reload digest mismatch against GGUF-loaded weights!")
-    return weights, dspark_w, tokenizer, sharded_source
+    return weights, dspark_w, tokenizer, sharded_source, getattr(load_report, "manifest_sha256", None), tokenizer_sha
 
 
-def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, tokenizer, sharded_source):
+def _make_engine(
+    config: ServerConfig, cache_dir: Path, weights, dspark_w, tokenizer, sharded_source: str | None,
+):
     import jax
-    import jax.numpy as jnp
     from torad_tpu.models.inkling2_small.loader.sharded_checkpoint import read_checkpoint_mmproj_spec
     from torad_tpu.engine.executor import LiveTPUv3Engine
     from torad_tpu.cache.paging.sizing import recommend_global_kv_pages
@@ -221,7 +264,7 @@ def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, token
         eff_mmproj_source = mmproj_source
         eff_mmproj_sha256: Optional[str] = None
         if eff_mmproj_source is None and sharded_source and not env.mmproj_source_set:
-            ckpt_mm_src, ckpt_mm_sha = read_checkpoint_mmproj_spec(config.model)
+            ckpt_mm_src, ckpt_mm_sha = read_checkpoint_mmproj_spec(sharded_source)
             if ckpt_mm_src is not None:
                 eff_mmproj_source = ckpt_mm_src
                 eff_mmproj_sha256 = ckpt_mm_sha
@@ -232,7 +275,6 @@ def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, token
             expected_sha256=eff_mmproj_sha256,
         )
 
-    kv_dt = jnp.int4 if kv_mode in ("int4", "hybrid_int4") else jnp.int8
     if global_kv_pages == 0:
         import gc
         gc.collect()
@@ -244,7 +286,7 @@ def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, token
             k_dtype_bytes=(1.0 if kv_mode == "k8v4_for" else None),
             v_dtype_bytes=(0.5 if kv_mode == "k8v4_for" else None),
             include_v_means_rot=(kv_mode == "k8v4_for"),
-            reserve_xla_gib=4.5,
+            reserve_xla_gib=5.5,
             fallback_pages=DEFAULT_GLOBAL_KV_PAGES,
             include_hybrid_near_ring=(kv_mode == "hybrid_int4"),
         )
@@ -256,7 +298,6 @@ def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, token
         max_context=config.max_context,
         max_slots=config.max_batch_size,
         global_kv_pages=global_kv_pages,
-        global_kv_dtype=kv_dt,
         global_kv_mode=kv_mode,
         draft_depth=config.draft_depth,
         batch_draft_depths=config.effective_draft_depths,
@@ -274,17 +315,16 @@ def _make_engine(config: ServerConfig, cache_dir: Path, weights, dspark_w, token
     return engine, vision_encoder
 
 
-def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2vEncoder | None, sharded_source: bool,
+def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2vEncoder | None, sharded_source: str | None,
                  compile_cache_path: Path | None, compile_cache_tag: str, *,
-                 mode: WarmupMode) -> BackgroundShapeWarmer:
+                 mode: WarmupMode, publish_to_sharded_source: bool = True) -> BackgroundShapeWarmer:
     from torad_tpu.models.inkling2_small.loader.sharded_checkpoint import upload_compile_cache_to_checkpoint
 
-    model_source = config.model
     export_checkpoint = config.export_checkpoint
     # The engine derives every reachable shape from its own capacity.
     warmup = engine.warmup_shapes
     try:
-        warmup_params = inspect.signature(engine.warmup_shapes).parameters
+        warmup_params: Mapping[str, inspect.Parameter] = inspect.signature(warmup).parameters
     except (TypeError, ValueError):
         warmup_params = {}
     keyword_params = {
@@ -304,17 +344,16 @@ def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2v
     if "run_dummy_exec" in keyword_params:
         foreground_engine = partial(foreground_engine, run_dummy_exec=True)
 
-    def foreground() -> Any:
-        res_fg = foreground_engine()
+    def foreground() -> None:
+        foreground_engine()
         warmup_vis = getattr(vision_encoder, "warmup_buckets", None)
         if callable(warmup_vis):
             warmup_vis((256, 1024, 4096))
-        return res_fg
 
     checkpoint_prefixes = dict.fromkeys(
         prefix.rstrip("/") or prefix
         for prefix in (
-            model_source if sharded_source and model_source.startswith("gs://") else None,
+            sharded_source if publish_to_sharded_source and sharded_source and sharded_source.startswith("gs://") else None,
             export_checkpoint,
             *env.compile_cache_mirrors,
         )
@@ -323,12 +362,12 @@ def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2v
 
     quiesce_fn = getattr(engine, "quiesce_compiles_for_cache_snapshot", None)
 
-    def _upload_one_prefix(prefix: str) -> bool:
+    def _upload_one_prefix(cache: Path, prefix: str) -> bool:
         try:
             up_kw: dict[str, Any] = {"cache_tag": compile_cache_tag}
             if callable(quiesce_fn):
                 up_kw["snapshot_quiesce_ctx"] = quiesce_fn
-            res = upload_compile_cache_to_checkpoint(compile_cache_path, prefix, **up_kw)
+            res = upload_compile_cache_to_checkpoint(cache, prefix, **up_kw)
             # Empty dict means the compile quiesce barrier timed out while a live compile was running.
             if isinstance(res, dict) and not res:
                 return False
@@ -337,12 +376,13 @@ def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2v
             return False
         return True
 
-    def upload_compile_cache() -> int:
+    def upload_compile_cache(cache: Path) -> int:
+        upload = partial(_upload_one_prefix, cache)
         prefixes = list(checkpoint_prefixes)
         if len(prefixes) <= 1:
-            return sum(1 for p in prefixes if _upload_one_prefix(p))
+            return sum(1 for p in prefixes if upload(p))
         with ThreadPoolExecutor(max_workers=min(4, len(prefixes)), thread_name_prefix="ckpt-cache-up") as pool:
-            return sum(1 for ok in pool.map(_upload_one_prefix, prefixes) if ok)
+            return sum(1 for ok in pool.map(upload, prefixes) if ok)
 
     warmer_ref: list[BackgroundShapeWarmer] = []
 
@@ -365,7 +405,10 @@ def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2v
     background_warmer = BackgroundShapeWarmer(
         secondary_fn=secondary,
         compile_cache_dir=compile_cache_path,
-        on_cache_dirty_fn=upload_compile_cache if checkpoint_prefixes and compile_cache_path is not None else None,
+        on_cache_dirty_fn=(
+            partial(upload_compile_cache, compile_cache_path)
+            if checkpoint_prefixes and compile_cache_path is not None else None
+        ),
         expected_uploads=(len(checkpoint_prefixes) if checkpoint_prefixes else None),
     )
     warmer_ref.append(background_warmer)
@@ -375,15 +418,15 @@ def _warm_engine(config: ServerConfig, engine: Engine, vision_encoder: Inkling2v
 
 @contextmanager
 def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Iterator[ServingRuntime]:
-    """Own the cache lock until serving or a source-only benchmark is finished."""
-    if not config.model:
+    """Hold the compile-cache lock through engine and warmer shutdown."""
+    model_source = config.model
+    if not model_source:
         raise ValueError("--model (or TORAD_TPU_MODEL) is required to start torad-tpu-serve.")
     prefill_ici.ensure_v5p_libtpu_flags()
     env = StartupEnvironment(os.environ)
-    model_source = config.model
+    http = resolve_http_settings(os.environ, model_id=config.model_id, api_key=config.api_key)
     if (
-        model_source
-        and not model_source.startswith(("http://", "https://", "gs://", "s3://"))
+        not model_source.startswith(("http://", "https://", "gs://", "s3://"))
         and model_source.lower().endswith(".gguf")
         and Path(model_source).is_file()
         and env.preboot_gguf_audit
@@ -401,18 +444,28 @@ def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Ite
     cache_dir = env.weights_dir
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_tag = _build_compile_cache_tag(
-        max_context=config.max_context, kv_mode=config.kv_mode, draft_depth=config.draft_depth,
+        max_context=config.max_context, kv_mode=str(config.kv_mode), draft_depth=config.draft_depth,
         max_batch_size=config.max_batch_size, quest_topk_pages=config.quest_topk_pages,
+        batch_draft_depths=config.effective_draft_depths,
         quest_min_context_tokens=config.quest_min_context_tokens,
     )
     with _compile_cache(config.compile_cache_dir) as cache_path, ExitStack() as lifetime:
-        weights, dspark_w, tokenizer, sharded = _load_model(config, cache_dir, cache_path, cache_tag)
+        weights, dspark_w, tokenizer, sharded, manifest_sha, tokenizer_sha = _load_model(
+            config, model_source, cache_dir, cache_path, cache_tag,
+            verify_sha256=env.verify_checkpoint_sha256,
+            record_digests=bool(http.min_message_input_tokens) or env.verify_checkpoint_sha256,
+            compile_cache_mirrors=env.compile_cache_mirrors,
+        )
         engine, vision = _make_engine(config, cache_dir, weights, dspark_w, tokenizer, sharded)
         lifetime.callback(engine.close)
         del weights, dspark_w
-        warmer = _warm_engine(config, engine, vision, sharded, cache_path, cache_tag, mode=warmup)
+        # Only production warmup publishes automatically to sharded_source; explicit mirrors always work.
+        warmer = _warm_engine(
+            config, engine, vision, sharded, cache_path, cache_tag, mode=warmup,
+            publish_to_sharded_source=not bool(http.min_message_input_tokens),
+        )
         lifetime.callback(warmer.stop)
-        if config.system_prefix_file:
+        if config.system_prefix_file and not http.min_message_input_tokens:
             from torad_tpu.models.inkling2_small.chat import render_inkling2_prompt
             sys_txt = Path(config.system_prefix_file).read_text(encoding="utf-8")
             if sys_txt:
@@ -420,7 +473,7 @@ def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Ite
                 tokens = list(tokenizer.encode(prompt, add_special_tokens=False).ids)
                 if tokens:
                     engine.pin_system_prompt_tokens(tokens, name="system")
-        yield ServingRuntime(config, engine, tokenizer, vision, warmer)
+        yield ServingRuntime(config, engine, tokenizer, vision, warmer, http, manifest_sha, tokenizer_sha)
 
 
 def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = None) -> int:
@@ -435,11 +488,11 @@ def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = N
     canary_cfg = NumericalCanaryConfig.from_env()
     numerical_canary = None
     probe_fn = getattr(engine, "run_numerical_canary_probe", None)
-    if canary_cfg.enabled and callable(probe_fn):
+    if runtime.http.min_message_input_tokens:
+        # Observe live numerical faults without injecting synthetic boot or idle prompts.
+        numerical_canary = NumericalCanaryV3(prompt_tokens=(), config=NumericalCanaryConfig(interval_s=0))
+    elif canary_cfg.enabled and callable(probe_fn):
         numerical_canary = NumericalCanaryV3(probe_fn, tokenizer=tokenizer, config=canary_cfg)
-        set_canary_hook = getattr(engine, "set_numerical_canary_hook", None)
-        if callable(set_canary_hook):
-            set_canary_hook(numerical_canary.record_live_nan)
         boot_res = numerical_canary.run_boot_probe()
         if not boot_res.ok:
             print(
@@ -450,6 +503,10 @@ def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = N
             )
     elif not canary_cfg.enabled:
         numerical_canary = NumericalCanaryV3(tokenizer=tokenizer, config=canary_cfg)
+    if numerical_canary is not None and numerical_canary.enabled:
+        set_canary_hook = getattr(engine, "set_numerical_canary_hook", None)
+        if callable(set_canary_hook):
+            set_canary_hook(numerical_canary.record_live_nan)
 
     use_dspark = getattr(engine, "dspark_weights", None) is not None and config.draft_depth > 0
     scheduler = AsyncLiveTPUv3Scheduler(
@@ -461,9 +518,10 @@ def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = N
         app = build_v3_app(
             scheduler, tokenizer, owns_runtime=False,
             model_id=config.model_id, max_context=config.max_context,
-            advertised_context=config.advertised_context, api_key=config.api_key,
+            advertised_context=config.advertised_context, http_settings=runtime.http,
             default_temperature=config.default_temperature, default_top_p=config.default_top_p,
             boot_bench=boot_bench, background_warmer=runtime.warmer,
+            manifest_sha256=runtime.manifest_sha256, tokenizer_sha256=runtime.tokenizer_sha256,
             hang_watchdog=hang_watchdog, numerical_canary=numerical_canary,
             vision_encoder=runtime.vision_encoder,
         )

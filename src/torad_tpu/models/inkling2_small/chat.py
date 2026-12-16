@@ -18,7 +18,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import base64
-import hashlib
 import http.client
 import ipaddress
 import json

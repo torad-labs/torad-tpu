@@ -51,6 +51,12 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
 
+from torad_tpu.engine.compilation.shapes import (
+    DECODE_BATCH_BUCKETS,
+    FULL_VOCAB_MIN_TOP_P,
+    GREEDY_MAX_TEMPERATURE,
+    decode_batch_bucket,
+)
 from torad_tpu.cache.paging.allocation import (
     ROLLING_PREFILL_WINDOW_PAGES,
     KVPagePoolExhausted,
@@ -69,9 +75,9 @@ from torad_tpu.cache.prefix.pages import V3_PREFIX_PAGE_SIZE, V3PagePrefixCache
 V3_LONG_CONTEXT_PAGE_SIZE: int = V3_PREFIX_PAGE_SIZE
 
 
-V3_GREEDY_TEMP_EPS: float = 1e-5
-V3_FULL_VOCAB_TOP_P_MIN: float = 1.0 - 1e-6
-V3_DECODE_BATCH_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32)
+V3_GREEDY_TEMP_EPS = GREEDY_MAX_TEMPERATURE
+V3_FULL_VOCAB_TOP_P_MIN = FULL_VOCAB_MIN_TOP_P
+V3_DECODE_BATCH_BUCKETS = DECODE_BATCH_BUCKETS
 V3_APPROX_BOUNDARY_SNAPSHOT_BYTES: int = 124 * 1024 * 1024
 DEFAULT_MIN_DECODE_HEADROOM_PAGES: int = 8
 DEFAULT_MAX_FAST_COLD_OVERFLOW: int = 2
@@ -737,8 +743,10 @@ def _extract_sampling_params(item: Any) -> Tuple[float, float]:
     if item is None:
         return 0.0, 1.0
     if isinstance(item, dict):
-        temp = float(item.get("temperature", item.get("temp", 0.0)))
-        top_p = float(item.get("top_p", 1.0))
+        raw_temp = item.get("temperature", item.get("temp", 0.0))
+        raw_top_p = item.get("top_p", 1.0)
+        temp = float(0.0 if raw_temp is None else raw_temp)
+        top_p = float(1.0 if raw_top_p is None else raw_top_p)
         return temp, top_p
     if hasattr(item, "temperature"):
         temp = float(item.temperature)
@@ -757,12 +765,7 @@ def _extract_sampling_params(item: Any) -> Tuple[float, float]:
 
 
 def _pad_to_batch_bucket(count: int, buckets: Sequence[int] = V3_DECODE_BATCH_BUCKETS) -> int:
-    if count <= 0:
-        return 0
-    for b in buckets:
-        if b >= count:
-            return int(b)
-    return ((count + 7) // 8) * 8
+    return decode_batch_bucket(count, buckets) if count > 0 else 0
 
 
 def classify_sampling_mode_v3(

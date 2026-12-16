@@ -20,7 +20,7 @@ from threading import Lock
 import time
 from typing import Any
 
-from torad_tpu.models.inkling2_small.chat import INKLING2_EFFORT_MAP, fetch_safe_remote_media_bytes
+from torad_tpu.models.inkling2_small.chat import fetch_safe_remote_media_bytes
 from torad_tpu.config.context import DEFAULT_ADVERTISED_CONTEXT, DEFAULT_PHYSICAL_MAX_CONTEXT
 
 
@@ -114,9 +114,10 @@ def _normalize_anthropic_image_block(
         raise ValueError(f"{field} image.source must be an object")
     stype = source.get("type")
     if stype == "base64":
-        media = source.get("media_type")
-        if not isinstance(media, str) or media.lower() not in _ALLOWED_IMAGE_MEDIA:
+        raw_media = source.get("media_type")
+        if not isinstance(raw_media, str) or raw_media.lower() not in _ALLOWED_IMAGE_MEDIA:
             raise ValueError(f"{field} image.source.media_type must be a supported image/* MIME type")
+        media = raw_media
         b64_data = source.get("data")
         if not isinstance(b64_data, str) or not b64_data.strip():
             raise ValueError(f"{field} image.source.data must be a non-empty base64 string")
@@ -416,7 +417,8 @@ def normalize_count_tokens_body(
 
     for message in messages:
         _append_message(out, message, vision_enabled=vision_enabled)
-    return out, _normalize_tools(body.get("tools")), _normalize_effort(body)
+    eff_val = _normalize_effort(body)
+    return out, _normalize_tools(body.get("tools")), (str(eff_val) if eff_val is not None else None)
 
 
 def _nonnegative_integer(value: Any, field: str) -> int:

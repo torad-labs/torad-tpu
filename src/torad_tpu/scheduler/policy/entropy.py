@@ -187,7 +187,7 @@ def _proposal_rows(
     if draft_distributions is not None and len(draft_distributions) != len(drafts):
         raise ValueError("draft_distributions must contain one row per draft token")
 
-    rows = []
+    rows: list[tuple[float, dict[int, float] | None]] = []
     for index, token in enumerate(drafts):
         scalar = None if draft_probs is None else _finite_float("draft probability", draft_probs[index])
         if scalar is not None and not 0 < scalar <= 1:

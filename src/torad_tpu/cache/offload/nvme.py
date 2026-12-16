@@ -33,9 +33,8 @@ import time
 import zlib
 from collections import deque
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from torad_tpu.cache.offload.tiers import TieredKVManagerV3
@@ -502,7 +501,6 @@ class NVMeKVTierV3:
         norm = page.as_numpy()
         k = _contiguous(norm.k)
         v = _contiguous(norm.v)
-        tensors = {}
         header: dict[str, Any] = {"version": 1, "boundary_tokens": int(boundary_tokens)}
 
         def store_kv(name: str, arr: np.ndarray):

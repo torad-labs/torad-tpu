@@ -44,7 +44,6 @@ import numpy as np
 
 from torad_tpu.kernels.quantization.mixed_moe import W3_MSE_CLIP_FACTORS
 from torad_tpu.kernels.moe.w3_layout import (
-    W3_BLOCK_HADAMARD,
     W3_GROUP_SIZE,
     W3_INV_SQRT_64,
     W3_MIDPOINT_MAX,
@@ -59,10 +58,9 @@ from torad_tpu.kernels.moe.w4a8_layout import (
 )
 from torad_tpu.kernels.moe.w4a8_reference import situ_activation
 from torad_tpu.kernels.moe.placement import (
-    IDENTITY_EXPERT_PERMUTATION_SHA256,
     compute_expert_permutation_sha256,
 )
-from torad_tpu.models.inkling2_small.config import (
+from torad_tpu.kernels.defaults import (
     MLP_GATE_SOFTCAP,
     MLP_UP_SOFTCAP,
 )

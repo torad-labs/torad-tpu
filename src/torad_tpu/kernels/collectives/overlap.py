@@ -55,7 +55,7 @@ from torad_tpu.kernels.moe.w4a8_layout import (
     W8A8DenseWeight,
     dynamic_quantize_activations_i8,
 )
-from torad_tpu.models.inkling2_small.config import (
+from torad_tpu.kernels.defaults import (
     HIDDEN_SIZE,
     NUM_LAYERS,
     SCONV_KERNEL_SIZE,

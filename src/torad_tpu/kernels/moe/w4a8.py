@@ -54,7 +54,7 @@ from torad_tpu.kernels.moe.w4a8_reference import (
     w4a8_moe_gate_up_situ_ref,
     w8a8_dense_linear,
 )
-from torad_tpu.models.inkling2_small.config import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
+from torad_tpu.kernels.defaults import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
 
 __all__ = [
     "W4A8_DEFAULT_GROUP_SIZE",
@@ -666,7 +666,7 @@ def moe_tp4_w4a8_forward(
             situ_linear_beta=situ_linear_beta,
         )
     else:
-        use_fast_pack = (n_tok * k_top <= 65535) and (n_experts <= 32767)
+        use_fast_pack = (n_tok * k_top <= 0xFFFFF) and (n_experts <= 0x3FF)
         if use_fast_pack:
             (
                 tile_x_i8,
@@ -712,10 +712,10 @@ def moe_tp4_w4a8_forward(
         use_pinned_v2 = (
             use_fast_pack
             and not _is_tpu_interpret_mode(False)
-            and eff_tr == 32
+            and eff_tr in (32, 64)
             and (2 * i_loc) == 1152
             and (k_dim % 384 == 0)
-            and (d_dim % 768 == 0)
+            and (d_dim % 384 == 0)
             and group_size in (64, 96, 128)
         )
         if use_pinned_v2:
@@ -748,14 +748,8 @@ def moe_tp4_w4a8_forward(
                 situ_linear_beta=situ_linear_beta,
             )
         y_flat = y_tiles.reshape(eff_max_tiles * eff_tr, d_dim)
-        # Vectorized XLA gather-reduce beats SparseCore gather-reduce by 1.3x-1.5x across T=512..2048 on v5p.
-        # Mask in bf16 before f32 cast (NaN-safe select) with spread invalid indices to avoid HBM bank conflicts.
-        y_tok_k = jnp.where(
-            tok_slot_valid[:, :, None],
-            y_flat[tok_slot_idx],
-            jnp.bfloat16(0.0),
-        ).astype(jnp.float32)
-        local_bf16 = jnp.sum(y_tok_k, axis=1, dtype=jnp.float32).astype(jnp.bfloat16)
+        gathered_bf16 = jnp.where(tok_slot_valid[:, :, None], y_flat[tok_slot_idx], jnp.bfloat16(0.0))
+        local_bf16 = jnp.sum(gathered_bf16.astype(jnp.float32), axis=1).astype(jnp.bfloat16)
 
     if axis_name is not None:
         return jax.lax.psum(local_bf16, axis_name=axis_name)

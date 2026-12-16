@@ -111,12 +111,17 @@ class HttpSettings:
     autopin_max_pins: int = DEFAULT_AUTOPIN_MAX_PINS
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     request_log_enabled: bool = True
+    min_message_input_tokens: int = 0
 
     @property
     def handoff_key(self) -> bytes | None:
         return self.signing_secret.encode("utf-8") if self.signing_secret else None
 
     def __post_init__(self) -> None:
+        if self.min_message_input_tokens < 0:
+            raise ValueError("TORAD_TPU_MIN_MESSAGE_INPUT_TOKENS must be nonnegative")
+        if self.min_message_input_tokens and not self.api_key:
+            raise ValueError("Isolated Messages serving requires an API key")
         if not 0 < self.batch_poll_interval_s < float("inf"):
             raise ValueError("batch_poll_interval_s must be finite and positive")
         if not 0 < self.sse_heartbeat_s < float("inf"):
@@ -134,6 +139,8 @@ def resolve_http_settings(
 ) -> HttpSettings:
     """Apply argument-over-environment precedence. Only settings that need `env` read it."""
     http = HttpEnvironment(env)
+    if api_key is None:
+        api_key = env_secret(env, "TORAD_TPU_API_KEY")
     if admin_api_key is None:
         admin_api_key = http.admin_api_key
     if admin_api_key == api_key:
@@ -155,5 +162,6 @@ def resolve_http_settings(
         autopin_min_occurrences=http.autopin_min_occurrences,
         autopin_max_pins=http.autopin_max_pins,
         max_body_bytes=http.max_body_bytes,
+        min_message_input_tokens=env_int(env, "TORAD_TPU_MIN_MESSAGE_INPUT_TOKENS", 0),
         request_log_enabled=http.request_log_enabled,
     )

@@ -188,7 +188,7 @@ class AnthropicCacheBreakpointPlannerV3:
                 collect(message, "messages", position)
 
         specs = []
-        for marker_index, (scope, position, block_end, ttl) in enumerate(markers):
+        for marker_index, (scope, position, marker_block_end, ttl) in enumerate(markers):
             tool_count = position + 1 if scope == "tools" else len(tools)
             if scope == "tools":
                 prefix = []
@@ -198,7 +198,7 @@ class AnthropicCacheBreakpointPlannerV3:
                 prefix = _system_messages(system_prefix)
                 for i, previous in enumerate(messages[:position]):
                     prefix.extend(_message_prefix(previous, i))
-                prefix.extend(_message_prefix(messages[position], position, block_end))
+                prefix.extend(_message_prefix(messages[position], position, marker_block_end))
             specs.append(CacheBreakpointSpecV3(
                 marker_index, scope, ttl, _TTL_SECONDS[ttl], tuple(prefix), bool(tool_count), tool_count,
             ))

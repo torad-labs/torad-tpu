@@ -834,11 +834,11 @@ def test_moe_dispatch_on_both_sides_of_small_batch_threshold(monkeypatch):
 # 5. Fast Warm Bring-Up (`7` Essential Shapes) + Zero Live Compiles (`P1-A`, `K6`)
 # ---------------------------------------------------------------------------
 def test_permanent_trimmed_essential_warmup_and_zero_live_compiles():
-    """Essential warmup stays minimal (`(2048,)` prefill + `(1, 32)` fused decode, plain folded via
+    """Essential warmup stays minimal (`(4096,)` prefill + `(1, 32)` fused decode, plain folded via
     `anchor_only`) while guaranteeing ZERO synchronous live compiles across all batch sizes and
     prompt lengths.
     """
-    assert warmup_mod.ESSENTIAL_PREFILL_CHUNKS == (2048,)
+    assert warmup_mod.ESSENTIAL_PREFILL_CHUNKS == (4096,)
     assert warmup_mod.ESSENTIAL_DECODE_BUCKETS == (1, 32)
     plan = warmup_mod.build_tiered_warmup_plan()
     assert len(plan.essential.prefill) == 1
@@ -846,7 +846,7 @@ def test_permanent_trimmed_essential_warmup_and_zero_live_compiles():
     assert len(plan.secondary.decode) == 12
     assert all(not s.plain for s in plan.select("all").decode)
     plan_vis = warmup_mod.build_tiered_warmup_plan(include_vision=True)
-    # 2 prefill ((1, 2048) text + vision) + 1 shared prefill_commit + 4 decode = 7 essential shapes.
+    # 2 prefill ((1, 4096) text + vision) + 1 shared prefill_commit + 4 decode = 7 essential shapes.
     assert len(plan_vis.essential.prefill) == 2
     assert len(plan_vis.essential.decode) == 4
 

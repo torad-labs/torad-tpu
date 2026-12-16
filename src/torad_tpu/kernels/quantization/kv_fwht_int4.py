@@ -25,7 +25,7 @@ from torad_tpu.kernels.quantization.kv_layout import (
     V3_PACKED_HEAD_DIM,
     V3_PAGE_SIZE,
 )
-from torad_tpu.models.inkling2_small.config import HEAD_DIM
+from torad_tpu.kernels.defaults import HEAD_DIM
 
 __all__ = [
     "INT4_MSE_CLIP_FACTORS",

@@ -474,3 +474,63 @@ def test_app_resolves_http_settings_at_build_and_keeps_programmatic_opt_outs(mon
     monkeypatch.setenv("TORAD_TPU_SSE_HEARTBEAT_S", "inf")
     with pytest.raises(ValueError, match="sse_heartbeat_s"):
         build()
+
+
+def test_default_batch_depths_keep_canonical_cache_tag_and_min_input_preserves_mirrors(boot, tmp_path, monkeypatch):
+    from torad_tpu import startup
+    from torad_tpu.config.speculation import DEFAULT_BATCH_DRAFT_DEPTHS
+
+    canonical = startup._build_compile_cache_tag(
+        max_context=442368, kv_mode="k8v4_for", draft_depth=7, max_batch_size=32, libtpu_init_args="",
+    )
+    with_defaults = startup._build_compile_cache_tag(
+        max_context=442368, kv_mode="k8v4_for", draft_depth=7, max_batch_size=32, libtpu_init_args="",
+        batch_draft_depths=DEFAULT_BATCH_DRAFT_DEPTHS,
+    )
+    with_custom = startup._build_compile_cache_tag(
+        max_context=442368, kv_mode="k8v4_for", draft_depth=7, max_batch_size=32, libtpu_init_args="",
+        batch_draft_depths={**DEFAULT_BATCH_DRAFT_DEPTHS, 32: 2},
+    )
+    assert with_defaults == canonical == "ctx442368-k8v4_for-d7-b32"
+    assert with_custom != canonical and "-k" in with_custom
+
+    tok_file = tmp_path / "tokenizer.json"
+    tok_file.write_bytes(b"{}")
+    cache_dir = tmp_path / "jax_cache"
+    cache_dir.mkdir()
+    monkeypatch.setenv("TORAD_TPU_MIN_MESSAGE_INPUT_TOKENS", "200000")
+    monkeypatch.setenv("TORAD_TPU_COMPILE_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("TORAD_TPU_COMPILE_CACHE_MIRRORS", "gs://mirror-a/ckpt")
+
+    from torad_tpu.models.inkling2_small.loader import sharded_checkpoint
+    restored: list[str] = []
+    uploaded: list[str] = []
+    verify_flags: list[bool] = []
+    monkeypatch.setattr(
+        sharded_checkpoint, "maybe_restore_compile_cache_from_checkpoint",
+        lambda prefix, *_a, **_kw: restored.append(prefix) or False,
+    )
+    monkeypatch.setattr(
+        sharded_checkpoint, "upload_compile_cache_to_checkpoint",
+        lambda _dir, prefix, **_kw: uploaded.append(prefix) or {"uploaded": 1},
+    )
+    orig_load = sharded_checkpoint.load_sharded_checkpoint
+
+    def capture_load(source, **kwargs):
+        verify_flags.append(bool(kwargs.get("verify_sha256")))
+        res = orig_load(source, **kwargs)
+        return res[0], res[1], tok_file, SimpleNamespace(manifest_sha256="manifest-digest")
+
+    monkeypatch.setattr(sharded_checkpoint, "load_sharded_checkpoint", capture_load)
+    config = cli.parse_server_args([
+        "--model", "gs://prod-bucket/ckpt", "--no-mmproj", "--global-kv-pages", "64",
+        "--compile-cache-dir", str(cache_dir),
+    ])
+    with startup.prepare_server(config, warmup="none") as runtime:
+        (cache_dir / "compiled-entry").write_bytes(b"x")
+        runtime.warmer.sync_completed_cache()
+        assert runtime.manifest_sha256 == "manifest-digest"
+        assert runtime.tokenizer_sha256 is not None
+    assert verify_flags == [False]
+    assert restored == ["gs://mirror-a/ckpt"]
+    assert uploaded == ["gs://mirror-a/ckpt"]

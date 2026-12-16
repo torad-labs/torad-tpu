@@ -1718,6 +1718,7 @@ class CheckpointLoadReport:
     elapsed_seconds: float
     throughput_mb_s: float
     expert_permutation_sha256: str = IDENTITY_EXPERT_PERMUTATION_SHA256
+    manifest_sha256: str = ""
 
 
 def load_sharded_checkpoint(
@@ -1909,6 +1910,14 @@ def _load_sharded_weights(
         finally:
             tok_pool.shutdown(wait=True)
 
+    def _expected_sha(obj: dict[str, Any]) -> str:
+        if not verify_sha256:
+            return ""
+        digest = obj.get("sha256")
+        if not isinstance(digest, str) or not digest:
+            raise ValueError(f"Missing SHA-256 for checkpoint object {obj['path']}")
+        return digest
+
     def _fetch_chunk(rel: str, nbytes: int, expected_sha: str) -> bytearray:
         raw = _read_object_bytes(prefix, rel, nbytes, max_workers=range_workers_per_chunk)
         if expected_sha:
@@ -2012,7 +2021,7 @@ def _load_sharded_weights(
                 for obj in ch["objects"]:
                     nb = int(obj["nbytes"])
                     rel = str(obj["path"])
-                    sha = str(obj.get("sha256", "")) if verify_sha256 else ""
+                    sha = _expected_sha(obj)
                     tensor_items.append(((int(obj["chip"]), lo, slice_shape, rel), _join_prefix(prefix, rel), nb, sha))
 
             chip_bytes = [0] * num_chips
@@ -2088,12 +2097,12 @@ def _load_sharded_weights(
                 for obj in ch["objects"]:
                     nb = int(obj["nbytes"])
                     rel = str(obj["path"])
-                    sha = str(obj.get("sha256", "")) if verify_sha256 else ""
+                    sha = _expected_sha(obj)
                     batch_items.append((("chunk", t_idx, int(obj["chip"]), lo, slice_shape, rel), _join_prefix(prefix, rel), nb, sha))
 
         for bf in bundle_files:
             rel = str(bf["path"])
-            sha = str(bf.get("sha256", "")) if verify_sha256 else ""
+            sha = _expected_sha(bf)
             batch_items.append((("bundle", int(bf["chip"]), rel), _join_prefix(prefix, rel), int(bf["nbytes"]), sha))
 
         bundle_chip_bytes = [0] * num_chips
@@ -2214,6 +2223,7 @@ def _load_sharded_weights(
             elapsed_seconds=elapsed,
             throughput_mb_s=tp_mb_s,
             expert_permutation_sha256=manifest_perm_sha,
+            manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(),
         ),
     )
 

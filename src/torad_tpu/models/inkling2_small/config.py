@@ -8,59 +8,92 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# ---------------------------------------------------------------------------
-# Inkling 2 Small model dimensions (from HuggingFace config.json)
-# ---------------------------------------------------------------------------
-HIDDEN_SIZE = 4608              # 36 * 128 (exact v5p MXU multiple)
-INTERMEDIATE_SIZE = 2304        # 18 * 128 (exact v5p MXU multiple)
-NUM_LAYERS = 48
-VOCAB_SIZE = 201024
-UNPADDED_VOCAB_SIZE = 200058
+# Inkling 2 Small shares the default v5p TP=4/EP=4 geometry with `kernels.defaults`.
+from torad_tpu.kernels.defaults import (
+    ATTN_RES_NORMALIZE_VALUES,
+    D_REL,
+    DEFAULT_SWA_RING_SIZE,
+    DEFAULT_TARGET,
+    EXPERTS_PER_CHIP,
+    GLOBAL_LAYER_IDS,
+    HEAD_DIM,
+    HIDDEN_SIZE,
+    INTERMEDIATE_SIZE,
+    KV_HEADS_PER_CHIP,
+    LOCAL_LAYER_IDS,
+    LOG_SCALING_ALPHA,
+    LOG_SCALING_N_FLOOR,
+    MLP_GATE_SOFTCAP,
+    MLP_UP_SOFTCAP,
+    N_LAYERS_PER_ATTN_RES_BLOCK,
+    N_ROUTED_EXPERTS,
+    N_SHARED_EXPERTS,
+    NUM_EXPERTS_PER_TOK,
+    NUM_KV_HEADS,
+    NUM_LAYERS,
+    NUM_Q_HEADS,
+    Q_HEADS_PER_CHIP,
+    QK_L2_CLIP_THRESHOLD,
+    REL_EXTENT,
+    REL_L2_CLIP_THRESHOLD,
+    RMS_NORM_EPS,
+    ROUTE_SCALE,
+    SCONV_KERNEL_SIZE,
+    SLIDING_WINDOW_SIZE,
+    UNPADDED_VOCAB_SIZE,
+    V5P_HBM_GB_S_PER_CHIP,
+    V5P_HBM_GIB_PER_CHIP,
+    V5P_MXU_SIZE,
+    V5P_NUM_CHIPS,
+    V5P_PEAK_BF16_TFLOPS_PER_CHIP,
+    V5P_QUANT_GROUP_SIZE,
+    V5P_TILE_K,
+    VOCAB_SIZE,
+)
 
-# Attention (no RoPE; bounded relative position bias)
-NUM_Q_HEADS = 48                # 12 per chip at TP=4
-NUM_KV_HEADS = 8                # 2 per chip at TP=4
-HEAD_DIM = 128
-D_REL = 16
-REL_EXTENT = 1024
-SLIDING_WINDOW_SIZE = 1024
-SCONV_KERNEL_SIZE = 4
-LOG_SCALING_N_FLOOR = 128000
-LOG_SCALING_ALPHA = 0.1
-RMS_NORM_EPS = 1e-6
-QK_L2_CLIP_THRESHOLD = 22.627416997969522  # 16 * sqrt(2)
-REL_L2_CLIP_THRESHOLD = 8.0
-GLOBAL_LAYER_IDS = (5, 11, 17, 23, 29, 35, 41, 47)
-LOCAL_LAYER_IDS = tuple(i for i in range(NUM_LAYERS) if i not in GLOBAL_LAYER_IDS)
-
-# Block Attention Residuals
-N_LAYERS_PER_ATTN_RES_BLOCK = 6
-ATTN_RES_NORMALIZE_VALUES = True
-
-# MoE
-N_ROUTED_EXPERTS = 384          # 96 per chip at EP=4
-NUM_EXPERTS_PER_TOK = 8
-N_SHARED_EXPERTS = 0
-MLP_GATE_SOFTCAP = 4.0
-MLP_UP_SOFTCAP = 25.0
-ROUTE_SCALE = 8.0
-
-# ---------------------------------------------------------------------------
-# Target hardware: 4-chip TPU v5p (Cloud TPU `v5p-8`, 4 MegaCore JAX devices)
-# ---------------------------------------------------------------------------
-DEFAULT_TARGET = "v5p"
-V5P_NUM_CHIPS = 4
-V5P_HBM_GIB_PER_CHIP = 95.0     # 380 GiB HBM3 across 4 chips (all weights fit in HBM3)
-V5P_HBM_GB_S_PER_CHIP = 2765.0  # 11.06 TB/s aggregate HBM3 across 4 chips
-V5P_PEAK_BF16_TFLOPS_PER_CHIP = 459.0
-V5P_MXU_SIZE = 128
-V5P_TILE_K = 256                # 256 K-rows -> lo2 (16, N) u32, hi1 (8, N) u32, G=32 scales
-V5P_QUANT_GROUP_SIZE = 32
-
-# Per-chip shards at TP=4 / EP=4 (matches Tensor 4 head split 1:1)
-Q_HEADS_PER_CHIP = NUM_Q_HEADS // V5P_NUM_CHIPS       # 12
-KV_HEADS_PER_CHIP = NUM_KV_HEADS // V5P_NUM_CHIPS     # 2
-EXPERTS_PER_CHIP = N_ROUTED_EXPERTS // V5P_NUM_CHIPS  # 96
+__all__ = [
+    "ATTN_RES_NORMALIZE_VALUES",
+    "D_REL",
+    "DEFAULT_SWA_RING_SIZE",
+    "DEFAULT_TARGET",
+    "EXPERTS_PER_CHIP",
+    "GLOBAL_LAYER_IDS",
+    "HEAD_DIM",
+    "HIDDEN_SIZE",
+    "INTERMEDIATE_SIZE",
+    "KV_HEADS_PER_CHIP",
+    "LOCAL_LAYER_IDS",
+    "LOG_SCALING_ALPHA",
+    "LOG_SCALING_N_FLOOR",
+    "MLP_GATE_SOFTCAP",
+    "MLP_UP_SOFTCAP",
+    "N_LAYERS_PER_ATTN_RES_BLOCK",
+    "N_ROUTED_EXPERTS",
+    "N_SHARED_EXPERTS",
+    "NUM_EXPERTS_PER_TOK",
+    "NUM_KV_HEADS",
+    "NUM_LAYERS",
+    "NUM_Q_HEADS",
+    "Q_HEADS_PER_CHIP",
+    "QK_L2_CLIP_THRESHOLD",
+    "REL_EXTENT",
+    "REL_L2_CLIP_THRESHOLD",
+    "RMS_NORM_EPS",
+    "ROUTE_SCALE",
+    "SCONV_KERNEL_SIZE",
+    "SLIDING_WINDOW_SIZE",
+    "UNPADDED_VOCAB_SIZE",
+    "V5P_HBM_GB_S_PER_CHIP",
+    "V5P_HBM_GIB_PER_CHIP",
+    "V5P_MXU_SIZE",
+    "V5P_NUM_CHIPS",
+    "V5P_PEAK_BF16_TFLOPS_PER_CHIP",
+    "V5P_QUANT_GROUP_SIZE",
+    "V5P_TILE_K",
+    "V5P4MemoryPlan",
+    "VOCAB_SIZE",
+    "plan_v5p4_memory",
+]
 
 
 @dataclass(frozen=True)
@@ -117,5 +150,3 @@ def plan_v5p4_memory(
         free_hbm_gib_cluster=free_per_chip * V5P_NUM_CHIPS,
         expert_hbm_read_us=read_us,
     )
-
-DEFAULT_SWA_RING_SIZE = 1024

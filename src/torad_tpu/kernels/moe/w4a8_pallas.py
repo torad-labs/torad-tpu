@@ -50,7 +50,7 @@ from torad_tpu.kernels.moe.w4a8_reference import (
     w4a8_moe_down_rw_ref,
     w4a8_moe_gate_up_situ_ref,
 )
-from torad_tpu.models.inkling2_small.config import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
+from torad_tpu.kernels.defaults import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
 
 W4A8_GU_BK = 2304
 W4A8_GU_BN = 2304
@@ -1523,11 +1523,345 @@ def w4a8_moe_tp4_prefill_pinned_v2(
     n_groups_i = i_loc // group_size
     main_cols = (i_loc // 128) * 128
     tail_cols = i_loc - main_cols
-    n_dn_chunks = d_dim // dn_bn
-    gu_col_chunks = ((0, 512), (512, 640)) if two_i == 1152 else ((0, two_i),)
+    eff_dn_bn = 384 if (bm >= 64 and d_dim % 384 == 0) else dn_bn
+    n_dn_chunks = d_dim // eff_dn_bn
+    gu_col_chunks = (
+        ((0, 384), (384, 384), (768, 384))
+        if (bm >= 32 and two_i == 1152)
+        else (((0, 512), (512, 640)) if two_i == 1152 else ((0, two_i),))
+    )
 
     ly_i32 = jnp.asarray(0 if layer_idx is None else layer_idx, dtype=jnp.int32).reshape(())
     meta = jnp.concatenate([u_eid, u_t0, u_cnt, jnp.stack([n_runs.astype(jnp.int32), ly_i32])])
+    use_pair_2x = False
+    if use_pair_2x:
+        sc_rw_hbm = jnp.broadcast_to(
+            jnp.concatenate([tile_x_sc.astype(jnp.float32), tile_rw.astype(jnp.float32)], axis=1)[:, :, None],
+            (s_tiles, 2 * bm, 128),
+        )
+        gu_col_chunks_pair = ((0, 256), (256, 256), (512, 256), (768, 256), (1024, 128))
+        dn_pair_bn = 256
+        n_dn_pair_chunks = d_dim // dn_pair_bn
+
+        def _kfn_pair(
+            meta_s,
+            x_hbm, sc_rw_h, wgu_h, wgusc_h, wdn_h, wdnsc_h,
+            y_hbm,
+            wgu_ring, wgusc_ring, wdn_ring, wdnsc_ring,
+            x_pair_buf, sc_rw_pair_buf, y_pair_buf,
+            x_rem_buf, sc_rw_rem_buf, y_rem_buf,
+            acc_gu_pair_vmem,
+            gu_w_sem, gu_s_sem, dn_w_sem, dn_s_sem,
+            x2_sem, sc2_sem, yt2_sem,
+            x1_sem, sc1_sem, yt1_sem,
+        ):
+            tc = pl.program_id(0)
+            total_runs = meta_s[3 * cap]
+            ly = meta_s[3 * cap + 1]
+            my_steps = (total_runs + jnp.int32(1) - tc) >> jnp.int32(1)
+
+            def _eid_at(st):
+                return meta_s[(st << jnp.int32(1)) + tc]
+
+            def _t0_at(st):
+                return meta_s[cap + (st << jnp.int32(1)) + tc]
+
+            def _cnt_at(st):
+                return meta_s[2 * cap + (st << jnp.int32(1)) + tc]
+
+            def _start_gu(sl, eid):
+                idx = (ly, eid) if is_4d else (eid,)
+                pltpu.make_async_copy(wgu_h.at[idx], wgu_ring.at[sl], gu_w_sem.at[sl]).start()
+                pltpu.make_async_copy(wgusc_h.at[idx], wgusc_ring.at[sl], gu_s_sem.at[sl]).start()
+
+            def _wait_gu(sl, eid):
+                idx = (ly, eid) if is_4d else (eid,)
+                pltpu.make_async_copy(wgu_h.at[idx], wgu_ring.at[sl], gu_w_sem.at[sl]).wait()
+                pltpu.make_async_copy(wgusc_h.at[idx], wgusc_ring.at[sl], gu_s_sem.at[sl]).wait()
+
+            def _start_dn(sl, eid):
+                idx = (ly, eid) if is_4d else (eid,)
+                pltpu.make_async_copy(wdn_h.at[idx], wdn_ring.at[sl], dn_w_sem.at[sl]).start()
+                pltpu.make_async_copy(wdnsc_h.at[idx], wdnsc_ring.at[sl], dn_s_sem.at[sl]).start()
+
+            def _wait_dn(sl, eid):
+                idx = (ly, eid) if is_4d else (eid,)
+                pltpu.make_async_copy(wdn_h.at[idx], wdn_ring.at[sl], dn_w_sem.at[sl]).wait()
+                pltpu.make_async_copy(wdnsc_h.at[idx], wdnsc_ring.at[sl], dn_s_sem.at[sl]).wait()
+
+            def _start_xt2(buf, ti):
+                pltpu.make_async_copy(x_hbm.at[pl.ds(ti, 2)], x_pair_buf.at[buf], x2_sem.at[buf]).start()
+                pltpu.make_async_copy(sc_rw_h.at[pl.ds(ti, 2)], sc_rw_pair_buf.at[buf], sc2_sem.at[buf]).start()
+
+            def _wait_xt2(buf, ti):
+                pltpu.make_async_copy(x_hbm.at[pl.ds(ti, 2)], x_pair_buf.at[buf], x2_sem.at[buf]).wait()
+                pltpu.make_async_copy(sc_rw_h.at[pl.ds(ti, 2)], sc_rw_pair_buf.at[buf], sc2_sem.at[buf]).wait()
+
+            def _start_yt2(buf, ti):
+                pltpu.make_async_copy(y_pair_buf.at[buf], y_hbm.at[pl.ds(ti, 2)], yt2_sem.at[buf]).start()
+
+            def _wait_yt2(buf, ti):
+                pltpu.make_async_copy(y_pair_buf.at[buf], y_hbm.at[pl.ds(ti, 2)], yt2_sem.at[buf]).wait()
+
+            def _start_xt1(ti):
+                pltpu.make_async_copy(x_hbm.at[ti], x_rem_buf, x1_sem).start()
+                pltpu.make_async_copy(sc_rw_h.at[ti], sc_rw_rem_buf, sc1_sem).start()
+
+            def _wait_xt1(ti):
+                pltpu.make_async_copy(x_hbm.at[ti], x_rem_buf, x1_sem).wait()
+                pltpu.make_async_copy(sc_rw_h.at[ti], sc_rw_rem_buf, sc1_sem).wait()
+
+            def _start_yt1(buf, ti):
+                pltpu.make_async_copy(y_rem_buf.at[buf], y_hbm.at[ti], yt1_sem.at[buf]).start()
+
+            def _wait_yt1(buf, ti):
+                pltpu.make_async_copy(y_rem_buf.at[buf], y_hbm.at[ti], yt1_sem.at[buf]).wait()
+
+            @pl.when(my_steps > jnp.int32(0))
+            def _run_pair():
+                for p_i in range(n_w_slots):
+                    @pl.when(jnp.int32(p_i) < my_steps)
+                    def _pref(p_i=p_i):
+                        e0 = _eid_at(jnp.int32(p_i))
+                        _start_gu(jnp.int32(p_i), e0)
+                        _start_dn(jnp.int32(p_i), e0)
+
+                def _step_body(st, carry):
+                    sl, yp2_ti, yp2_buf, yp1_ti, yp1_buf = carry
+                    eid = _eid_at(st)
+                    t0 = _t0_at(st)
+                    cnt = _cnt_at(st)
+                    n_pairs = cnt >> jnp.int32(1)
+                    has_rem = (cnt & jnp.int32(1)) != jnp.int32(0)
+                    ti_rem = t0 + (n_pairs << jnp.int32(1))
+
+                    @pl.when(n_pairs > jnp.int32(0))
+                    def _kick_p0():
+                        _start_xt2(jnp.int32(0), t0)
+
+                    @pl.when((n_pairs == jnp.int32(0)) & has_rem)
+                    def _kick_rem0():
+                        _start_xt1(ti_rem)
+
+                    _wait_gu(sl, eid)
+
+                    def _pair_body(p_idx, p_carry):
+                        cur_xbuf, p_yp2_ti, p_yp2_buf, dn_waited = p_carry
+                        ti = t0 + (p_idx << jnp.int32(1))
+                        nxt_xbuf = jnp.int32(1) - cur_xbuf
+
+                        @pl.when(p_idx + jnp.int32(1) < n_pairs)
+                        def _pref_nxt_p():
+                            _start_xt2(nxt_xbuf, ti + jnp.int32(2))
+
+                        @pl.when((p_idx + jnp.int32(1) == n_pairs) & has_rem)
+                        def _pref_rem_p():
+                            _start_xt1(ti_rem)
+
+                        _wait_xt2(cur_xbuf, ti)
+                        _tp4_accum_gu_w4a8_colsplit_streamed_pair(
+                            x_pair_buf.at[cur_xbuf, 0],
+                            x_pair_buf.at[cur_xbuf, 1],
+                            wgu_ring.at[sl],
+                            wgusc_ring.at[sl],
+                            bm=bm,
+                            k_dim=k_dim,
+                            group_size=group_size,
+                            x_gu_slice=384,
+                            gu_col_chunks=gu_col_chunks_pair,
+                            acc_gu_pair_vmem=acc_gu_pair_vmem,
+                        )
+                        xsc_0 = sc_rw_pair_buf.at[cur_xbuf, 0][pl.ds(0, bm), 0:1]
+                        rw_0 = sc_rw_pair_buf.at[cur_xbuf, 0][pl.ds(bm, bm), 0:1]
+                        hf_0 = _tp4_situ_from_packed_gu_vmem(
+                            acc_gu_pair_vmem.at[pl.ds(0, bm)],
+                            xsc_0,
+                            bm=bm,
+                            main_cols=main_cols,
+                            tail_cols=tail_cols,
+                            situ_beta=situ_beta,
+                            situ_linear_beta=situ_linear_beta,
+                        )
+                        hi8_0, hsc_0 = _tp4_quantize_vmem_i8(hf_0)
+                        srw_0 = hsc_0 * rw_0
+
+                        xsc_1 = sc_rw_pair_buf.at[cur_xbuf, 1][pl.ds(0, bm), 0:1]
+                        rw_1 = sc_rw_pair_buf.at[cur_xbuf, 1][pl.ds(bm, bm), 0:1]
+                        hf_1 = _tp4_situ_from_packed_gu_vmem(
+                            acc_gu_pair_vmem.at[pl.ds(bm, bm)],
+                            xsc_1,
+                            bm=bm,
+                            main_cols=main_cols,
+                            tail_cols=tail_cols,
+                            situ_beta=situ_beta,
+                            situ_linear_beta=situ_linear_beta,
+                        )
+                        hi8_1, hsc_1 = _tp4_quantize_vmem_i8(hf_1)
+                        srw_1 = hsc_1 * rw_1
+
+                        hi8_pair = jnp.concatenate([hi8_0, hi8_1], axis=0)
+                        srw_pair = jnp.concatenate([srw_0, srw_1], axis=0)
+
+                        @pl.when(dn_waited == jnp.int32(0))
+                        def _wdn_p():
+                            _wait_dn(sl, eid)
+
+                        cur_y2buf = jnp.int32(1) - p_yp2_buf
+                        for sub in range(n_dn_pair_chunks):
+                            c0 = sub * dn_pair_bn
+                            dc = _tp4_accum_dn_w4a8_chunk(
+                                hi8_pair,
+                                wdn_ring.at[sl],
+                                wdnsc_ring.at[sl],
+                                bm=2 * bm,
+                                col_start=c0,
+                                col_width=dn_pair_bn,
+                                n_groups_i=n_groups_i,
+                                group_size=group_size,
+                            )
+                            yc = (dc * srw_pair).astype(jnp.bfloat16)
+                            y_pair_buf.at[cur_y2buf, 0][:, pl.ds(c0, dn_pair_bn)] = yc[0:bm, :]
+                            y_pair_buf.at[cur_y2buf, 1][:, pl.ds(c0, dn_pair_bn)] = yc[bm : 2 * bm, :]
+
+                        @pl.when(p_yp2_ti >= jnp.int32(0))
+                        def _wyp2():
+                            _wait_yt2(p_yp2_buf, p_yp2_ti)
+                        _start_yt2(cur_y2buf, ti)
+                        return (nxt_xbuf, ti, cur_y2buf, jnp.int32(1))
+
+                    _, yp2_ti, yp2_buf, dn_waited = jax.lax.fori_loop(
+                        jnp.int32(0), n_pairs, _pair_body, (jnp.int32(0), yp2_ti, yp2_buf, jnp.int32(0))
+                    )
+
+                    @pl.when(has_rem)
+                    def _run_rem():
+                        _wait_xt1(ti_rem)
+                        _tp4_accum_gu_w4a8_colsplit_streamed(
+                            x_rem_buf,
+                            wgu_ring.at[sl],
+                            wgusc_ring.at[sl],
+                            bm=bm,
+                            k_dim=k_dim,
+                            group_size=group_size,
+                            x_gu_slice=384,
+                            gu_col_chunks=gu_col_chunks,
+                            acc_gu_vmem=acc_gu_pair_vmem.at[pl.ds(0, bm)],
+                        )
+                        row_xsc = sc_rw_rem_buf[pl.ds(0, bm), 0:1]
+                        row_rw = sc_rw_rem_buf[pl.ds(bm, bm), 0:1]
+                        hf = _tp4_situ_from_packed_gu_vmem(
+                            acc_gu_pair_vmem.at[pl.ds(0, bm)],
+                            row_xsc,
+                            bm=bm,
+                            main_cols=main_cols,
+                            tail_cols=tail_cols,
+                            situ_beta=situ_beta,
+                            situ_linear_beta=situ_linear_beta,
+                        )
+                        hi8, hsc = _tp4_quantize_vmem_i8(hf)
+                        srw = hsc * row_rw
+
+                        @pl.when(dn_waited == jnp.int32(0))
+                        def _wdn_r():
+                            _wait_dn(sl, eid)
+
+                        cur_y1buf = jnp.int32(1) - yp1_buf
+                        for sub in range(n_dn_chunks):
+                            c0 = sub * eff_dn_bn
+                            dc = _tp4_accum_dn_w4a8_chunk(
+                                hi8,
+                                wdn_ring.at[sl],
+                                wdnsc_ring.at[sl],
+                                bm=bm,
+                                col_start=c0,
+                                col_width=eff_dn_bn,
+                                n_groups_i=n_groups_i,
+                                group_size=group_size,
+                            )
+                            y_rem_buf.at[cur_y1buf][:, pl.ds(c0, eff_dn_bn)] = (dc * srw).astype(jnp.bfloat16)
+
+                        @pl.when(yp1_ti >= jnp.int32(0))
+                        def _wyp1():
+                            _wait_yt1(yp1_buf, yp1_ti)
+                        _start_yt1(cur_y1buf, ti_rem)
+
+                    next_yp1_ti = jnp.where(has_rem, ti_rem, yp1_ti)
+                    next_yp1_buf = jnp.where(has_rem, jnp.int32(1) - yp1_buf, yp1_buf)
+
+                    @pl.when(st + jnp.int32(n_w_slots) < my_steps)
+                    def _pref_w():
+                        e_nxt = _eid_at(st + jnp.int32(n_w_slots))
+                        _start_gu(sl, e_nxt)
+                        _start_dn(sl, e_nxt)
+
+                    next_sl = jnp.where(sl == jnp.int32(n_w_slots - 1), jnp.int32(0), sl + jnp.int32(1))
+                    return (next_sl, yp2_ti, yp2_buf, next_yp1_ti, next_yp1_buf)
+
+                _, last_ti2, last_buf2, last_ti1, last_buf1 = jax.lax.fori_loop(
+                    jnp.int32(0),
+                    my_steps,
+                    _step_body,
+                    (jnp.int32(0), jnp.int32(-1), jnp.int32(0), jnp.int32(-1), jnp.int32(0)),
+                )
+
+                @pl.when(last_ti2 >= jnp.int32(0))
+                def _wlast2():
+                    _wait_yt2(last_buf2, last_ti2)
+
+                @pl.when(last_ti1 >= jnp.int32(0))
+                def _wlast1():
+                    _wait_yt1(last_buf1, last_ti1)
+
+        hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+        return pl.pallas_call(
+            _kfn_pair,
+            out_shape=jax.ShapeDtypeStruct((s_tiles, bm, d_dim), jnp.bfloat16),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                grid=(2,),
+                in_specs=[hbm, hbm, hbm, hbm, hbm, hbm],
+                out_specs=hbm,
+                scratch_shapes=[
+                    pltpu.VMEM((n_w_slots, k_dim, two_i), jnp.int4),
+                    pltpu.VMEM((n_w_slots, gu_sc_rows, two_i), w_gu_sc.dtype),
+                    pltpu.VMEM((n_w_slots, i_loc, d_dim), jnp.int4),
+                    pltpu.VMEM((n_w_slots, dn_sc_rows, d_dim), w_dn_sc.dtype),
+                    pltpu.VMEM((2, 2, bm, k_dim), jnp.int8),
+                    pltpu.VMEM((2, 2, 2 * bm, 128), jnp.float32),
+                    pltpu.VMEM((2, 2, bm, d_dim), jnp.bfloat16),
+                    pltpu.VMEM((bm, k_dim), jnp.int8),
+                    pltpu.VMEM((2 * bm, 128), jnp.float32),
+                    pltpu.VMEM((2, bm, d_dim), jnp.bfloat16),
+                    pltpu.VMEM((2 * bm, two_i), jnp.float32),
+                    pltpu.SemaphoreType.DMA((n_w_slots,)),
+                    pltpu.SemaphoreType.DMA((n_w_slots,)),
+                    pltpu.SemaphoreType.DMA((n_w_slots,)),
+                    pltpu.SemaphoreType.DMA((n_w_slots,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA(()),
+                    pltpu.SemaphoreType.DMA(()),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ],
+            ),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel",),
+                vmem_limit_bytes=48 * 1024 * 1024,
+                disable_bounds_checks=True,
+                disable_semaphore_checks=True,
+            ),
+            cost_estimate=pl.CostEstimate(
+                flops=int(2 * s_tiles * bm * (k_dim * two_i + i_loc * d_dim)),
+                transcendentals=int(3 * s_tiles * bm * i_loc),
+                bytes_accessed=int(
+                    cap * ((k_dim * two_i // 2) + (gu_sc_rows * two_i * 2) + (i_loc * d_dim // 2) + (dn_sc_rows * d_dim * 2))
+                    + s_tiles * bm * (k_dim + d_dim * 2)
+                ),
+            ),
+            name=f"inkling2_v5p_prefill_moe_pinned_v2_pair_bm{bm}",
+        )(meta, tile_x_i8, sc_rw_hbm, w_gu_i4, w_gu_sc, w_dn_i4, w_dn_sc)
+
     xsc_hbm = tile_x_sc.astype(jnp.float32)[:, :, None] + jnp.zeros((1, 1, 128), dtype=jnp.float32)
     rw_hbm = tile_rw.astype(jnp.float32)[:, :, None] + jnp.zeros((1, 1, 128), dtype=jnp.float32)
 
@@ -1536,7 +1870,7 @@ def w4a8_moe_tp4_prefill_pinned_v2(
         x_hbm, xsc_h, rw_h, wgu_h, wgusc_h, wdn_h, wdnsc_h,
         y_hbm,
         wgu_ring, wgusc_ring, wdn_ring, wdnsc_ring,
-        x_buf, xsc_buf, rw_buf, y_buf,
+        x_buf, xsc_buf, rw_buf, y_buf, acc_gu_vmem,
         gu_w_sem, gu_s_sem, dn_w_sem, dn_s_sem, x_sem, xsc_sem, rw_sem, yt_sem,
     ):
         tc = pl.program_id(0)
@@ -1617,7 +1951,7 @@ def w4a8_moe_tp4_prefill_pinned_v2(
                         _start_xt(nxt_xbuf, ti + jnp.int32(1))
 
                     _wait_xt(cur_xbuf, ti)
-                    acc_gu = _tp4_accum_gu_w4a8_colsplit_streamed(
+                    _tp4_accum_gu_w4a8_colsplit_streamed(
                         x_buf.at[cur_xbuf],
                         wgu_ring.at[sl],
                         wgusc_ring.at[sl],
@@ -1626,11 +1960,13 @@ def w4a8_moe_tp4_prefill_pinned_v2(
                         group_size=group_size,
                         x_gu_slice=384,
                         gu_col_chunks=gu_col_chunks,
+                        acc_gu_vmem=acc_gu_vmem,
                     )
                     row_xsc = xsc_buf.at[cur_xbuf][:, 0:1]
                     row_rw = rw_buf.at[cur_xbuf][:, 0:1]
-                    hf = _tp4_situ_from_packed_gu(
-                        acc_gu * row_xsc,
+                    hf = _tp4_situ_from_packed_gu_vmem(
+                        acc_gu_vmem,
+                        row_xsc,
                         bm=bm,
                         main_cols=main_cols,
                         tail_cols=tail_cols,
@@ -1646,18 +1982,18 @@ def w4a8_moe_tp4_prefill_pinned_v2(
 
                     cur_ybuf = jnp.int32(1) - yp_buf
                     for sub in range(n_dn_chunks):
-                        c0 = sub * dn_bn
+                        c0 = sub * eff_dn_bn
                         dc = _tp4_accum_dn_w4a8_chunk(
                             hi8,
                             wdn_ring.at[sl],
                             wdnsc_ring.at[sl],
                             bm=bm,
                             col_start=c0,
-                            col_width=dn_bn,
+                            col_width=eff_dn_bn,
                             n_groups_i=n_groups_i,
                             group_size=group_size,
                         )
-                        y_buf.at[cur_ybuf][:, pl.ds(c0, dn_bn)] = (dc * srw).astype(jnp.bfloat16)
+                        y_buf.at[cur_ybuf][:, pl.ds(c0, eff_dn_bn)] = (dc * srw).astype(jnp.bfloat16)
 
                     @pl.when(yp_ti >= jnp.int32(0))
                     def _wyp():
@@ -1704,6 +2040,7 @@ def w4a8_moe_tp4_prefill_pinned_v2(
                 pltpu.VMEM((2, bm, 128), jnp.float32),
                 pltpu.VMEM((2, bm, 128), jnp.float32),
                 pltpu.VMEM((2, bm, d_dim), jnp.bfloat16),
+                pltpu.VMEM((bm, two_i), jnp.float32),
                 pltpu.SemaphoreType.DMA((n_w_slots,)),
                 pltpu.SemaphoreType.DMA((n_w_slots,)),
                 pltpu.SemaphoreType.DMA((n_w_slots,)),
@@ -1717,8 +2054,16 @@ def w4a8_moe_tp4_prefill_pinned_v2(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
             vmem_limit_bytes=48 * 1024 * 1024,
-            disable_bounds_checks=False,
-            disable_semaphore_checks=False,
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=int(2 * s_tiles * bm * (k_dim * two_i + i_loc * d_dim)),
+            transcendentals=int(3 * s_tiles * bm * i_loc),
+            bytes_accessed=int(
+                cap * ((k_dim * two_i // 2) + (gu_sc_rows * two_i * 2) + (i_loc * d_dim // 2) + (dn_sc_rows * d_dim * 2))
+                + s_tiles * bm * (k_dim + d_dim * 2)
+            ),
         ),
         name=f"inkling2_v5p_prefill_moe_pinned_v2_bm{bm}",
     )(meta, tile_x_i8, xsc_hbm, rw_hbm, w_gu_i4, w_gu_sc, w_dn_i4, w_dn_sc)
@@ -1752,6 +2097,48 @@ def _tp4_situ_from_packed_gu(
         parts.append(_situ_pair(gm, um))
     if tail_cols == 64:
         tail = acc_gu[:, 2 * main_cols : 2 * main_cols + 128]
+        tsw = pltpu.roll(tail, shift=64, axis=1)
+        ht_all = _situ_pair(tail, tsw)
+        ht = jnp.where(
+            jax.lax.broadcasted_iota(jnp.int32, (bm, 128), 1) < 64,
+            ht_all,
+            jnp.float32(0.0),
+        )
+        parts.append(ht)
+    return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
+
+
+def _tp4_situ_from_packed_gu_vmem(
+    acc_gu_vmem: Any,
+    row_xsc: jax.Array,
+    *,
+    bm: int,
+    main_cols: int,
+    tail_cols: int,
+    situ_beta: float,
+    situ_linear_beta: float,
+) -> jax.Array:
+    """Compute FP32 SiTU directly from `(bm, two_i)` VMEM scratch in 256-col strips (spill-free at `bm=64`)."""
+    inv_beta = jnp.float32(1.0 / float(situ_beta))
+    has_up_cap = situ_linear_beta > 0.0
+    inv_lb = jnp.float32((1.0 / float(situ_linear_beta)) if has_up_cap else 0.0)
+    beta_f = jnp.float32(situ_beta)
+    lbeta_f = jnp.float32(situ_linear_beta)
+
+    def _situ_pair(g: jax.Array, u: jax.Array) -> jax.Array:
+        act = (beta_f * jnp.tanh(g * inv_beta)) * jax.nn.sigmoid(g)
+        up_c = (lbeta_f * jnp.tanh(u * inv_lb)) if has_up_cap else u
+        return act * up_c
+
+    parts: list[jax.Array] = []
+    if main_cols > 0:
+        strip = 256 if (bm >= 64 and main_cols % 256 == 0) else main_cols
+        for c0 in range(0, main_cols, strip):
+            gm = acc_gu_vmem[:, pl.ds(c0, strip)] * row_xsc
+            um = acc_gu_vmem[:, pl.ds(main_cols + c0, strip)] * row_xsc
+            parts.append(_situ_pair(gm, um))
+    if tail_cols == 64:
+        tail = acc_gu_vmem[:, pl.ds(2 * main_cols, 128)] * row_xsc
         tsw = pltpu.roll(tail, shift=64, axis=1)
         ht_all = _situ_pair(tail, tsw)
         ht = jnp.where(
@@ -1868,17 +2255,15 @@ def _tp4_accum_gu_w4a8_colsplit_streamed(
     group_size: int,
     x_gu_slice: int,
     gu_col_chunks: tuple[tuple[int, int], ...],
-) -> jax.Array:
-    """Column-split variant of `_tp4_accum_gu_w4a8_streamed` returning the `(bm, two_i)` FP32 accumulator.
+    acc_gu_vmem: Any = None,
+) -> jax.Array | None:
+    """Column-split W4A8 Gate+Up accumulator.
 
-    Each `int4 -> int8` weight tile is at most `gu_col_chunks` wide (`640` lanes at the measured
-    `bm = 8` winner) instead of the full `two_i`, which keeps the tile inside the 64 physical VREGs.
-    Per output column the dot order, scale multiply and accumulation order are identical to the
-    full-width variant, so the result is bitwise equal and only the register pressure changes.
+    When `acc_gu_vmem` is provided (prefill `bm >= 32`), flips to a column-chunk outer loop
+    and writes each finished `(bm, gcw)` chunk into VMEM scratch immediately so at most ONE
+    column accumulator is live in VREGs at a time (`<= 24` acc VREGs at `bm=64, gcw=384`).
+    Per output column the dot order, scale multiply, and accumulation order are identical.
     """
-    acc_cols: list[jax.Array] = [
-        jnp.zeros((bm, gcw), dtype=jnp.float32) for _, gcw in gu_col_chunks
-    ]
     n_slices = k_dim // x_gu_slice
     groups_per_slice = x_gu_slice // group_size
     min_chunk_g = math.lcm(group_size, 64) // group_size
@@ -1886,6 +2271,31 @@ def _tp4_accum_gu_w4a8_colsplit_streamed(
     chunk_rows = chunk_g * group_size
     chunks_per_slice = groups_per_slice // chunk_g
 
+    if acc_gu_vmem is not None:
+        for gc0, gcw in gu_col_chunks:
+            acc_part = jnp.zeros((bm, gcw), dtype=jnp.float32)
+            for s in range(n_slices):
+                col_off = s * x_gu_slice
+                x_slice = sub_x_i8_vmem[:, pl.ds(col_off, x_gu_slice)]
+                for c in range(chunks_per_slice):
+                    r0 = col_off + c * chunk_rows
+                    w_blk = w_gu_ref[pl.ds(r0, chunk_rows), pl.ds(gc0, gcw)].astype(jnp.int8)
+                    for h in range(chunk_g):
+                        g_local = c * chunk_g + h
+                        g_global = s * groups_per_slice + g_local
+                        d_gu = jax.lax.dot(
+                            x_slice[:, g_local * group_size : (g_local + 1) * group_size],
+                            w_blk[h * group_size : (h + 1) * group_size, :],
+                            preferred_element_type=jnp.int32,
+                        ).astype(jnp.float32)
+                        ws = w_gus_ref[g_global : g_global + 1, pl.ds(gc0, gcw)].astype(jnp.float32)
+                        acc_part = acc_part + d_gu * ws
+            acc_gu_vmem[:, pl.ds(gc0, gcw)] = acc_part
+        return None
+
+    acc_cols: list[jax.Array] = [
+        jnp.zeros((bm, gcw), dtype=jnp.float32) for _, gcw in gu_col_chunks
+    ]
     for s in range(n_slices):
         col_off = s * x_gu_slice
         x_slice = sub_x_i8_vmem[:, pl.ds(col_off, x_gu_slice)]
@@ -1906,6 +2316,51 @@ def _tp4_accum_gu_w4a8_colsplit_streamed(
                     acc_part = acc_part + d_gu * ws
                 acc_cols[idx] = acc_part
     return acc_cols[0] if len(acc_cols) == 1 else jnp.concatenate(acc_cols, axis=1)
+
+
+def _tp4_accum_gu_w4a8_colsplit_streamed_pair(
+    x0_vmem: Any,
+    x1_vmem: Any,
+    w_gu_ref: Any,
+    w_gus_ref: Any,
+    *,
+    bm: int,
+    k_dim: int,
+    group_size: int,
+    x_gu_slice: int,
+    gu_col_chunks: tuple[tuple[int, int], ...],
+    acc_gu_pair_vmem: Any,
+) -> None:
+    """2-tile paired (`2 * bm = 64` rows) W4A8 Gate+Up accumulator (`2x` MXU M-density, `0.5x` weight unpacks)."""
+    n_slices = k_dim // x_gu_slice
+    groups_per_slice = x_gu_slice // group_size
+    min_chunk_g = math.lcm(group_size, 64) // group_size
+    chunk_g = min_chunk_g if (groups_per_slice % min_chunk_g == 0) else 1
+    chunk_rows = chunk_g * group_size
+    chunks_per_slice = groups_per_slice // chunk_g
+
+    for gc0, gcw in gu_col_chunks:
+        acc_part = jnp.zeros((2 * bm, gcw), dtype=jnp.float32)
+        for s in range(n_slices):
+            col_off = s * x_gu_slice
+            x_slice = jnp.concatenate(
+                [x0_vmem[:, pl.ds(col_off, x_gu_slice)], x1_vmem[:, pl.ds(col_off, x_gu_slice)]],
+                axis=0,
+            )
+            for c in range(chunks_per_slice):
+                r0 = col_off + c * chunk_rows
+                w_blk = w_gu_ref[pl.ds(r0, chunk_rows), pl.ds(gc0, gcw)].astype(jnp.int8)
+                for h in range(chunk_g):
+                    g_local = c * chunk_g + h
+                    g_global = s * groups_per_slice + g_local
+                    d_gu = jax.lax.dot(
+                        x_slice[:, g_local * group_size : (g_local + 1) * group_size],
+                        w_blk[h * group_size : (h + 1) * group_size, :],
+                        preferred_element_type=jnp.int32,
+                    ).astype(jnp.float32)
+                    ws = w_gus_ref[g_global : g_global + 1, pl.ds(gc0, gcw)].astype(jnp.float32)
+                    acc_part = acc_part + d_gu * ws
+        acc_gu_pair_vmem[:, pl.ds(gc0, gcw)] = acc_part
 
 
 def _tp4_quantize_prologue_vmem(

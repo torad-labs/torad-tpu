@@ -121,6 +121,9 @@ def enqueue_turn(
     extract: Callable[[int], Any], boundary: BoundarySnapshot | None,
 ) -> None:
     """Submit only detached page slices, selecting canonical pages after deduplication."""
+    tier = getattr(worker, "_tiered_kv", None)
+    refresh_fn = getattr(tier, "refresh_resident_page", None) if tier is not None else None
+    queue_full = False
     for i, key in enumerate(hashes):
         if i >= len(pages):
             break
@@ -128,9 +131,16 @@ def enqueue_turn(
         phys = int(entry.phys_page if entry is not None else pages[i])
         end = (i + 1) * BLOCKSPEC_PAGE_SIZE
         snapshot = boundary if boundary is not None and end == total else (entry.snapshot if entry else None)
-        worker.submit_page(
+        if callable(refresh_fn) and refresh_fn(key, snapshot=snapshot, boundary_tokens=end):
+            continue
+        if queue_full:
+            if snapshot is not None:
+                worker.attach_snapshot_if_inflight(key, snapshot, boundary_tokens=end)
+            continue
+        if not worker.submit_page(
             key, lambda page=phys: extract(page), snapshot=snapshot, boundary_tokens=end,
-        )
+        ):
+            queue_full = True
 
 
 @dataclass(frozen=True, slots=True)

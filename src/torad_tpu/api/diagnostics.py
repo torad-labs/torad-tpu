@@ -4,14 +4,21 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from functools import partial
+import time
 from typing import Any, Optional
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from torad_tpu import __version__ as _TORAD_TPU_VERSION, get_build_sha as _get_torad_tpu_build_sha
-from torad_tpu.api.middleware.http import _check_api_key, _supports_keyword
+from torad_tpu.api.middleware.http import _check_api_key
 from torad_tpu.api.services import ApiServices
+from torad_tpu.observability.flight import STREAM_DETAIL_FIELDS
+
+# Dedicated single-worker executor so `/metrics` never queues behind concurrent
+# 250K-300K prompt tokenizations running in `asyncio.to_thread`'s default pool.
+_METRICS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="torad-metrics")
 
 
 def _read_or_seed_chip0_hbm_gib(services: ApiServices, *, stalled: bool = False) -> float:
@@ -87,16 +94,20 @@ def _prefix_cache_stats_sync(engine: Any, default: Any = None) -> Any:
     stats = getattr(engine, "prefix_cache_stats", None)
     if not callable(stats):
         return default
-    if _supports_keyword(stats, "flush"):
+    try:
         return stats(flush=False)
-    return stats()
+    except TypeError:
+        return stats()
 
 
 async def _prefix_cache_stats(engine: Any, default: Any = None) -> Any:
-    return await asyncio.to_thread(_prefix_cache_stats_sync, engine, default)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_METRICS_EXECUTOR, _prefix_cache_stats_sync, engine, default)
 
 
-def _collect_metrics_snapshot(services: ApiServices) -> dict[str, Any]:
+def _collect_metrics_snapshot(
+    services: ApiServices, slo_since: float | None = None, timings_after: int | None = None,
+) -> dict[str, Any]:
     eng = services.runtime.scheduler.engine
     _observe_dspark_window(services)
     ds_steps = int(getattr(eng, "dspark_steps", 0))
@@ -132,6 +143,35 @@ def _collect_metrics_snapshot(services: ApiServices) -> dict[str, Any]:
         "preempted": services.runtime.preempt_watcher.preempted,
         "boot_benchmark": services.runtime.boot_bench or {},
     }
+    if services.config.min_message_input_tokens:
+        # Served by the authenticated metrics route, never the public liveness response.
+        devices = getattr(eng, "devices", ())
+        out_metrics["deployment"] = {
+            "instance": services.config.instance_id,
+            "build_sha": services.config.build_sha,
+            "model_id": services.config.model_id,
+            "manifest_sha256": services.config.manifest_sha256,
+            "tokenizer_sha256": services.config.tokenizer_sha256,
+            "platform": devices[0].platform if devices else None,
+            "device_kinds": [device.device_kind for device in devices],
+            "auth_required": bool(services.config.api_key),
+            "num_chips": len(devices),
+            "kv_mode": getattr(eng, "global_kv_mode", None),
+            "min_message_input_tokens": services.config.min_message_input_tokens,
+            "dspark_enabled": services.runtime.scheduler.use_dspark,
+            "stochastic_dspark": eng.supports_stochastic_dspark,
+            "draft_depth": eng.draft_depth,
+            "batch_depths": {
+                str(bucket): eng.draft_k_for_batch(bucket)
+                for bucket in getattr(eng, "BATCH_BUCKETS", ())
+            },
+        }
+        out_metrics["message_window"] = {
+            "count": services.counters.completed_message_count,
+            "digest": f"{services.counters.completed_message_digest:064x}",
+            "short_rejections": services.counters.rejected_short_messages,
+            "scheduler_busy": status.busy,
+        }
     ds_bucket = getattr(eng, "dspark_bucket_stats", None)
     if ds_bucket is not None:
         out_metrics["dspark_by_batch"] = ds_bucket() if callable(ds_bucket) else ds_bucket
@@ -152,7 +192,23 @@ def _collect_metrics_snapshot(services: ApiServices) -> dict[str, Any]:
     out_metrics["compaction_self_heals"] = services.counters.compaction_self_heals
     out_metrics["proactive_compaction"] = services.prompts.proactive_compactor.stats()
     out_metrics["qos_shaper"] = services.policy.qos_shaper.stats()
-    out_metrics["flight_recorder"] = services.telemetry.flight_recorder.stats()
+    recorder = services.telemetry.flight_recorder
+    out_metrics["flight_recorder"] = recorder.stats()
+    if services.config.min_message_input_tokens and timings_after is not None:
+        # Return only the fields required for the final client join, never tenant or request IDs.
+        out_metrics["stream_timings"] = [
+            {
+                "tag": event["corr_id"],
+                "completion_tokens": event["metrics"].get("completion_tokens"),
+                **{key: event["metrics"][key] for key in STREAM_DETAIL_FIELDS if key in event["metrics"]},
+                "temperature": event["metrics"].get("temperature"),
+                "top_p": event["metrics"].get("top_p"),
+            }
+            for event in recorder.recent_events(
+                kind="request_done", since_seq=timings_after, limit=out_metrics["flight_recorder"]["max_events"],
+            )
+            if "decoding_ms" in event["metrics"]
+        ]
     out_metrics["block_dedup"] = services.prompts.block_deduplicator.stats()
     out_metrics["canary_gate"] = _canary_gate_status(services)
     out_metrics["numerical_canary"] = (
@@ -163,7 +219,11 @@ def _collect_metrics_snapshot(services: ApiServices) -> dict[str, Any]:
     out_metrics["prompt_cache_savings"] = services.telemetry.prompt_cache_savings.stats()
     out_metrics["pretokenization_guard"] = services.prompts.pretokenization_guard.stats()
     out_metrics["tool_loop_breaker"] = services.policy.tool_loop_breaker.stats()
-    out_metrics["think_time_predictor"] = services.telemetry.think_time_predictor.stats()
+    out_metrics["think_time_predictor"] = (
+        pc_stats["think_time_predictor"]
+        if isinstance(pc_stats, dict) and "think_time_predictor" in pc_stats
+        else services.telemetry.think_time_predictor.stats()
+    )
     out_metrics["offline_batches"] = services.batches.offline_batch_spooler.stats()
     out_metrics["responses_bridge"] = services.protocols.responses_bridge.stats()
     out_metrics["kv_page_directory"] = services.fleet.kv_page_directory.stats()
@@ -222,13 +282,14 @@ def _collect_metrics_snapshot(services: ApiServices) -> dict[str, Any]:
         out_metrics["warmup_auditor"] = warm_aud.coverage_report()
     if services.fleet.kv_handoff is not None:
         out_metrics["kv_handoff"] = services.fleet.kv_handoff.stats()
-    out_metrics["slo"] = services.telemetry.slo_recorder.snapshot()
+    out_metrics["slo"] = services.telemetry.slo_recorder.snapshot(since=slo_since)
     return out_metrics
 
 
 def register_diagnostics(app: FastAPI, services: ApiServices) -> None:
     @app.get("/health")
     async def health():
+        t0 = time.perf_counter()
         eng = services.runtime.scheduler.engine
         status = services.runtime.scheduler.status()
         scheduler_alive = status.alive
@@ -303,13 +364,26 @@ def register_diagnostics(app: FastAPI, services: ApiServices) -> None:
             payload["canary_gate"] = asdict(rollout_verdict)
         if not numerical_healthy and services.runtime.numerical_canary is not None:
             payload["numerical_canary"] = services.runtime.numerical_canary.status()
-        if draining or watchdog_stalled or not scheduler_alive or not canary_healthy:
-            return JSONResponse(status_code=503, content=payload)
-        return payload
+        proc_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        payload["server_process_ms"] = proc_ms
+        status_code = 503 if (draining or watchdog_stalled or not scheduler_alive or not canary_healthy) else 200
+        return JSONResponse(
+            status_code=status_code,
+            content=payload,
+            headers={"X-Server-Process-Ms": f"{proc_ms:.3f}"},
+        )
 
     @app.get("/metrics")
-    async def metrics(request: Request):
+    async def metrics(request: Request, slo_since: float | None = None, timings_after: int | None = None):
         auth_err = _check_api_key(request, services.config.api_key)
         if auth_err is not None:
             return auth_err
-        return await asyncio.to_thread(partial(_collect_metrics_snapshot, services))
+        t0 = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        payload = await loop.run_in_executor(
+            _METRICS_EXECUTOR,
+            partial(_collect_metrics_snapshot, services, slo_since, timings_after),
+        )
+        proc_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        payload["server_process_ms"] = proc_ms
+        return JSONResponse(content=payload, headers={"X-Server-Process-Ms": f"{proc_ms:.3f}"})

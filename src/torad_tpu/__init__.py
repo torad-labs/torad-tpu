@@ -8,6 +8,7 @@ from pathlib import Path
 
 __version__ = "0.1.0"
 __build_sha__ = "source"
+__native_source_sha256__ = ""
 
 
 def _read_git_head_short_sha() -> str:
@@ -41,10 +42,12 @@ def _read_git_head_short_sha() -> str:
     return "source"
 
 
-def get_build_sha() -> str:
-    """Return the baked binary git SHA, `TORAD_TPU_BUILD_SHA` override, or live checkout SHA."""
+def get_build_sha(*, allow_checkout: bool = True) -> str:
+    """Use the compiled snapshot for isolated runs; Git labels are for display only."""
+    if not allow_checkout and __native_source_sha256__:
+        return __native_source_sha256__
     env_sha = os.environ.get("TORAD_TPU_BUILD_SHA", "").strip()
-    if env_sha:
+    if env_sha or not allow_checkout:
         return env_sha
     if __build_sha__ and __build_sha__ != "source":
         return __build_sha__

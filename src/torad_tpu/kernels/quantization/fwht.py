@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from torad_tpu.models.inkling2_small.config import HEAD_DIM
+from torad_tpu.kernels.defaults import HEAD_DIM
 
 INV_SQRT_128: float = float(1.0 / math.sqrt(HEAD_DIM))
 OUTLIER_SMOOTHING_FACTOR_128: float = float(math.sqrt(HEAD_DIM))  # 11.3137085x

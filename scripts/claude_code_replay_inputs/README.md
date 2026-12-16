@@ -1,7 +1,10 @@
 # Historical HTTP replay inputs (not Claude Code acceptance)
 
-These archived data formats are not a benchmark to run. Use the
-[real Claude Code workflow](../../CONTRIBUTING.md#long-context-claude-code-acceptance).
+These archived HTTP bodies are not a benchmark to run. The
+[real Claude Code workflow](../../CONTRIBUTING.md#long-context-claude-code-acceptance)
+can use the pinned NVIDIA entries as quoted public input in a fresh native client.
+It selects only a contiguous prefix of recorded messages, not the old HTTP request,
+tools, system prompt, or repeated follow-up. Historical token counts are not live evidence.
 
 `tools/prepare_claude_code_replay_inputs.py` builds `{"cold": body, "followup": body}` files for
 `benchmarks/claude_code_workload.py::load_pair`. Each file is one independent public
@@ -34,7 +37,7 @@ python3 -I tools/prepare_claude_code_replay_inputs.py fetch --raw-dir $RAW --log
   --source nvidia:qwen38_flash_next/scale-swe/train-00000-of-00007.parquet \
   --source nvidia:qwen38_27b/swe-rebench-v2/train-00000-of-00008.parquet
 uv run --no-project --python 3.12 --with fastapi --with httpx --with jax --with numpy --with Pillow \
-  --with pypdfium2 --with pyyaml --with scipy --with tokenizers --with ml-dtypes --with pyarrow \
+  --with pypdfium2 --with pyyaml --with scipy --with "tokenizers>=0.20,<1.0" --with ml-dtypes --with pyarrow \
   python -I tools/prepare_claude_code_replay_inputs.py build --raw-dir $RAW --tokenizer $RAW/tokenizer.json \
   --fetch-log $RAW.fetch-log.json --out-dir /tmp/torad-replay-pairs-NEW
 ```

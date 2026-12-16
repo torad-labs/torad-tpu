@@ -31,13 +31,20 @@ _ENUMS = {
     "finish_reason": frozenset({"stop", "length", "tool_calls", "cancelled", "error"}),
 }
 _COMMON = _IDENTIFIERS | {"duration_ms", "pending_requests"}
+# Only numeric fields from a completed, isolated stream may accompany its correlation tag.
+SCHEDULER_PHASE_MS = ("queued_ms", "prefilling_ms", "decoding_ms", "paused_ms", "parked_ms")
+STREAM_DETAIL_FIELDS = (
+    *SCHEDULER_PHASE_MS, "ttft_ms", "max_itl_ms", "device_prefilled_tokens", "cached_tokens",
+)
 # Per-kind schemas also cap retained entry size, even if kwargs are user-controlled.
 _EVENT_FIELDS = {
     "request_admit": _COMMON | {"prompt_tokens", "cached_tokens", "batch_size", "reason"},
     "prefill_chunk": _COMMON | {"tokens", "cached_tokens", "cold", "batch_size"},
     "decode_step": _COMMON | {"itl_ms", "max_itl_ms", "speculative_enabled", "drafted_tokens", "accepted_tokens"},
-    "request_done": _COMMON | {"max_itl_ms", "ttft_ms", "tpot_ms", "completion_tokens", "finish_reason"},
-    "cache_match": _COMMON | {"matched_tokens", "cached_pages", "hits"},
+    "request_done": _COMMON | {
+        *STREAM_DETAIL_FIELDS, "tpot_ms", "completion_tokens", "finish_reason", "temperature", "top_p",
+    },
+    "cache_match": _COMMON | {"matched_tokens", "cached_pages", "hits", "first_diverging_page"},
     "cache_evict": _COMMON | {"evicted_pages", "parked_evictions", "reason"},
     "live_preempt": _COMMON | {"hbm_free_pages", "hbm_total_pages", "reason"},
     "compaction_guard": _COMMON | {"overrun_trim", "trimmed_messages", "trimmed_tokens", "action", "reason"},
@@ -52,6 +59,7 @@ _EXTRA_FIELDS = _EXTRA_CONTAINERS | frozenset().union(*_EVENT_FIELDS.values()) |
     "count", "min", "max", "mean", "p50", "p95", "p99", "window_s", "span_s", "now", "sample_count",
     "hits", "misses", "hit_rate", "pinned_pages", "evictable_pages", "evictions", "cached_snapshots",
     "snapshot_bytes", "deduped_inserts", "parked_turns", "parked_tail_bytes", "parked_hits",
+    "page0_misses", "last_first_diverging_page",
     "good_ratio", "good_requests", "total_requests", "tokens_per_sec", "good_completion_tokens",
     "jains_fairness_index", "dspark_accepted_tokens", "pld_accepted_tokens", "preemption_count",
 }
@@ -167,7 +175,9 @@ def _find_anomalies(
 ) -> list[AnomalyFinding]:
     cutoff = now - window_s
     matches = evicts = cold_chunks = preempts = trims = draft_steps = 0
-    max_itl = pending = accepted = 0
+    max_itl: float | int = 0
+    pending: float | int = 0
+    accepted: float | int = 0
     for _, ts, kind, _, metrics in reversed(events):
         if ts < cutoff:
             break
@@ -183,7 +193,8 @@ def _find_anomalies(
         elif kind == "decode_step":
             max_itl = max(max_itl, _nonnegative(metrics.get("itl_ms")), _nonnegative(metrics.get("max_itl_ms")))
             step = metrics.get("accepted_tokens")
-            if metrics.get("speculative_enabled") is True and type(step) in (int, float) and step >= 0:
+            if (metrics.get("speculative_enabled") is True
+                    and (type(step) is int or type(step) is float) and step >= 0):
                 draft_steps += 1
                 accepted += step
         elif kind == "request_done":

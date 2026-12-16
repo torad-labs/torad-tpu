@@ -24,7 +24,6 @@ import concurrent.futures
 from dataclasses import dataclass
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -61,21 +60,20 @@ class ModuleTarget:
 
 
 def _resolve_build_git_sha(repo_root: Path) -> str:
-    env_sha = os.environ.get("TORAD_TPU_BUILD_SHA", "").strip()
-    if env_sha:
-        return env_sha
     try:
-        res = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--short=7", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
+        git = ["git", "-C", str(repo_root)]
+        changes = subprocess.check_output(
+            [*git, "status", "--porcelain", "--untracked-files=all", "--",
+             "src/torad_tpu", "tools/build_binary.py", "pyproject.toml"],
+            stderr=subprocess.DEVNULL,
         )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except Exception:
-        pass
-    return "unknown"
+        if changes:
+            return "dirty"
+        return subprocess.check_output(
+            [*git, "rev-parse", "--short=7", "HEAD"], text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
 
 
 def _baked_package_init_source(repo_root: Path, git_sha: str) -> str:
@@ -145,7 +143,7 @@ def compile_cython_modules(
     *,
     jobs: int = 4,
     opt_flag: str = "-O3",
-) -> dict[str, dict[str, Any]]:
+) -> tuple[dict[str, dict[str, Any]], str]:
     from Cython.Compiler import Options as cython_options
 
     cython_options.docstrings = False
@@ -174,17 +172,27 @@ def compile_cython_modules(
         so_outputs: dict[str, Path] = {}
         staged_targets: list[tuple[str, Path]] = []
 
-        for tgt in targets:
+        # Hash the bytes we actually stage, not a second read of a changing checkout.
+        # Module names are NUL-delimited and each file digest has a fixed width.
+        snapshot = hashlib.sha256()
+        for tgt in sorted(targets, key=lambda target: target.dotted_name):
             staged_py = src_stage / (tgt.rel_out_path + ".py")
             staged_py.parent.mkdir(parents=True, exist_ok=True)
             if tgt.generated_source is not None:
-                staged_py.write_text(tgt.generated_source, encoding="utf-8")
+                data = tgt.generated_source.encode("utf-8")
             else:
                 assert tgt.source_path is not None
-                staged_py.write_bytes(tgt.source_path.read_bytes())
-
+                data = tgt.source_path.read_bytes()
+            snapshot.update(tgt.dotted_name.encode("utf-8") + b"\0")
+            snapshot.update(hashlib.sha256(data).digest())
+            staged_py.write_bytes(data)
             staged_targets.append((tgt.dotted_name, staged_py))
             so_outputs[tgt.dotted_name] = lib_so_dir / (tgt.rel_out_path + ext_suffix)
+
+        # Only the digest itself is outside the snapshot, avoiding a circular hash.
+        source_sha256 = snapshot.hexdigest()
+        with (src_stage / "torad_tpu/__init__.py").open("a", encoding="utf-8") as package:
+            package.write(f"\n__native_source_sha256__ = {source_sha256!r}\n")
 
         try:
             from Cython.Build import cythonize
@@ -243,7 +251,7 @@ def compile_cython_modules(
                         "sha256": _sha256_file(so_out),
                     }
 
-    return compiled_info
+    return compiled_info, source_sha256
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +839,7 @@ def build_bundle(
     git_sha = _resolve_build_git_sha(REPO_ROOT)
     t0 = time.perf_counter()
     targets = _collect_module_targets(REPO_ROOT, git_sha=git_sha)
-    compiled_sos = compile_cython_modules(targets, lib_so_dir, jobs=jobs, opt_flag="-O3")
+    compiled_sos, source_sha256 = compile_cython_modules(targets, lib_so_dir, jobs=jobs, opt_flag="-O3")
     t_cython = time.perf_counter() - t0
 
     t1 = time.perf_counter()
@@ -852,6 +860,7 @@ def build_bundle(
     manifest: dict[str, Any] = {
         "version": pkg_version,
         "git_sha": git_sha,
+        "native_source_sha256": source_sha256,
         "bundle_dir": str(bundle_dir),
         "arch": "linux-x86_64",
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",

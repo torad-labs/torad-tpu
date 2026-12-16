@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     import numpy as np
 
 
-PADDED_PREFILL_BUCKETS: tuple[int, ...] = (16, 64, 256, 512, 1024, 2048)
+PADDED_PREFILL_BUCKETS: tuple[int, ...] = (16, 64, 256, 512, 1024, 2048, 4096)
 
 
 DEFAULT_PAGE_SIZE = BLOCKSPEC_PAGE_SIZE

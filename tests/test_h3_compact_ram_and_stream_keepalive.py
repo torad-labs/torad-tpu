@@ -403,6 +403,7 @@ async def test_concurrent_250k_cold_streams_with_stainless_timeout_yield_immedia
         body_so_far_3 = b"".join(m.get("body", b"") for m in msgs3 if m["type"] == "http.response.body")
         assert b"event: message_start" in body_so_far_3
         assert b": keepalive\n\n" in body_so_far_3
+        assert b'event: ping\ndata: {"type": "ping"}\n\n' in body_so_far_3
 
         # Release slot 0: all three 250K cold streams finish cleanly with generated "OK" tokens!
         eng.release_first_prefill.set()

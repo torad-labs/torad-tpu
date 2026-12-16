@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 from torad_tpu.engine.interface import Engine
 from torad_tpu.scheduler.prefill import is_heavy_prefill_job
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
@@ -27,7 +27,7 @@ def shared_full_pages_between(
     *,
     max_pages_a: int,
 ) -> int:
-    """Count contiguous shared full pages between two prompts (O(pages) via precomputed hashes)."""
+    """Find the last shared page in logarithmic time with chained page digests."""
     ps = BLOCKSPEC_PAGE_SIZE
     max_p = min(max_pages_a, len(tokens_b) // ps)
     if max_p <= 0:
@@ -35,9 +35,16 @@ def shared_full_pages_between(
     if len(hashes_a) >= max_p and len(hashes_b) >= max_p:
         if hashes_a[0] != hashes_b[0]:
             return 0
-        matched = 1
-        while matched < max_p and hashes_a[matched] == hashes_b[matched]:
-            matched += 1
+        # Each page digest includes its parent, so equality covers every earlier page.
+        if max_p == 1 or hashes_a[max_p - 1] == hashes_b[max_p - 1]:
+            return max_p
+        matched, different = 1, max_p
+        while different - matched > 1:
+            mid = (matched + different) // 2
+            if hashes_a[mid - 1] == hashes_b[mid - 1]:
+                matched = mid
+            else:
+                different = mid
         return matched
     if tokens_a[:ps] != tokens_b[:ps]:
         return 0
@@ -98,7 +105,8 @@ def select_prefix_leaders(
     ps = BLOCKSPEC_PAGE_SIZE
     sessions_map = getattr(engine, "sessions", {})
     pc = getattr(engine, "prefix_cache", None)
-    is_pending_fn = getattr(engine, "snapshot_pending", None)
+    # Only the scheduler submits copies; the worker can only finish them during selection.
+    is_pending_fn = getattr(engine, "snapshot_pending", None) if getattr(engine, "has_pending_snapshots", True) else None
 
     # Active prefilling jobs with >2 uncached pages that have not yet reached their end.
     active_leaders: list[tuple[Sequence[int], Sequence[bytes], int, Any]] = []
@@ -169,14 +177,14 @@ def select_prefix_leaders(
         # Also deduplicate two peers sharing an uncached prefix admitted in the SAME tick.
         if dedup_within_batch and not is_follower:
             for l_toks, l_hashes, l_max_p in batch_leaders:
-                shared_p = shared_full_pages_between(
-                    req.prompt_tokens,
-                    req.page_hashes,
-                    l_toks,
-                    l_hashes,
-                    max_pages_a=min(own_max_p, l_max_p),
-                )
-                if shared_p >= cached_pages_est + MIN_SHARED_PAGES:
+                # Same-batch deduplication only needs the threshold, not a snapshot target.
+                threshold = cached_pages_est + MIN_SHARED_PAGES
+                limit = min(own_max_p, l_max_p)
+                if limit < threshold:
+                    continue
+                if shared_full_pages_between(
+                    req.prompt_tokens, req.page_hashes, l_toks, l_hashes, max_pages_a=threshold,
+                ) == threshold:
                     is_follower = True
                     break
 

@@ -99,12 +99,19 @@ def _render_and_encode(services: ApiServices,
     return _render_and_encode_plan(services, messages, tools, reasoning_effort)
 
 
-def _warm_prefix_tokens(services: ApiServices, tokens: Any) -> int:
+def _warm_prefix_tokens(
+    services: ApiServices, tokens: Any, *, precomputed_hashes: Optional[Sequence[bytes]] = None
+) -> int:
     """Tokens of `tokens` the engine already holds in a parked/pinned KV entry (read-only)."""
     pc = getattr(getattr(services.runtime.scheduler, "engine", None), "prefix_cache", None)
     estimate = getattr(pc, "estimate_parked_match_tokens", None)
     if not callable(estimate):
         return 0
+    if precomputed_hashes is not None:
+        try:
+            return int(estimate(tokens, precomputed_hashes=precomputed_hashes))
+        except TypeError:
+            pass
     return int(estimate(tokens))
 
 

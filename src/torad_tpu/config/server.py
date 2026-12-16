@@ -150,3 +150,9 @@ class StartupEnvironment(LaunchEnvironment):
     def compile_cache_mirrors(self) -> tuple[str, ...]:
         raw = self.env.get("TORAD_TPU_COMPILE_CACHE_MIRRORS", "")
         return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+    @property
+    def verify_checkpoint_sha256(self) -> bool:
+        return (env_text(self.env, "TORAD_TPU_VERIFY_CHECKPOINT_SHA256") or "").lower() in (
+            "1", "true", "yes", "on",
+        )

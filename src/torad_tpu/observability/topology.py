@@ -75,8 +75,8 @@ def _prefix_snapshot(cache: Any) -> tuple[dict, int, tuple[float, ...], Any]:
 
 
 def _page_branches(entries: dict, page_size: int) -> list[_Branch]:
-    depths = {}
-    branches = []
+    depths: dict[Any, int] = {}
+    branches: list[_Branch] = []
     # Insertion and restore require the parent to be cached before its child;
     # eviction removes leaves first and never changes that order.
     for digest, (parent, children, refs, has_snapshot) in entries.items():
@@ -87,8 +87,8 @@ def _page_branches(entries: dict, page_size: int) -> list[_Branch]:
 
 
 def _radix_snapshot(tree: Any) -> tuple[list[_Branch], list[tuple[int, tuple[int, ...]]]]:
-    branches = []
-    paths = []
+    branches: list[_Branch] = []
+    paths: list[tuple[int, tuple[int, ...]]] = []
     if tree is not None:
         with tree._lock:
             stack = [(-1, tree._root)]
@@ -141,8 +141,8 @@ def _parked_histogram(now: float, parked_at: tuple[float, ...]) -> dict[str, int
 
 
 def _shared_page_ratio(tables: Mapping[str, Sequence[int]] | None) -> float:
-    allocated = set()
-    shared = set()
+    allocated: set[int] = set()
+    shared: set[int] = set()
     if tables is not None:
         for page_table in tables.values():
             pages = {page for page in page_table if page >= 0}

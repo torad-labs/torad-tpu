@@ -9,6 +9,7 @@ import hashlib
 import json
 from typing import Any, Mapping, Optional, Tuple
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from torad_tpu.api.anthropic.tokens import collapse_multimodal_parts
@@ -36,7 +37,7 @@ def _decode_data_uri_payload(uri: str) -> Tuple[str, bytes]:
         except (binascii.Error, ValueError) as exc:
             raise ValueError(f"Invalid base64 in data URI: {exc}") from exc
     else:
-        raw = urllib.request.unquote_to_bytes(payload)
+        raw = urllib.parse.unquote_to_bytes(payload)
     return media_type, raw
 
 
@@ -121,7 +122,8 @@ def _normalize_single_media_part(
         raise ValueError(f"Malformed {ptype} content block")
 
     if ptype in ("file", "input_file", "document"):
-        f_obj = part.get("file") if isinstance(part.get("file"), dict) else part
+        raw_file = part.get("file")
+        f_obj: dict[str, Any] = raw_file if isinstance(raw_file, dict) else part
         filename = str(f_obj.get("filename") or part.get("title") or "").strip()
         fdata = f_obj.get("file_data")
         if fdata is None and isinstance(part.get("source"), dict):

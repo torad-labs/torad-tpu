@@ -208,10 +208,14 @@ def render_engine_component_gauges(
         ]
         # A missing count isn't evidence of zero trips.
         if len(ejections) == len(hedger_stats["replicas"]) and all(
-            isinstance(value, Integral) for value in ejections
+            isinstance(value, Integral) and not isinstance(value, bool) for value in ejections
         ):
-            metric("hedger_circuit_breaker_trips_total", "counter", "Circuit breaker trips across hedge targets.",
-                   sum(int(value) for value in ejections))
+            metric(
+                "hedger_circuit_breaker_trips_total",
+                "counter",
+                "Circuit breaker trips across hedge targets.",
+                sum(int(value) for value in ejections if isinstance(value, Integral)),
+            )
     return "\n".join(lines) + "\n" if lines else ""
 
 

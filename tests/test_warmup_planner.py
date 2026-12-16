@@ -35,7 +35,7 @@ def test_first_traffic_waits_only_for_essential_shapes():
     assert not plan.secondary.slot_page_helpers
     # Boot waits for one prefill width (B=1 prefill pads up to it) and essential (1, 32)
     # decode programs (K6 folds plain fallback into the fused verify program via anchor_only).
-    assert _prefill(plan.essential) == {(1, 2048, "last")}
+    assert _prefill(plan.essential) == {(1, 4096, "last")}
     assert _decode(plan.essential) == {
         (1, "full_vocab", False, False),
         (1, "top_p", False, False),
@@ -47,11 +47,13 @@ def test_first_traffic_waits_only_for_essential_shapes():
 def test_secondary_covers_every_other_reachable_shape():
     plan = build_tiered_warmup_plan()
     assert _prefill(plan.secondary) == {
-        (1, 16, "last"), (1, 64, "last"), (1, 256, "last"), (1, 512, "last"), (1, 1024, "last"),
+        (1, 16, "last"), (1, 64, "last"), (1, 256, "last"), (1, 512, "last"),
+        (1, 1024, "last"), (1, 2048, "last"),
         (4, 256, "last"), (4, 512, "last"),
     }
     # High-value interactive buckets warm first in secondary.
     sec_prefill_qs = [s.q_len for s in plan.secondary.prefill if s.batch_size == 1]
+    assert sec_prefill_qs[0] == 2048
     assert sec_prefill_qs.index(512) < sec_prefill_qs.index(16)
     assert sec_prefill_qs.index(256) < sec_prefill_qs.index(16)
     every_decode = {
@@ -524,7 +526,6 @@ def _dispatch_engine(*, max_slots, max_context, dspark, prefix_cache):
     engine.dspark_steps = 0
     engine.dspark_accepted_total = 0
     engine._dspark_bucket_stats = {}
-    engine._dspark_last_dispatch_ts = {}
     # Session and allocator state the numerical canary probe opens and closes.
     engine.sessions = {}
     engine._free_slots = list(range(max_slots, 0, -1))

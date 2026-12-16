@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from functools import partial
+import re
 from typing import Any
 
 from fastapi.responses import Response
@@ -36,6 +37,49 @@ from torad_tpu.scheduler.interface import OutputQueue
 from torad_tpu.scheduler.policy.entropy import parse_request_sampling_params
 
 
+_BILLING_HEADER_PREFIX_RE = re.compile(
+    r"\Ax-anthropic-billing-header:\s*cc_version=[^\r\n]*(?:\r?\n)*"
+)
+
+
+def _strip_volatile_billing_header(system: Any) -> Any:
+    """Strip per-request Claude Code billing headers from the start of `system`.
+
+    Native Claude Code prepends a changing `x-anthropic-billing-header: cc_version=...; cch=<hash>;`
+    tag before the system prompt. Because Inkling renders `system` blocks directly into tokens,
+    keeping that volatile transport tag invalidates page 0 of the prefix cache on every turn.
+    """
+    if isinstance(system, str):
+        cleaned = _BILLING_HEADER_PREFIX_RE.sub("", system)
+        return cleaned if cleaned != system else system
+    if isinstance(system, list):
+        changed = False
+        idx = 0
+        out: list[Any] = []
+        while idx < len(system):
+            blk = system[idx]
+            if (
+                isinstance(blk, dict)
+                and blk.get("type") == "text"
+                and isinstance(blk.get("text"), str)
+            ):
+                text = blk["text"]
+                cleaned = _BILLING_HEADER_PREFIX_RE.sub("", text)
+                if cleaned != text:
+                    changed = True
+                    idx += 1
+                    if cleaned.strip():
+                        out.append({**blk, "text": cleaned})
+                        break
+                    continue
+            break
+        if not changed:
+            return system
+        out.extend(system[idx:])
+        return out
+    return system
+
+
 def _preprocess_anthropic_body(
     services: ApiServices, body: dict[str, Any], *, include_pdf_images: bool = True
 ) -> tuple[dict[str, Any], Any, str | None]:
@@ -51,7 +95,12 @@ def _preprocess_anthropic_body(
     rewritten, documents, hint = services.protocols.anthropic_doc_bridge.preprocess_messages(
         messages, include_pdf_images=include_pdf_images
     )
-    return {**body, "messages": rewritten}, documents, hint
+    out = {**body, "messages": rewritten}
+    raw_system = body.get("system")
+    cleaned_system = _strip_volatile_billing_header(raw_system)
+    if cleaned_system is not raw_system:
+        out["system"] = cleaned_system
+    return out, documents, hint
 
 
 @dataclass(frozen=True)
@@ -188,6 +237,14 @@ async def prepare_anthropic_turn(body: dict[str, Any], call: GenerationCall) -> 
         return _invalid_request(str(exc), anthropic=True)
     if not estimate.is_compaction:
         services.prompts.pretokenization_guard.observe_actual_encoding(estimate, len(prompt_tokens))
+    # This is the final rendered input, not a wire estimate or a cache-miss count.
+    # Apply the deployment floor on every Messages call, before quota or TPU submission.
+    minimum = services.config.min_message_input_tokens
+    if len(prompt_tokens) < minimum:
+        services.counters.rejected_short_messages += 1
+        return _invalid_request(
+            f"prompt is too short: {len(prompt_tokens)} tokens < {minimum} minimum", anthropic=True,
+        )
     if len(prompt_tokens) >= services.config.max_context:
         max_prompt = max(1, services.config.max_context - 1)
         return _invalid_request(
@@ -262,7 +319,9 @@ async def admit_anthropic_turn(call: GenerationCall, turn: AnthropicTurn) -> Ant
         **turn.sampling_args,
         **deadline_args,
     )
-    await turn.prompt.observe_autopin(services)
+    # Isolated measurement attributes all prefill to client messages, not background pinning.
+    if not services.config.min_message_input_tokens:
+        await turn.prompt.observe_autopin(services)
     return AnthropicAdmission(
         request_id=request_id,
         message_id=f"msg_{request_id}",

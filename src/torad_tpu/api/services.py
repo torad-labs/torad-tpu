@@ -65,6 +65,9 @@ class RuntimeCounters:
     compaction_self_heals: int = 0
     sse_coalesces: int = 0
     kv_digest_epoch: int = 0
+    rejected_short_messages: int = 0
+    completed_message_count: int = 0
+    completed_message_digest: int = 0
 
 
 @dataclass(frozen=True, slots=True, repr=False, kw_only=True)
@@ -82,6 +85,11 @@ class ApiSettings:
     batch_poll_interval_s: float
     enforce_rate_limits: bool
     request_log_enabled: bool
+    min_message_input_tokens: int = 0
+    manifest_sha256: str | None = None
+    tokenizer_sha256: str | None = None
+    build_sha: str = ""
+    instance_id: str = ""
 
 
 @dataclass(frozen=True, slots=True, repr=False, kw_only=True)

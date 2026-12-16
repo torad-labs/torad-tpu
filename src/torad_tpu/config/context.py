@@ -23,6 +23,7 @@ from typing import Any, Callable, Optional, Sequence
 BLOCKSPEC_PAGE_SIZE = 1024
 DEFAULT_PHYSICAL_MAX_CONTEXT: int = 442_368  # 432 * 1024 tokens (400K + 32K compaction headroom)
 DEFAULT_ADVERTISED_CONTEXT: int = 409_600  # 400 * 1024 tokens
+MIN_CONTEXT_FOR_HEADROOM: int = 327_680
 DEFAULT_COMPACTION_HEADROOM: int = 32_768  # 32 * 1024 tokens
 DEFAULT_COMPACTION_OUTPUT_RESERVE: int = 16_384  # 16K output tokens reserved for summary
 _OMISSION_ACK = "Understood."
@@ -71,7 +72,7 @@ def resolve_advertised_context(
     phys = max(1, int(physical_max_context))
     if advertised_context is not None and int(advertised_context) > 0:
         return min(phys, int(advertised_context))
-    if phys >= 327_680:
+    if phys >= MIN_CONTEXT_FOR_HEADROOM:
         return phys - DEFAULT_COMPACTION_HEADROOM
     return phys
 
@@ -357,8 +358,10 @@ __all__ = [
     "CompactionBudgetExceeded",
     "CompactionFitResult",
     "DEFAULT_ADVERTISED_CONTEXT",
+    "DEFAULT_COMPACTION_HEADROOM",
     "DEFAULT_COMPACTION_OUTPUT_RESERVE",
     "DEFAULT_PHYSICAL_MAX_CONTEXT",
+    "MIN_CONTEXT_FOR_HEADROOM",
     "fit_compaction_messages_to_budget",
     "is_compaction_request",
     "partition_compaction_messages",

@@ -44,11 +44,7 @@ import logging
 import time
 from typing import AbstractSet, Any, Callable, Mapping, Optional, Sequence, Tuple
 
-import jax
-import jax.numpy as jnp
 import numpy as np
-
-from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
 
 # ---------------------------------------------------------------------------
 # Constants matching `src/torad_tpu/engine/executor.py`

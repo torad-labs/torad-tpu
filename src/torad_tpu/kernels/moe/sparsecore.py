@@ -54,10 +54,9 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
 
-from torad_tpu.models.inkling2_small.config import (
+from torad_tpu.kernels.defaults import (
     HIDDEN_SIZE,
     NUM_EXPERTS_PER_TOK,
-    NUM_LAYERS,
 )
 
 T = TypeVar("T")

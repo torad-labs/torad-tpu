@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from torad_tpu.models.inkling2_small.config import DEFAULT_SWA_RING_SIZE
+from torad_tpu.kernels.defaults import DEFAULT_SWA_RING_SIZE
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -28,6 +28,47 @@ def mask_padded_moe_tokens(
     tok_mask_2d = vb_2d if valid_tok_mask is None else (vb_2d & valid_tok_mask.astype(jnp.bool_))
     x_masked = jnp.where(tok_mask_2d[:, :, None], x_ffn, jnp.zeros((), dtype=x_ffn.dtype))
     return x_masked, tok_mask_2d.reshape(bsz * q_len)
+
+
+def extract_trailing_conv_from_inputs(
+    past: jax.Array,
+    x_in: jax.Array,
+    n_valid: jax.Array | None = None,
+) -> jax.Array:
+    """Extract 3-tap trailing ShortConv state `(B, 3, C)` directly from `(past, x_in)`.
+
+    Bit-for-bit identical to `extract_trailing_conv_state(concat([past, x_in]), n_valid)` without
+    keeping the unaligned `(B, 3 + Q, C)` concatenated window live across `dynamic_slice_in_dim`.
+    """
+    import jax.numpy as jnp
+
+    p_bf16 = past.astype(jnp.bfloat16)
+    x_bf16 = x_in.astype(jnp.bfloat16)
+    bsz, q_len, _ = x_bf16.shape
+    if n_valid is None:
+        if q_len >= 3:
+            return x_bf16[:, q_len - 3 : q_len, :]
+        if q_len == 2:
+            return jnp.concatenate([p_bf16[:, 2:3, :], x_bf16], axis=1)
+        return jnp.concatenate([p_bf16[:, 1:3, :], x_bf16], axis=1)
+
+    nv = jnp.clip(jnp.broadcast_to(jnp.asarray(n_valid, dtype=jnp.int32), (bsz,)), 1, q_len)
+    iota3 = jnp.arange(3, dtype=jnp.int32)
+    if bsz == 1:
+        pos3 = nv[0] + iota3
+        x_idx3 = jnp.clip(pos3 - 3, 0, q_len - 1)
+        p_idx3 = jnp.clip(pos3, 0, 2)
+        return jnp.where((pos3 < 3)[None, :, None], p_bf16[:, p_idx3, :], x_bf16[:, x_idx3, :])
+
+    b_idx = jnp.arange(bsz, dtype=jnp.int32)[:, None]
+    pos_b3 = nv[:, None] + iota3[None, :]
+    x_idx_b3 = jnp.clip(pos_b3 - 3, 0, q_len - 1)
+    p_idx_b3 = jnp.clip(pos_b3, 0, 2)
+    return jnp.where(
+        (pos_b3 < 3)[:, :, None],
+        p_bf16[b_idx, p_idx_b3, :],
+        x_bf16[b_idx, x_idx_b3, :],
+    )
 
 
 def extract_trailing_conv_state(x_win: jax.Array, n_valid: jax.Array) -> jax.Array:

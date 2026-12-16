@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
-from torad_tpu.scheduler.requests import PackedDecodeStepMeta, PackedDetokEntry, _ActiveDecode
+from torad_tpu.scheduler.requests import DecodePartition, PackedDecodeStepMeta, PackedDetokEntry, _ActiveDecode
 from torad_tpu.engine.interface import Engine
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
-from torad_tpu.scheduler.admission import decompose_engine_page_pool_v3
-from torad_tpu.engine.compilation.shapes import decode_sampling_mode
+from torad_tpu.scheduler.admission import decompose_engine_page_pool_v3, partition_batch_by_sampling_regime_v3
+
+
+def sampling_partitions(meta: PackedDecodeStepMeta) -> tuple[DecodePartition, ...]:
+    """Use the same packed parameters to select and submit each sampling program."""
+    partition = partition_batch_by_sampling_regime_v3(list(zip(meta.temperatures, meta.top_ps, strict=True)))
+    return tuple(DecodePartition(group.indices, group.stochastic_mode) for group in partition.groups)
 
 
 def partition_decode_by_page_budget(
@@ -40,76 +46,51 @@ def partition_decode_by_page_budget(
             has_stochastic=any(meta.temperatures[i] > 0.0 for i in kept_idx),
         )
 
-    # Fixed-point filter for DSpark: shrinking `len(cand_indices)` into a smaller `b_pad` can
-    # increase `verify_q` (e.g. `B=8 Q=4` -> `B=4 Q=8`), so re-evaluate page capacity until stable!
+    # Reserve from one shared budget. Removing a row can both change the sampling
+    # split and increase the verify width, so only commit a stable trial.
     avail = avail_base
-    if dspark_meta.acts:
-        cand_indices = list(range(len(dspark_meta.acts)))
-        while cand_indices:
-            candidates = [
-                sessions_map[dspark_meta.session_ids[i]]
-                for i in cand_indices if dspark_meta.session_ids[i] in sessions_map
-            ]
-            if not candidates:
-                break
-            mode = decode_sampling_mode(
-                [dspark_meta.temperatures[i] for i in cand_indices],
-                [dspark_meta.top_ps[i] for i in cand_indices],
-            )
-            bucket = engine.resolve_warm_decode_bucket(candidates, mode, plain=False)
-            verify_q = engine.verify_q_for_batch(bucket)
-            trial_avail = avail_base
-            next_cands: list[int] = []
-            newly_deferred: list[int] = []
-            for idx in cand_indices:
-                act = dspark_meta.acts[idx]
-                sess = sessions_map.get(act.session_id)
-                if sess is None:
-                    next_cands.append(idx)
-                    continue
-                need_p = (len(sess.token_ids) + verify_q + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
-                extra = max(0, need_p - len(sess.page_table))
-                if extra == 0:
-                    next_cands.append(idx)
-                elif trial_avail >= extra:
-                    trial_avail -= extra
-                    next_cands.append(idx)
+    kept = []
+    for meta, speculative in ((dspark_meta, True), (plain_meta, False)):
+        while meta.acts:
+            trial = avail
+            indices = range(len(meta.acts))
+            widths = [1] * len(meta.acts)
+            plans = []
+            if speculative:
+                for group in sampling_partitions(meta):
+                    rows = [sessions_map[meta.session_ids[i]] for i in group.indices if meta.session_ids[i] in sessions_map]
+                    if not rows:
+                        plans.append(group)
+                        continue
+                    mode = "full_vocab" if group.mode == "greedy" else group.mode
+                    bucket = engine.resolve_warm_decode_bucket(rows, mode, plain=False)
+                    plans.append(replace(group, bucket=bucket))
+                    width = engine.verify_q_for_batch(bucket)
+                    for i in group.indices:
+                        widths[i] = width
+            admitted = []
+            for i in indices:
+                sess = sessions_map.get(meta.session_ids[i])
+                extra = 0
+                if sess is not None:
+                    required = (len(sess.token_ids) + widths[i] + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
+                    extra = max(0, required - len(sess.page_table))
+                if extra and extra > trial:
+                    deferred.append(meta.acts[i])
                 else:
-                    newly_deferred.append(idx)
-            if not newly_deferred:
-                avail = trial_avail
+                    trial -= extra
+                    admitted.append(i)
+            if len(admitted) == len(indices):
+                avail = trial
+                if plans:
+                    meta = replace(meta, partitions=tuple(plans))
                 break
-            deferred.extend(dspark_meta.acts[i] for i in newly_deferred)
-            cand_indices = next_cands
-        if not cand_indices:
-            avail = avail_base
-        ds_kept = _slice_meta(dspark_meta, cand_indices)
-    else:
-        ds_kept = dspark_meta
+            meta = _slice_meta(meta, admitted)
+        kept.append(meta)
 
-    if plain_meta.acts:
-        pl_kept_idx: list[int] = []
-        for i, act in enumerate(plain_meta.acts):
-            sess = sessions_map.get(act.session_id)
-            if sess is None:
-                pl_kept_idx.append(i)
-                continue
-            need_p = (len(sess.token_ids) + 1 + BLOCKSPEC_PAGE_SIZE - 1) // BLOCKSPEC_PAGE_SIZE
-            extra = max(0, need_p - len(sess.page_table))
-            if extra == 0:
-                pl_kept_idx.append(i)
-            elif avail >= extra:
-                avail -= extra
-                pl_kept_idx.append(i)
-            else:
-                deferred.append(act)
-        pl_kept = _slice_meta(plain_meta, pl_kept_idx)
-    else:
-        pl_kept = plain_meta
-    if deferred:
-        for act in deferred:
-            act.consecutive_page_deferrals = int(getattr(act, "consecutive_page_deferrals", 0)) + 1
-    return ds_kept, pl_kept, deferred
+    for act in deferred:
+        act.consecutive_page_deferrals = int(getattr(act, "consecutive_page_deferrals", 0)) + 1
+    return kept[0], kept[1], deferred
 
 
 def pack_decode_step(

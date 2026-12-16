@@ -35,7 +35,7 @@ from torad_tpu.kernels.moe.w4a8 import (
 )
 from torad_tpu.kernels.quantization.kv_layout import V3_PAGE_SIZE
 from torad_tpu.kernels.quantization.kv_tokens import quantize_kv_tokens
-from torad_tpu.models.inkling2_small.config import (
+from torad_tpu.kernels.defaults import (
     D_REL,
     EXPERTS_PER_CHIP,
     GLOBAL_LAYER_IDS,

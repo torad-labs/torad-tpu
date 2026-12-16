@@ -647,6 +647,8 @@ class TieredKVManagerV3:
         self._hbm_free: list[int] = list(range(self.max_hbm_pages - 1, -1, -1))
 
         self._entries: dict[bytes, _PageEntry] = {}
+        self._mirrored_count: int = 0
+        self._hbm_resident_count: int = 0
         self._snapshot_lru: OrderedDict[bytes, int] = OrderedDict()
         self._snapshot_bytes: int = 0
         self._swaps: dict[str, SessionSwapRecord] = {}
@@ -887,6 +889,7 @@ class TieredKVManagerV3:
             self.host_pool.free_slot(slot)
             raise
         entry.host_slot = slot
+        self._mirrored_count += 1
         # Release duplicate host-side NumPy copy now that host_pool owns the Tier-2 bytes.
         self._hbm[entry.phys_page] = None
         return True
@@ -899,6 +902,7 @@ class TieredKVManagerV3:
         self._hbm.pop(phys, None)
         self._hbm_free.append(phys)
         entry.phys_page = None
+        self._hbm_resident_count = max(0, self._hbm_resident_count - 1)
         if self._on_hbm_page_demoted is not None:
             try:
                 self._on_hbm_page_demoted(int(phys))
@@ -928,6 +932,7 @@ class TieredKVManagerV3:
                 pass
         self.host_pool.free_slot(entry.host_slot)
         entry.host_slot = None
+        self._mirrored_count = max(0, self._mirrored_count - 1)
         del self._entries[entry.page_hash]
         return self._clear_entry_snapshot_locked(entry)
 
@@ -965,6 +970,7 @@ class TieredKVManagerV3:
                 phys = self._alloc_hbm_locked()
                 self._hbm[phys] = None if existing.host_slot is not None else norm
                 existing.phys_page = phys
+                self._hbm_resident_count += 1
                 return phys
             phys = self._alloc_hbm_locked()
             self._hbm[phys] = norm
@@ -978,6 +984,7 @@ class TieredKVManagerV3:
                 boundary_tokens=int(boundary_tokens),
             )
             self._entries[page_hash] = new_entry
+            self._hbm_resident_count += 1
             if snapshot is not None:
                 self._set_entry_snapshot_locked(
                     new_entry, snapshot, boundary_tokens=int(boundary_tokens)
@@ -1273,6 +1280,7 @@ class TieredKVManagerV3:
                 # Host pool already holds the bytes; keep None placeholder to avoid 2x host RAM.
                 self._hbm[phys] = None
                 entry.phys_page = phys
+                self._hbm_resident_count += 1
                 out[h] = phys
         return out
 
@@ -1301,6 +1309,7 @@ class TieredKVManagerV3:
                     phys = self._alloc_hbm_locked()
                     self._empty_hbm_page(phys)
                     entry.phys_page = phys
+                    self._hbm_resident_count += 1
                 elif self._hbm.get(entry.phys_page) is None:
                     self._empty_hbm_page(entry.phys_page)
                 entry.last_access = self._now()
@@ -1449,6 +1458,7 @@ class TieredKVManagerV3:
                     self._hbm.pop(phys, None)
                     self._hbm_free.append(phys)
                     entry.phys_page = None
+                    self._hbm_resident_count = max(0, self._hbm_resident_count - 1)
                     record.phys_pages[h] = phys
             self._swaps[session_id] = record
         return record
@@ -1504,6 +1514,7 @@ class TieredKVManagerV3:
                 # Host pool already holds the Tier-2 bytes; keep None placeholder to avoid 2x host RAM.
                 self._hbm[phys] = None
                 entry.phys_page = phys
+                self._hbm_resident_count += 1
                 entry.last_access = self._now()
                 phys_map[h] = phys
             record.phys_pages = phys_map
@@ -1514,11 +1525,12 @@ class TieredKVManagerV3:
     # --------------------------------------------------------------
     def stats(self) -> dict[str, int | float]:
         with self._lock:
-            mirrored = sum(1 for e in self._entries.values() if e.host_slot is not None)
-            hbm_resident = sum(1 for e in self._entries.values() if e.phys_page is not None)
-            host_only = sum(1 for e in self._entries.values() if e.phys_page is None and e.host_slot is not None)
+            n_entries = len(self._entries)
+            mirrored = self._mirrored_count
+            hbm_resident = self._hbm_resident_count
+            host_only = max(0, n_entries - hbm_resident)
             return {
-                "entries": len(self._entries),
+                "entries": n_entries,
                 "mirrored": mirrored,
                 "hbm_resident": hbm_resident,
                 "host_only": host_only,

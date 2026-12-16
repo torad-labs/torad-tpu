@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Any, Callable, Optional, Tuple
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
-from torad_tpu.observability.flight import ServingFlightRecorderV3
+from torad_tpu.observability.flight import SCHEDULER_PHASE_MS, ServingFlightRecorderV3
 from torad_tpu.scheduler.policy.quota import TenantCostLedgerV3
 from torad_tpu.observability.savings import PromptCacheSavingsLedgerV3, compute_prompt_cache_attribution
 from torad_tpu.observability.slo import RollingSLORecorderV3
@@ -63,6 +63,7 @@ class _SLOSpan:
         recorder: RollingSLORecorderV3,
         clock: Callable[[], float],
         *,
+        started_at: float | None = None,
         flight_recorder: Optional[ServingFlightRecorderV3] = None,
         qos_shaper: Optional[TenantQoSShaperV3] = None,
         quota_ledger: Optional[TenantCostLedgerV3] = None,
@@ -78,7 +79,7 @@ class _SLOSpan:
         self.prompt_cache_savings = prompt_cache_savings
         self.qos_tier = qos_tier
         self.request_id: str = ""
-        self.t0 = float(clock())
+        self.t0 = float(clock()) if started_at is None else started_at
         self.t_first: Optional[float] = None
         self.t_prev: Optional[float] = None
         self.max_itl_ms: float = 0.0
@@ -126,6 +127,8 @@ class _SLOSpan:
         completion_tokens: int,
         finish_reason: str,
         device_prefilled_tokens: Optional[int] = None,
+        scheduler_accounting: dict[str, Any] | None = None,
+        sampling: tuple[float, float] | None = None,
         is_error: bool = False,
     ) -> None:
         if self.recorded:
@@ -217,6 +220,10 @@ class _SLOSpan:
             else:
                 safe_fr = fr_str if fr_str in ("stop", "length", "tool_calls", "cancelled", "error") else "stop"
             try:
+                details = {}
+                if scheduler_accounting is not None:
+                    details = {key: scheduler_accounting.get(key) for key in SCHEDULER_PHASE_MS}
+                    details.update(device_prefilled_tokens=uncached_pf, cached_tokens=c_toks)
                 self.flight_recorder.record(
                     "request_done",
                     self.request_id,
@@ -225,6 +232,9 @@ class _SLOSpan:
                     tpot_ms=tpot_ms,
                     max_itl_ms=self.max_itl_ms,
                     completion_tokens=comp,
+                    **details,
+                    temperature=sampling[0] if sampling else None,
+                    top_p=sampling[1] if sampling else None,
                     finish_reason=safe_fr,
                 )
                 if self.max_itl_ms > 250.0:

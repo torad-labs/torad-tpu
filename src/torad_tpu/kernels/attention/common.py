@@ -10,7 +10,7 @@ import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE
-from torad_tpu.models.inkling2_small.config import REL_EXTENT
+from torad_tpu.kernels.defaults import REL_EXTENT
 
 
 LOG2E = 1.4426950408889634

@@ -59,8 +59,6 @@ from torad_tpu.cache.prefix.pages import (
     V3PagePrefixCache,
     V3_PREFIX_PAGE_SIZE,
     compute_page_hashes,
-    copy_payload_to_host,
-    estimate_payload_nbytes,
 )
 
 from torad_tpu.config.cache import CacheEnvironment
@@ -109,6 +107,7 @@ class ParkedTurnMatch:
     boundary_snapshot: Optional[BoundarySnapshot]
     tail_snapshot: Optional[SubPageTailSnapshot]
     source: Literal["parked_turn", "pinned_subpage", "radix_subpage", "page_prefix", "miss"]
+    first_diverging_page: Optional[int] = None
 
 
 class TurnAwarePrefixCacheV3(V3PagePrefixCache):
@@ -1162,9 +1161,25 @@ class TurnAwarePrefixCacheV3(V3PagePrefixCache):
                                 source="radix_subpage",
                             )
 
+            # Record the first diverging page index for prefix-invalidation telemetry.
+            first_div = len(cand_hashes)
+            _exp_parent: Optional[bytes] = None
+            for _pidx, _ph in enumerate(cand_hashes):
+                _ent = self._entries.get(_ph)
+                if _ent is None or _ent.parent_hash != _exp_parent:
+                    first_div = _pidx
+                    break
+                _exp_parent = _ph
+            self._last_first_diverging_page = first_div
+
             if best_match is None:
                 self._misses += 1
-                return ParkedTurnMatch(0, 0, [], [], None, None, "miss")
+                if first_div == 0 and self._entries:
+                    self._page0_misses += 1
+                return ParkedTurnMatch(
+                    0, 0, [], [], None, None, "miss", first_diverging_page=first_div
+                )
+            best_match.first_diverging_page = first_div
 
             # Pin matched pages so callers can release them via `release_pages`.
             for h in best_match.page_hashes:
