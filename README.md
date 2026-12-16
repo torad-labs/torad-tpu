@@ -24,7 +24,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh && export PATH="$HOME/.local/bin
 uv venv --python 3.12 ~/tpu_venv
 uv pip install --python ~/tpu_venv/bin/python \
   "jax[tpu]==0.12.1" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html \
-  numpy ml_dtypes tokenizers fastapi uvicorn httpx anyio Pillow pypdfium2
+  numpy ml_dtypes "tokenizers>=0.20,<1.0" fastapi uvicorn httpx anyio Pillow pypdfium2
 
 # 2. Download & verify prebuilt torad-tpu-serve binary (5e0783a, GLIBC <= 2.35)
 curl -fsSL -o torad-tpu-serve-5e0783a-linux-x86_64.tar.gz \
