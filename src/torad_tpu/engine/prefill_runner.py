@@ -496,7 +496,8 @@ class _PrefillRunnerMixin(_EngineMixinBase):
         """Validate the entire pass before publishing any row's progress or snapshots."""
         # Release (or flush on sub-window interleave slices) any prior chunk's deferred `taps`
         # (302 MiB/chip at Q=4096) before dispatching `_run_forward_raw` so PJRT reuses the buffer.
-        swa_ctx_pre = int(self.dkv.k_ctx_swa.shape[3]) if self.dkv is not None else 0
+        k_ctx_swa_pre = getattr(self.dkv, "k_ctx_swa", None)
+        swa_ctx_pre = int(k_ctx_swa_pre.shape[3]) if k_ctx_swa_pre is not None else 0
         for sl_pre in slices:
             sess_pre = self.sessions.get(sl_pre.session_id)
             if sess_pre is not None and sess_pre.deferred_dspark_local is not None:
@@ -546,17 +547,19 @@ class _PrefillRunnerMixin(_EngineMixinBase):
                 sess0 = self.sessions[sl0.session_id]
                 end_pos0 = sl0.pos + sl0.n_valid
                 rem_after0 = len(sess0.prefill_tokens) - end_pos0
-                swa_ctx = int(self.dkv.k_ctx_swa.shape[3])
-                want_snap0 = (
-                    self.prefix_cache is not None
-                    and (end_pos0 % BLOCKSPEC_PAGE_SIZE == 0)
-                    and should_capture_boundary_snapshot_v3(
-                        end_pos0,
-                        sess0.snapshot_target_pages,
-                        page_size=BLOCKSPEC_PAGE_SIZE,
+                k_ctx_swa = getattr(self.dkv, "k_ctx_swa", None)
+                if k_ctx_swa is not None:
+                    swa_ctx = int(k_ctx_swa.shape[3])
+                    want_snap0 = (
+                        self.prefix_cache is not None
+                        and (end_pos0 % BLOCKSPEC_PAGE_SIZE == 0)
+                        and should_capture_boundary_snapshot_v3(
+                            end_pos0,
+                            sess0.snapshot_target_pages,
+                            page_size=BLOCKSPEC_PAGE_SIZE,
+                        )
                     )
-                )
-                can_skip_dspark_local = (not want_snap0) and (rem_after0 >= swa_ctx)
+                    can_skip_dspark_local = (not want_snap0) and (rem_after0 >= swa_ctx)
             rep_meta_4 = rep_commit_bundle[0] if isinstance(rep_commit_bundle, tuple) else None
             rep_vm = rep_commit_bundle[1] if isinstance(rep_commit_bundle, tuple) else None
             self._commit_prefill_taps(

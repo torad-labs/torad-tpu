@@ -499,6 +499,7 @@ def test_default_batch_depths_keep_canonical_cache_tag_and_min_input_preserves_m
     cache_dir = tmp_path / "jax_cache"
     cache_dir.mkdir()
     monkeypatch.setenv("TORAD_TPU_MIN_MESSAGE_INPUT_TOKENS", "200000")
+    monkeypatch.setenv("TORAD_TPU_API_KEY", "test-isolated-key")
     monkeypatch.setenv("TORAD_TPU_COMPILE_CACHE_DIR", str(cache_dir))
     monkeypatch.setenv("TORAD_TPU_COMPILE_CACHE_MIRRORS", "gs://mirror-a/ckpt")
 

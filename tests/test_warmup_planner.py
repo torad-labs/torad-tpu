@@ -172,7 +172,7 @@ def tiny_engine():
         return prefill
 
     @jax.jit(donate_argnums=(1,), out_shardings=state_sharding)
-    def commit(dw, dkv, taps, positions, slots, mask, write_phys, write_offs):
+    def commit(dw, dkv, taps, positions, slots, mask, write_phys, write_offs, commit_global, commit_local):
         return dkv + jnp.sum(mask, dtype=jnp.int32)
 
     def get_decode(key):
