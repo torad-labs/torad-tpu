@@ -1,0 +1,77 @@
+{
+  "source": "thinkingmachines/Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7",
+  "jax": "0.12.1",
+  "chip": "TPU_0(process=0,(0,0,0,0))",
+  "kind": "TPU v5",
+  "chips_used": 1,
+  "weight_bytes": 18889358496,
+  "case": "coding",
+  "ids_sha256": "d265cc974234e46323ff54f5dedb186a5ed3f5202b4dced97ea10f2852162aa9",
+  "prompt_tokens": 16384,
+  "first": {
+    "fresh": {
+      "reused_tokens": 0,
+      "input_tokens": 16384,
+      "context_tokens": 16384,
+      "generated_tokens": 257,
+      "ttft_ms": 188611.4937909997,
+      "prefill_tokens_per_s": 86.8663922367059,
+      "decode_steps": 256,
+      "decode_ms": 31924.236894000387,
+      "decode_tokens_per_s": 8.018985727051499,
+      "decode_p50_ms": 41.37337500014837,
+      "decode_p95_ms": 41.568602499637564,
+      "wall_ms": 220535.73068500008,
+      "device_peak_bytes_in_use": 21808150528
+    },
+    "followup": {
+      "reused_tokens": 16640,
+      "input_tokens": 28,
+      "context_tokens": 16668,
+      "generated_tokens": 257,
+      "ttft_ms": 25111.261242999717,
+      "prefill_tokens_per_s": 1.1150375813084887,
+      "decode_steps": 256,
+      "decode_ms": 10636.17225300004,
+      "decode_tokens_per_s": 24.068809145864726,
+      "decode_p50_ms": 41.509290500016505,
+      "decode_p95_ms": 41.867489000196656,
+      "wall_ms": 35747.43349599976,
+      "device_peak_bytes_in_use": 22517210112
+    },
+    "cache_capacity": 16924
+  },
+  "warm": {
+    "fresh": {
+      "reused_tokens": 0,
+      "input_tokens": 16384,
+      "context_tokens": 16384,
+      "generated_tokens": 257,
+      "ttft_ms": 163193.15765300053,
+      "prefill_tokens_per_s": 100.39636609543084,
+      "decode_steps": 256,
+      "decode_ms": 10603.786593000223,
+      "decode_tokens_per_s": 24.1423191380512,
+      "decode_p50_ms": 41.39885999984472,
+      "decode_p95_ms": 41.75243224995029,
+      "wall_ms": 173796.94424600076,
+      "device_peak_bytes_in_use": 22612434944
+    },
+    "followup": {
+      "reused_tokens": 16640,
+      "input_tokens": 28,
+      "context_tokens": 16668,
+      "generated_tokens": 257,
+      "ttft_ms": 424.4353770000089,
+      "prefill_tokens_per_s": 65.9699957103232,
+      "decode_steps": 256,
+      "decode_ms": 10608.471174000442,
+      "decode_tokens_per_s": 24.131658162715514,
+      "decode_p50_ms": 41.430368999954226,
+      "decode_p95_ms": 41.67787024994141,
+      "wall_ms": 11032.906551000451,
+      "device_peak_bytes_in_use": 22612434944
+    },
+    "cache_capacity": 16924
+  }
+}

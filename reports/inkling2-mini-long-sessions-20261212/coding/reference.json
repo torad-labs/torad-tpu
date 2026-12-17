@@ -1,0 +1,15 @@
+{
+  "transformers": "5.27.1",
+  "torch": "2.12.0+cpu",
+  "class": "Inkling2LoopForConditionalGeneration",
+  "dtype": "torch.bfloat16",
+  "device": "cpu",
+  "attention": "eager",
+  "experts": "eager",
+  "cache": "DynamicCache",
+  "prefill_chunk": 1024,
+  "prompt_tokens": 16384,
+  "suffix_tokens": 256,
+  "ids_sha256": "d265cc974234e46323ff54f5dedb186a5ed3f5202b4dced97ea10f2852162aa9",
+  "python": "3.12.13"
+}

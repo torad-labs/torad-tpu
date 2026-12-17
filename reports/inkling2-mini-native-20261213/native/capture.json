@@ -1,0 +1,38 @@
+{
+  "kind": "vllm-native-nvfp4-mxfp8",
+  "model": "thinkingmachines/Inkling-2-Mini",
+  "revision": "ed40e7da625f594fc9c4990f5f66be24873c22d7",
+  "architecture": "Inkling2LoopForConditionalGeneration",
+  "gpu": "NVIDIA B200",
+  "torch": "2.14.0+cu130",
+  "cuda": "13.0",
+  "vllm": "0.34.0rc1.dev1125+gab18334a4",
+  "vllm_revision": "ab18334a4f60da74db7de89fe95594e5ed0cda36",
+  "flashinfer": "0.7.4",
+  "reusable_prefix_limit": 202178,
+  "cache_block_tokens": 64,
+  "cold": {
+    "turn_tokens": 202179,
+    "context_tokens": 201923,
+    "scored_tokens": 256,
+    "generated_tokens": 1,
+    "discarded_tokens": 1,
+    "reused_tokens": 0,
+    "first_forward_position": 0,
+    "predictor_start": 201922,
+    "predictor_stop": 202178,
+    "ids_sha256": "759fc3012907246df527a61766c474b69c48a710904db3430f60a4d1e79e4055"
+  },
+  "followup": {
+    "turn_tokens": 206155,
+    "context_tokens": 205899,
+    "scored_tokens": 256,
+    "generated_tokens": 1,
+    "discarded_tokens": 1,
+    "reused_tokens": 202176,
+    "first_forward_position": 202176,
+    "predictor_start": 205898,
+    "predictor_stop": 206154,
+    "ids_sha256": "89a9ece576a7f5f8929d3a5228e6cde6ee85d5088d1da04aaf5b6830b10ec735"
+  }
+}

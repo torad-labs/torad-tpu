@@ -1,0 +1,444 @@
+{
+  "source": "thinkingmachines/Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7",
+  "jax": "0.12.1",
+  "chip": "TPU_0(process=0,(0,0,0,0))",
+  "kind": "TPU v5",
+  "chips_used": 1,
+  "weight_bytes": 18889358496,
+  "case": "chat",
+  "ids_sha256": "35e3f55e9202886af4dc5792a715adde3bc77357270d921c01838d6f7f1b489c",
+  "prompt_tokens": 32768,
+  "summary": {
+    "n_positions": 256.0,
+    "kl_div": 0.0029725081581228763,
+    "kl_div_p95": 0.01499889654348684,
+    "top1_match": 0.9921875,
+    "top5_overlap": 0.9335937500000012,
+    "logit_cosine": 0.9970354628256072,
+    "logit_cosine_min": 0.9351565714521448,
+    "max_abs_logit_diff": 11.193118810653687,
+    "ppl_base": 1.6376857696815879,
+    "ppl_cand": 1.6367229412069793,
+    "ppl_delta_pct": -0.058792015686611375,
+    "visits": [
+      {
+        "visit": 0,
+        "owner": 0,
+        "cosine": 0.9999980843387186,
+        "worst_cosine": 0.9999911962340713,
+        "router_overlap": 1.0,
+        "same_set": 1.0
+      },
+      {
+        "visit": 1,
+        "owner": 1,
+        "cosine": 0.9999792315002247,
+        "worst_cosine": 0.9988727125606549,
+        "router_overlap": 0.99755859375,
+        "same_set": 0.98046875
+      },
+      {
+        "visit": 2,
+        "owner": 2,
+        "cosine": 0.9999664375307306,
+        "worst_cosine": 0.9990906174679111,
+        "router_overlap": 0.99560546875,
+        "same_set": 0.96484375
+      },
+      {
+        "visit": 3,
+        "owner": 3,
+        "cosine": 0.9999417032626332,
+        "worst_cosine": 0.9989042979815611,
+        "router_overlap": 0.99169921875,
+        "same_set": 0.93359375
+      },
+      {
+        "visit": 4,
+        "owner": 4,
+        "cosine": 0.9999339180460747,
+        "worst_cosine": 0.9987033577693516,
+        "router_overlap": 0.9892578125,
+        "same_set": 0.9140625
+      },
+      {
+        "visit": 5,
+        "owner": 5,
+        "cosine": 0.9999360854502958,
+        "worst_cosine": 0.9990525833502574,
+        "router_overlap": 0.99267578125,
+        "same_set": 0.94140625
+      },
+      {
+        "visit": 6,
+        "owner": 6,
+        "cosine": 0.999736379368049,
+        "worst_cosine": 0.9931206048576271,
+        "router_overlap": 0.9912109375,
+        "same_set": 0.9296875
+      },
+      {
+        "visit": 7,
+        "owner": 7,
+        "cosine": 0.9994381115486894,
+        "worst_cosine": 0.982820288466467,
+        "router_overlap": 0.98486328125,
+        "same_set": 0.87890625
+      },
+      {
+        "visit": 8,
+        "owner": 8,
+        "cosine": 0.9991266753363968,
+        "worst_cosine": 0.9798245234146075,
+        "router_overlap": 0.98779296875,
+        "same_set": 0.90234375
+      },
+      {
+        "visit": 9,
+        "owner": 9,
+        "cosine": 0.9984076501527154,
+        "worst_cosine": 0.9721698600560977,
+        "router_overlap": 0.978515625,
+        "same_set": 0.859375
+      },
+      {
+        "visit": 10,
+        "owner": 10,
+        "cosine": 0.9981754864454961,
+        "worst_cosine": 0.9549075906693478,
+        "router_overlap": 0.9775390625,
+        "same_set": 0.8359375
+      },
+      {
+        "visit": 11,
+        "owner": 11,
+        "cosine": 0.9967423382111514,
+        "worst_cosine": 0.8455889228872909,
+        "router_overlap": 0.9716796875,
+        "same_set": 0.80078125
+      },
+      {
+        "visit": 12,
+        "owner": 12,
+        "cosine": 0.9939052883034553,
+        "worst_cosine": 0.8052538215403172,
+        "router_overlap": 0.9619140625,
+        "same_set": 0.7421875
+      },
+      {
+        "visit": 13,
+        "owner": 13,
+        "cosine": 0.9915968732970835,
+        "worst_cosine": 0.7476913076796526,
+        "router_overlap": 0.951171875,
+        "same_set": 0.703125
+      },
+      {
+        "visit": 14,
+        "owner": 14,
+        "cosine": 0.9897173465325031,
+        "worst_cosine": 0.6861629557797534,
+        "router_overlap": 0.94287109375,
+        "same_set": 0.6640625
+      },
+      {
+        "visit": 15,
+        "owner": 15,
+        "cosine": 0.9908127242407588,
+        "worst_cosine": 0.7398073322291604,
+        "router_overlap": 0.9541015625,
+        "same_set": 0.703125
+      },
+      {
+        "visit": 16,
+        "owner": 16,
+        "cosine": 0.9933821057957044,
+        "worst_cosine": 0.7858607726255799,
+        "router_overlap": 0.958984375,
+        "same_set": 0.7109375
+      },
+      {
+        "visit": 17,
+        "owner": 17,
+        "cosine": 0.998284569303852,
+        "worst_cosine": 0.9460141688980032,
+        "router_overlap": 0.97802734375,
+        "same_set": 0.83203125
+      },
+      {
+        "visit": 18,
+        "owner": 6,
+        "cosine": 0.9961030235222512,
+        "worst_cosine": 0.7989401859985774,
+        "router_overlap": 0.93408203125,
+        "same_set": 0.6484375
+      },
+      {
+        "visit": 19,
+        "owner": 7,
+        "cosine": 0.9941523184558202,
+        "worst_cosine": 0.7028830204052225,
+        "router_overlap": 0.92919921875,
+        "same_set": 0.62890625
+      },
+      {
+        "visit": 20,
+        "owner": 8,
+        "cosine": 0.9920521174022455,
+        "worst_cosine": 0.6683242703575102,
+        "router_overlap": 0.92578125,
+        "same_set": 0.60546875
+      },
+      {
+        "visit": 21,
+        "owner": 9,
+        "cosine": 0.9888234755381549,
+        "worst_cosine": 0.6098194442487115,
+        "router_overlap": 0.91552734375,
+        "same_set": 0.5546875
+      },
+      {
+        "visit": 22,
+        "owner": 10,
+        "cosine": 0.9867001394327228,
+        "worst_cosine": 0.6708158347962178,
+        "router_overlap": 0.90185546875,
+        "same_set": 0.51953125
+      },
+      {
+        "visit": 23,
+        "owner": 11,
+        "cosine": 0.978217145354948,
+        "worst_cosine": 0.5601433585238401,
+        "router_overlap": 0.9130859375,
+        "same_set": 0.5625
+      },
+      {
+        "visit": 24,
+        "owner": 12,
+        "cosine": 0.9756505393578392,
+        "worst_cosine": 0.5920999343116368,
+        "router_overlap": 0.904296875,
+        "same_set": 0.515625
+      },
+      {
+        "visit": 25,
+        "owner": 13,
+        "cosine": 0.9755740430750697,
+        "worst_cosine": 0.6031885917150281,
+        "router_overlap": 0.904296875,
+        "same_set": 0.53515625
+      },
+      {
+        "visit": 26,
+        "owner": 14,
+        "cosine": 0.9728809668289669,
+        "worst_cosine": 0.528327551483884,
+        "router_overlap": 0.91064453125,
+        "same_set": 0.546875
+      },
+      {
+        "visit": 27,
+        "owner": 15,
+        "cosine": 0.9777348472208396,
+        "worst_cosine": 0.580347412134232,
+        "router_overlap": 0.91455078125,
+        "same_set": 0.55078125
+      },
+      {
+        "visit": 28,
+        "owner": 16,
+        "cosine": 0.9839358956968849,
+        "worst_cosine": 0.6270161270062735,
+        "router_overlap": 0.94091796875,
+        "same_set": 0.64453125
+      },
+      {
+        "visit": 29,
+        "owner": 17,
+        "cosine": 0.993490567158763,
+        "worst_cosine": 0.8573897266396028,
+        "router_overlap": 0.95947265625,
+        "same_set": 0.72265625
+      },
+      {
+        "visit": 30,
+        "owner": 6,
+        "cosine": 0.9919983048458596,
+        "worst_cosine": 0.7458999925530414,
+        "router_overlap": 0.8896484375,
+        "same_set": 0.48046875
+      },
+      {
+        "visit": 31,
+        "owner": 7,
+        "cosine": 0.991134234041612,
+        "worst_cosine": 0.731669248696875,
+        "router_overlap": 0.8896484375,
+        "same_set": 0.50390625
+      },
+      {
+        "visit": 32,
+        "owner": 8,
+        "cosine": 0.9880879179236046,
+        "worst_cosine": 0.7244903607913218,
+        "router_overlap": 0.89794921875,
+        "same_set": 0.5078125
+      },
+      {
+        "visit": 33,
+        "owner": 9,
+        "cosine": 0.9846549704990954,
+        "worst_cosine": 0.6905142561267322,
+        "router_overlap": 0.884765625,
+        "same_set": 0.46875
+      },
+      {
+        "visit": 34,
+        "owner": 10,
+        "cosine": 0.9828208413446695,
+        "worst_cosine": 0.6622226660361573,
+        "router_overlap": 0.8818359375,
+        "same_set": 0.45703125
+      },
+      {
+        "visit": 35,
+        "owner": 11,
+        "cosine": 0.9678717196350164,
+        "worst_cosine": 0.537954912857945,
+        "router_overlap": 0.89453125,
+        "same_set": 0.55078125
+      },
+      {
+        "visit": 36,
+        "owner": 12,
+        "cosine": 0.9712536041998046,
+        "worst_cosine": 0.5994801792813149,
+        "router_overlap": 0.88427734375,
+        "same_set": 0.4921875
+      },
+      {
+        "visit": 37,
+        "owner": 13,
+        "cosine": 0.9735767749307301,
+        "worst_cosine": 0.6457839658763178,
+        "router_overlap": 0.89306640625,
+        "same_set": 0.5390625
+      },
+      {
+        "visit": 38,
+        "owner": 14,
+        "cosine": 0.9753037177933992,
+        "worst_cosine": 0.6512266292469927,
+        "router_overlap": 0.89453125,
+        "same_set": 0.52734375
+      },
+      {
+        "visit": 39,
+        "owner": 15,
+        "cosine": 0.9772436874541389,
+        "worst_cosine": 0.5927041756327432,
+        "router_overlap": 0.8994140625,
+        "same_set": 0.515625
+      },
+      {
+        "visit": 40,
+        "owner": 16,
+        "cosine": 0.9772358060110774,
+        "worst_cosine": 0.5145010130325098,
+        "router_overlap": 0.9287109375,
+        "same_set": 0.63671875
+      },
+      {
+        "visit": 41,
+        "owner": 17,
+        "cosine": 0.9737794691734615,
+        "worst_cosine": 0.379522706626098,
+        "router_overlap": 0.923828125,
+        "same_set": 0.61328125
+      },
+      {
+        "visit": 42,
+        "owner": 18,
+        "cosine": 0.9875992571579436,
+        "worst_cosine": 0.6776748986764751,
+        "router_overlap": 0.93994140625,
+        "same_set": 0.64453125
+      },
+      {
+        "visit": 43,
+        "owner": 19,
+        "cosine": 0.9875919098815629,
+        "worst_cosine": 0.6013048398428078,
+        "router_overlap": 0.9287109375,
+        "same_set": 0.59375
+      },
+      {
+        "visit": 44,
+        "owner": 20,
+        "cosine": 0.9872996618100698,
+        "worst_cosine": 0.6247311003054267,
+        "router_overlap": 0.94140625,
+        "same_set": 0.65625
+      },
+      {
+        "visit": 45,
+        "owner": 21,
+        "cosine": 0.9860684297086039,
+        "worst_cosine": 0.660495256126363,
+        "router_overlap": 0.93701171875,
+        "same_set": 0.65234375
+      },
+      {
+        "visit": 46,
+        "owner": 22,
+        "cosine": 0.9884862487057327,
+        "worst_cosine": 0.7096053682140612,
+        "router_overlap": 0.94140625,
+        "same_set": 0.59375
+      },
+      {
+        "visit": 47,
+        "owner": 23,
+        "cosine": 0.9941858139201706,
+        "worst_cosine": 0.8941176805076241,
+        "router_overlap": 0.94677734375,
+        "same_set": 0.65625
+      }
+    ],
+    "top1_mismatch_offsets": [
+      204,
+      238
+    ]
+  },
+  "instrumented_timing": {
+    "reused_tokens": 0,
+    "input_tokens": 32768,
+    "context_tokens": 32768,
+    "generated_tokens": 0,
+    "ttft_ms": 364771.11626100034,
+    "prefill_tokens_per_s": 89.83167399842564,
+    "decode_steps": 256,
+    "decode_ms": 34525.97674699973,
+    "decode_tokens_per_s": 7.414706957486615,
+    "decode_p50_ms": 50.61106850007491,
+    "decode_p95_ms": 51.22790874997918,
+    "wall_ms": 399297.09300800005,
+    "device_peak_bytes_in_use": 22907825664
+  },
+  "reference": {
+    "transformers": "5.27.1",
+    "torch": "2.12.0+cpu",
+    "class": "Inkling2LoopForConditionalGeneration",
+    "dtype": "torch.bfloat16",
+    "device": "cpu",
+    "attention": "eager",
+    "experts": "eager",
+    "cache": "DynamicCache",
+    "prefill_chunk": 1024,
+    "prompt_tokens": 32768,
+    "suffix_tokens": 256,
+    "ids_sha256": "35e3f55e9202886af4dc5792a715adde3bc77357270d921c01838d6f7f1b489c",
+    "python": "3.12.13"
+  }
+}

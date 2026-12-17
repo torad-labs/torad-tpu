@@ -315,8 +315,8 @@ def build_arg_parser(environ: Optional[Mapping[str, str]] = None) -> argparse.Ar
     parser.add_argument(
         "--model-id",
         dest="model_id",
-        default=env.get("TORAD_TPU_MODEL_ID") or DEFAULT_MODEL_ID,
-        help=f"Public model ID returned by /v1/models and responses (default {DEFAULT_MODEL_ID!r}).",
+        default=env.get("TORAD_TPU_MODEL_ID") or None,
+        help=f"Public model ID returned by /v1/models and responses (default {DEFAULT_MODEL_ID!r}, or 'inkling-2-mini' for Mini).",
     )
     parser.add_argument(
         "--log-level",
@@ -350,9 +350,14 @@ def parse_server_args(
 
 def server_config_from_args(ns: argparse.Namespace) -> ServerConfig:
     """Resolve CLI defaults and explicit overrides before opening a model or TPU."""
+    from torad_tpu.models.inkling2_mini.serving import MINI_DEFAULT_MODEL_ID, is_mini_model_source
+
     checkpoint = ns.checkpoint_url or (ns.checkpoint_from_env if not ns.model else None)
     model = checkpoint or ns.model
     depth = ns.draft_depth
+    model_id = ns.model_id or (
+        MINI_DEFAULT_MODEL_ID if is_mini_model_source(model) else DEFAULT_MODEL_ID
+    )
     return ServerConfig(
         host=ns.host, port=ns.port, model=model, tokenizer=ns.tokenizer,
         sharded_checkpoint=bool(checkpoint),
@@ -362,7 +367,7 @@ def server_config_from_args(ns: argparse.Namespace) -> ServerConfig:
         advertised_context=ns.advertised_context,
         max_batch_size=ns.max_batch_size, global_kv_pages=ns.global_kv_pages,
         system_prefix_file=ns.system_prefix_file, api_key=ns.api_key or None,
-        model_id=ns.model_id, log_level=ns.log_level, idle_offload_ttl_s=ns.idle_offload_ttl_s,
+        model_id=model_id, log_level=ns.log_level, idle_offload_ttl_s=ns.idle_offload_ttl_s,
         host_kv_gb=ns.host_kv_gb, kv_disk_cache_dir=ns.kv_disk_cache_dir or None,
         kv_disk_gb=ns.kv_disk_gb, quest_topk_pages=max(0, ns.quest_topk_pages),
         export_checkpoint=ns.export_checkpoint or None, verify_export=ns.verify_export,

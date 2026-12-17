@@ -1,0 +1,49 @@
+{
+  "reference": "vllm-native-nvfp4-mxfp8",
+  "candidate": "mini-checkpoint",
+  "cold": {
+    "n_positions": 256.0,
+    "kl_div": 0.16916661403848435,
+    "kl_div_p95": 0.23184705243524856,
+    "top1_match": 0.9765625,
+    "top5_overlap": 0.7343750000000006,
+    "logit_cosine": 0.985484298253268,
+    "logit_cosine_min": 0.850361646140091,
+    "max_abs_logit_diff": 25.465923309326172,
+    "ppl_base": 1.126256975279335,
+    "ppl_cand": 1.2391538075381263,
+    "ppl_delta_pct": 10.024073966848514,
+    "turn_tokens": 202179,
+    "context_tokens": 201923,
+    "ids_sha256": "759fc3012907246df527a61766c474b69c48a710904db3430f60a4d1e79e4055",
+    "top1_mismatch_offsets": [
+      20,
+      32,
+      41,
+      99,
+      174,
+      223
+    ]
+  },
+  "followup": {
+    "n_positions": 256.0,
+    "kl_div": 0.0815795867761996,
+    "kl_div_p95": 0.0697862095557616,
+    "top1_match": 0.98828125,
+    "top5_overlap": 0.8007812500000008,
+    "logit_cosine": 0.9870966850009506,
+    "logit_cosine_min": 0.4656575406876508,
+    "max_abs_logit_diff": 22.501429557800293,
+    "ppl_base": 1.2018091194556428,
+    "ppl_cand": 1.2750373151278398,
+    "ppl_delta_pct": 6.093163588687489,
+    "turn_tokens": 206155,
+    "context_tokens": 205899,
+    "ids_sha256": "89a9ece576a7f5f8929d3a5228e6cde6ee85d5088d1da04aaf5b6830b10ec735",
+    "top1_mismatch_offsets": [
+      113,
+      164,
+      228
+    ]
+  }
+}
