@@ -31,6 +31,8 @@ from torad_tpu.models.inkling2_mini.kernels_fast import (
     bf16_dense_nk_pallas,
     bf16_dense_pallas_v3,
     dspark_swiglu_pallas,
+    mini_dspark_markov_greedy_pallas,
+    mini_dspark_markov_logits_pallas,
 )
 from torad_tpu.models.inkling2_mini.moe_ep4_pallas import _should_use_pallas
 from torad_tpu.models.inkling2_mini.spec import (
@@ -741,9 +743,8 @@ def _run_dspark_markov_head_tp4(
         + dspark.rnn_proj_b[None, None, :]
     )  # (B, K, 768)
 
-    v_ids = chip_rank * v_loc + jnp.arange(v_loc, dtype=jnp.int32)
-    valid_v = v_ids[None, :] < eff_vocab
-    cap = jnp.float32(FINAL_LOGIT_SOFTCAPPING)
+    valid_limit = jnp.clip(jnp.int32(eff_vocab) - chip_rank * jnp.int32(v_loc), jnp.int32(0), jnp.int32(v_loc))
+    fold_bias_8 = jnp.broadcast_to(dspark.fold_bias.astype(jnp.bfloat16)[None, :], (8, v_loc))
     init_state = jnp.zeros((bsz, MTP_MARKOV_RANK), dtype=jnp.bfloat16)
 
     if stochastic_mode == "greedy":
@@ -753,15 +754,16 @@ def _run_dspark_markov_head_tp4(
             rec_in = jnp.concatenate([state, dspark.markov_w1[prev_tok]], axis=-1)
             raw = step_ctx + bf16_dense_pallas_v3(rec_in, w_rec, out_dtype=jnp.float32, use_pallas=use_pallas)
             new_state, latent = _markov_gate(raw, state)
-            delta = (
-                _bf16_mm_kn(latent, dspark.fold_weight, out_dtype=jnp.float32)
-                + dspark.fold_bias.astype(jnp.float32)[None, :]
+            loc_mv, loc_local_mi = mini_dspark_markov_greedy_pallas(
+                latent,
+                step_base,
+                dspark.fold_weight,
+                fold_bias_8,
+                valid_limit=valid_limit,
+                cap=FINAL_LOGIT_SOFTCAPPING,
+                use_pallas=use_pallas,
             )
-            summed = (step_base.astype(jnp.float32) + delta).astype(jnp.bfloat16).astype(jnp.float32)
-            logits = (cap * jnp.tanh(summed / cap)).astype(jnp.bfloat16)
-            masked = jnp.where(valid_v, logits.astype(jnp.float32), jnp.float32(-jnp.inf))
-            loc_mv = jnp.max(masked, axis=-1)
-            loc_mi = chip_rank * v_loc + jnp.argmax(masked, axis=-1).astype(jnp.int32)
+            loc_mi = chip_rank * v_loc + loc_local_mi
             av, ai = all_gather_f32_i32_tp(loc_mv, loc_mi, axis_name="tp", axis=-1)
             next_tok = jnp.take_along_axis(ai, jnp.argmax(av, axis=-1, keepdims=True), axis=-1)[:, 0]
             return (new_state, next_tok), next_tok
@@ -792,13 +794,16 @@ def _run_dspark_markov_head_tp4(
         rec_in = jnp.concatenate([state, dspark.markov_w1[prev_tok]], axis=-1)
         raw = step_ctx + bf16_dense_pallas_v3(rec_in, w_rec, out_dtype=jnp.float32, use_pallas=use_pallas)
         new_state, latent = _markov_gate(raw, state)
-        delta = (
-            _bf16_mm_kn(latent, dspark.fold_weight, out_dtype=jnp.float32)
-            + dspark.fold_bias.astype(jnp.float32)[None, :]
+        masked = mini_dspark_markov_logits_pallas(
+            latent,
+            step_base,
+            dspark.fold_weight,
+            fold_bias_8,
+            valid_limit=valid_limit,
+            cap=FINAL_LOGIT_SOFTCAPPING,
+            neg_inf=_NEG_INF,
+            use_pallas=use_pallas,
         )
-        summed = (step_base.astype(jnp.float32) + delta).astype(jnp.bfloat16).astype(jnp.float32)
-        logits = (cap * jnp.tanh(summed / cap)).astype(jnp.bfloat16)
-        masked = jnp.where(valid_v, logits.astype(jnp.float32), jnp.float32(_NEG_INF))
 
         lv, li = lax.top_k(masked, k_loc_cand)
         gi = chip_rank * v_loc + li.astype(jnp.int32)

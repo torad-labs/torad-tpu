@@ -620,3 +620,123 @@ def test_mini_global_qkv_prep_q8_matches_unfused(q):
     np.testing.assert_allclose(np.asarray(gv_got, np.float32), np.asarray(vq_ref.reshape(q, 2, 128), np.float32), atol=1.0)
     np.testing.assert_allclose(np.asarray(gks_got, np.float32), np.asarray(ksc_ref.reshape(q, 2), np.float32), atol=1e-4, rtol=1e-2)
     np.testing.assert_allclose(np.asarray(gvs_got, np.float32), np.asarray(vsc_ref.reshape(q, 2), np.float32), atol=1e-4, rtol=1e-2)
+
+
+def test_bf16_dense_nk_double_buffered_and_markov_pallas_parity():
+    from torad_tpu.models.inkling2_mini.kernels_fast import (
+        mini_dspark_markov_greedy_pallas,
+        mini_dspark_markov_logits_pallas,
+    )
+
+    rng = np.random.default_rng(707)
+    w_nk = jnp.asarray((rng.standard_normal((1104, D)) * 0.05).astype(bfloat16))
+    fw = jnp.asarray((rng.standard_normal((256, 1104)) * 0.1).astype(bfloat16))
+    fb8 = jnp.broadcast_to(jnp.asarray((rng.standard_normal((1104,)) * 0.2).astype(bfloat16))[None, :], (8, 1104))
+
+    try:
+        with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")):
+            for m in (1, 7, 8):
+                x = jnp.asarray((rng.standard_normal((m, D)) * 0.5).astype(bfloat16))
+                ref = bf16_dense_nk_pallas(x, w_nk, out_dtype=jnp.bfloat16, use_pallas=False)
+                got = bf16_dense_nk_pallas(x, w_nk, out_dtype=jnp.bfloat16, use_pallas=True)
+                np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(ref, np.float32), atol=1e-2, rtol=1e-2)
+
+            for bsz in (1, 8):
+                lat = jnp.asarray((rng.standard_normal((bsz, 256)) * 0.5).astype(bfloat16))
+                sb = jnp.asarray((rng.standard_normal((bsz, 1104)) * 1.0).astype(bfloat16))
+                for vlim in (1104, 1060, 520):
+                    lim = jnp.int32(vlim)
+                    ref_v, ref_i = mini_dspark_markov_greedy_pallas(lat, sb, fw, fb8, valid_limit=lim, cap=30.0, use_pallas=False)
+                    got_v, got_i = mini_dspark_markov_greedy_pallas(lat, sb, fw, fb8, valid_limit=lim, cap=30.0, use_pallas=True)
+                    np.testing.assert_allclose(np.asarray(got_v), np.asarray(ref_v), atol=1e-2, rtol=1e-2)
+                    np.testing.assert_array_equal(np.asarray(got_i), np.asarray(ref_i))
+
+                    ref_l = mini_dspark_markov_logits_pallas(lat, sb, fw, fb8, valid_limit=lim, cap=30.0, use_pallas=False)
+                    got_l = mini_dspark_markov_logits_pallas(lat, sb, fw, fb8, valid_limit=lim, cap=30.0, use_pallas=True)
+                    np.testing.assert_allclose(np.asarray(got_l), np.asarray(ref_l), atol=2e-2, rtol=1e-2)
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()
+
+
+def test_unstacked_kv_and_conv_col_offset_scatter_bit_exact():
+    from torad_tpu.kernels.primitives.router import update_global_kv_pages_v3, update_swa_ring_v3
+    from torad_tpu.models.inkling2_mini.decode_fusion import (
+        update_global_kv_pages_unstacked_b1_pallas,
+        update_swa_ring_unstacked_b1_pallas,
+    )
+
+    rng = np.random.default_rng(808)
+    try:
+        with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")):
+            # Unstacked SWA ring scatter (wrap across 1024 + partial mask + empty mask)
+            kr = jnp.asarray(rng.integers(-120, 120, size=(4, 8, 2, 1024, 128), dtype=np.int8))
+            vr = jnp.asarray(rng.integers(-120, 120, size=(4, 8, 2, 1024, 128), dtype=np.int8))
+            ks = jnp.asarray(rng.standard_normal((4, 8, 2, 1024)).astype(bfloat16))
+            vs = jnp.asarray(rng.standard_normal((4, 8, 2, 1024)).astype(bfloat16))
+            rp = jnp.full((8, 1024), -1, dtype=jnp.int32)
+            kq_t = tuple(jnp.asarray(rng.integers(-120, 120, size=(1, 2, 8, 128), dtype=np.int8)) for _ in range(4))
+            vq_t = tuple(jnp.asarray(rng.integers(-120, 120, size=(1, 2, 8, 128), dtype=np.int8)) for _ in range(4))
+            kvsc_t = tuple(jnp.asarray(rng.standard_normal((1, 2, 8, 128)).astype(bfloat16)) for _ in range(4))
+            kq_stk = jnp.stack(kq_t, axis=0)
+            vq_stk = jnp.stack(vq_t, axis=0)
+            ks_stk = jnp.stack([x[:, :, :, 0] for x in kvsc_t], axis=0)
+            vs_stk = jnp.stack([x[:, :, :, 1] for x in kvsc_t], axis=0)
+            slot = jnp.array([3], dtype=jnp.int32)
+            for q_pos, mask in (
+                (np.arange(1020, 1028, dtype=np.int32)[None], np.array([[True] * 8])),
+                (np.arange(30, 38, dtype=np.int32)[None], np.array([[True, True, True] + [False] * 5])),
+                (np.arange(100, 108, dtype=np.int32)[None], np.array([[False] * 8])),
+            ):
+                qp, am = jnp.asarray(q_pos), jnp.asarray(mask)
+                r_kr, r_vr, r_ks, r_vs, r_rp = update_swa_ring_v3(
+                    kr, vr, ks, vs, kq_stk, vq_stk, ks_stk, vs_stk, slot, qp, am, swa_ring_pos=rp, use_pallas=False
+                )
+                g_kr, g_vr, g_ks, g_vs, g_rp = update_swa_ring_unstacked_b1_pallas(
+                    kr, vr, ks, vs, rp, kq_t, vq_t, kvsc_t, slot, qp, am
+                )
+                np.testing.assert_array_equal(np.asarray(g_kr), np.asarray(r_kr))
+                np.testing.assert_array_equal(np.asarray(g_vr), np.asarray(r_vr))
+                np.testing.assert_array_equal(np.asarray(g_ks, np.float32), np.asarray(r_ks, np.float32))
+                np.testing.assert_array_equal(np.asarray(g_vs, np.float32), np.asarray(r_vs, np.float32))
+                np.testing.assert_array_equal(np.asarray(g_rp), np.asarray(r_rp))
+
+            # Unstacked Global KV scatter (page crossing + partial + empty)
+            kp = jnp.asarray(rng.integers(-120, 120, size=(4, 6, 2, 1024, 128), dtype=np.int8))
+            vp = jnp.asarray(rng.integers(-120, 120, size=(4, 6, 2, 1024, 128), dtype=np.int8))
+            ksc = jnp.asarray(rng.standard_normal((4, 6, 2, 8, 128)).astype(bfloat16))
+            vsc = jnp.asarray(rng.standard_normal((4, 6, 2, 8, 128)).astype(bfloat16))
+            gkq_t = tuple(jnp.asarray(rng.integers(-120, 120, size=(8, 256), dtype=np.int8)) for _ in range(4))
+            gvq_t = tuple(jnp.asarray(rng.integers(-120, 120, size=(8, 256), dtype=np.int8)) for _ in range(4))
+            gsc_t = tuple(jnp.asarray(rng.standard_normal((8, 128)).astype(bfloat16)) for _ in range(4))
+            gkq_stk = jnp.stack([x.reshape(8, 2, 128) for x in gkq_t], axis=0)
+            gvq_stk = jnp.stack([x.reshape(8, 2, 128) for x in gvq_t], axis=0)
+            gks_stk = jnp.stack([x[:, 0:2] for x in gsc_t], axis=0)
+            gvs_stk = jnp.stack([x[:, 2:4] for x in gsc_t], axis=0)
+            for pp, po, mask in (
+                (np.array([2, 2, 2, 5, 5, 5, 5, 5], np.int32), np.array([1021, 1022, 1023, 0, 1, 2, 3, 4], np.int32), np.array([True] * 8)),
+                (np.array([1] * 8, np.int32), np.arange(29, 37, dtype=np.int32), np.array([True] * 4 + [False] * 4)),
+                (np.array([0] * 8, np.int32), np.arange(8, dtype=np.int32), np.array([False] * 8)),
+            ):
+                r_kp, r_vp, r_ks, r_vs = update_global_kv_pages_v3(
+                    kp, vp, ksc, vsc, gkq_stk, gvq_stk, jnp.asarray(pp), jnp.asarray(po), jnp.asarray(mask),
+                    k_new_sc=gks_stk, v_new_sc=gvs_stk, use_pallas=False
+                )
+                g_kp, g_vp, g_ks, g_vs = update_global_kv_pages_unstacked_b1_pallas(
+                    kp, vp, ksc, vsc, gkq_t, gvq_t, gsc_t, jnp.asarray(pp), jnp.asarray(po), jnp.asarray(mask)
+                )
+                np.testing.assert_array_equal(np.asarray(g_kp), np.asarray(r_kp))
+                np.testing.assert_array_equal(np.asarray(g_vp), np.asarray(r_vp))
+                np.testing.assert_array_equal(np.asarray(g_ks, np.float32), np.asarray(r_ks, np.float32))
+                np.testing.assert_array_equal(np.asarray(g_vs, np.float32), np.asarray(r_vs, np.float32))
+
+            # accepted_conv_pallas col_offsets
+            past = jnp.asarray(rng.standard_normal((6, 8, 256)).astype(bfloat16))
+            wide = tuple(jnp.asarray(rng.standard_normal((8, 2176 if i < 5 else 384)).astype(bfloat16)) for i in range(6))
+            offs = (1664, 1664, 1664, 1664, 1664, 0)
+            sliced = tuple(b[:, off : off + 256] for b, off in zip(wide, offs))
+            for na in (1, 3, 8):
+                ref_c = accepted_conv_pallas(past, sliced, jnp.asarray([na], jnp.int32))
+                got_c = accepted_conv_pallas(past, wide, jnp.asarray([na], jnp.int32), col_offsets=offs)
+                np.testing.assert_array_equal(np.asarray(got_c, np.float32), np.asarray(ref_c, np.float32))
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()

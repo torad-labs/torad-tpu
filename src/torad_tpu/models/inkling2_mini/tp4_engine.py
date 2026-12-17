@@ -40,6 +40,8 @@ from torad_tpu.models.inkling2_mini.decode_fusion import (
     post_conv_controlled_norm_q8_pallas,
     post_conv_norm_q8_pallas,
     post_conv_res_2d_pallas,
+    update_global_kv_pages_unstacked_b1_pallas,
+    update_swa_ring_unstacked_b1_pallas,
 )
 from torad_tpu.models.inkling2_mini.dspark_mtp import (
     MiniDSparkKVCache,
@@ -700,11 +702,26 @@ def _select_accepted_conv_3(past: jax.Array, new: jax.Array, n_accepts: jax.Arra
     return _gather_accepted_3taps(past, new, idx)
 
 
+_K_CONV_PACKED_COL_OFFSETS: tuple[int, ...] = tuple(
+    MINI_GLOBAL_QRGS_COLS if (v % 6) < 5 else 0 for v in range(NUM_VISITS)
+)
+_V_CONV_PACKED_COL_OFFSETS: tuple[int, ...] = tuple(
+    (MINI_GLOBAL_QRGS_COLS + LOCAL_KV_DIM) if (v % 6) < 5 else 0 for v in range(NUM_VISITS)
+)
+
+
 def _accepted_conv_state(pending, n_accepts):
     past, updates = pending
     # Unrolled B=1 keeps the original 48 producer buffers, not a stack.
-    select = accepted_conv_pallas if isinstance(updates[0], tuple) else _select_accepted_conv_3
-    return tuple(select(prev, delta, n_accepts) for prev, delta in zip(past, updates, strict=True))
+    if not isinstance(updates[0], tuple):
+        return tuple(_select_accepted_conv_3(prev, delta, n_accepts) for prev, delta in zip(past, updates, strict=True))
+    out = []
+    for idx, (prev, delta) in enumerate(zip(past, updates, strict=True)):
+        col_offsets = None
+        if len(delta) == NUM_VISITS and delta[0].ndim == 2 and int(delta[0].shape[-1]) != int(prev.shape[-1]):
+            col_offsets = _K_CONV_PACKED_COL_OFFSETS if idx == 0 else _V_CONV_PACKED_COL_OFFSETS
+        out.append(accepted_conv_pallas(prev, delta, n_accepts, col_offsets=col_offsets))
+    return tuple(out)
 
 
 # ---------------------------------------------------------------------------
@@ -915,6 +932,7 @@ def _run_48_visits_unrolled(
     *,
     collect_taps: bool = False,
     unstack_conv: bool = False,
+    unstack_kv: bool = False,
     fuse_next_attn: bool = False,
 ):
     """Unrolled 48-visit schedule for low-latency TPU decode (`B <= 4`).
@@ -1041,8 +1059,12 @@ def _run_48_visits_unrolled(
             prelude_x = x
             prelude_blocks = blocks
 
-    swa_40 = tuple(jnp.stack([p[i] for p in swa_parts], axis=0) for i in range(4))
-    glob_8 = tuple(jnp.stack([p[i] for p in glob_parts], axis=0) for i in range(4))
+    if unstack_kv:
+        swa_40 = tuple(tuple(p[i] for p in swa_parts) for i in range(len(swa_parts[0])))
+        glob_8 = tuple(tuple(p[i] for p in glob_parts) for i in range(len(glob_parts[0])))
+    else:
+        swa_40 = tuple(jnp.stack([p[i] for p in swa_parts], axis=0) for i in range(4))
+        glob_8 = tuple(jnp.stack([p[i] for p in glob_parts], axis=0) for i in range(4))
     conv_48 = tuple(zip(*conv_parts, strict=True))
     if not unstack_conv:
         conv_48 = tuple(jnp.stack(stream) for stream in conv_48)
@@ -1626,6 +1648,7 @@ def _run_mini_tp4_decode_visits(
 
     fuse_control = eff_pallas and bsz == 1 and 1 <= q_len <= 8
     fuse_b1_q8 = eff_pallas and bsz == 1 and 2 <= q_len <= 8
+    unstack_kv = fuse_b1_q8 and (kv_dtype == jnp.int8)
     use_fused_router_moe = eff_pallas and (n_tok <= 8) and (int(weights.router_w.shape[-1]) == 128)
     router_b_8 = (
         jnp.broadcast_to(weights.router_b[:, None, :].astype(jnp.float32), (weights.router_b.shape[0], 8, 128))
@@ -1867,10 +1890,6 @@ def _run_mini_tp4_decode_visits(
                 q_in, w_loc_qkv, layer_idx=loc_idx, out_dtype=jnp.bfloat16, use_pallas=use_pallas,
             )
 
-        qrg_s = proj[:, :MINI_GLOBAL_QRGS_COLS]
-        k_raw = proj[:, MINI_GLOBAL_QRGS_COLS : MINI_GLOBAL_QRGS_COLS + LOCAL_KV_DIM]
-        v_raw = proj[:, MINI_GLOBAL_QRGS_COLS + LOCAL_KV_DIM :]
-
         swa_wo_partial = None
         if use_m1_swa:
             assert proj is not None and ck_b_8 is not None and cv_b_8 is not None
@@ -1898,33 +1917,58 @@ def _run_mini_tp4_decode_visits(
             assert proj is not None and ck_b_8 is not None and cv_b_8 is not None
             assert swa_ks_ro is not None and swa_vs_ro is not None and valid_8_bf16 is not None and qp0_mod_w is not None
             proj_bq = proj.reshape(bsz, q_len, -1)
-            out0_swa, kq_bhqd, vq_bhqd, ks_bhq, vs_bhq = mini_swa_fused_q8_pallas(
-                proj_bq, ck_b_8, cv_b_8,
-                weights.local_attn.k_sconv_8, weights.local_attn.v_sconv_8,
-                weights.local_attn.q_clip_8, weights.local_attn.r_clip_8,
-                weights.local_attn.rel_bias_rev_t,
-                kv.swa_k_ring, kv.swa_v_ring,
-                swa_ks_ro, swa_vs_ro, valid_8_bf16, slot_ids, qp0_mod_w,
-                swa_idx=swa_visit, loc_idx=loc_idx, layer_idx=visit,
-                wo_all=weights.local_attn.wo if fuse_b1_q8 else None,
-            )
-            if fuse_b1_q8:
+            if unstack_kv:
+                out0_swa, kq, vq, kvsc_raw = mini_swa_fused_q8_pallas(
+                    proj_bq, ck_b_8, cv_b_8,
+                    weights.local_attn.k_sconv_8, weights.local_attn.v_sconv_8,
+                    weights.local_attn.q_clip_8, weights.local_attn.r_clip_8,
+                    weights.local_attn.rel_bias_rev_t,
+                    kv.swa_k_ring, kv.swa_v_ring,
+                    swa_ks_ro, swa_vs_ro, valid_8_bf16, slot_ids, qp0_mod_w,
+                    swa_idx=swa_visit, loc_idx=loc_idx, layer_idx=visit,
+                    wo_all=weights.local_attn.wo,
+                    return_raw_kvsc=True,
+                )
+                ksc = kvsc_raw
+                vsc = kvsc_raw
                 swa_wo_partial = out0_swa[0]
                 y = None
+                # Pass full packed `proj` directly to `accepted_conv_pallas` (zero HBM slice!).
+                new_kc = proj
+                new_vc = proj
             else:
-                y = out0_swa.reshape(n_tok, LOCAL_Q_DIM)
-            # Keep native (B, H, Q, D) / (B, H, Q) layout (eliminates 160 double-transposes!).
-            kq, vq, ksc, vsc = kq_bhqd, vq_bhqd, ks_bhq, vs_bhq
-            if fuse_b1_q8:
-                new_kc = k_raw
-                new_vc = v_raw
-            else:
-                new_kc = k_raw.reshape(bsz, q_len, LOCAL_KV_DIM)
-                new_vc = v_raw.reshape(bsz, q_len, LOCAL_KV_DIM)
-                if not return_new:
-                    new_kc = _slice_past3_batched(jnp.concatenate([ck_b[visit], new_kc], axis=1), n_valid_b)
-                    new_vc = _slice_past3_batched(jnp.concatenate([cv_b[visit], new_vc], axis=1), n_valid_b)
+                out0_swa, kq_bhqd, vq_bhqd, ks_bhq, vs_bhq = mini_swa_fused_q8_pallas(
+                    proj_bq, ck_b_8, cv_b_8,
+                    weights.local_attn.k_sconv_8, weights.local_attn.v_sconv_8,
+                    weights.local_attn.q_clip_8, weights.local_attn.r_clip_8,
+                    weights.local_attn.rel_bias_rev_t,
+                    kv.swa_k_ring, kv.swa_v_ring,
+                    swa_ks_ro, swa_vs_ro, valid_8_bf16, slot_ids, qp0_mod_w,
+                    swa_idx=swa_visit, loc_idx=loc_idx, layer_idx=visit,
+                    wo_all=weights.local_attn.wo if fuse_b1_q8 else None,
+                )
+                if fuse_b1_q8:
+                    swa_wo_partial = out0_swa[0]
+                    y = None
+                else:
+                    y = out0_swa.reshape(n_tok, LOCAL_Q_DIM)
+                # Keep native (B, H, Q, D) / (B, H, Q) layout (eliminates 160 double-transposes!).
+                kq, vq, ksc, vsc = kq_bhqd, vq_bhqd, ks_bhq, vs_bhq
+                if fuse_b1_q8:
+                    new_kc = proj
+                    new_vc = proj
+                else:
+                    k_raw = proj[:, MINI_GLOBAL_QRGS_COLS : MINI_GLOBAL_QRGS_COLS + LOCAL_KV_DIM]
+                    v_raw = proj[:, MINI_GLOBAL_QRGS_COLS + LOCAL_KV_DIM :]
+                    new_kc = k_raw.reshape(bsz, q_len, LOCAL_KV_DIM)
+                    new_vc = v_raw.reshape(bsz, q_len, LOCAL_KV_DIM)
+                    if not return_new:
+                        new_kc = _slice_past3_batched(jnp.concatenate([ck_b[visit], new_kc], axis=1), n_valid_b)
+                        new_vc = _slice_past3_batched(jnp.concatenate([cv_b[visit], new_vc], axis=1), n_valid_b)
         else:
+            qrg_s = proj[:, :MINI_GLOBAL_QRGS_COLS]
+            k_raw = proj[:, MINI_GLOBAL_QRGS_COLS : MINI_GLOBAL_QRGS_COLS + LOCAL_KV_DIM]
+            v_raw = proj[:, MINI_GLOBAL_QRGS_COLS + LOCAL_KV_DIM :]
             qrg_use = qrg_s[:1] if pad_m1_to_8 else qrg_s
             k_use = k_raw[:1] if pad_m1_to_8 else k_raw
             v_use = v_raw[:1] if pad_m1_to_8 else v_raw
@@ -2093,15 +2137,25 @@ def _run_mini_tp4_decode_visits(
             assert ck_b_8_2d is not None and cv_b_8_2d is not None
             assert glb_k_st_8 is not None and glb_v_st_8 is not None
             assert glb_q_clip_8 is not None and glb_r_clip_8 is not None and tau_8_128 is not None
-            q, r, k_attn, v_attn, gk, gv, gks, gvs = mini_global_qkv_prep_q8_pallas(
-                qrg_s, k_wd, v_wd, ck_b_8_2d, cv_b_8_2d,
-                glb_k_st_8, glb_v_st_8, glb_q_clip_8, glb_r_clip_8, tau_8_128,
-                visit=visit, glob_idx=glob_idx,
-            )
+            if unstack_kv:
+                q, r, k_attn, v_attn, gk, gv, gkvsc_raw = mini_global_qkv_prep_q8_pallas(
+                    qrg_s, k_wd, v_wd, ck_b_8_2d, cv_b_8_2d,
+                    glb_k_st_8, glb_v_st_8, glb_q_clip_8, glb_r_clip_8, tau_8_128,
+                    visit=visit, glob_idx=glob_idx, return_raw_kv=True,
+                )
+                gks = gkvsc_raw
+                gvs = gkvsc_raw
+            else:
+                q, r, k_attn, v_attn, gk, gv, gks, gvs = mini_global_qkv_prep_q8_pallas(
+                    qrg_s, k_wd, v_wd, ck_b_8_2d, cv_b_8_2d,
+                    glb_k_st_8, glb_v_st_8, glb_q_clip_8, glb_r_clip_8, tau_8_128,
+                    visit=visit, glob_idx=glob_idx,
+                )
             gate = qrg_s[:, LOCAL_Q_DIM : 2 * LOCAL_Q_DIM]
             sink = qrg_s[:, 2 * LOCAL_Q_DIM + LOCAL_R_DIM : 2 * LOCAL_Q_DIM + LOCAL_R_DIM + Q_HEADS_PER_CHIP]
-            new_kc = k_wd[:, :LOCAL_KV_DIM]
-            new_vc = v_wd[:, :LOCAL_KV_DIM]
+            # Pass raw `k_wd`/`v_wd` (384 cols, offset 0) directly to `accepted_conv_pallas` (zero HBM slice!).
+            new_kc = k_wd
+            new_vc = v_wd
             y = global_paged_attention_concurrent_v4(
                 q, r, sink.reshape(bsz, q_len, Q_HEADS_PER_CHIP),
                 weights.global_attn.rel_proj_t[glob_idx],
@@ -2243,7 +2297,10 @@ def _run_mini_tp4_decode_visits(
     x, blocks, swa_40, glob_8, conv_48, taps_3 = (
         _run_48_visits_unrolled(
             x, blocks, _local_step, _global_step,
-            collect_taps=collect_taps, unstack_conv=unstack_conv, fuse_next_attn=fuse_b1_q8,
+            collect_taps=collect_taps,
+            unstack_conv=unstack_conv,
+            unstack_kv=unstack_kv,
+            fuse_next_attn=fuse_b1_q8,
         )
         if (eff_pallas and bsz <= 4)
         else _run_48_visits_scanned(x, blocks, _local_step, _global_step, collect_taps=collect_taps)
@@ -2280,30 +2337,46 @@ def _scatter_decode_state(
     """Scatter accepted `(B, Q)` KV + ShortConv state into TPU HBM pools; returns `(new_kv, phys_pages_2d, page_offs_2d)`."""
     bsz, q_len = int(q_positions.shape[0]), int(q_positions.shape[1])
     n_tok = bsz * q_len
-    swa_kr, swa_vr, swa_ks, swa_vs, swa_rp = update_swa_ring_v3(
-        kv.swa_k_ring, kv.swa_v_ring, kv.swa_k_sc, kv.swa_v_sc,
-        swa_40[0],
-        swa_40[1],
-        swa_40[2],
-        swa_40[3],
-        slot_ids, q_positions, accept_mask,
-        swa_ring_pos=kv.swa_ring_pos, use_pallas=use_pallas,
-    )
+    if isinstance(swa_40[0], tuple):
+        swa_kr, swa_vr, swa_ks, swa_vs, swa_rp = update_swa_ring_unstacked_b1_pallas(
+            kv.swa_k_ring, kv.swa_v_ring, kv.swa_k_sc, kv.swa_v_sc, kv.swa_ring_pos,
+            swa_40[0], swa_40[1], swa_40[2],
+            slot_ids, q_positions, accept_mask,
+        )
+    else:
+        swa_kr, swa_vr, swa_ks, swa_vs, swa_rp = update_swa_ring_v3(
+            kv.swa_k_ring, kv.swa_v_ring, kv.swa_k_sc, kv.swa_v_sc,
+            swa_40[0],
+            swa_40[1],
+            swa_40[2],
+            swa_40[3],
+            slot_ids, q_positions, accept_mask,
+            swa_ring_pos=kv.swa_ring_pos, use_pallas=use_pallas,
+        )
 
     log_pages = jnp.clip(q_positions // PAGE_SIZE, 0, block_tables.shape[1] - 1)
     b_iota = jnp.arange(bsz, dtype=jnp.int32)[:, None]
     phys_pages_2d = block_tables[b_iota, log_pages]
     page_offs_2d = q_positions % PAGE_SIZE
-    kp, vp, ks, vs = update_global_kv_pages_v3(
-        kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
-        glob_8[0], glob_8[1],
-        phys_pages_2d.reshape(n_tok),
-        page_offs_2d.reshape(n_tok),
-        accept_mask.reshape(n_tok),
-        k_new_sc=glob_8[2],
-        v_new_sc=glob_8[3],
-        use_pallas=use_pallas,
-    )
+    if isinstance(glob_8[0], tuple):
+        kp, vp, ks, vs = update_global_kv_pages_unstacked_b1_pallas(
+            kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
+            glob_8[0], glob_8[1], glob_8[2],
+            phys_pages_2d.reshape(n_tok),
+            page_offs_2d.reshape(n_tok),
+            accept_mask.reshape(n_tok),
+        )
+    else:
+        kp, vp, ks, vs = update_global_kv_pages_v3(
+            kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
+            glob_8[0], glob_8[1],
+            phys_pages_2d.reshape(n_tok),
+            page_offs_2d.reshape(n_tok),
+            accept_mask.reshape(n_tok),
+            k_new_sc=glob_8[2],
+            v_new_sc=glob_8[3],
+            use_pallas=use_pallas,
+        )
 
     def _pad4_b(lag: jax.Array) -> jax.Array:
         # accepted_conv_pallas emits the DMA-ready fourth row itself.
