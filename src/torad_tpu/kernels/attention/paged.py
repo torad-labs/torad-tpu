@@ -1354,6 +1354,7 @@ def global_paged_attention_concurrent_v4(
     v_new_is_fwht_rotated: bool = False,
     precomputed_hb_cs: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
     precomputed_rbw_pad_rev_T: jax.Array | None = None,
+    return_raw_out_hb: bool = False,
 ) -> jax.Array:
     """Orchestrates Stage 1 Shared-Prefix Far, XLA Pre-Merge, Stage 2 Fused Private+Near, and Gate."""
     del num_splits  # Superseded by Megacore-balanced single-pass Pallas schedule (`num_splits = 1`)
@@ -1509,6 +1510,8 @@ def global_paged_attention_concurrent_v4(
         int8_qk=eff_int8_qk)
     if v_is_fwht_rotated:
         out_hb = fwht_rotate_128(out_hb, dtype=jnp.bfloat16)
+    if return_raw_out_hb:
+        return out_hb
     return _output_hb(out_hb, q_len, g_ratio, gate)
 
 __all__ = [

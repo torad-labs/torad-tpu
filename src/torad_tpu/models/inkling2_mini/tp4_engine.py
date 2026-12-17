@@ -36,6 +36,7 @@ from jax.sharding import PartitionSpec as P
 from torad_tpu.models.inkling2_mini.decode_fusion import (
     accepted_conv_pallas,
     controlled_norm_pallas,
+    mini_global_gate_wo_pallas,
     mini_global_qkv_prep_cs_q8_pallas,
     mini_global_qkv_prep_q8_pallas,
     post_conv_controlled_norm_q8_pallas,
@@ -2187,6 +2188,7 @@ def _run_mini_tp4_decode_visits(
             qkv_in, w_glb_qrg, w_glb_kwd, w_glb_vwd, layer_idx=glob_idx, use_pallas=use_pallas,
         )
 
+        glb_wo_partial = None
         if use_global_prep_cs:
             assert ck_b_8_2d is not None and cv_b_8_2d is not None
             assert glb_k_st_8 is not None and glb_v_st_8 is not None
@@ -2199,14 +2201,13 @@ def _run_mini_tp4_decode_visits(
             )
             gks = gkvsc_raw
             gvs = gkvsc_raw
-            gate = qrg_s[:, LOCAL_Q_DIM : 2 * LOCAL_Q_DIM]
             sink = qrg_s[:, 2 * LOCAL_Q_DIM + LOCAL_R_DIM : 2 * LOCAL_Q_DIM + LOCAL_R_DIM + Q_HEADS_PER_CHIP]
             # Pass raw `k_wd`/`v_wd` (384 cols, offset 0) directly to `accepted_conv_pallas` (zero HBM slice!).
             new_kc = k_wd
             new_vc = v_wd
             q_hb_dummy = hb_cs[0].reshape(1, q_len, Q_HEADS_PER_CHIP, HEAD_DIM)
             r_hb_dummy = hb_cs[1].reshape(1, q_len, Q_HEADS_PER_CHIP, D_REL)
-            y = global_paged_attention_concurrent_v4(
+            out_hb = global_paged_attention_concurrent_v4(
                 q_hb_dummy, r_hb_dummy, sink.reshape(bsz, q_len, Q_HEADS_PER_CHIP),
                 weights.global_attn.rel_proj_t[glob_idx],
                 kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
@@ -2214,10 +2215,13 @@ def _run_mini_tp4_decode_visits(
                 k_new=None, v_new=None, layer_idx=glob_visit_idx,
                 shared_prefix_pages=shared_prefix_pages,
                 use_pallas=use_pallas,
-                gate=gate.reshape(bsz, q_len, LOCAL_Q_DIM),
+                gate=None,
                 precomputed_hb_cs=hb_cs,
                 precomputed_rbw_pad_rev_T=glb_rbw_pad_rev_T_all[glob_idx],
-            ).reshape(n_tok, LOCAL_Q_DIM)
+                return_raw_out_hb=True,
+            )
+            glb_wo_partial = mini_global_gate_wo_pallas(out_hb, qrg_s, weights.global_attn.wo, glob_idx=glob_idx)
+            y = None
         elif use_global_prep_q8:
             assert ck_b_8_2d is not None and cv_b_8_2d is not None
             assert glb_k_st_8 is not None and glb_v_st_8 is not None
@@ -2317,7 +2321,11 @@ def _run_mini_tp4_decode_visits(
 
         if fuse_b1_q8:
             assert ca_b_8_2d is not None and router_b_8 is not None and valid_tok_8 is not None
-            attn_f32 = _wo_tp4(y, weights.global_attn.wo, glob_idx, use_pallas=use_pallas, return_f32=True)
+            if glb_wo_partial is not None:
+                attn_f32 = lax.psum(glb_wo_partial, axis_name="tp")
+            else:
+                assert y is not None
+                attn_f32 = _wo_tp4(y, weights.global_attn.wo, glob_idx, use_pallas=use_pallas, return_f32=True)
             if is_controlled:
                 residual, rows, new_ac, _ = post_conv_controlled_norm_q8_pallas(
                     cur_x, attn_f32, ca_b_8_2d, weights.attn_sconv_8,

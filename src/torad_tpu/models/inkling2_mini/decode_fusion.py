@@ -1056,6 +1056,135 @@ def mini_global_qkv_prep_cs_q8_pallas(
     return (q_hb, r_hb, acc_cs, m_cs, l_cs), kq_8, vq_8, kvsc_2h
 
 
+def _deinterleave3_24x128_to_8x128(
+    x24: jax.Array,
+    row_iota: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Invert `_interleave3_8x128_to_24x128`: extract 3 `(8, 128)` tiles `[g=0, 1, 2]` in VMEM."""
+    blks = (x24[0:8, :], x24[8:16, :], x24[16:24, :])
+    z = jnp.zeros((8, HEAD_DIM), dtype=x24.dtype)
+    outs = []
+    for g in range(3):
+        acc = z
+        for t in range(8):
+            idx = 3 * t + g
+            src = blks[idx // 8]
+            sh = (t - (idx % 8)) % 8
+            shifted = src if sh == 0 else pltpu.roll(src, sh, axis=0)
+            acc = jnp.where(row_iota == t, shifted, acc)
+        outs.append(acc)
+    return outs[0], outs[1], outs[2]
+
+
+def mini_global_gate_wo_pallas(
+    out_hb: jax.Array,   # (2, 1, 3 * Q, 128) f32 or bf16 (raw paged attn output)
+    qrg_s: jax.Array,    # (Q, 1664) bf16 (gate sits at cols [768:1536])
+    wo_all: jax.Array,   # (4, 768, 2304) bf16 (local TP shard of global W_o)
+    *,
+    glob_idx: jax.Array | int,
+) -> jax.Array:
+    """Dual-TC VMEM-fused Global `_output_hb` de-interleave + `sigmoid(gate)` + `W_o` + inter-TC sum.
+
+    Eliminates 16 HBM layout copies (`f32[2,1,1,24,128]` / `f32[1,8,2,3,128]`), 16 XLA gate/cast
+    fusions, and the standalone global `W_o` dense launch across all 8 global visits (`B=1, Q<=8`).
+    """
+    from torad_tpu.models.inkling2_mini.kernels_fast import _is_tpu_interpret_active
+
+    g_ratio = Q_HEADS_PER_CHIP // KV_HEADS_PER_CHIP  # 3
+    q_len = int(qrg_s.shape[0])
+    pad_q = 8 - q_len
+    if pad_q < 0:
+        raise ValueError(f"mini_global_gate_wo_pallas expects Q <= 8, got {q_len}")
+
+    out_in = (
+        jnp.pad(out_hb, ((0, 0), (0, 0), (0, pad_q * g_ratio), (0, 0)))
+        if pad_q > 0
+        else out_hb
+    )
+    qrg_in = jnp.pad(qrg_s.astype(jnp.bfloat16), ((0, pad_q), (0, 0))) if pad_q > 0 else qrg_s.astype(jnp.bfloat16)
+    g_arr = jnp.asarray([glob_idx], dtype=jnp.int32)
+    peer_core = 0 if _is_tpu_interpret_active() else 1
+
+    def _kfn(g_s, out_hb_ref, qrg_ref, wo_ref, out_hbm, wo_vmem, peer_vmem, dma_sem, bsem):
+        h = pl.program_id(0)
+        row_iota = lax.broadcasted_iota(jnp.int32, (8, HEAD_DIM), 0)
+        # Match `_output_hb` exact arithmetic: BF16 round BEFORE FP32 sigmoid(gate) multiply.
+        out_24_bf16 = out_hb_ref[0, 0].astype(jnp.bfloat16)
+        o0, o1, o2 = _deinterleave3_24x128_to_8x128(out_24_bf16, row_iota)
+        g_list = []
+        for g, og in enumerate((o0, o1, o2)):
+            gate_g = jnp.where(
+                h == 0,
+                qrg_ref[:, pl.ds(768 + g * HEAD_DIM, HEAD_DIM)],
+                qrg_ref[:, pl.ds(1152 + g * HEAD_DIM, HEAD_DIM)],
+            ).astype(jnp.float32)
+            g_list.append((og.astype(jnp.float32) * jax.nn.sigmoid(gate_g)).astype(jnp.bfloat16))
+
+        for c in range(D // 768):
+            c0 = c * 768
+            acc_c = lax.dot(
+                g_list[0], wo_ref[pl.ds(0, HEAD_DIM), pl.ds(c0, 768)],
+                precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32,
+            )
+            acc_c = acc_c + lax.dot(
+                g_list[1], wo_ref[pl.ds(HEAD_DIM, HEAD_DIM), pl.ds(c0, 768)],
+                precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32,
+            )
+            acc_c = acc_c + lax.dot(
+                g_list[2], wo_ref[pl.ds(2 * HEAD_DIM, HEAD_DIM), pl.ds(c0, 768)],
+                precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32,
+            )
+            wo_vmem[:, pl.ds(c0, 768)] = acc_c
+
+        @pl.when(h == jnp.int32(0))
+        def _h0_write():
+            w = pltpu.make_async_copy(wo_vmem, out_hbm, dma_sem)
+            w.start()
+            w.wait()
+            pl.semaphore_signal(bsem, 1, core_index=peer_core)
+
+        @pl.when(h == jnp.int32(1))
+        def _h1_reduce():
+            pl.semaphore_wait(bsem, 1)
+            r = pltpu.make_async_copy(out_hbm, peer_vmem, dma_sem)
+            r.start()
+            r.wait()
+            wo_vmem[...] = wo_vmem[...] + peer_vmem[...]
+            w = pltpu.make_async_copy(wo_vmem, out_hbm, dma_sem)
+            w.start()
+            w.wait()
+
+    local_q_dim = Q_HEADS_PER_CHIP * HEAD_DIM
+    out8 = pl.pallas_call(
+        _kfn,
+        name="mini_global_gate_wo",
+        out_shape=jax.ShapeDtypeStruct((8, D), jnp.float32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(KV_HEADS_PER_CHIP,),
+            in_specs=[
+                pl.BlockSpec((1, 1, g_ratio * 8, HEAD_DIM), lambda h, g: (h, 0, 0, 0)),
+                pl.BlockSpec((8, 1664), lambda h, g: (0, 0)),
+                pl.BlockSpec((None, g_ratio * HEAD_DIM, D), lambda h, g: (g[0], h, 0)),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=[
+                pltpu.VMEM((8, D), jnp.float32),
+                pltpu.VMEM((8, D), jnp.float32),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.REGULAR,
+            ],
+        ),
+        compiler_params=_mosaic_cparams(("parallel",)),
+        cost_estimate=pl.CostEstimate(
+            flops=2 * 8 * local_q_dim * D,
+            transcendentals=8 * local_q_dim,
+            bytes_accessed=local_q_dim * D * 2 + 8 * (1664 + local_q_dim * 2) * 2,
+        ),
+    )(g_arr, out_in, qrg_in, wo_all.astype(jnp.bfloat16))
+    return out8[:q_len] if pad_q > 0 else out8
+
+
 def accepted_conv_pallas(
     past: jax.Array,
     new: tuple[jax.Array, ...],

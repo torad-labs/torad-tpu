@@ -866,5 +866,19 @@ def test_global_qkv_dense_and_prep_cs_paged_attention_parity():
             np.testing.assert_array_equal(np.asarray(g_vp), np.asarray(r_vp))
             np.testing.assert_array_equal(np.asarray(g_ks, np.float32), np.asarray(r_ks, np.float32))
             np.testing.assert_array_equal(np.asarray(g_vs, np.float32), np.asarray(r_vs, np.float32))
+
+            # 4. Fused Dual-TC Global `_output_hb` + sigmoid(gate) + W_o + inter-TC sum
+            from torad_tpu.kernels.attention.paged import _output_hb
+            from torad_tpu.models.inkling2_mini.decode_fusion import mini_global_gate_wo_pallas
+
+            wo_glb = jnp.asarray((rng.standard_normal((2, 768, D)) * 0.05).astype(bfloat16))
+            for q_len in (5, 8):
+                out_hb = jnp.asarray((rng.standard_normal((2, 1, q_len * 3, 128)) * 0.5).astype(np.float32))
+                qrg_s = jnp.asarray((rng.standard_normal((q_len, 1664)) * 0.5).astype(bfloat16))
+                gate = qrg_s[:, 768:1536].reshape(1, q_len, 768)
+                y_ref = _output_hb(out_hb, q_len, 3, gate).reshape(q_len, 768)
+                wo_ref = bf16_dense_pallas_v3(y_ref, wo_glb, layer_idx=1, out_dtype=jnp.float32, use_pallas=False)
+                wo_got = mini_global_gate_wo_pallas(out_hb, qrg_s, wo_glb, glob_idx=1)
+                np.testing.assert_allclose(np.asarray(wo_got), np.asarray(wo_ref), atol=1e-2, rtol=1e-2)
     finally:
         pltpu.reset_tpu_interpret_mode_state()
