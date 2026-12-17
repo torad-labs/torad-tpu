@@ -36,6 +36,7 @@ from jax.sharding import PartitionSpec as P
 from torad_tpu.models.inkling2_mini.decode_fusion import (
     accepted_conv_pallas,
     controlled_norm_pallas,
+    mini_global_qkv_prep_cs_q8_pallas,
     mini_global_qkv_prep_q8_pallas,
     post_conv_controlled_norm_q8_pallas,
     post_conv_norm_q8_pallas,
@@ -57,6 +58,7 @@ from torad_tpu.models.inkling2_mini.kernels_fast import (
     bf16_dense_pallas_v3,
     mini_ctrl_mlp_norm_pallas,
     mini_ctrl_qkv_norm_pallas,
+    mini_global_qkv_dense_pallas,
     mini_router_pallas,
     mini_swa_fused_m1_pallas,
     mini_swa_fused_q8_pallas,
@@ -1556,6 +1558,7 @@ def _run_mini_tp4_decode_visits(
     use_pallas: bool | None = None,
     collect_taps: bool = False,
     defer_conv: bool = False,
+    consecutive_q_pos: bool = False,
 ):
     """Run embed + all 48 visits for decode/verify without scattering state.
 
@@ -1664,6 +1667,17 @@ def _run_mini_tp4_decode_visits(
         if use_fused_router_moe
         else None
     )
+    nvfp4_recip_all = (
+        jnp.stack(
+            [
+                jnp.float32(1.0) / (jnp.float32(1536.0) * weights.nvfp4.w13_denom.astype(jnp.float32)),
+                jnp.float32(1.0) / (jnp.float32(1536.0) * weights.nvfp4.w2_denom.astype(jnp.float32)),
+            ],
+            axis=-1,
+        )
+        if use_fused_router_moe
+        else None
+    )
     ck_b_8_2d = ck_b_8[:, 0] if (fuse_b1_q8 and ck_b_8 is not None) else None
     cv_b_8_2d = cv_b_8[:, 0] if (fuse_b1_q8 and cv_b_8 is not None) else None
     ca_b_8_2d = ca_b_8[:, 0] if (fuse_b1_q8 and ca_b_8 is not None) else None
@@ -1679,7 +1693,9 @@ def _run_mini_tp4_decode_visits(
     glb_attn_queries_4d = weights.global_attn_queries[:, :, None, :] if fuse_b1_q8 else None
     glb_attn_norm_f32_4d = global_qkv_norms_all.astype(jnp.float32)[:, :, None, :] if fuse_b1_q8 else None
     use_global_prep_q8 = fuse_b1_q8 and (kv_dtype == jnp.int8)
+    use_global_prep_cs = use_global_prep_q8 and unstack_kv and consecutive_q_pos
     glb_k_st_8 = glb_v_st_8 = glb_q_clip_8 = glb_r_clip_8 = tau_8_128 = None
+    glb_rbw8_all = glb_rbw_pad_rev_T_all = None
     if use_global_prep_q8:
         glb_k_st_8 = jnp.pad(weights.global_attn.k_static_w.astype(jnp.float32), ((0, 0), (0, 4), (0, 0)))
         glb_v_st_8 = jnp.pad(weights.global_attn.v_static_w.astype(jnp.float32), ((0, 0), (0, 4), (0, 0)))
@@ -1693,6 +1709,15 @@ def _run_mini_tp4_decode_visits(
         )
         tau_col = jnp.pad(tau_global[:, 0, :], ((0, 8 - n_tok), (0, 0))) if n_tok < 8 else tau_global[:, 0, :]
         tau_8_128 = jnp.broadcast_to(tau_col, (8, HEAD_DIM))
+        if use_global_prep_cs:
+            glb_rbw8_all = jnp.pad(
+                weights.global_attn.rel_proj_t[:, :8, :].astype(jnp.bfloat16),
+                ((0, 0), (0, 0), (0, HEAD_DIM - D_REL)),
+            )
+            glb_rbw_pad_rev_T_all = jnp.pad(
+                weights.global_attn.rel_proj_t.astype(jnp.bfloat16)[:, ::-1, :].swapaxes(1, 2),
+                ((0, 0), (0, 0), (2048, 4096)),
+            )
 
     def _finish_mlp_b1_q8(residual_2d, ffn_f32, cur_blocks, visit, phys_layer, next_attn_spec):
         assert cm_b_8_2d is not None
@@ -2051,7 +2076,9 @@ def _run_mini_tp4_decode_visits(
                 weights.nvfp4 if is_nvfp4 else weights.mxfp8,
                 router_layer_idx=phys_layer, moe_layer_idx=moe_layer,
                 is_nvfp4=is_nvfp4, chip_rank=chip_rank, n_tok=n_tok,
-                axis_name="tp", return_padded8=False, return_f32=True, use_pallas=use_pallas,
+                axis_name="tp", return_padded8=False, return_f32=True,
+                recip_pair=(nvfp4_recip_all[moe_layer] if (is_nvfp4 and nvfp4_recip_all is not None) else None),
+                use_pallas=use_pallas,
             )
             next_x, next_qkv_in, new_mc = _finish_mlp_b1_q8(
                 residual, ffn_f32, next_blocks, visit, phys_layer, next_attn_spec,
@@ -2077,7 +2104,9 @@ def _run_mini_tp4_decode_visits(
                 weights.nvfp4 if is_nvfp4 else weights.mxfp8,
                 router_layer_idx=phys_layer, moe_layer_idx=moe_layer,
                 is_nvfp4=is_nvfp4, chip_rank=chip_rank, n_tok=n_tok,
-                axis_name="tp", return_padded8=pad_m1_to_8, return_f32=False, use_pallas=use_pallas,
+                axis_name="tp", return_padded8=pad_m1_to_8, return_f32=False,
+                recip_pair=(nvfp4_recip_all[moe_layer] if (is_nvfp4 and nvfp4_recip_all is not None) else None),
+                use_pallas=use_pallas,
             )
         else:
             ids, rw = mini_router_pallas(
@@ -2109,7 +2138,7 @@ def _run_mini_tp4_decode_visits(
         after = (phys_block + 1) if isinstance(phys_block, int) else (phys_block + jnp.int32(1))
         mlp_message = None
         if precomputed_qkv_in is not None:
-            q_in, k_in, v_in = precomputed_qkv_in[0], precomputed_qkv_in[1], precomputed_qkv_in[2]
+            qkv_in = precomputed_qkv_in
         else:
             qkv_norms = global_qkv_norms_all[glob_idx]
             if is_controlled:
@@ -2117,7 +2146,6 @@ def _run_mini_tp4_decode_visits(
                     cur_blocks, cur_x, bank, weights.global_attn_queries[glob_idx],
                     qkv_norms, phys_layer, after,
                 )
-                q_in, k_in, v_in = qkv_in[0], qkv_in[1], qkv_in[2]
             else:
                 qkv_in = attn_res_mix_norm_v3(
                     cur_blocks, after, cur_x,
@@ -2127,13 +2155,43 @@ def _run_mini_tp4_decode_visits(
                     squeeze_single=False,
                     use_pallas=use_ar_pallas,
                 )
-                q_in, k_in, v_in = qkv_in[0], qkv_in[1], qkv_in[2]
 
-        qrg_s = bf16_dense_pallas_v3(q_in, w_glb_qrg, layer_idx=glob_idx, out_dtype=jnp.bfloat16, use_pallas=use_pallas)
-        k_wd = bf16_dense_pallas_v3(k_in, w_glb_kwd, layer_idx=glob_idx, out_dtype=jnp.bfloat16, use_pallas=use_pallas)
-        v_wd = bf16_dense_pallas_v3(v_in, w_glb_vwd, layer_idx=glob_idx, out_dtype=jnp.bfloat16, use_pallas=use_pallas)
+        qrg_s, k_wd, v_wd = mini_global_qkv_dense_pallas(
+            qkv_in, w_glb_qrg, w_glb_kwd, w_glb_vwd, layer_idx=glob_idx, use_pallas=use_pallas,
+        )
 
-        if use_global_prep_q8:
+        if use_global_prep_cs:
+            assert ck_b_8_2d is not None and cv_b_8_2d is not None
+            assert glb_k_st_8 is not None and glb_v_st_8 is not None
+            assert glb_q_clip_8 is not None and glb_r_clip_8 is not None and tau_8_128 is not None
+            assert glb_rbw8_all is not None and glb_rbw_pad_rev_T_all is not None
+            hb_cs, gk, gv, gkvsc_raw = mini_global_qkv_prep_cs_q8_pallas(
+                qrg_s, k_wd, v_wd, ck_b_8_2d, cv_b_8_2d,
+                glb_k_st_8, glb_v_st_8, glb_q_clip_8, glb_r_clip_8, tau_8_128, glb_rbw8_all,
+                visit=visit, glob_idx=glob_idx,
+            )
+            gks = gkvsc_raw
+            gvs = gkvsc_raw
+            gate = qrg_s[:, LOCAL_Q_DIM : 2 * LOCAL_Q_DIM]
+            sink = qrg_s[:, 2 * LOCAL_Q_DIM + LOCAL_R_DIM : 2 * LOCAL_Q_DIM + LOCAL_R_DIM + Q_HEADS_PER_CHIP]
+            # Pass raw `k_wd`/`v_wd` (384 cols, offset 0) directly to `accepted_conv_pallas` (zero HBM slice!).
+            new_kc = k_wd
+            new_vc = v_wd
+            q_hb_dummy = hb_cs[0].reshape(1, q_len, Q_HEADS_PER_CHIP, HEAD_DIM)
+            r_hb_dummy = hb_cs[1].reshape(1, q_len, Q_HEADS_PER_CHIP, D_REL)
+            y = global_paged_attention_concurrent_v4(
+                q_hb_dummy, r_hb_dummy, sink.reshape(bsz, q_len, Q_HEADS_PER_CHIP),
+                weights.global_attn.rel_proj_t[glob_idx],
+                kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
+                block_tables, q_positions, seq_lens,
+                k_new=None, v_new=None, layer_idx=glob_visit_idx,
+                shared_prefix_pages=shared_prefix_pages,
+                use_pallas=use_pallas,
+                gate=gate.reshape(bsz, q_len, LOCAL_Q_DIM),
+                precomputed_hb_cs=hb_cs,
+                precomputed_rbw_pad_rev_T=glb_rbw_pad_rev_T_all[glob_idx],
+            ).reshape(n_tok, LOCAL_Q_DIM)
+        elif use_global_prep_q8:
             assert ck_b_8_2d is not None and cv_b_8_2d is not None
             assert glb_k_st_8 is not None and glb_v_st_8 is not None
             assert glb_q_clip_8 is not None and glb_r_clip_8 is not None and tau_8_128 is not None
@@ -2254,7 +2312,9 @@ def _run_mini_tp4_decode_visits(
                 weights.nvfp4 if is_nvfp4 else weights.mxfp8,
                 router_layer_idx=phys_layer, moe_layer_idx=moe_layer,
                 is_nvfp4=is_nvfp4, chip_rank=chip_rank, n_tok=n_tok,
-                axis_name="tp", return_padded8=False, return_f32=True, use_pallas=use_pallas,
+                axis_name="tp", return_padded8=False, return_f32=True,
+                recip_pair=(nvfp4_recip_all[moe_layer] if (is_nvfp4 and nvfp4_recip_all is not None) else None),
+                use_pallas=use_pallas,
             )
             next_x, next_qkv_in, new_mc = _finish_mlp_b1_q8(
                 residual, ffn_f32, cur_blocks, visit, phys_layer, next_attn_spec,
@@ -2272,7 +2332,9 @@ def _run_mini_tp4_decode_visits(
                 weights.nvfp4 if is_nvfp4 else weights.mxfp8,
                 router_layer_idx=phys_layer, moe_layer_idx=moe_layer,
                 is_nvfp4=is_nvfp4, chip_rank=chip_rank, n_tok=n_tok,
-                axis_name="tp", return_padded8=pad_m1_to_8, return_f32=False, use_pallas=use_pallas,
+                axis_name="tp", return_padded8=pad_m1_to_8, return_f32=False,
+                recip_pair=(nvfp4_recip_all[moe_layer] if (is_nvfp4 and nvfp4_recip_all is not None) else None),
+                use_pallas=use_pallas,
             )
         else:
             ids, rw = mini_router_pallas(
@@ -2573,6 +2635,7 @@ def _mini_tp4_dspark_step_body(
         use_pallas=use_pallas,
         collect_taps=True,
         defer_conv=True,
+        consecutive_q_pos=True,
     )
     assert taps_3 is not None
 

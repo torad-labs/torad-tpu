@@ -1352,6 +1352,8 @@ def global_paged_attention_concurrent_v4(
     v_means_rot: jax.Array | None = None,
     v_is_fwht_rotated: bool = False,
     v_new_is_fwht_rotated: bool = False,
+    precomputed_hb_cs: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
+    precomputed_rbw_pad_rev_T: jax.Array | None = None,
 ) -> jax.Array:
     """Orchestrates Stage 1 Shared-Prefix Far, XLA Pre-Merge, Stage 2 Fused Private+Near, and Gate."""
     del num_splits  # Superseded by Megacore-balanced single-pass Pallas schedule (`num_splits = 1`)
@@ -1424,12 +1426,6 @@ def global_paged_attention_concurrent_v4(
             v_is_fwht_rotated=bool(v_is_fwht_rotated),
             v_new_is_fwht_rotated=bool(v_new_is_fwht_rotated))
 
-    # Only entry Q transpose. Stage 1 stacks B*Q*g rows with a reshape; Stage 2
-    # just groups B. r_hb retains Q and g separately to form the 8x16 diagonal.
-    q_hb = (q.astype(jnp.bfloat16).reshape(bsz, q_len, h_kv, g_ratio, head_dim)
-            .transpose(2, 0, 1, 3, 4).reshape(h_kv, bsz, q_grp, head_dim))
-    r_hb = (r.astype(jnp.bfloat16).reshape(bsz, q_len, h_kv, g_ratio, D_REL)
-            .transpose(2, 0, 1, 3, 4))  # (H,B,Q,g,16) bf16
     q_positions = q_positions.astype(jnp.int32)
     q_min = jnp.min(q_positions, axis=1)  # (B,) i32
     num_far_pages = global_num_far_pages_v3(q_min, page_size=page_size)
@@ -1442,40 +1438,55 @@ def global_paged_attention_concurrent_v4(
 
     eff_int8_qk = bool(use_int8_qk) and (k_pages_5d.dtype in (jnp.int8, jnp.int4))
 
-    # Independent XLA branch: the current-step PV must not depend on shared m.
-    acc_cs, m_cs, l_cs = _current_and_sink(q_hb, r_hb, sinks, rel_bias_w, q_positions,
-                                            k_new, v_new, scale_log2)
-    if v_is_fwht_rotated and not v_new_is_fwht_rotated:
-        acc_cs = fwht_rotate_128(acc_cs, dtype=jnp.float32)
     use_shared_prefix = (bsz >= 2 and not
                          (isinstance(shared_prefix_pages, int) and shared_prefix_pages <= 0))
-    if use_shared_prefix:
-        min_positive = jnp.min(jnp.where(has_far, far_count, far_max_pages))
-        n_shared = jnp.where(jnp.any(has_far),
-                             jnp.clip(jnp.asarray(shared_prefix_pages, jnp.int32), 0, min_positive), 0)
-        shared_bt = far_bt_clamped[jnp.argmax(has_far)]  # First row WITH Far, not necessarily row 0
-        est_sh = (int(shared_prefix_pages) if isinstance(shared_prefix_pages, int)
-                  else min(128, far_max_pages))
-        # Stage 1 amortizes K->bf16 unpack across all B*Q*g stacked rows so BF16 MXU is faster (3.20 vs 4.15ms).
-        acc_sh, m_sh, l_sh = _shared_prefix_far_pallas(
-            q_hb, pools, shared_bt, n_shared, layer_i, scale_log2=scale_log2, est_pages=max(1, est_sh))
-        active = has_far[None, :, None, None]  # (1,B,1,1) bool
-        m_sh = jnp.where(active, m_sh, NEG_INF)
-        m_init_log2 = jnp.maximum(m_sh, m_cs[..., None])
-        ws, wc = jnp.exp2(m_sh - m_init_log2), jnp.exp2(m_cs[..., None] - m_init_log2)
-        acc_init = jnp.where(active, acc_sh, 0.0) * ws + acc_cs * wc
-        l_init = jnp.where(active, l_sh, 0.0) * ws + l_cs[..., None] * wc
-    else:
+    if precomputed_hb_cs is not None and (not use_shared_prefix) and (not v_is_fwht_rotated):
+        q_hb, r_hb, acc_init, m_init_log2, l_init = precomputed_hb_cs
         n_shared = jnp.int32(0)
-        acc_init = acc_cs
-        m_init_log2 = jnp.broadcast_to(m_cs[..., None], acc_cs.shape)
-        l_init = jnp.broadcast_to(l_cs[..., None], acc_cs.shape)
+    else:
+        # Only entry Q transpose. Stage 1 stacks B*Q*g rows with a reshape; Stage 2
+        # just groups B. r_hb retains Q and g separately to form the 8x16 diagonal.
+        q_hb = (q.astype(jnp.bfloat16).reshape(bsz, q_len, h_kv, g_ratio, head_dim)
+                .transpose(2, 0, 1, 3, 4).reshape(h_kv, bsz, q_grp, head_dim))
+        r_hb = (r.astype(jnp.bfloat16).reshape(bsz, q_len, h_kv, g_ratio, D_REL)
+                .transpose(2, 0, 1, 3, 4))  # (H,B,Q,g,16) bf16
+
+        # Independent XLA branch: the current-step PV must not depend on shared m.
+        acc_cs, m_cs, l_cs = _current_and_sink(q_hb, r_hb, sinks, rel_bias_w, q_positions,
+                                                k_new, v_new, scale_log2)
+        if v_is_fwht_rotated and not v_new_is_fwht_rotated:
+            acc_cs = fwht_rotate_128(acc_cs, dtype=jnp.float32)
+        if use_shared_prefix:
+            min_positive = jnp.min(jnp.where(has_far, far_count, far_max_pages))
+            n_shared = jnp.where(jnp.any(has_far),
+                                 jnp.clip(jnp.asarray(shared_prefix_pages, jnp.int32), 0, min_positive), 0)
+            shared_bt = far_bt_clamped[jnp.argmax(has_far)]  # First row WITH Far, not necessarily row 0
+            est_sh = (int(shared_prefix_pages) if isinstance(shared_prefix_pages, int)
+                      else min(128, far_max_pages))
+            # Stage 1 amortizes K->bf16 unpack across all B*Q*g stacked rows so BF16 MXU is faster (3.20 vs 4.15ms).
+            acc_sh, m_sh, l_sh = _shared_prefix_far_pallas(
+                q_hb, pools, shared_bt, n_shared, layer_i, scale_log2=scale_log2, est_pages=max(1, est_sh))
+            active = has_far[None, :, None, None]  # (1,B,1,1) bool
+            m_sh = jnp.where(active, m_sh, NEG_INF)
+            m_init_log2 = jnp.maximum(m_sh, m_cs[..., None])
+            ws, wc = jnp.exp2(m_sh - m_init_log2), jnp.exp2(m_cs[..., None] - m_init_log2)
+            acc_init = jnp.where(active, acc_sh, 0.0) * ws + acc_cs * wc
+            l_init = jnp.where(active, l_sh, 0.0) * ws + l_cs[..., None] * wc
+        else:
+            n_shared = jnp.int32(0)
+            acc_init = acc_cs
+            m_init_log2 = jnp.broadcast_to(m_cs[..., None], acc_cs.shape)
+            l_init = jnp.broadcast_to(l_cs[..., None], acc_cs.shape)
     # All three init tensors are now (H,B,Q*g,128) fp32, Memory: HBM.
 
     page_start = jnp.where(has_far, n_shared, 0)  # (B,) i32
     priv_nfar = jnp.clip(far_count - page_start, 0, far_max_pages - page_start)
     near_start = num_far_pages * page_size  # Absolute key position of p0, not a physical ID
-    prior = (q_min if k_new is not None and v_new is not None else seq_lens).astype(jnp.int32)
+    prior = (
+        q_min
+        if (precomputed_hb_cs is not None or (k_new is not None and v_new is not None))
+        else seq_lens
+    ).astype(jnp.int32)
     qp_lim = jnp.minimum(prior[:, None], jnp.repeat(q_positions, g_ratio, axis=1) + 1)
     near_end = jnp.minimum(prior, jnp.max(q_positions, axis=1) + 1)
     n_chunks = jnp.clip((near_end - near_start + _NEAR_SUB_PAGE_CHUNK - 1) // _NEAR_SUB_PAGE_CHUNK, 0, 8)
@@ -1487,7 +1498,11 @@ def global_paged_attention_concurrent_v4(
     near_p1 = jnp.clip(block_tables[rows, p1_col].astype(jnp.int32), 0, num_phys - 1)
     seq_meta = jnp.stack((priv_nfar, near_p0, near_p1, near_start, prior, n_chunks,
                           jnp.broadcast_to(layer_i, (bsz,)), page_start), axis=1)  # (B,8) i32
-    rbw_pad_rev_T = jnp.pad(rel_bias_w.astype(jnp.bfloat16)[::-1].T, ((0, 0), (2048, 4096)))
+    rbw_pad_rev_T = (
+        precomputed_rbw_pad_rev_T
+        if precomputed_rbw_pad_rev_T is not None
+        else jnp.pad(rel_bias_w.astype(jnp.bfloat16)[::-1].T, ((0, 0), (2048, 4096)))
+    )
     out_hb = _fused_priv_far_and_near_pallas(
         q_hb, acc_init, m_init_log2, l_init, r_hb, rbw_pad_rev_T, qp_lim,
         q_positions, far_bt_clamped, seq_meta, pools, scale_log2=scale_log2,

@@ -740,3 +740,131 @@ def test_unstacked_kv_and_conv_col_offset_scatter_bit_exact():
                 np.testing.assert_array_equal(np.asarray(got_c, np.float32), np.asarray(ref_c, np.float32))
     finally:
         pltpu.reset_tpu_interpret_mode_state()
+
+
+def test_global_qkv_dense_and_prep_cs_paged_attention_parity():
+    import math
+
+    from torad_tpu.kernels.attention.paged import (
+        _current_and_sink,
+        global_paged_attention_concurrent_v4,
+    )
+    from torad_tpu.kernels.primitives.router import update_global_kv_pages_v3
+    from torad_tpu.models.inkling2_mini.decode_fusion import (
+        mini_global_qkv_prep_cs_q8_pallas,
+        mini_global_qkv_prep_q8_pallas,
+        update_global_kv_pages_unstacked_b1_pallas,
+    )
+    from torad_tpu.models.inkling2_mini.kernels_fast import (
+        LOG2E,
+        bf16_dense_pallas_v3,
+        mini_global_qkv_dense_pallas,
+    )
+
+    rng = np.random.default_rng(909)
+    try:
+        with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True, out_of_bounds_reads="raise")):
+            # 1. Fused 3-in-1 Global QKV dense (qrg_s + k_wd + v_wd)
+            wq = jnp.asarray((rng.standard_normal((2, D, 1664)) * 0.05).astype(bfloat16))
+            wk = jnp.asarray((rng.standard_normal((2, D, 384)) * 0.05).astype(bfloat16))
+            wv = jnp.asarray((rng.standard_normal((2, D, 384)) * 0.05).astype(bfloat16))
+            for m in (1, 5, 8, 16):
+                qkv_in = jnp.asarray((rng.standard_normal((3, m, D)) * 0.5).astype(bfloat16))
+                rq = bf16_dense_pallas_v3(qkv_in[0], wq, layer_idx=1, out_dtype=jnp.bfloat16, use_pallas=False)
+                rk = bf16_dense_pallas_v3(qkv_in[1], wk, layer_idx=1, out_dtype=jnp.bfloat16, use_pallas=False)
+                rv = bf16_dense_pallas_v3(qkv_in[2], wv, layer_idx=1, out_dtype=jnp.bfloat16, use_pallas=False)
+                gq, gk, gv = mini_global_qkv_dense_pallas(qkv_in, wq, wk, wv, layer_idx=1, use_pallas=True)
+                np.testing.assert_allclose(np.asarray(gq, np.float32), np.asarray(rq, np.float32), atol=1e-2, rtol=1e-2)
+                np.testing.assert_allclose(np.asarray(gk, np.float32), np.asarray(rk, np.float32), atol=1e-2, rtol=1e-2)
+                np.testing.assert_allclose(np.asarray(gv, np.float32), np.asarray(rv, np.float32), atol=1e-2, rtol=1e-2)
+
+            # 2. Fused Dual-TC Global QKV prep + _current_and_sink + paged attention v4
+            kp = jnp.asarray(rng.integers(-60, 60, size=(2, 4, 2, 1024, 128), dtype=np.int8))
+            vp = jnp.asarray(rng.integers(-60, 60, size=(2, 4, 2, 1024, 128), dtype=np.int8))
+            ksc = jnp.asarray((np.abs(rng.standard_normal((2, 4, 2, 8, 128))) * 0.02 + 0.005).astype(bfloat16))
+            vsc = jnp.asarray((np.abs(rng.standard_normal((2, 4, 2, 8, 128))) * 0.02 + 0.005).astype(bfloat16))
+            bt = jnp.asarray([[2, 0, 3, 1]], dtype=jnp.int32)
+            rbw = jnp.asarray((rng.standard_normal((2, 1024, 16)) * 0.1).astype(bfloat16))
+            rbw8 = jnp.pad(rbw[:, :8, :], ((0, 0), (0, 0), (0, 112)))
+            rbw_pad_rev_t = jnp.pad(rbw[1].astype(jnp.bfloat16)[::-1].T, ((0, 0), (2048, 4096)))
+
+            for q_len in (5, 8):
+                qrg_s = jnp.asarray((rng.standard_normal((q_len, 1664)) * 0.4).astype(bfloat16))
+                k_wd = jnp.asarray((rng.standard_normal((q_len, 384)) * 0.4).astype(bfloat16))
+                v_wd = jnp.asarray((rng.standard_normal((q_len, 384)) * 0.4).astype(bfloat16))
+                past_k_8 = jnp.asarray((rng.standard_normal((4, 8, 256)) * 0.4).astype(bfloat16))
+                past_v_8 = jnp.asarray((rng.standard_normal((4, 8, 256)) * 0.4).astype(bfloat16))
+                k_st_8 = jnp.asarray((rng.standard_normal((2, 8, 256)) * 0.2).astype(np.float32))
+                v_st_8 = jnp.asarray((rng.standard_normal((2, 8, 256)) * 0.2).astype(np.float32))
+                qc_8 = jnp.asarray((np.abs(rng.standard_normal((2, 8, 128))) + 0.5).astype(np.float32))
+                rc_8 = jnp.asarray((np.abs(rng.standard_normal((2, 8, 128))) + 0.5).astype(np.float32))
+                tau_col = jnp.asarray((1.0 + 0.1 * np.arange(8, dtype=np.float32))[:, None])
+                tau_8 = jnp.broadcast_to(tau_col, (8, 128))
+                q_pos = jnp.arange(1500, 1500 + q_len, dtype=jnp.int32)[None, :]
+                seq_lens = jnp.asarray([1500], dtype=jnp.int32)
+
+                q_r, r_r, ka_r, va_r, gk_r, gv_r, gks_r, gvs_r = mini_global_qkv_prep_q8_pallas(
+                    qrg_s, k_wd, v_wd, past_k_8, past_v_8, k_st_8, v_st_8, qc_8, rc_8, tau_8, visit=2, glob_idx=1,
+                )
+                gate = qrg_s[:, 768:1536].reshape(1, q_len, 768)
+                sink = qrg_s[:, 1536 + 96 : 1536 + 102].reshape(1, q_len, 6)
+                q_hb_r = q_r.reshape(1, q_len, 2, 3, 128).transpose(2, 0, 1, 3, 4).reshape(2, 1, q_len * 3, 128)
+                r_hb_r = r_r.reshape(1, q_len, 2, 3, 16).transpose(2, 0, 1, 3, 4)
+                acc_r, m_r, l_r = _current_and_sink(
+                    q_hb_r, r_hb_r, sink, rbw[1], q_pos, ka_r, va_r, float((1.0 / math.sqrt(128.0)) * LOG2E),
+                )
+
+                precomp, kq_8, vq_8, kvsc_2h = mini_global_qkv_prep_cs_q8_pallas(
+                    qrg_s, k_wd, v_wd, past_k_8, past_v_8, k_st_8, v_st_8, qc_8, rc_8, tau_8, rbw8, visit=2, glob_idx=1,
+                )
+                q_hb_g, r_hb_g, acc_g, m_g, l_g = precomp
+                np.testing.assert_array_equal(np.asarray(q_hb_g, np.float32), np.asarray(q_hb_r, np.float32))
+                np.testing.assert_array_equal(np.asarray(r_hb_g, np.float32), np.asarray(r_hb_r, np.float32))
+                np.testing.assert_allclose(np.asarray(acc_g), np.asarray(acc_r), atol=5e-3, rtol=5e-3)
+                np.testing.assert_allclose(np.asarray(m_g[:, :, :, 0]), np.asarray(m_r), atol=5e-3, rtol=5e-3)
+                np.testing.assert_allclose(np.asarray(l_g[:, :, :, 0]), np.asarray(l_r), atol=5e-3, rtol=5e-3)
+                np.testing.assert_array_equal(np.asarray(kq_8[:q_len].reshape(q_len, 2, 128)), np.asarray(gk_r))
+                np.testing.assert_array_equal(np.asarray(vq_8[:q_len].reshape(q_len, 2, 128)), np.asarray(gv_r))
+                np.testing.assert_array_equal(np.asarray(kvsc_2h[:, :q_len, 0].T, np.float32), np.asarray(gks_r, np.float32))
+                np.testing.assert_array_equal(np.asarray(kvsc_2h[:, :q_len, 1].T, np.float32), np.asarray(gvs_r, np.float32))
+
+                y_ref = global_paged_attention_concurrent_v4(
+                    q_r, r_r, sink, rbw[1],
+                    kp, vp, ksc, vsc, bt, q_pos, seq_lens,
+                    k_new=ka_r, v_new=va_r, layer_idx=1, gate=gate, shared_prefix_pages=0,
+                    use_pallas=True,
+                )
+                y_got = global_paged_attention_concurrent_v4(
+                    q_r, r_r, sink, rbw[1],
+                    kp, vp, ksc, vsc, bt, q_pos, seq_lens,
+                    layer_idx=1, gate=gate, shared_prefix_pages=0,
+                    use_pallas=True,
+                    precomputed_hb_cs=precomp, precomputed_rbw_pad_rev_T=rbw_pad_rev_t,
+                )
+                np.testing.assert_allclose(np.asarray(y_got, np.float32), np.asarray(y_ref, np.float32), atol=5e-3, rtol=5e-3)
+
+            # 3. 3D kvsc_2h scatter bit-exactness
+            gkq_t = tuple(jnp.asarray(rng.integers(-120, 120, size=(8, 256), dtype=np.int8)) for _ in range(2))
+            gvq_t = tuple(jnp.asarray(rng.integers(-120, 120, size=(8, 256), dtype=np.int8)) for _ in range(2))
+            gsc_t = tuple(jnp.asarray(rng.standard_normal((2, 8, 128)).astype(bfloat16)) for _ in range(2))
+            pp = jnp.array([1, 1, 1, 3, 3, 3, 3, 3], dtype=jnp.int32)
+            po = jnp.array([1021, 1022, 1023, 0, 1, 2, 3, 4], dtype=jnp.int32)
+            am = jnp.array([True] * 8)
+            r_kp, r_vp, r_ks, r_vs = update_global_kv_pages_v3(
+                kp, vp, ksc, vsc,
+                jnp.stack([x.reshape(8, 2, 128) for x in gkq_t], axis=0),
+                jnp.stack([x.reshape(8, 2, 128) for x in gvq_t], axis=0),
+                pp, po, am,
+                k_new_sc=jnp.stack([x[:, :, 0].T for x in gsc_t], axis=0),
+                v_new_sc=jnp.stack([x[:, :, 1].T for x in gsc_t], axis=0),
+                use_pallas=False,
+            )
+            g_kp, g_vp, g_ks, g_vs = update_global_kv_pages_unstacked_b1_pallas(
+                kp, vp, ksc, vsc, gkq_t, gvq_t, gsc_t, pp, po, am,
+            )
+            np.testing.assert_array_equal(np.asarray(g_kp), np.asarray(r_kp))
+            np.testing.assert_array_equal(np.asarray(g_vp), np.asarray(r_vp))
+            np.testing.assert_array_equal(np.asarray(g_ks, np.float32), np.asarray(r_ks, np.float32))
+            np.testing.assert_array_equal(np.asarray(g_vs, np.float32), np.asarray(r_vs, np.float32))
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()

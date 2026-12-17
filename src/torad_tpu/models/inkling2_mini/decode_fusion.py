@@ -10,7 +10,12 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from torad_tpu.models.inkling2_mini.kernels_fast import _mosaic_cparams, _vmem_ctrl_run_stream
+from torad_tpu.models.inkling2_mini.kernels_fast import (
+    LOG2E,
+    NEG_INF,
+    _mosaic_cparams,
+    _vmem_ctrl_run_stream,
+)
 from torad_tpu.models.inkling2_mini.spec import (
     D_REL,
     HEAD_DIM,
@@ -796,6 +801,261 @@ def mini_global_qkv_prep_q8_pallas(
     )
 
 
+def _interleave3_8x128_to_24x128(a0, a1, a2, row_iota, dtype):
+    """Interleave 3 `(8, 128)` group-head tiles into `(24, 128)` in `(Q, g)` order in VMEM."""
+    arrs = (a0, a1, a2)
+    blocks = []
+    for b in range(3):
+        blk = jnp.zeros((8, HEAD_DIM), dtype=dtype)
+        for r in range(8):
+            gr = b * 8 + r
+            t_src, g_src = gr // 3, gr % 3
+            sh = (r - t_src) & 7
+            src = arrs[g_src] if sh == 0 else pltpu.roll(arrs[g_src], sh, axis=0)
+            blk = jnp.where(row_iota == r, src, blk)
+        blocks.append(blk)
+    return jnp.concatenate(blocks, axis=0)
+
+
+def mini_global_qkv_prep_cs_q8_pallas(
+    qrg_s: jax.Array,           # (Q, 1664) bf16
+    k_wd: jax.Array,            # (Q, 384) bf16
+    v_wd: jax.Array,            # (Q, 384) bf16
+    past_k_all: jax.Array,      # (48, 8, 256) bf16
+    past_v_all: jax.Array,      # (48, 8, 256) bf16
+    k_static_all_8: jax.Array,  # (4, 8, 256) f32
+    v_static_all_8: jax.Array,  # (4, 8, 256) f32
+    q_clip_all_8: jax.Array,    # (4, 8, 128) f32
+    r_clip_all_8: jax.Array,    # (4, 8, 128) f32
+    tau_8: jax.Array,           # (8, 128) f32
+    rel_bias_8_all: jax.Array,  # (4, 8, 128) bf16 (rows 0..7 of rel_proj_t padded to 128 cols)
+    *,
+    visit: int,
+    glob_idx: int,
+) -> tuple[
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """Dual-TC VMEM-fused global Q/R/K/V prep + causal `_current_and_sink` (`B=1, 2 <= Q <= 8`, consecutive positions).
+
+    Outputs `((q_hb, r_hb, acc_cs, m_cs, l_cs), kq_8, vq_8, kvsc_2h)` directly in the exact `(H=2, 1, Q*3, 128)`
+    layout consumed by `global_paged_attention_concurrent_v4(precomputed_hb_cs=...)` — eliminating ~12 XLA
+    fusions and ~10 HBM layout copies per global visit (~96 fusions + ~80 copies across all 8 global visits).
+    """
+    rows = int(qrg_s.shape[0])
+    qrg_p = jnp.pad(qrg_s.astype(jnp.bfloat16), ((0, 8 - rows), (0, 0))) if rows < 8 else qrg_s.astype(jnp.bfloat16)
+    kwd_p = jnp.pad(k_wd.astype(jnp.bfloat16), ((0, 8 - rows), (0, 0))) if rows < 8 else k_wd.astype(jnp.bfloat16)
+    vwd_p = jnp.pad(v_wd.astype(jnp.bfloat16), ((0, 8 - rows), (0, 0))) if rows < 8 else v_wd.astype(jnp.bfloat16)
+    meta = jnp.asarray([visit, glob_idx], dtype=jnp.int32)
+    scale_log2 = float((1.0 / math.sqrt(HEAD_DIM)) * LOG2E)
+    g_ratio = Q_HEADS_PER_CHIP // KV_HEADS_PER_CHIP  # 3
+
+    def kernel(
+        meta_s,
+        qrg_ref, kwd_ref, vwd_ref, pk_ref, pv_ref, kst_ref, vst_ref, qc_ref, rc_ref, tau_ref, rbw8_ref,
+        qhb_out_ref, rhb_out_ref, acc_out_ref, m_out_ref, l_out_ref, kq_out_ref, vq_out_ref, kvsc_out_ref,
+    ):
+        h = pl.program_id(0)
+        row_iota = lax.broadcasted_iota(jnp.int32, (8, HEAD_DIM), 0)
+        col_iota = lax.broadcasted_iota(jnp.int32, (8, HEAD_DIM), 1)
+        col_lt16 = col_iota < D_REL
+        z = jnp.zeros((8, HEAD_DIM), dtype=jnp.float32)
+        tau_tile = tau_ref[...]
+        inv3 = jnp.float32(1.0 / 3.0)
+        inv_hd = jnp.float32(1.0 / HEAD_DIM)
+        eps = jnp.float32(RMS_NORM_EPS)
+        qk_lim = jnp.float32(QK_L2_CLIP_THRESHOLD)
+        rel_lim = jnp.float32(REL_L2_CLIP_THRESHOLD)
+        log2e_f32 = jnp.float32(LOG2E)
+        sc_log2_f32 = jnp.float32(scale_log2)
+        neg_inf_f32 = jnp.float32(NEG_INF)
+
+        # 1. Dynamic 4-tap ShortConv + clip/RMS + INT8 quant + dequant for this KV head `h`.
+        k_dyn_chunk = kwd_ref[:, pl.ds(256, HEAD_DIM)].astype(jnp.float32)
+        v_dyn_chunk = vwd_ref[:, pl.ds(256, HEAD_DIM)].astype(jnp.float32)
+
+        xf = jnp.where(h == 0, kwd_ref[:, pl.ds(0, HEAD_DIM)], kwd_ref[:, pl.ds(HEAD_DIM, HEAD_DIM)]).astype(jnp.float32)
+        pf = pk_ref[...].astype(jnp.float32)
+        kst_h = kst_ref[...]
+        lag1 = jnp.where(row_iota == 0, pltpu.roll(pf, 6, axis=0), pltpu.roll(xf, 1, axis=0))
+        lag2 = jnp.where(row_iota < 2, pltpu.roll(pf, 7, axis=0), pltpu.roll(xf, 2, axis=0))
+        lag3 = jnp.where(row_iota < 3, pf, pltpu.roll(xf, 3, axis=0))
+        k_acc = xf
+        k_dyn_sel = jnp.where(h == 0, k_dyn_chunk, pltpu.roll(k_dyn_chunk, HEAD_DIM - 4, axis=1))
+        for tap_i, lag_t in enumerate((xf, lag1, lag2, lag3)):
+            sw_i = jnp.sum(jnp.where(row_iota == tap_i, kst_h, z), axis=0, keepdims=True)
+            dw_i = jnp.sum(jnp.where(col_iota == tap_i, k_dyn_sel, z), axis=-1, keepdims=True)
+            k_acc = k_acc + lag_t * (sw_i + dw_i)
+        k_c = (k_acc * inv3).astype(jnp.bfloat16).astype(jnp.float32)
+        k_n = jnp.sqrt(jnp.sum(k_c * k_c, axis=-1, keepdims=True))
+        k_clip = (k_c * jnp.minimum(jnp.float32(1.0), qk_lim / (k_n + jnp.float32(1e-6)))).astype(jnp.bfloat16)
+        k_h = k_clip.astype(jnp.float32)
+        k_sc = jnp.maximum(jnp.max(jnp.abs(k_h), axis=-1, keepdims=True) / jnp.float32(127.0), jnp.float32(1e-12)).astype(jnp.bfloat16)
+        k_q = jnp.clip(jnp.rint(k_h / k_sc.astype(jnp.float32)), jnp.float32(-127.0), jnp.float32(127.0)).astype(jnp.int8)
+        ka_h = (k_q.astype(jnp.bfloat16) * k_sc).astype(jnp.bfloat16)
+        kq_out_ref[...] = k_q
+
+        vxf = jnp.where(h == 0, vwd_ref[:, pl.ds(0, HEAD_DIM)], vwd_ref[:, pl.ds(HEAD_DIM, HEAD_DIM)]).astype(jnp.float32)
+        vpf = pv_ref[...].astype(jnp.float32)
+        vst_h = vst_ref[...]
+        vlag1 = jnp.where(row_iota == 0, pltpu.roll(vpf, 6, axis=0), pltpu.roll(vxf, 1, axis=0))
+        vlag2 = jnp.where(row_iota < 2, pltpu.roll(vpf, 7, axis=0), pltpu.roll(vxf, 2, axis=0))
+        vlag3 = jnp.where(row_iota < 3, vpf, pltpu.roll(vxf, 3, axis=0))
+        v_acc = vxf
+        v_dyn_sel = jnp.where(h == 0, v_dyn_chunk, pltpu.roll(v_dyn_chunk, HEAD_DIM - 4, axis=1))
+        for tap_i, vlag_t in enumerate((vxf, vlag1, vlag2, vlag3)):
+            sw_i = jnp.sum(jnp.where(row_iota == tap_i, vst_h, z), axis=0, keepdims=True)
+            dw_i = jnp.sum(jnp.where(col_iota == tap_i, v_dyn_sel, z), axis=-1, keepdims=True)
+            v_acc = v_acc + vlag_t * (sw_i + dw_i)
+        v_c = (v_acc * inv3).astype(jnp.bfloat16).astype(jnp.float32)
+        v_var = jnp.sum(v_c * v_c, axis=-1, keepdims=True) * inv_hd + eps
+        v_n = (v_c * (jnp.float32(1.0) / jnp.sqrt(v_var))).astype(jnp.bfloat16)
+        v_h = v_n.astype(jnp.float32)
+        v_sc = jnp.maximum(jnp.max(jnp.abs(v_h), axis=-1, keepdims=True) / jnp.float32(127.0), jnp.float32(1e-12)).astype(jnp.bfloat16)
+        v_q = jnp.clip(jnp.rint(v_h / v_sc.astype(jnp.float32)), jnp.float32(-127.0), jnp.float32(127.0)).astype(jnp.int8)
+        va_h = (v_q.astype(jnp.bfloat16) * v_sc).astype(jnp.bfloat16)
+        vq_out_ref[...] = v_q
+
+        kvsc_tile = jnp.where(col_iota == 0, k_sc.astype(jnp.float32), jnp.where(col_iota == 1, v_sc.astype(jnp.float32), z))
+        kvsc_out_ref[0] = kvsc_tile.astype(jnp.bfloat16)
+
+        # 2. Q, R, Sinks + Causal `_current_and_sink` for the 3 group heads of KV head `h`.
+        qc_8 = qc_ref[...]
+        rc_8 = rc_ref[...]
+        rs_raw = qrg_ref[:, pl.ds(1536, HEAD_DIM)].astype(jnp.float32)
+        s_sel = jnp.where(h == 0, pltpu.roll(rs_raw, HEAD_DIM - 96, axis=1), pltpu.roll(rs_raw, HEAD_DIM - 99, axis=1))
+        ka_pad = jnp.pad(ka_h, ((0, HEAD_DIM - 8), (0, 0)))
+        va_pad = jnp.pad(va_h, ((0, HEAD_DIM - 8), (0, 0)))
+        rbw_pad = jnp.pad(rbw8_ref[...], ((0, HEAD_DIM - 8), (0, 0)))
+        ok_causal = (col_iota < rows) & (col_iota <= row_iota)
+
+        q_tiles = []
+        acc_tiles = []
+        m_tiles = []
+        l_tiles = []
+        r_packed = z
+
+        for g in range(g_ratio):
+            qg = jnp.where(
+                h == 0,
+                qrg_ref[:, pl.ds(g * HEAD_DIM, HEAD_DIM)],
+                qrg_ref[:, pl.ds((g_ratio + g) * HEAD_DIM, HEAD_DIM)],
+            ).astype(jnp.float32)
+            qh_row = jnp.where(h == 0, jnp.int32(g), jnp.int32(g_ratio + g))
+            qc_g = jnp.sum(jnp.where(row_iota == qh_row, qc_8, z), axis=0, keepdims=True)
+            qy = qg * qc_g
+            qn = jnp.sqrt(jnp.sum(qy * qy, axis=-1, keepdims=True))
+            qc_bf16 = (qy * jnp.minimum(jnp.float32(1.0), qk_lim / (qn + jnp.float32(1e-6)))).astype(jnp.bfloat16)
+            q_bf16 = (qc_bf16.astype(jnp.float32) * tau_tile).astype(jnp.bfloat16)
+            q_tiles.append(q_bf16)
+
+            sh0_r = (HEAD_DIM - g * D_REL) % HEAD_DIM
+            sh1_r = (HEAD_DIM - (g_ratio * D_REL + g * D_REL)) % HEAD_DIM
+            r_h0 = rs_raw if sh0_r == 0 else pltpu.roll(rs_raw, sh0_r, axis=1)
+            r_h1 = pltpu.roll(rs_raw, sh1_r, axis=1)
+            rg_raw = jnp.where(col_lt16, jnp.where(h == 0, r_h0, r_h1), z)
+            rc_g = jnp.sum(jnp.where(row_iota == qh_row, rc_8, z), axis=0, keepdims=True)
+            ry = rg_raw * rc_g
+            rn = jnp.sqrt(jnp.sum(ry * ry, axis=-1, keepdims=True))
+            rc_bf16 = (ry * jnp.minimum(jnp.float32(1.0), rel_lim / (rn + jnp.float32(1e-6)))).astype(jnp.bfloat16)
+            r_bf16 = (rc_bf16.astype(jnp.float32) * tau_tile).astype(jnp.bfloat16)
+            rt_f32 = r_bf16.astype(jnp.float32)
+            rt_sh = rt_f32 if g == 0 else pltpu.roll(rt_f32, g * D_REL, axis=1)
+            in_slot = (col_iota >= g * D_REL) & (col_iota < (g + 1) * D_REL)
+            r_packed = jnp.where(in_slot, rt_sh, r_packed)
+
+            # Causal Q<=8 self-attention + sink (exact match with paged.py:_current_and_sink)
+            qk_g = lax.dot_general(
+                q_bf16, ka_pad, dimension_numbers=(((1,), (1,)), ((), ())), preferred_element_type=jnp.float32,
+            )
+            rb_d = lax.dot_general(
+                r_bf16, rbw_pad, dimension_numbers=(((1,), (1,)), ((), ())), preferred_element_type=jnp.float32,
+            )
+            rb_k = z
+            for d_val in range(rows):
+                rb_col = jnp.sum(jnp.where(col_iota == d_val, rb_d, z), axis=-1, keepdims=True)
+                rb_k = jnp.where((row_iota - col_iota) == d_val, rb_col, rb_k)
+
+            lg = jnp.where(ok_causal, qk_g * sc_log2_f32 + rb_k * log2e_f32, neg_inf_f32)
+            mc = jnp.max(lg, axis=-1, keepdims=True)
+            p = jnp.where(ok_causal, jnp.exp2(lg - mc), jnp.float32(0.0))
+            ac = lax.dot_general(
+                p.astype(jnp.bfloat16), va_pad, dimension_numbers=(((1,), (0,)), ((), ())), preferred_element_type=jnp.float32,
+            )
+            sink_m = jnp.sum(jnp.where(col_iota == g, s_sel, z), axis=-1, keepdims=True) * log2e_f32
+            m = jnp.maximum(mc, sink_m)
+            wc = jnp.exp2(mc - m)
+            acc_tiles.append(ac * wc)
+            m_tiles.append(jnp.broadcast_to(m, (8, HEAD_DIM)))
+            l_tiles.append(jnp.broadcast_to(jnp.sum(p, axis=-1, keepdims=True) * wc + jnp.exp2(sink_m - m), (8, HEAD_DIM)))
+
+        rhb_out_ref[0] = r_packed.astype(jnp.bfloat16)
+        qhb_out_ref[0, 0] = _interleave3_8x128_to_24x128(q_tiles[0], q_tiles[1], q_tiles[2], row_iota, jnp.bfloat16)
+        acc_out_ref[0, 0] = _interleave3_8x128_to_24x128(acc_tiles[0], acc_tiles[1], acc_tiles[2], row_iota, jnp.float32)
+        m_out_ref[0, 0] = _interleave3_8x128_to_24x128(m_tiles[0], m_tiles[1], m_tiles[2], row_iota, jnp.float32)
+        l_out_ref[0, 0] = _interleave3_8x128_to_24x128(l_tiles[0], l_tiles[1], l_tiles[2], row_iota, jnp.float32)
+
+    q_hb, r_pack, acc_cs, m_cs, l_cs, kq_8, vq_8, kvsc_2h = pl.pallas_call(
+        kernel,
+        name="mini_global_qkv_prep_cs_q8",
+        out_shape=[
+            jax.ShapeDtypeStruct((KV_HEADS_PER_CHIP, 1, g_ratio * 8, HEAD_DIM), jnp.bfloat16),
+            jax.ShapeDtypeStruct((KV_HEADS_PER_CHIP, 8, HEAD_DIM), jnp.bfloat16),
+            jax.ShapeDtypeStruct((KV_HEADS_PER_CHIP, 1, g_ratio * 8, HEAD_DIM), jnp.float32),
+            jax.ShapeDtypeStruct((KV_HEADS_PER_CHIP, 1, g_ratio * 8, HEAD_DIM), jnp.float32),
+            jax.ShapeDtypeStruct((KV_HEADS_PER_CHIP, 1, g_ratio * 8, HEAD_DIM), jnp.float32),
+            jax.ShapeDtypeStruct((8, KV_HEADS_PER_CHIP * HEAD_DIM), jnp.int8),
+            jax.ShapeDtypeStruct((8, KV_HEADS_PER_CHIP * HEAD_DIM), jnp.int8),
+            jax.ShapeDtypeStruct((KV_HEADS_PER_CHIP, 8, HEAD_DIM), jnp.bfloat16),
+        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(KV_HEADS_PER_CHIP,),
+            in_specs=[
+                pl.BlockSpec((8, 1664), lambda h, m: (0, 0)),
+                pl.BlockSpec((8, 384), lambda h, m: (0, 0)),
+                pl.BlockSpec((8, 384), lambda h, m: (0, 0)),
+                pl.BlockSpec((None, 8, HEAD_DIM), lambda h, m: (m[0], 0, h)),
+                pl.BlockSpec((None, 8, HEAD_DIM), lambda h, m: (m[0], 0, h)),
+                pl.BlockSpec((None, 8, HEAD_DIM), lambda h, m: (m[1], 0, h)),
+                pl.BlockSpec((None, 8, HEAD_DIM), lambda h, m: (m[1], 0, h)),
+                pl.BlockSpec((None, 8, HEAD_DIM), lambda h, m: (m[1], 0, 0)),
+                pl.BlockSpec((None, 8, HEAD_DIM), lambda h, m: (m[1], 0, 0)),
+                pl.BlockSpec((8, HEAD_DIM), lambda h, m: (0, 0)),
+                pl.BlockSpec((None, 8, HEAD_DIM), lambda h, m: (m[1], 0, 0)),
+            ],
+            out_specs=[
+                pl.BlockSpec((1, 1, g_ratio * 8, HEAD_DIM), lambda h, m: (h, 0, 0, 0)),
+                pl.BlockSpec((1, 8, HEAD_DIM), lambda h, m: (h, 0, 0)),
+                pl.BlockSpec((1, 1, g_ratio * 8, HEAD_DIM), lambda h, m: (h, 0, 0, 0)),
+                pl.BlockSpec((1, 1, g_ratio * 8, HEAD_DIM), lambda h, m: (h, 0, 0, 0)),
+                pl.BlockSpec((1, 1, g_ratio * 8, HEAD_DIM), lambda h, m: (h, 0, 0, 0)),
+                pl.BlockSpec((8, HEAD_DIM), lambda h, m: (0, h)),
+                pl.BlockSpec((8, HEAD_DIM), lambda h, m: (0, h)),
+                pl.BlockSpec((1, 8, HEAD_DIM), lambda h, m: (h, 0, 0)),
+            ],
+        ),
+        compiler_params=_mosaic_cparams(("parallel",)),
+        cost_estimate=pl.CostEstimate(
+            flops=8 * (6 * 128 * 6 + 6 * 16 * 6 + 2 * 256 * 16 + 6 * 8 * 256),
+            transcendentals=8 * 64,
+            bytes_accessed=8 * (1664 + 768 + 1536 + 768 + 128 + 512) * 2,
+        ),
+    )(
+        meta, qrg_p, kwd_p, vwd_p, past_k_all, past_v_all,
+        k_static_all_8, v_static_all_8, q_clip_all_8, r_clip_all_8, tau_8, rel_bias_8_all,
+    )
+    if rows < 8:
+        q_hb = q_hb[:, :, : rows * g_ratio, :]
+        acc_cs = acc_cs[:, :, : rows * g_ratio, :]
+        m_cs = m_cs[:, :, : rows * g_ratio, :]
+        l_cs = l_cs[:, :, : rows * g_ratio, :]
+    r_hb = r_pack[:, :rows, : g_ratio * D_REL].reshape(KV_HEADS_PER_CHIP, 1, rows, g_ratio, D_REL)
+    return (q_hb, r_hb, acc_cs, m_cs, l_cs), kq_8, vq_8, kvsc_2h
+
+
 def accepted_conv_pallas(
     past: jax.Array,
     new: tuple[jax.Array, ...],
@@ -1171,6 +1431,7 @@ def update_global_kv_pages_unstacked_b1_pallas(
     page_size = int(k_pages.shape[3])
     q_len = int(phys_pages.shape[0])
     tr_dst = 32  # int8 sublane DMA tile height on TPU v5p
+    sc_is_3d = kvsc_tuple[0].ndim == 3  # (2, 8, 128) when produced by Dual-TC prep_cs, else (8, 128)
 
     pp = phys_pages.astype(jnp.int32)
     po = page_offs.astype(jnp.int32)
@@ -1195,8 +1456,12 @@ def update_global_kv_pages_unstacked_b1_pallas(
         tc = pl.program_id(0)
         src_rows = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 1)
         dst_rows = lax.broadcasted_iota(jnp.int32, (h_kv, tr_dst, HEAD_DIM), 1)
-        sc_src_r = lax.broadcasted_iota(jnp.int32, (8, HEAD_DIM), 0)
-        sc_src_c = lax.broadcasted_iota(jnp.int32, (8, HEAD_DIM), 1)
+        if sc_is_3d:
+            sc_src_r = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 1)
+            sc_src_c = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 2)
+        else:
+            sc_src_r = lax.broadcasted_iota(jnp.int32, (8, HEAD_DIM), 0)
+            sc_src_c = lax.broadcasted_iota(jnp.int32, (8, HEAD_DIM), 1)
         sc_dst_r = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 1)
         sc_dst_c = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 2)
 
@@ -1286,12 +1551,22 @@ def update_global_kv_pages_unstacked_b1_pallas(
                     kt_vmem[...] = jnp.where(dst_rows == in_tile, k_row, kt_vmem[...].astype(jnp.int32)).astype(jnp.int8)
                     vt_vmem[...] = jnp.where(dst_rows == in_tile, v_row, vt_vmem[...].astype(jnp.int32)).astype(jnp.int8)
 
-                    ks0 = jnp.sum(jnp.where((sc_src_r == i) & (sc_src_c == 0), sc_f32, jnp.float32(0.0)))
-                    ks1 = jnp.sum(jnp.where((sc_src_r == i) & (sc_src_c == 1), sc_f32, jnp.float32(0.0)))
-                    vs0 = jnp.sum(jnp.where((sc_src_r == i) & (sc_src_c == 2), sc_f32, jnp.float32(0.0)))
-                    vs1 = jnp.sum(jnp.where((sc_src_r == i) & (sc_src_c == 3), sc_f32, jnp.float32(0.0)))
-                    ks_pick = jnp.stack([ks0, ks1], axis=0)[:, None, None].astype(k_scales.dtype)
-                    vs_pick = jnp.stack([vs0, vs1], axis=0)[:, None, None].astype(v_scales.dtype)
+                    if sc_is_3d:
+                        ks_pick = jnp.sum(
+                            jnp.where((sc_src_r == i) & (sc_src_c == 0), sc_f32, jnp.float32(0.0)),
+                            axis=(1, 2),
+                        )[:, None, None].astype(k_scales.dtype)
+                        vs_pick = jnp.sum(
+                            jnp.where((sc_src_r == i) & (sc_src_c == 1), sc_f32, jnp.float32(0.0)),
+                            axis=(1, 2),
+                        )[:, None, None].astype(v_scales.dtype)
+                    else:
+                        ks0 = jnp.sum(jnp.where((sc_src_r == i) & (sc_src_c == 0), sc_f32, jnp.float32(0.0)))
+                        ks1 = jnp.sum(jnp.where((sc_src_r == i) & (sc_src_c == 1), sc_f32, jnp.float32(0.0)))
+                        vs0 = jnp.sum(jnp.where((sc_src_r == i) & (sc_src_c == 2), sc_f32, jnp.float32(0.0)))
+                        vs1 = jnp.sum(jnp.where((sc_src_r == i) & (sc_src_c == 3), sc_f32, jnp.float32(0.0)))
+                        ks_pick = jnp.stack([ks0, ks1], axis=0)[:, None, None].astype(k_scales.dtype)
+                        vs_pick = jnp.stack([vs0, vs1], axis=0)[:, None, None].astype(v_scales.dtype)
                     sc_r = off >> jnp.int32(7)
                     sc_c = off & jnp.int32(127)
                     sc_hit = (sc_dst_r == sc_r) & (sc_dst_c == sc_c)
@@ -1354,7 +1629,7 @@ def update_global_kv_pages_unstacked_b1_pallas(
                 pltpu.VMEM((h_kv, 8, HEAD_DIM), v_scales.dtype),
                 pltpu.VMEM((8, h_kv * HEAD_DIM), k_pages.dtype),
                 pltpu.VMEM((8, h_kv * HEAD_DIM), v_pages.dtype),
-                pltpu.VMEM((8, HEAD_DIM), k_scales.dtype),
+                pltpu.VMEM((h_kv, 8, HEAD_DIM) if sc_is_3d else (8, HEAD_DIM), k_scales.dtype),
                 pltpu.SMEM((3,), jnp.int32),
                 pltpu.SemaphoreType.DMA((7,)),
             ],

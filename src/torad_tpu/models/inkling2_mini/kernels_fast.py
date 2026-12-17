@@ -285,6 +285,152 @@ def bf16_dense_pallas_v3(
     return y_2d.reshape(lead_shape + (n_dim,))
 
 
+def mini_global_qkv_dense_pallas(
+    qkv_in: jax.Array,      # (3, M, 2304) bf16
+    w_qrg: jax.Array,       # (L, 2304, 1664) bf16
+    w_kwd: jax.Array,       # (L, 2304, 384) bf16
+    w_vwd: jax.Array,       # (L, 2304, 384) bf16
+    *,
+    layer_idx: jax.Array | int,
+    use_pallas: bool | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Single Dual-TC double-buffered Pallas call for Global Q/R/Gate/Sink + K/dyn + V/dyn (`1 <= M <= 128`).
+
+    Replaces 3 separate `bf16_dense_pallas_v3` launches and 3 `(8, 2304)` input slice/squeezes per
+    global visit (16 fewer Pallas launches + 8 fewer squeeze fusions across the 8 global visits).
+    """
+    m_orig = int(qkv_in.shape[1])
+    k_dim = int(qkv_in.shape[2])
+    eff_pallas = _should_use_pallas(use_pallas)
+    if (not eff_pallas) or m_orig == 0 or m_orig > 128 or k_dim != HIDDEN_SIZE:
+        qrg_s = bf16_dense_pallas_v3(qkv_in[0], w_qrg, layer_idx=layer_idx, out_dtype=jnp.bfloat16, use_pallas=use_pallas)
+        k_wd = bf16_dense_pallas_v3(qkv_in[1], w_kwd, layer_idx=layer_idx, out_dtype=jnp.bfloat16, use_pallas=use_pallas)
+        v_wd = bf16_dense_pallas_v3(qkv_in[2], w_vwd, layer_idx=layer_idx, out_dtype=jnp.bfloat16, use_pallas=use_pallas)
+        return qrg_s, k_wd, v_wd
+
+    bm = ((m_orig + 7) // 8) * 8
+    pad_m = bm - m_orig
+    x_p = jnp.pad(qkv_in.astype(jnp.bfloat16), ((0, 0), (0, pad_m), (0, 0))) if pad_m > 0 else qkv_in.astype(jnp.bfloat16)
+    q_tiles = MINI_GLOBAL_QRGS_COLS // TPU_LANES     # 13
+    kv_tiles = MINI_GLOBAL_KV_DYN_COLS // TPU_LANES  # 3
+    total_tiles = q_tiles + 2 * kv_tiles             # 19
+    bk = 768  # 2304 / 768 = 3
+    nk = k_dim // bk
+    l_arr = jnp.asarray([layer_idx], dtype=jnp.int32)
+
+    def _kfn(l_s, x_ref, wq_hbm, wk_hbm, wv_hbm, oq_hbm, ok_hbm, ov_hbm, w_buf, o_buf, sem):
+        ni = pl.program_id(0)
+        l = l_s[0]
+        is_q = ni < jnp.int32(q_tiles)
+        is_k = (~is_q) & (ni < jnp.int32(q_tiles + kv_tiles))
+        is_v = ni >= jnp.int32(q_tiles + kv_tiles)
+        c_q = ni * jnp.int32(TPU_LANES)
+        c_k = (ni - jnp.int32(q_tiles)) * jnp.int32(TPU_LANES)
+        c_v = (ni - jnp.int32(q_tiles + kv_tiles)) * jnp.int32(TPU_LANES)
+
+        def _start_w(sl: int, ki: int):
+            k0 = ki * bk
+
+            @pl.when(is_q)
+            def _sq():
+                pltpu.make_async_copy(wq_hbm.at[l, pl.ds(k0, bk), pl.ds(c_q, TPU_LANES)], w_buf.at[sl], sem.at[sl]).start()
+
+            @pl.when(is_k)
+            def _sk():
+                pltpu.make_async_copy(wk_hbm.at[l, pl.ds(k0, bk), pl.ds(c_k, TPU_LANES)], w_buf.at[sl], sem.at[sl]).start()
+
+            @pl.when(is_v)
+            def _sv():
+                pltpu.make_async_copy(wv_hbm.at[l, pl.ds(k0, bk), pl.ds(c_v, TPU_LANES)], w_buf.at[sl], sem.at[sl]).start()
+
+        def _wait_w(sl: int, ki: int):
+            k0 = ki * bk
+
+            @pl.when(is_q)
+            def _wq():
+                pltpu.make_async_copy(wq_hbm.at[l, pl.ds(k0, bk), pl.ds(c_q, TPU_LANES)], w_buf.at[sl], sem.at[sl]).wait()
+
+            @pl.when(is_k)
+            def _wk():
+                pltpu.make_async_copy(wk_hbm.at[l, pl.ds(k0, bk), pl.ds(c_k, TPU_LANES)], w_buf.at[sl], sem.at[sl]).wait()
+
+            @pl.when(is_v)
+            def _wv():
+                pltpu.make_async_copy(wv_hbm.at[l, pl.ds(k0, bk), pl.ds(c_v, TPU_LANES)], w_buf.at[sl], sem.at[sl]).wait()
+
+        _start_w(0, 0)
+        acc = jnp.zeros((bm, TPU_LANES), dtype=jnp.float32)
+        for ki in range(nk):
+            sl = ki & 1
+            if ki + 1 < nk:
+                _start_w(1 - sl, ki + 1)
+            _wait_w(sl, ki)
+            xk = x_ref[:, pl.ds(ki * bk, bk)]
+            acc = acc + lax.dot(xk, w_buf[sl], precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+
+        o_buf[...] = acc.astype(jnp.bfloat16)
+
+        @pl.when(is_q)
+        def _oq():
+            cp = pltpu.make_async_copy(o_buf, oq_hbm.at[:, pl.ds(c_q, TPU_LANES)], sem.at[2])
+            cp.start()
+            cp.wait()
+
+        @pl.when(is_k)
+        def _ok():
+            cp = pltpu.make_async_copy(o_buf, ok_hbm.at[:, pl.ds(c_k, TPU_LANES)], sem.at[2])
+            cp.start()
+            cp.wait()
+
+        @pl.when(is_v)
+        def _ov():
+            cp = pltpu.make_async_copy(o_buf, ov_hbm.at[:, pl.ds(c_v, TPU_LANES)], sem.at[2])
+            cp.start()
+            cp.wait()
+
+    def _x_idx(ni, ls):
+        return jnp.where(ni < q_tiles, 0, jnp.where(ni < q_tiles + kv_tiles, 1, 2)), 0, 0
+
+    qrg_p, kwd_p, vwd_p = pl.pallas_call(
+        _kfn,
+        name="mini_global_qkv_dense",
+        out_shape=[
+            jax.ShapeDtypeStruct((bm, MINI_GLOBAL_QRGS_COLS), jnp.bfloat16),
+            jax.ShapeDtypeStruct((bm, MINI_GLOBAL_KV_DYN_COLS), jnp.bfloat16),
+            jax.ShapeDtypeStruct((bm, MINI_GLOBAL_KV_DYN_COLS), jnp.bfloat16),
+        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(total_tiles,),
+            in_specs=[
+                pl.BlockSpec((None, bm, k_dim), _x_idx),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=[
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            scratch_shapes=[
+                pltpu.VMEM((2, bk, TPU_LANES), jnp.bfloat16),
+                pltpu.VMEM((bm, TPU_LANES), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((3,)),
+            ],
+        ),
+        compiler_params=_mosaic_cparams(("parallel",), vmem_limit_bytes=32 * 1024 * 1024),
+        cost_estimate=pl.CostEstimate(
+            flops=2 * bm * k_dim * (MINI_GLOBAL_QRGS_COLS + 2 * MINI_GLOBAL_KV_DYN_COLS),
+            transcendentals=0,
+            bytes_accessed=3 * bm * k_dim * 2 + k_dim * (MINI_GLOBAL_QRGS_COLS + 2 * MINI_GLOBAL_KV_DYN_COLS) * 2,
+        ),
+    )(l_arr, x_p, w_qrg.astype(jnp.bfloat16), w_kwd.astype(jnp.bfloat16), w_vwd.astype(jnp.bfloat16))
+    if pad_m > 0:
+        return qrg_p[:m_orig], kwd_p[:m_orig], vwd_p[:m_orig]
+    return qrg_p, kwd_p, vwd_p
+
+
 def bf16_dense_nk_pallas(
     x: jax.Array,      # (..., K) bf16
     w_nk: jax.Array,   # (N, K) bf16 (e.g. vocab-sharded unembed (50256, 2304))
@@ -1492,6 +1638,7 @@ def mini_ep4_fused_small_moe_pallas(
     gate_softcap: float = MLP_GATE_SOFTCAP,
     up_softcap: float = MLP_UP_SOFTCAP,
     return_padded8: bool = False,
+    recip_pair: jax.Array | None = None,
 ) -> jax.Array:
     """Zero-sort Dual-TC single-kernel packed EP=4 MoE for `1 <= n_tok <= 8` -> `(T or 8, 2304)` f32.
 
@@ -1765,6 +1912,7 @@ def mini_ep4_fused_router_small_moe_pallas(
     gate_softcap: float = MLP_GATE_SOFTCAP,
     up_softcap: float = MLP_UP_SOFTCAP,
     return_padded8: bool = False,
+    recip_pair: jax.Array | None = None,
 ) -> jax.Array:
     """Fused Router + Zero-Sort Dual-TC Packed EP=4 MoE for `1 <= n_tok <= 8` -> `(T or 8, 2304)` f32.
 
@@ -1791,14 +1939,15 @@ def mini_ep4_fused_router_small_moe_pallas(
 
     w13_amax_l = w13_amax[m_layer_i].astype(jnp.float32)
     w2_amax_l = w2_amax[m_layer_i].astype(jnp.float32)
-    if is_nvfp4:
+    meta_i32 = jnp.stack([r_layer_i, m_layer_i, rank_i], axis=0)
+    if recip_pair is not None:
+        recip_f32 = recip_pair.astype(jnp.float32)
+    elif is_nvfp4:
         recip13 = jnp.float32(1.0) / (jnp.float32(1536.0) * w13_denom[m_layer_i].astype(jnp.float32))
         recip2 = jnp.float32(1.0) / (jnp.float32(1536.0) * w2_denom[m_layer_i].astype(jnp.float32))
+        recip_f32 = jnp.stack([recip13, recip2], axis=0)
     else:
-        recip13 = jnp.float32(1.0)
-        recip2 = jnp.float32(1.0)
-    meta_i32 = jnp.stack([r_layer_i, m_layer_i, rank_i], axis=0)
-    recip_f32 = jnp.stack([recip13, recip2], axis=0)
+        recip_f32 = jnp.ones((2,), dtype=jnp.float32)
     accum_fn = _vmem_accum_nvfp4_col_chunk if is_nvfp4 else _vmem_accum_mxfp8_col_chunk
 
     def _kfn(
@@ -3328,6 +3477,7 @@ __all__ = [
     "mini_ctrl_qkv_norm_pallas",
     "mini_dspark_markov_greedy_pallas",
     "mini_dspark_markov_logits_pallas",
+    "mini_global_qkv_dense_pallas",
     "mini_ep4_fused_batched_moe_pallas",
     "mini_ep4_fused_small_moe_pallas",
     "mini_router_jax",

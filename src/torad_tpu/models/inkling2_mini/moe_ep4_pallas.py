@@ -1079,6 +1079,7 @@ def mini_ep4_router_moe_forward(
     up_softcap: float = MLP_UP_SOFTCAP,
     return_padded8: bool = False,
     return_f32: bool = False,
+    recip_pair: jax.Array | None = None,
     use_pallas: bool | None = None,
 ) -> jax.Array:
     """Fused Router + EP=4 MoE for `1 <= n_tok <= 8` (`B=1` decode/verify)."""
@@ -1116,6 +1117,7 @@ def mini_ep4_router_moe_forward(
         gate_softcap=gate_softcap,
         up_softcap=up_softcap,
         return_padded8=return_padded8,
+        recip_pair=recip_pair,
     )
     if axis_name is None:
         return local_sum if return_f32 else _round_bf16(local_sum)
