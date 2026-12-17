@@ -23,9 +23,9 @@ try:
 except ImportError:  # pragma: no cover - exercised only in jax-less environments
     jax = None  # type: ignore[assignment]
     jnp = None  # type: ignore[assignment]
-    Mesh = None  # type: ignore[assignment]
-    NamedSharding = None  # type: ignore[assignment]
-    P = None  # type: ignore[assignment]
+    Mesh = None  # type: ignore[assignment, misc]
+    NamedSharding = None  # type: ignore[assignment, misc]
+    P = None  # type: ignore[assignment, misc]
     _HAVE_JAX = False
 
 from torad_tpu.config.context import BLOCKSPEC_PAGE_SIZE

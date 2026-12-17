@@ -50,6 +50,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
+from jax.typing import DTypeLike
 
 from torad_tpu.kernels.moe.w4a8_layout import (
     W8A8DenseWeight,
@@ -122,7 +123,7 @@ def _w8a8_chunk_dot(
     x_sc: jax.Array,
     w_i8_chunk: jax.Array,
     w_sc_chunk: jax.Array,
-    out_dtype: jnp.dtype,
+    out_dtype: DTypeLike,
 ) -> jax.Array:
     """Exact W8A8 `INT8xINT8 -> INT32` MXU dot + FP32 per-token/per-channel dequantization."""
     acc = lax.dot_general(
@@ -205,7 +206,7 @@ def w8a8_row_parallel_overlapped_psum_v3(
     prepacked_scatter: bool = False,
     tp_size: int = V5P_NUM_CHIPS,
     psum_fn: Callable[[jax.Array], jax.Array] | None = None,
-    out_dtype: jnp.dtype = jnp.bfloat16,
+    out_dtype: DTypeLike = jnp.bfloat16,
     use_barrier: bool = True,
 ) -> jax.Array:
     """Chunk-pipelined W8A8 row-parallel matmul + overlapped ICI `psum` / `psum_scatter`.
@@ -1059,7 +1060,7 @@ def _estimate_ag_w8a8_vmem_bytes(
     m_pad: int,
     bn: int,
     bk: int,
-    out_dtype: jnp.dtype,
+    out_dtype: DTypeLike,
 ) -> int:
     out_b = jnp.dtype(out_dtype).itemsize
     return (
@@ -1077,7 +1078,7 @@ def choose_ag_w8a8_block_sizes(
     k_pad: int,
     n_pad: int,
     *,
-    out_dtype: jnp.dtype = jnp.bfloat16,
+    out_dtype: DTypeLike = jnp.bfloat16,
     max_vmem_bytes: int = _AG_W8A8_MAX_VMEM_BYTES,
 ) -> tuple[int, int]:
     """Select TPU `v5p` `(bn, bk)` multiples of 128 dividing `(n_pad, k_pad)` within VMEM budget."""
@@ -1114,7 +1115,7 @@ def ag_w8a8_matmul_ref(
     weight: W8A8DenseWeight | tuple[jax.Array, jax.Array],
     *,
     axis_name: str | None = "tp",
-    out_dtype: jnp.dtype = jnp.bfloat16,
+    out_dtype: DTypeLike = jnp.bfloat16,
 ) -> jax.Array:
     """Pure-JAX INT8-wire reference & fallback for All-Gather + W8A8 Matmul.
 
@@ -1160,7 +1161,7 @@ def pallas_ag_w8a8_matmul_v3(
     bn: int | None = None,
     bk: int | None = None,
     min_m_for_pallas: int = 32,
-    out_dtype: jnp.dtype = jnp.bfloat16,
+    out_dtype: DTypeLike = jnp.bfloat16,
     use_pallas: bool | None = None,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> jax.Array:
@@ -1346,7 +1347,7 @@ def pallas_ag_w8a8_matmul_sharded(
     bn: int | None = None,
     bk: int | None = None,
     min_m_for_pallas: int = 32,
-    out_dtype: jnp.dtype = jnp.bfloat16,
+    out_dtype: DTypeLike = jnp.bfloat16,
     use_pallas: bool | None = None,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> jax.Array:

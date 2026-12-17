@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
 __all__ = ["quantize_kv_tokens"]
 
@@ -13,8 +14,8 @@ def quantize_kv_tokens(
     k: jax.Array,
     v: jax.Array,
     *,
-    dtype: jnp.dtype = jnp.int8,
-    scale_dtype: jnp.dtype = jnp.bfloat16,
+    dtype: DTypeLike = jnp.int8,
+    scale_dtype: DTypeLike = jnp.bfloat16,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Per-token per-head symmetric quantization of K and V to `int8` (`[-127,127]`) or `int4` (`[-7,7]`).
 

@@ -1626,6 +1626,10 @@ def _target_forward_core(
     # 3) ShortConv updates:
     #    - Verify-8 (`save_conv_win=True`): return compact `CompactVerifyConvRingV3` (eliminates `986.6 MB` concat!)
     #    - Prefill / Plain Q=1 (`save_conv_win=False`): O(B) aliased Pallas slot update (`0 B` temp!)
+    ck_h: jax.Array | CompactVerifyConvRingV3
+    cv_h: jax.Array | CompactVerifyConvRingV3
+    cap_h: jax.Array | CompactVerifyConvRingV3
+    cfp_h: jax.Array | CompactVerifyConvRingV3
     if save_conv_win:
         ck_h = pack_compact_verify_conv_ring_v3(all_swa_ck, all_g_ck, q_len=q_len, has_past_prefix=False)
         cv_h = pack_compact_verify_conv_ring_v3(all_swa_cv, all_g_cv, q_len=q_len, has_past_prefix=False)
@@ -1633,15 +1637,16 @@ def _target_forward_core(
         cfp_h = pack_compact_verify_conv_ring_v3(all_swa_cfp, all_g_cfp, q_len=q_len, has_past_prefix=False)
         ck, cv, cap, cfp = ck_ro, cv_ro, cap_ro, cfp_ro
     else:
-        ck_h = jnp.concatenate([all_swa_ck, all_g_ck[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, 256)
-        cv_h = jnp.concatenate([all_swa_cv, all_g_cv[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, 256)
-        cap_h = jnp.concatenate([all_swa_cap, all_g_cap[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, c_post)
-        cfp_h = jnp.concatenate([all_swa_cfp, all_g_cfp[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, c_post)
+        ck_arr = jnp.concatenate([all_swa_ck, all_g_ck[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, 256)
+        cv_arr = jnp.concatenate([all_swa_cv, all_g_cv[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, 256)
+        cap_arr = jnp.concatenate([all_swa_cap, all_g_cap[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, c_post)
+        cfp_arr = jnp.concatenate([all_swa_cfp, all_g_cfp[:, None, ...]], axis=1).reshape(num_layers, bsz, 3, c_post)
+        ck_h, cv_h, cap_h, cfp_h = ck_arr, cv_arr, cap_arr, cfp_arr
         if update_conv_slots:
-            ck = update_shortconv_slots_v3(ck_ro, slot_ids, ck_h, valid_batch)
-            cv = update_shortconv_slots_v3(cv_ro, slot_ids, cv_h, valid_batch)
-            cap = update_shortconv_slots_v3(cap_ro, slot_ids, cap_h, valid_batch)
-            cfp = update_shortconv_slots_v3(cfp_ro, slot_ids, cfp_h, valid_batch)
+            ck = update_shortconv_slots_v3(ck_ro, slot_ids, ck_arr, valid_batch)
+            cv = update_shortconv_slots_v3(cv_ro, slot_ids, cv_arr, valid_batch)
+            cap = update_shortconv_slots_v3(cap_ro, slot_ids, cap_arr, valid_batch)
+            cfp = update_shortconv_slots_v3(cfp_ro, slot_ids, cfp_arr, valid_batch)
         else:
             ck, cv, cap, cfp = ck_ro, cv_ro, cap_ro, cfp_ro
 
@@ -1952,7 +1957,7 @@ def _make_sharded_forward_fn(
         sharded_spec, sharded_spec,
         rep_spec, rep_spec, rep_spec, rep_spec, rep_spec, rep_spec, rep_spec, rep_spec,
     )
-    in_specs = base_in_specs + (rep_spec, rep_spec) if use_padded_prefill else base_in_specs
+    in_specs: tuple[P, ...] = base_in_specs + (rep_spec, rep_spec) if use_padded_prefill else base_in_specs
     if has_vision:
         in_specs = in_specs + (rep_spec,)
     out_specs: tuple[Any, ...]

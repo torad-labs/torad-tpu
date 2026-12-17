@@ -56,9 +56,9 @@ try:  # jax is required at module scope; CPU wheels are fine for tests.
     import jax.numpy as jnp
     from jax import lax
 except Exception:  # pragma: no cover - import guard for host-side numpy-only users
-    jax = None
-    jnp = None
-    lax = None
+    jax = None  # type: ignore[assignment]
+    jnp = None  # type: ignore[assignment]
+    lax = None  # type: ignore[assignment]
 
 from torad_tpu.engine.speculation.lookup import PLDProposal
 

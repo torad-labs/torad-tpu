@@ -35,6 +35,7 @@ Cloud TPU `v5p-8` (`TP=4 / EP=4`):
 from __future__ import annotations
 
 import functools
+from typing import Literal, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -177,7 +178,7 @@ def _is_tpu_interpret_active() -> bool:
 
 
 def _mosaic_cparams(
-    dimension_semantics: tuple[str, ...],
+    dimension_semantics: Sequence[Literal["parallel", "core_parallel", "subcore_parallel", "arbitrary"]],
     *,
     interpret: bool = False,
 ) -> pltpu.CompilerParams:

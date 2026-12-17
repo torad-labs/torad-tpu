@@ -12,6 +12,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 import numpy as np
 
 from torad_tpu.kernels.defaults import HEAD_DIM
@@ -57,7 +58,7 @@ def get_fwht_128_bf16() -> jax.Array:
 def fwht_rotate_128(
     x: jax.Array,
     *,
-    dtype: jnp.dtype | None = None,
+    dtype: DTypeLike | None = None,
 ) -> jax.Array:
     """Apply exact orthogonal symmetric 128-dim Walsh-Hadamard rotation along the last axis.
 

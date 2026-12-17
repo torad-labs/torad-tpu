@@ -46,6 +46,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
 from torad_tpu.kernels.defaults import HEAD_DIM, KV_HEADS_PER_CHIP
 
@@ -107,7 +108,7 @@ def alloc_quest_page_bounds_v3(
     page_pool_size: int,
     num_kv_heads: int = KV_HEADS_PER_CHIP,
     head_dim: int = HEAD_DIM,
-    dtype: jnp.dtype = jnp.bfloat16,
+    dtype: DTypeLike = jnp.bfloat16,
 ) -> QuestPageBoundsV3:
     """Allocate empty bounds (`+inf`/`-inf`) with `num_global_layers` slots."""
     k_min = jnp.full((num_global_layers, page_pool_size, num_kv_heads, head_dim), jnp.inf, dtype=dtype)
@@ -156,7 +157,7 @@ def compute_page_k_bounds_v3(
     k_page: jax.Array,
     k_scales: jax.Array | None = None,
     *,
-    dtype: jnp.dtype = jnp.bfloat16,
+    dtype: DTypeLike = jnp.bfloat16,
 ) -> tuple[jax.Array, jax.Array]:
     """Exact bounding box for one page of keys.
 

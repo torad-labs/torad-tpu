@@ -445,8 +445,8 @@ def _moe_gather_sc_kernel(
     num_cols = pl.cdiv(hidden_size, col_size)
     core_index = lax.axis_index((core_axis_name, subcore_axis_name))
 
-    in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
-    out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
+    in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)  # type: ignore[attr-defined]
+    out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)  # type: ignore[attr-defined]
     num_phys_cols = col_size
 
     def col_loop(col_base, gather_ref, out_ref, idx_rem, unpack_col_chunk):
@@ -890,8 +890,8 @@ def _moe_gather_reduce_sc_kernel(
     col_start = col_partition_id * col_size
     metadata_block_size = topk * _TOKEN_BLOCK
 
-    x_32b_hbm_ref = x_hbm_ref.bitcast(jnp.int32)
-    out_32b_hbm_ref = out_hbm_ref.bitcast(jnp.uint32)
+    x_32b_hbm_ref = x_hbm_ref.bitcast(jnp.int32)  # type: ignore[attr-defined]
+    out_32b_hbm_ref = out_hbm_ref.bitcast(jnp.uint32)  # type: ignore[attr-defined]
 
     def metadata_block_index(block_id):
         return (row_partition_id * blocks_per_row_partition + block_id,)

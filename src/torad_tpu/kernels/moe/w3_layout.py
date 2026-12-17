@@ -20,6 +20,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 import numpy as np
 
 from torad_tpu.kernels.moe.w4a8_layout import W4A8TP4ExpertWeights
@@ -75,7 +76,7 @@ def get_h64_sign_bf16() -> jax.Array:
     return jnp.asarray(_H64_SIGN_F32_NP, dtype=jnp.bfloat16)
 
 
-def block_fwht_64_last(x: jax.Array, *, dtype: jnp.dtype | None = None) -> jax.Array:
+def block_fwht_64_last(x: jax.Array, *, dtype: DTypeLike | None = None) -> jax.Array:
     """Apply exact block-diagonal 64-dim Walsh-Hadamard transform along the last axis (`K % 64 == 0`)."""
     k_dim = int(x.shape[-1])
     if k_dim % W3_BLOCK_HADAMARD != 0:

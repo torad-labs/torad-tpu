@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
+from jax.typing import DTypeLike
 import numpy as np
 
 from torad_tpu.kernels.attention.common import global_num_far_pages_v3
@@ -288,7 +289,7 @@ def reset_quest_page_bounds_v3(
 def _outward_round_bounds(
     k_min_f32: jax.Array,
     k_max_f32: jax.Array,
-    out_dtype: jnp.dtype,
+    out_dtype: DTypeLike,
 ) -> tuple[jax.Array, jax.Array]:
     """Round bounding boxes OUTWARD to `out_dtype` (round-to-nearest-even can otherwise pull a bound inward).
 

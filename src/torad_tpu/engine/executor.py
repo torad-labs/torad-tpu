@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding
+from jax.typing import DTypeLike
 from jax.sharding import PartitionSpec as P
 
 from torad_tpu.cache.offload.tiers import TieredKVManagerV3
@@ -171,7 +172,7 @@ class LiveTPUv3Engine(
         max_context: int = DEFAULT_MAX_CONTEXT,
         max_slots: int = DEFAULT_MAX_BATCH_SIZE,
         global_kv_pages: int = DEFAULT_GLOBAL_KV_PAGES,
-        global_kv_dtype: jnp.dtype = jnp.int8,
+        global_kv_dtype: DTypeLike = jnp.int8,
         global_kv_mode: str | None = None,
         dspark_ctx_len: int = 4096,
         enable_prefix_cache: bool = True,

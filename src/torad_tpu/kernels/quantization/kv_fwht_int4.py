@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
 from torad_tpu.kernels.quantization.fwht import fwht_rotate_128
 from torad_tpu.kernels.quantization.kv_layout import (
@@ -258,7 +259,7 @@ def dequant_v_for_fwht_int4_v3(
     v_sc: jax.Array,
     v_mean_rot: jax.Array | None = None,
     *,
-    dtype: jnp.dtype = jnp.bfloat16,
+    dtype: DTypeLike = jnp.bfloat16,
 ) -> jax.Array:
     """Reconstruct unrotated `V` from Frame-of-Reference FWHT-INT4 `(v_i4, v_sc, v_mean_rot)`."""
     v_rot = v_i4.astype(jnp.float32) * v_sc.astype(jnp.float32)[..., None]
@@ -312,7 +313,7 @@ def dequant_unpack_int4_v3(
     scales: jax.Array | None = None,
     *,
     unrotate: bool = False,
-    dtype: jnp.dtype = jnp.float32,
+    dtype: DTypeLike = jnp.float32,
 ) -> jax.Array:
     """Unpack `(..., 64) uint8` INT4 nibbles to `(..., 128)`, dequantize, and optionally un-rotate.
 
@@ -367,7 +368,7 @@ def dequant_kv_fwht_int4_v3(
     *,
     rotate_k: bool = True,
     rotate_v: bool = False,
-    dtype: jnp.dtype = jnp.float32,
+    dtype: DTypeLike = jnp.float32,
 ) -> tuple[jax.Array, jax.Array]:
     """Unpack, dequantize, and un-rotate paired K and V `uint8` INT4 tensors."""
     k_out = dequant_unpack_int4_v3(k_u8, k_scales, unrotate=rotate_k, dtype=dtype)

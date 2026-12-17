@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -77,7 +77,7 @@ def global_num_far_pages_v3(q_pos_min: jax.Array, *, page_size: int = BLOCKSPEC_
 
 
 def _mosaic_cparams(
-    dimension_semantics: tuple[str, ...],
+    dimension_semantics: Sequence[Literal["parallel", "core_parallel", "subcore_parallel", "arbitrary"]],
     *,
     interpret: bool = False,
     vmem_limit_bytes: int | None = None,
@@ -179,14 +179,14 @@ def _compute_rel_bias_fast(
             q0 = q_positions[:, 0]
             delta = q0 - k0
             raw_start = slice_w + (REL_EXTENT - 1) - delta - (q_len - 1)
-            u_start = jnp.where(k0 >= 0, jnp.clip(raw_start, 0, slice_w + REL_EXTENT), slice_w + REL_EXTENT)
+            u_start_arr = jnp.where(k0 >= 0, jnp.clip(raw_start, 0, slice_w + REL_EXTENT), slice_w + REL_EXTENT)
             r_h = r.astype(jnp.bfloat16).reshape(bsz, q_len, h_kv, g_ratio, d_rel).transpose(0, 2, 3, 1, 4)
 
             if bsz == 1:
-                rbw_win = jax.lax.dynamic_slice(rbw_pad, (u_start[0], 0), (slice_w, d_rel))
+                rbw_win = jax.lax.dynamic_slice(rbw_pad, (u_start_arr[0], 0), (slice_w, d_rel))
                 sub = jnp.einsum("bhgqr,sr->bhgqs", r_h, rbw_win, preferred_element_type=jnp.float32)
             else:
-                rbw_win = jax.vmap(lambda us: jax.lax.dynamic_slice(rbw_pad, (us, 0), (slice_w, d_rel)))(u_start)
+                rbw_win = jax.vmap(lambda us: jax.lax.dynamic_slice(rbw_pad, (us, 0), (slice_w, d_rel)))(u_start_arr)
                 sub = jnp.einsum("bhgqr,bsr->bhgqs", r_h, rbw_win, preferred_element_type=jnp.float32)
 
             sub_p1 = jnp.pad(sub, ((0, 0), (0, 0), (0, 0), (0, 0), (0, 1)))
@@ -200,10 +200,10 @@ def _compute_rel_bias_fast(
         rbw_pad = jnp.pad(rbw_rev, ((w_len, w_len), (0, 0)))
         delta = q_positions - k0[:, None]
         raw_start = w_len + (REL_EXTENT - 1) - delta
-        u_start = jnp.where(
+        u_start_arr = jnp.where(
             k0[:, None] >= 0, jnp.clip(raw_start, 0, w_len + REL_EXTENT), w_len + REL_EXTENT
         ).reshape(bsz * q_len)
-        rbw_win = jax.vmap(lambda us: jax.lax.dynamic_slice(rbw_pad, (us, 0), (w_len, d_rel)))(u_start)
+        rbw_win = jax.vmap(lambda us: jax.lax.dynamic_slice(rbw_pad, (us, 0), (w_len, d_rel)))(u_start_arr)
         r_flat = r.astype(jnp.bfloat16).reshape(bsz * q_len, h_kv, g_ratio, d_rel)
         out = jnp.einsum("nhgr,nwr->nhgw", r_flat, rbw_win, preferred_element_type=jnp.float32)
         return out.reshape(bsz, q_len, h_kv, g_ratio, w_len).transpose(0, 2, 1, 3, 4).reshape(

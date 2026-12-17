@@ -36,6 +36,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -100,7 +101,7 @@ def w8a8_dense_pallas_v3(
     w_sc: jax.Array,
     *,
     layer_idx: jax.Array | int | None = None,
-    out_dtype: jnp.dtype = jnp.bfloat16,
+    out_dtype: DTypeLike = jnp.bfloat16,
     use_pallas: bool | None = None,
 ) -> jax.Array:
     """Dual-TC Pallas W8A8 dense linear with fused in-kernel quantization, `int32` acc, and `nk=6..9` pipelining.
