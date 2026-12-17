@@ -81,6 +81,7 @@ from torad_tpu.cache.paging.transfer import (
     update_quest_page_bounds_scatter_v3,
 )
 from torad_tpu.models.inkling2_small.scan import (
+    CompactVerifyConvRingV3,
     choose_v3_scan_unroll,
     extract_verify_conv_new_tokens_v3,
     pack_compact_verify_conv_ring_v3,
