@@ -171,7 +171,7 @@ def test_multi_turn_hits_and_never_leaves_zero_suffix_tokens():
 
     # Cold miss on empty cache
     m0 = cache.match_prefix(tokens)
-    assert m0 == PrefixMatch(0, 0, [], [], None)
+    assert m0 == PrefixMatch(0, 0, [], [], None, first_diverging_page=0)
     assert cache.stats()["hits"] == 0
     assert cache.stats()["misses"] == 1
 
@@ -377,7 +377,7 @@ def test_snapshot_aware_longest_match():
     assert cache_no_snap.cached_page_count == 4
     assert cache_no_snap.cached_snapshot_count == 0
     m_none = cache_no_snap.match_prefix(tokens)
-    assert m_none == PrefixMatch(0, 0, [], [], None)
+    assert m_none == PrefixMatch(0, 0, [], [], None, first_diverging_page=4)
     assert cache_no_snap.pinned_page_count == 0
 
 

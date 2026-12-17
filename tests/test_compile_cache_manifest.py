@@ -64,10 +64,10 @@ def test_matrix_matches_serving_buckets_and_draft_shape(abi):
         "prefill", "prefill_commit", "dspark_decode",
     }
     assert {s.q_len for s in matrix if s.program_kind == "prefill"} == {
-        16, 64, 256, 512, 1024, 2048,
+        16, 64, 256, 512, 1024, 2048, 4096,
     }
     assert {s.page_bucket for s in matrix if s.program_kind != "prefill_commit"} == {320}
-    assert XLAShapeDescriptor("prefill", 1, 2048, 320, logits_mode="last") in matrix
+    assert XLAShapeDescriptor("prefill", 1, 4096, 320, logits_mode="last") in matrix
     # Every prefill chunk returns last-token logits; there is no logits-free variant.
     assert {s.logits_mode for s in matrix if s.program_kind == "prefill"} == {"last"}
     assert XLAShapeDescriptor("prefill", 1, 256, 320, logits_mode="last", tier="background") in matrix
@@ -82,7 +82,7 @@ def test_matrix_matches_serving_buckets_and_draft_shape(abi):
         "dspark_decode", 8, 8, 320, stochastic_mode="full_vocab", adaptive_verify=False,
         shared_prefix=True, tier="background",
     ) in matrix
-    assert XLAShapeDescriptor("prefill_commit", 1, 2048, 0, logits_mode="none") in matrix
+    assert XLAShapeDescriptor("prefill_commit", 1, 4096, 0, logits_mode="none") in matrix
     assert XLAShapeDescriptor("prefill_commit", 1, 256, 0, logits_mode="none", tier="background") in matrix
 
 

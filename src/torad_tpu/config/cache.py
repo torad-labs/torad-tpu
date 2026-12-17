@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 import math
 from pathlib import Path
 import sys
@@ -166,6 +167,47 @@ def _is_mixed_w3w4_model_source(model: Optional[str]) -> bool:
 
 
 
+MINI_KV_MODES: tuple[str, ...] = ("int8", "bf16")
+_CACHE_CONFIG_LOGGER = logging.getLogger(__name__)
+
+
+def is_mini_model_source(model_source: str | None) -> bool:
+    """Detect whether `--model` points at an Inkling 2 Mini checkpoint (no JAX import)."""
+    if not model_source:
+        return False
+    raw = str(model_source).strip()
+    if not raw:
+        return False
+    low = raw.lower().rstrip("/")
+    if low.endswith(".gguf"):
+        return False
+
+    if not low.startswith(("http://", "https://", "gs://", "s3://")):
+        p = Path(raw).expanduser()
+        cfg_candidates: list[Path] = []
+        if p.is_dir():
+            cfg_candidates.append(p / "config.json")
+        elif p.is_file():
+            if p.name == "config.json":
+                cfg_candidates.append(p)
+            elif p.suffix.lower() == ".safetensors":
+                cfg_candidates.append(p.parent / "config.json")
+        for cfg_path in cfg_candidates:
+            if cfg_path.is_file():
+                try:
+                    doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(doc, Mapping):
+                        tc = doc.get("text_config")
+                        if isinstance(tc, Mapping) and tc.get("model_type") == "inkling2_loop_text":
+                            return True
+                        return doc.get("model_type") == "inkling2_loop_text"
+                except (OSError, ValueError, TypeError):
+                    _CACHE_CONFIG_LOGGER.debug("Ignoring unreadable config.json at %s", cfg_path)
+
+    path_no_q = low.split("?", 1)[0].split("@", 1)[0]
+    return any(tok in path_no_q for tok in ("inkling-2-mini", "inkling2-mini", "inkling2_mini"))
+
+
 def resolve_kv_mode(
     raw_mode: str | None,
     *,
@@ -182,7 +224,6 @@ def resolve_kv_mode(
       - Selects `'int8'` otherwise.
     """
     norm = raw_mode.strip().lower() if raw_mode is not None else None
-    from torad_tpu.models.inkling2_mini.serving import MINI_KV_MODES, is_mini_model_source
 
     if is_mini_model_source(model):
         if norm is None or norm == "auto":

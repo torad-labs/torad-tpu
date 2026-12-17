@@ -567,7 +567,7 @@ def test_v5p_mosaic_aot_router_and_inplace_pool_updaters():
     try:
         from jax.experimental import topologies
 
-        topologies.get_topology_desc(platform="tpu", topology_name="v5p", chips_per_host_bounds=(1, 1, 1), num_slices=1)
+        topologies.get_topology_desc(platform="tpu", topology_name="v5p:1x1x1", chips_per_host_bounds=(1, 1, 1), num_slices=1)
     except RuntimeError as exc:
         if "TPU support not installed" in str(exc):
             pytest.skip("Requires libtpu / JAX TPU topology support")

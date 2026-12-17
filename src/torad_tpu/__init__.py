@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 from pathlib import Path
 
@@ -11,6 +12,7 @@ __build_sha__ = "source"
 __native_source_sha256__ = ""
 
 
+@functools.lru_cache(maxsize=1)
 def _read_git_head_short_sha() -> str:
     """Resolve short git SHA from `.git/HEAD` without spawning a subprocess."""
     try:

@@ -350,7 +350,7 @@ def parse_server_args(
 
 def server_config_from_args(ns: argparse.Namespace) -> ServerConfig:
     """Resolve CLI defaults and explicit overrides before opening a model or TPU."""
-    from torad_tpu.models.inkling2_mini.serving import MINI_DEFAULT_MODEL_ID, is_mini_model_source
+    from torad_tpu.config.server import MINI_DEFAULT_MODEL_ID, is_mini_model_source
 
     checkpoint = ns.checkpoint_url or (ns.checkpoint_from_env if not ns.model else None)
     model = checkpoint or ns.model

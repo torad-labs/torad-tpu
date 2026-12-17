@@ -11,6 +11,7 @@ import pytest
 
 from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.engine import executor as runtime
+from torad_tpu.kernels.attention.common import NEG_INF
 from torad_tpu.models.inkling2_small import decode as decode_mod, forward as forward_mod, sampling as sampling_mod
 
 
@@ -120,11 +121,14 @@ def test_probe_runs_uncached_chunks_and_uses_only_final_logits(engine, monkeypat
             return None, None, None, None, None
         return *_forward_outputs(1), None
 
+    engine.max_context = 8192
+    engine.max_pages_per_seq = 8
+    engine._free_pages = list(range(8, 0, -1))
     monkeypatch.setattr(engine, "_run_forward_raw", forward)
-    assert engine.run_numerical_canary_probe([1] * 2051)[0] == (2, 4)
+    assert engine.run_numerical_canary_probe([1] * 4099)[0] == (2, 4)
     # Every chunk runs the one prefill program per width; only the final logits are used.
-    assert calls == [(2048, 2048, "last"), (16, 3, "last")]
-    assert len(engine._free_pages) == 4
+    assert calls == [(4096, 4096, "last"), (16, 3, "last")]
+    assert len(engine._free_pages) == 8
 
 
 def test_idle_probe_skips_active_session(engine):
@@ -143,7 +147,7 @@ def test_probe_rejects_invalid_lengths_before_reserving_resources(engine, prompt
 
 def test_metrics_break_ties_by_token_and_normalize_over_all_unique_candidates():
     metrics = runtime.LiveTPUv3Engine._extract_canary_probe_metrics
-    vals = np.asarray([4.0, 3.0, 4.0, 1.0, runtime.NEG_INF, 100.0, 2.0])
+    vals = np.asarray([4.0, 3.0, 4.0, 1.0, NEG_INF, 100.0, 2.0])
     ids = np.asarray([5, 2, 1, 2, 0, 8, -1])
     top_ids, logprobs, bad, norm = metrics(vals, ids, 5, unpadded_vocab_size=8, top_k=2)
     assert top_ids == (1, 5) and not bad
@@ -153,7 +157,7 @@ def test_metrics_break_ties_by_token_and_normalize_over_all_unique_candidates():
 
 @pytest.mark.parametrize(("vals", "greedy"), [
     ([1.0, np.nan], 1), ([1.0, np.inf], 1), ([1.0, -np.inf], 1),
-    ([runtime.NEG_INF] * 2, 1), ([1.0, 2.0], -1), ([1.0, 2.0], 8),
+    ([NEG_INF] * 2, 1), ([1.0, 2.0], -1), ([1.0, 2.0], 8),
 ])
 def test_metrics_never_filter_away_corruption(vals, greedy):
     ids, logprobs, bad, norm = runtime.LiveTPUv3Engine._extract_canary_probe_metrics(
@@ -219,7 +223,7 @@ def test_full_vocab_sampler_flags_corruption_on_non_winning_shard():
 
     values = jnp.asarray([
         [[4, 3, 2], [4, 3, 2], [4, 3, 2]],
-        [[1, np.nan, runtime.NEG_INF], [1, -np.inf, runtime.NEG_INF], [1, 0, runtime.NEG_INF]],
+        [[1, np.nan, NEG_INF], [1, -np.inf, NEG_INF], [1, 0, NEG_INF]],
     ], dtype=jnp.float32)
     out = jax.jit(jax.vmap(sample, axis_name="tp"))(values)
     np.testing.assert_array_equal(out, [[-1, -1, 0], [-1, -1, 0]])
@@ -250,9 +254,14 @@ def test_target_forward_preserves_pre_softcap_nan_and_inf(monkeypatch, mode):
     monkeypatch.setattr(forward_mod, "update_global_kv_pages_v3", write_global)
     dummy = jnp.zeros((1,), dtype=jnp.float32)
     gkv = runtime.GlobalKVPoolV3(dummy, dummy, dummy, dummy)
+    swa_kv = jnp.zeros((12, 1, 2, 1, runtime.HEAD_DIM), dtype=jnp.float32)
+    swa_sc = jnp.zeros((12, 1, 2, 1), dtype=jnp.float32)
     conv = jnp.zeros((12, 1, 3, 1))
-    slots = runtime.SessionSlotStatesV3(dummy, dummy, dummy, dummy, jnp.zeros((1, 1)), conv, conv, conv, conv)
-    swa_w = SimpleNamespace(w_qkvgr_i8=dummy, rel_bias=dummy, k_conv=dummy, v_conv=dummy)
+    slots = runtime.SessionSlotStatesV3(swa_kv, swa_kv, swa_sc, swa_sc, jnp.zeros((1, 1)), conv, conv, conv, conv)
+    swa_w = SimpleNamespace(
+        w_qkvgr_i8=dummy, rel_bias=dummy, k_conv=dummy, v_conv=dummy,
+        attn_post_conv=dummy, ffn_post_conv=dummy,
+    )
     rows = jnp.zeros((4,), dtype=jnp.int32)
     enabled = jnp.ones((4,), dtype=jnp.bool_)
 
@@ -292,7 +301,7 @@ def test_target_forward_preserves_pre_softcap_nan_and_inf(monkeypatch, mode):
 
 def test_top_p_sampler_flags_corruption_even_in_greedy_rows():
     out = jax.jit(sampling_mod._sample_from_gathered_topk_on_device)(
-        jnp.asarray([[4, np.nan], [4, np.inf], [4, 2], [4, runtime.NEG_INF]]),
+        jnp.asarray([[4, np.nan], [4, np.inf], [4, 2], [4, NEG_INF]]),
         jnp.asarray([[3, 4]] * 4), jnp.asarray([3, 3, -1, 3]),
         jnp.asarray([0.0, 1.0, 1.0, 1.0]), jnp.asarray([0.1] * 4), jax.random.key(0),
     )

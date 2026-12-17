@@ -84,7 +84,7 @@ def register_messages(app: FastAPI, services: ApiServices) -> None:
             def _encode_count(
                 msgs_c: list[dict[str, Any]],
                 tools_c: list[dict[str, Any]] | None,
-                effort_c: str | None,
+                effort_c: str | float | None,
             ) -> int:
                 eff_tools_c = tools_c
                 if norm_body.get("tool_choice") is not None:

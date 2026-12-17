@@ -481,8 +481,10 @@ async def test_health_is_lock_free_under_5ms_during_heavy_200k_request_and_metri
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # Warm route once
+        # Warm route once and flush deferred test-setup garbage before the latency probe loop
         assert (await client.get("/health")).status_code == 200
+        import gc
+        gc.collect()
 
         t_origin = time.perf_counter()
         interval_s = 0.003

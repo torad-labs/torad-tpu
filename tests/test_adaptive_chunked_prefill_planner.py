@@ -33,25 +33,25 @@ def test_cold_swarm_has_one_producer_until_the_boundary_is_committed():
         for i in range(4)
     ]
 
-    for pos in range(0, 30 * 1024, 2048):
+    for pos in range(0, 28 * 1024, 4096):
         plan = planner.plan_next_step([replace(swarm[0], prefill_pos=pos), *swarm[1:]])
         assert plan.mode == "solo_chunk"
         assert plan.session_ids == ("0",)
         assert plan.held_followers == ("1", "2", "3")
-        assert plan.chunk_tokens_per_session == (2048,)
+        assert plan.chunk_tokens_per_session == (4096,)
         assert not plan.landed_on_branch_boundary
 
-    almost_done = [replace(swarm[0], prefill_pos=30 * 1024), *swarm[1:]]
-    plan = planner.plan_next_step(almost_done)
-    assert plan.session_ids == ("0",)
-    assert plan.held_followers == ("1", "2", "3")
-    assert plan.chunk_tokens_per_session == (1024,)
-    assert plan.padded_q_bucket == 1024
-    assert plan.landed_on_branch_boundary
+    plan_28 = planner.plan_next_step([replace(swarm[0], prefill_pos=28 * 1024), *swarm[1:]])
+    assert plan_28.mode == "solo_chunk"
+    assert plan_28.session_ids == ("0",)
+    assert plan_28.held_followers == ("1", "2", "3")
+    assert plan_28.chunk_tokens_per_session == (3072,)
+    assert plan_28.padded_q_bucket == 4096
+    assert plan_28.landed_on_branch_boundary
 
     committed = [replace(candidate, prefill_pos=31 * 1024) for candidate in swarm]
     assert planner.plan_next_step(committed).held_followers == ()
-    assert planner.stats()["singleflight_holds"] == 16 * 3
+    assert planner.stats()["singleflight_holds"] == 8 * 3
     assert planner.stats()["branch_boundary_landings"] == 1
 
 
@@ -124,7 +124,7 @@ def test_singleflight_requires_enough_uncomputed_pages_in_the_same_tenant(left, 
 
 @pytest.mark.parametrize(
     ("decode_sessions", "decode_step_ms", "expected"),
-    [(0, 300.0, 2048), (1, 14.0, 1024), (8, 215.0, 256), (1, 300.0, 16)],
+    [(0, 300.0, 4096), (1, 14.0, 1024), (8, 215.0, 256), (1, 300.0, 16)],
 )
 def test_solo_uses_largest_shape_that_fits_and_always_makes_progress(
     decode_sessions, decode_step_ms, expected,
@@ -139,7 +139,7 @@ def test_solo_uses_largest_shape_that_fits_and_always_makes_progress(
     assert plan.chunk_tokens_per_session == (expected,)
     assert plan.padded_q_bucket == expected
     assert plan.estimated_ms == planner.estimate_prefill_ms(expected)
-    assert planner.stats()["itl_clamped_chunks"] == int(expected < 2048)
+    assert planner.stats()["itl_clamped_chunks"] == int(expected < 4096)
 
 
 def test_ema_changes_the_shape_choice_without_mixing_batch_sizes():

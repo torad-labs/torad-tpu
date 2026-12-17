@@ -1033,7 +1033,7 @@ def _moe_gather_reduce_sc_kernel(
                         pl.ds(output_row_packed, out_u32_rows),
                         pl.ds(col_start, col_size),
                     ],
-                    send_sem_ref.at[output_buffer],
+                    sem=None,
                 )
                 copy.start()
                 copies.append(copy)

@@ -161,9 +161,9 @@ class TestQuadraticDynamicChunkSizing:
             prefill_pos=250_000,
             page_hashes=(),
         )
-        # Idle decode gets full 2048
+        # Idle decode gets full 4096
         plan_idle = planner.plan_next_step([deep_cand], active_decode_sessions=0)
-        assert plan_idle.padded_q_bucket == 2048
+        assert plan_idle.padded_q_bucket == 4096
 
         # 16 active decoders at L=250K clamp to 256 (<= 250ms SLO)
         plan_busy16 = planner.plan_next_step(

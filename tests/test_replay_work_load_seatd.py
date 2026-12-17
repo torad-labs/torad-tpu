@@ -316,7 +316,7 @@ def test_evaluate_scorecard_pass_and_all_failure_modes() -> None:
     assert sc["parked_victim_wall_ms"] == pytest.approx(14_500.0)
     assert sc["peak_hbm_gib"] == pytest.approx(61.4)
     md = rw.format_markdown_report(sc, lanes)
-    assert "Work-Load Replay Report (`PASS`)" in md
+    assert "# Long-context Claude Code (PASS)" in md
 
     # 1. Workload fidelity fails if cold_victim skipped Read or hot_burst was compacted
     _, _, _, _, bad_lanes = _healthy_scorecard_inputs()

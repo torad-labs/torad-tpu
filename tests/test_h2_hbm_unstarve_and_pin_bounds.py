@@ -68,8 +68,10 @@ def test_memory_telemetry_excludes_evictable_prefix_cache_pages(monkeypatch):
     """`_build_memory_telemetry_sample` reports 0 active HBM usage (not 95% critical!)
     when HBM is 95% full of clean evictable `prefix_cache` pages, while counting active/pinned pages.
     """
+    from torad_tpu.engine.sessions import tiering as tiering_mod
+
     monkeypatch.setattr(
-        engine_mod,
+        tiering_mod,
         "probe_linux_host_memory_and_vmas",
         lambda: {
             "host_mem_available_bytes": 128 * 1024**3,
@@ -571,9 +573,13 @@ def test_park_incomplete_prefill_to_host_roundtrip_bit_exact(shared_4chip_engine
     s_pf = eng.begin_prefill("pf-partial", prompt)
     assert s_pf.prefill_pos == 0
 
-    # Execute 1 prefill chunk (2,048 tokens = 2 pages)
-    chunk_n, first_tok = eng.prefill_one_chunk("pf-partial", temperature=0.0)
-    assert chunk_n == 2 * BLOCKSPEC_PAGE_SIZE
+    # Prefill 2 full pages (`2 * BLOCKSPEC_PAGE_SIZE`) respecting widest already-warm bucket
+    prefilled_partial = 0
+    first_tok = None
+    while s_pf.prefill_pos < 2 * BLOCKSPEC_PAGE_SIZE:
+        chunk_n, first_tok = eng.prefill_one_chunk("pf-partial", temperature=0.0)
+        prefilled_partial += chunk_n
+    assert prefilled_partial == 2 * BLOCKSPEC_PAGE_SIZE
     assert first_tok is None
     assert s_pf.prefill_pos == 2 * BLOCKSPEC_PAGE_SIZE
 
