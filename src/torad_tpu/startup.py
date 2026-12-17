@@ -151,6 +151,23 @@ def _load_model(
     *, verify_sha256: bool, record_digests: bool = False, compile_cache_mirrors: tuple[str, ...] = (),
     restored_cache_keys: set[str] | None = None,
 ):
+    from torad_tpu.models.inkling2_mini.serving import (
+        is_mini_model_source,
+        load_mini_serving_components,
+    )
+
+    if is_mini_model_source(model_source):
+        mesh_and_weights, dspark_w, tokenizer = load_mini_serving_components(
+            config,
+            cache_dir,
+            compile_cache_path=compile_cache_path,
+            cache_tag=cache_tag,
+            restored_cache_keys=restored_cache_keys,
+        )
+        manifest_sha = mesh_and_weights[2] if len(mesh_and_weights) >= 4 else None
+        tokenizer_sha = mesh_and_weights[3] if len(mesh_and_weights) >= 4 else None
+        return mesh_and_weights, dspark_w, tokenizer, None, manifest_sha, tokenizer_sha
+
     from tokenizers import Tokenizer
 
     from torad_tpu.models.inkling2_small.loader.gguf_stream_loader import (
@@ -244,6 +261,14 @@ def _load_model(
 def _make_engine(
     config: ServerConfig, cache_dir: Path, weights, dspark_w, tokenizer, sharded_source: str | None,
 ):
+    from torad_tpu.models.inkling2_mini.serving import (
+        build_mini_serving_engine,
+        is_mini_model_source,
+    )
+
+    if is_mini_model_source(config.model):
+        return build_mini_serving_engine(config, weights, dspark_w, tokenizer), None
+
     import jax
     from torad_tpu.models.inkling2_small.loader.sharded_checkpoint import read_checkpoint_mmproj_spec
     from torad_tpu.engine.executor import LiveTPUv3Engine
@@ -452,12 +477,16 @@ def prepare_server(config: ServerConfig, *, warmup: WarmupMode = "serve") -> Ite
             )
     cache_dir = env.weights_dir
     cache_dir.mkdir(parents=True, exist_ok=True)
+    from torad_tpu.models.inkling2_mini.serving import is_mini_model_source
+
     cache_tag = _build_compile_cache_tag(
         max_context=config.max_context, kv_mode=str(config.kv_mode), draft_depth=config.draft_depth,
         max_batch_size=config.max_batch_size, quest_topk_pages=config.quest_topk_pages,
         batch_draft_depths=config.effective_draft_depths,
         quest_min_context_tokens=config.quest_min_context_tokens,
     )
+    if is_mini_model_source(model_source):
+        cache_tag = f"mini-{cache_tag}"
     from torad_tpu.models.inkling2_small.loader.sharded_checkpoint import snapshot_compile_cache_keys
 
     with _compile_cache(config.compile_cache_dir) as cache_path, ExitStack() as lifetime:

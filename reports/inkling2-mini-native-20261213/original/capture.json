@@ -1,0 +1,23 @@
+{
+  "kind": "mini-checkpoint",
+  "jax": "0.12.1",
+  "chip": "TPU v5",
+  "chips_used": 1,
+  "weight_bytes": 18889358496,
+  "cold": {
+    "turn_tokens": 202179,
+    "context_tokens": 201923,
+    "reused_tokens": 0,
+    "scored_tokens": 256,
+    "generated_tokens": 0,
+    "ids_sha256": "759fc3012907246df527a61766c474b69c48a710904db3430f60a4d1e79e4055"
+  },
+  "followup": {
+    "turn_tokens": 206155,
+    "context_tokens": 205899,
+    "reused_tokens": 201922,
+    "scored_tokens": 256,
+    "generated_tokens": 0,
+    "ids_sha256": "89a9ece576a7f5f8929d3a5228e6cde6ee85d5088d1da04aaf5b6830b10ec735"
+  }
+}

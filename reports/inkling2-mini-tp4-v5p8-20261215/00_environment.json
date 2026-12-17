@@ -1,0 +1,13 @@
+{
+  "jax": "0.12.1",
+  "jaxlib": "0.12.1",
+  "libtpu": "0.0.53.2",
+  "num_chips": 4,
+  "device_kinds": [
+    "TPU v5",
+    "TPU v5",
+    "TPU v5",
+    "TPU v5"
+  ],
+  "chip0_bytes_limit": 102786660352
+}

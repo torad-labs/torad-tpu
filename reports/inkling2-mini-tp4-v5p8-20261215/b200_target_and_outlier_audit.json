@@ -1,0 +1,252 @@
+{
+  "tp4_bf16": {
+    "cold": {
+      "scored_positions": 256,
+      "b200_recorded_target_matches": 253,
+      "old_1chip_tpu_target_matches": 249,
+      "target_matches": 251,
+      "b200_recorded_ppl": 1.126256975279335,
+      "old_1chip_tpu_ppl": 1.2391538075381263,
+      "target_ppl": 1.1900874999594924,
+      "b200_recorded_9_outliers_matched": 4,
+      "b200_outliers_detail": [
+        {
+          "offset": 20,
+          "target_id": 106923,
+          "b200_native_id": 106923,
+          "b200_native_prob": 0.9993695141105216,
+          "old_1chip_tpu_id": 15,
+          "tp4_bf16_top1_id": 106923,
+          "tp4_bf16_matches_b200": true,
+          "tp4_bf16_top1_prob": 0.9986786158799515,
+          "tp4_bf16_prob_for_b200_id": 0.9986786158799515
+        },
+        {
+          "offset": 32,
+          "target_id": 3724,
+          "b200_native_id": 3724,
+          "b200_native_prob": 0.9999969762739376,
+          "old_1chip_tpu_id": 66,
+          "tp4_bf16_top1_id": 3724,
+          "tp4_bf16_matches_b200": true,
+          "tp4_bf16_top1_prob": 0.999996246260403,
+          "tp4_bf16_prob_for_b200_id": 0.999996246260403
+        },
+        {
+          "offset": 41,
+          "target_id": 149863,
+          "b200_native_id": 149863,
+          "b200_native_prob": 0.9993785852653259,
+          "old_1chip_tpu_id": 149860,
+          "tp4_bf16_top1_id": 149863,
+          "tp4_bf16_matches_b200": true,
+          "tp4_bf16_top1_prob": 0.9986491611943807,
+          "tp4_bf16_prob_for_b200_id": 0.9986491611943807
+        },
+        {
+          "offset": 99,
+          "target_id": 149863,
+          "b200_native_id": 149863,
+          "b200_native_prob": 0.5769287915997967,
+          "old_1chip_tpu_id": 149860,
+          "tp4_bf16_top1_id": 149863,
+          "tp4_bf16_matches_b200": true,
+          "tp4_bf16_top1_prob": 0.9032146290754455,
+          "tp4_bf16_prob_for_b200_id": 0.9032146290754455
+        },
+        {
+          "offset": 174,
+          "target_id": 149861,
+          "b200_native_id": 149861,
+          "b200_native_prob": 0.8963465772235004,
+          "old_1chip_tpu_id": 149860,
+          "tp4_bf16_top1_id": 149860,
+          "tp4_bf16_matches_b200": false,
+          "tp4_bf16_top1_prob": 0.9305989558049995,
+          "tp4_bf16_prob_for_b200_id": 0.041341948553896224
+        },
+        {
+          "offset": 223,
+          "target_id": 149861,
+          "b200_native_id": 149860,
+          "b200_native_prob": 0.9468370920041302,
+          "old_1chip_tpu_id": 149861,
+          "tp4_bf16_top1_id": 149861,
+          "tp4_bf16_matches_b200": false,
+          "tp4_bf16_top1_prob": 0.9999331646143833,
+          "tp4_bf16_prob_for_b200_id": 2.5299198106534232e-05
+        }
+      ]
+    },
+    "followup": {
+      "scored_positions": 256,
+      "b200_recorded_target_matches": 246,
+      "old_1chip_tpu_target_matches": 243,
+      "target_matches": 243,
+      "b200_recorded_ppl": 1.2018091194556428,
+      "old_1chip_tpu_ppl": 1.2750373151278398,
+      "target_ppl": 1.2167358656833305,
+      "b200_recorded_9_outliers_matched": 2,
+      "b200_outliers_detail": [
+        {
+          "offset": 113,
+          "target_id": 85738,
+          "b200_native_id": 85738,
+          "b200_native_prob": 0.9999999876166971,
+          "old_1chip_tpu_id": 17,
+          "tp4_bf16_top1_id": 20,
+          "tp4_bf16_matches_b200": false,
+          "tp4_bf16_top1_prob": 0.1432322248065126,
+          "tp4_bf16_prob_for_b200_id": 0.10775296604397451
+        },
+        {
+          "offset": 164,
+          "target_id": 84743,
+          "b200_native_id": 84743,
+          "b200_native_prob": 0.8119414704371952,
+          "old_1chip_tpu_id": 85738,
+          "tp4_bf16_top1_id": 84743,
+          "tp4_bf16_matches_b200": true,
+          "tp4_bf16_top1_prob": 0.8406225426342341,
+          "tp4_bf16_prob_for_b200_id": 0.8406225426342341
+        },
+        {
+          "offset": 228,
+          "target_id": 220,
+          "b200_native_id": 220,
+          "b200_native_prob": 0.34548471404761394,
+          "old_1chip_tpu_id": 149860,
+          "tp4_bf16_top1_id": 220,
+          "tp4_bf16_matches_b200": true,
+          "tp4_bf16_top1_prob": 0.9337017655480935,
+          "tp4_bf16_prob_for_b200_id": 0.9337017655480935
+        }
+      ]
+    }
+  },
+  "tp4_int8": {
+    "cold": {
+      "scored_positions": 256,
+      "b200_recorded_target_matches": 253,
+      "old_1chip_tpu_target_matches": 249,
+      "target_matches": 251,
+      "b200_recorded_ppl": 1.126256975279335,
+      "old_1chip_tpu_ppl": 1.2391538075381263,
+      "target_ppl": 1.1971586882190768,
+      "b200_recorded_9_outliers_matched": 4,
+      "b200_outliers_detail": [
+        {
+          "offset": 20,
+          "target_id": 106923,
+          "b200_native_id": 106923,
+          "b200_native_prob": 0.9993695141105216,
+          "old_1chip_tpu_id": 15,
+          "tp4_int8_top1_id": 68058,
+          "tp4_int8_matches_b200": false,
+          "tp4_int8_top1_prob": 0.1381266362891733,
+          "tp4_int8_prob_for_b200_id": 1.6250914247156574e-06
+        },
+        {
+          "offset": 32,
+          "target_id": 3724,
+          "b200_native_id": 3724,
+          "b200_native_prob": 0.9999969762739376,
+          "old_1chip_tpu_id": 66,
+          "tp4_int8_top1_id": 3724,
+          "tp4_int8_matches_b200": true,
+          "tp4_int8_top1_prob": 0.9999969788872805,
+          "tp4_int8_prob_for_b200_id": 0.9999969788872805
+        },
+        {
+          "offset": 41,
+          "target_id": 149863,
+          "b200_native_id": 149863,
+          "b200_native_prob": 0.9993785852653259,
+          "old_1chip_tpu_id": 149860,
+          "tp4_int8_top1_id": 149863,
+          "tp4_int8_matches_b200": true,
+          "tp4_int8_top1_prob": 0.9992223865497989,
+          "tp4_int8_prob_for_b200_id": 0.9992223865497989
+        },
+        {
+          "offset": 99,
+          "target_id": 149863,
+          "b200_native_id": 149863,
+          "b200_native_prob": 0.5769287915997967,
+          "old_1chip_tpu_id": 149860,
+          "tp4_int8_top1_id": 149863,
+          "tp4_int8_matches_b200": true,
+          "tp4_int8_top1_prob": 0.9975820386520652,
+          "tp4_int8_prob_for_b200_id": 0.9975820386520652
+        },
+        {
+          "offset": 174,
+          "target_id": 149861,
+          "b200_native_id": 149861,
+          "b200_native_prob": 0.8963465772235004,
+          "old_1chip_tpu_id": 149860,
+          "tp4_int8_top1_id": 149861,
+          "tp4_int8_matches_b200": true,
+          "tp4_int8_top1_prob": 0.8328121354541667,
+          "tp4_int8_prob_for_b200_id": 0.8328121354541667
+        },
+        {
+          "offset": 223,
+          "target_id": 149861,
+          "b200_native_id": 149860,
+          "b200_native_prob": 0.9468370920041302,
+          "old_1chip_tpu_id": 149861,
+          "tp4_int8_top1_id": 149861,
+          "tp4_int8_matches_b200": false,
+          "tp4_int8_top1_prob": 0.9996460455693775,
+          "tp4_int8_prob_for_b200_id": 0.0001882934081077942
+        }
+      ]
+    },
+    "followup": {
+      "scored_positions": 256,
+      "b200_recorded_target_matches": 246,
+      "old_1chip_tpu_target_matches": 243,
+      "target_matches": 244,
+      "b200_recorded_ppl": 1.2018091194556428,
+      "old_1chip_tpu_ppl": 1.2750373151278398,
+      "target_ppl": 1.2365687208667306,
+      "b200_recorded_9_outliers_matched": 0,
+      "b200_outliers_detail": [
+        {
+          "offset": 113,
+          "target_id": 85738,
+          "b200_native_id": 85738,
+          "b200_native_prob": 0.9999999876166971,
+          "old_1chip_tpu_id": 17,
+          "tp4_int8_top1_id": 19,
+          "tp4_int8_matches_b200": false,
+          "tp4_int8_top1_prob": 0.1872246550414292,
+          "tp4_int8_prob_for_b200_id": 0.029727274758852746
+        },
+        {
+          "offset": 164,
+          "target_id": 84743,
+          "b200_native_id": 84743,
+          "b200_native_prob": 0.8119414704371952,
+          "old_1chip_tpu_id": 85738,
+          "tp4_int8_top1_id": 85738,
+          "tp4_int8_matches_b200": false,
+          "tp4_int8_top1_prob": 0.9999035582957833,
+          "tp4_int8_prob_for_b200_id": 9.633352771184312e-05
+        },
+        {
+          "offset": 228,
+          "target_id": 220,
+          "b200_native_id": 220,
+          "b200_native_prob": 0.34548471404761394,
+          "old_1chip_tpu_id": 149860,
+          "tp4_int8_top1_id": 149860,
+          "tp4_int8_matches_b200": false,
+          "tp4_int8_top1_prob": 0.6769812049816307,
+          "tp4_int8_prob_for_b200_id": 0.061412205732817825
+        }
+      ]
+    }
+  }
+}

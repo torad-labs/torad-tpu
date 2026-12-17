@@ -1,0 +1,55 @@
+{
+  "kind": "mini-tp4-ep4-checkpoint",
+  "variant": "tp4-ep4-fused-48visit-small-attn-bf16",
+  "jax": "0.12.1",
+  "chip": "TPU v5",
+  "chips_used": 4,
+  "weight_bytes": 30528397472,
+  "kv_mode": "bf16",
+  "num_phys_pages": 8192,
+  "max_pages_per_seq": 448,
+  "warmup_s": {
+    "prefill_2048_s": 34.351539392999996,
+    "decode_b1_q1_greedy_s": 86.95573860300001,
+    "decode_b1_q1_logits_s": 107.33587527899999
+  },
+  "first": {
+    "cold": {
+      "ids_sha256": "759fc3012907246df527a61766c474b69c48a710904db3430f60a4d1e79e4055",
+      "reused_tokens": 0,
+      "input_tokens": 202179,
+      "context_tokens": 202179,
+      "output_budget": 256,
+      "output_tokens": 256,
+      "stop_reason": "max_tokens",
+      "ttft_ms": 84530.34249199998,
+      "prefill_tokens_per_s": 2391.7920363227486,
+      "decode_steps": 255,
+      "decode_ms": 2405.7618630000093,
+      "decode_tokens_per_s": 105.99552845268418,
+      "decode_p50_ms": 8.726296000020284,
+      "decode_p95_ms": 8.841899400033526,
+      "wall_ms": 86936.10435499999,
+      "device_peak_bytes_in_use": 75147092480
+    },
+    "cache_capacity": 206410,
+    "followup": {
+      "ids_sha256": "89a9ece576a7f5f8929d3a5228e6cde6ee85d5088d1da04aaf5b6830b10ec735",
+      "reused_tokens": 201922,
+      "input_tokens": 4233,
+      "context_tokens": 206155,
+      "output_budget": 256,
+      "output_tokens": 256,
+      "stop_reason": "max_tokens",
+      "ttft_ms": 515.6226980000156,
+      "prefill_tokens_per_s": 8209.491196603358,
+      "decode_steps": 255,
+      "decode_ms": 2224.8771650000094,
+      "decode_tokens_per_s": 114.61306898711369,
+      "decode_p50_ms": 8.723034000013286,
+      "decode_p95_ms": 8.840167699986523,
+      "wall_ms": 2740.499863000025,
+      "device_peak_bytes_in_use": 75147092480
+    }
+  }
+}

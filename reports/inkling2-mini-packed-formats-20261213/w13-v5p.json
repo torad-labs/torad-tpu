@@ -1,0 +1,199 @@
+{
+  "operation": "packed_nvfp4_expert_w13",
+  "scope": "Isolated single-activation packed NVFP4 expert W13 projection. Not model throughput.",
+  "device": "TPU v5p",
+  "jax": "0.11.0",
+  "libtpu": "0.0.47",
+  "baseline": "Approved synthesized JAX, revision 2",
+  "baseline_sha256": "7fd8991217fe28d6f79e955515ec02e053af182b681b30e87fd9656960b9e495",
+  "atol": 1E-45,
+  "rtol": 1E-9,
+  "input_tensors": [
+    {
+      "name": "activation_codes",
+      "role": "input",
+      "shape": [
+        1,
+        1152
+      ],
+      "dtype": "uint8"
+    },
+    {
+      "name": "activation_scale_bits",
+      "role": "input",
+      "shape": [
+        1,
+        144
+      ],
+      "dtype": "uint8"
+    },
+    {
+      "name": "activation_amax",
+      "role": "input",
+      "shape": [
+        1
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "activation_denominator",
+      "role": "input",
+      "shape": [
+        1
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "weight_codes",
+      "role": "parameter",
+      "shape": [
+        2304,
+        1152
+      ],
+      "dtype": "uint8"
+    },
+    {
+      "name": "weight_scale_bits",
+      "role": "parameter",
+      "shape": [
+        2304,
+        144
+      ],
+      "dtype": "uint8"
+    },
+    {
+      "name": "weight_amax",
+      "role": "parameter",
+      "shape": [
+        1
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "weight_denominator",
+      "role": "parameter",
+      "shape": [
+        1
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "projected",
+      "role": "output",
+      "shape": [
+        1,
+        2304
+      ],
+      "dtype": "bfloat16"
+    }
+  ],
+  "iterations": [
+    {
+      "iteration": 1,
+      "compile_ok": true,
+      "test_ok": true,
+      "base_choice": "base",
+      "base_time_ms": 0.287899,
+      "optimized_time_ms": 0.060553,
+      "speedup": 4.7545,
+      "case_speedups": [
+        4.8964,
+        4.7450,
+        4.8094,
+        4.5731
+      ],
+      "separate_sweep": {
+        "best_config": {
+          "BLOCK_N": 384
+        },
+        "best_time_ms": 0.059029
+      }
+    },
+    {
+      "iteration": 2,
+      "compile_ok": true,
+      "test_ok": true,
+      "base_choice": "iter1",
+      "base_time_ms": 0.287631,
+      "optimized_time_ms": 0.059207,
+      "speedup": 4.858,
+      "case_speedups": [
+        4.9108,
+        4.6984,
+        4.9284,
+        4.8981
+      ],
+      "separate_sweep": {
+        "best_config": {
+          "BLOCK_N": 256
+        },
+        "best_time_ms": 0.059436
+      }
+    },
+    {
+      "iteration": 3,
+      "compile_ok": true,
+      "test_ok": true,
+      "base_choice": "iter2",
+      "base_time_ms": 0.287695,
+      "optimized_time_ms": 0.05359,
+      "speedup": 5.3684,
+      "case_speedups": [
+        5.2805,
+        5.3221,
+        5.4653,
+        5.4076
+      ],
+      "separate_sweep": {
+        "best_config": {
+          "BLOCK_N": 1152
+        },
+        "best_time_ms": 0.052749
+      }
+    },
+    {
+      "iteration": 4,
+      "compile_ok": true,
+      "test_ok": true,
+      "base_choice": "iter3",
+      "base_time_ms": 0.287748,
+      "optimized_time_ms": 0.054542,
+      "speedup": 5.2757,
+      "case_speedups": [
+        5.0707,
+        5.2286,
+        5.5195,
+        5.2936
+      ],
+      "separate_sweep": {
+        "best_config": {
+          "BLOCK_N": 1152
+        },
+        "best_time_ms": 0.053081
+      }
+    },
+    {
+      "iteration": 5,
+      "compile_ok": true,
+      "test_ok": true,
+      "base_choice": "iter3",
+      "base_time_ms": 0.287724,
+      "optimized_time_ms": 0.05232,
+      "speedup": 5.4993,
+      "case_speedups": [
+        5.2930,
+        5.5392,
+        5.5125,
+        5.6591
+      ],
+      "separate_sweep": {
+        "best_config": {
+          "STRIP_N": 384
+        },
+        "best_time_ms": 0.052484
+      }
+    }
+  ],
+  "winner": 5,
+  "tuned_winner_sha256": "705e20605b92312692acfad328020a9aec237efe7575371286f3f553c45d1908"
+}

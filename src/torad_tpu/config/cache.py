@@ -182,6 +182,17 @@ def resolve_kv_mode(
       - Selects `'int8'` otherwise.
     """
     norm = raw_mode.strip().lower() if raw_mode is not None else None
+    from torad_tpu.models.inkling2_mini.serving import MINI_KV_MODES, is_mini_model_source
+
+    if is_mini_model_source(model):
+        if norm is None or norm == "auto":
+            return "int8"
+        if norm in MINI_KV_MODES:
+            return norm
+        raise ValueError(
+            f"Unsupported --kv-mode={raw_mode!r} for Inkling 2 Mini; "
+            f"supported modes are {MINI_KV_MODES} (or 'auto')."
+        )
     if norm in KV_MODES:
         return norm
     if norm is None or norm == "auto":

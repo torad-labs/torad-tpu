@@ -1,0 +1,124 @@
+{
+  "cold": {
+    "worst": {
+      "offset": 92,
+      "cosine": 0.8503616461400798,
+      "native_id": 7,
+      "tpu_id": 7,
+      "target_id": 7,
+      "native_top1_prob": 0.5733311170838975,
+      "tpu_top1_prob": 0.9999610533053362,
+      "tpu_prob_for_native": 0.9999610533053362
+    },
+    "mismatches": [
+      {
+        "offset": 20,
+        "cosine": 0.9366489239648658,
+        "native_id": 106923,
+        "tpu_id": 15,
+        "target_id": 106923,
+        "native_top1_prob": 0.9993695141105216,
+        "tpu_top1_prob": 0.3918612608661628,
+        "tpu_prob_for_native": 7.346724442936527e-09
+      },
+      {
+        "offset": 32,
+        "cosine": 0.9186260665806399,
+        "native_id": 3724,
+        "tpu_id": 66,
+        "target_id": 3724,
+        "native_top1_prob": 0.9999969762739376,
+        "tpu_top1_prob": 0.16767988553802718,
+        "tpu_prob_for_native": 0.05128550736284153
+      },
+      {
+        "offset": 41,
+        "cosine": 0.9695874981946168,
+        "native_id": 149863,
+        "tpu_id": 149860,
+        "target_id": 149863,
+        "native_top1_prob": 0.9993785852653259,
+        "tpu_top1_prob": 0.475067727632353,
+        "tpu_prob_for_native": 0.1483284706216753
+      },
+      {
+        "offset": 99,
+        "cosine": 0.9552399591530085,
+        "native_id": 149863,
+        "tpu_id": 149860,
+        "target_id": 149863,
+        "native_top1_prob": 0.5769287915997967,
+        "tpu_top1_prob": 0.7333898947281708,
+        "tpu_prob_for_native": 0.02667179860772217
+      },
+      {
+        "offset": 174,
+        "cosine": 0.9898410410935958,
+        "native_id": 149861,
+        "tpu_id": 149860,
+        "target_id": 149861,
+        "native_top1_prob": 0.8963465772235004,
+        "tpu_top1_prob": 0.6096521462517523,
+        "tpu_prob_for_native": 0.3832682948442269
+      },
+      {
+        "offset": 223,
+        "cosine": 0.9777407287520131,
+        "native_id": 149860,
+        "tpu_id": 149861,
+        "target_id": 149861,
+        "native_top1_prob": 0.9468370920041302,
+        "tpu_top1_prob": 0.9915906927834138,
+        "tpu_prob_for_native": 0.0010376573997686518
+      }
+    ],
+    "native_matches_target": 253,
+    "tpu_matches_target": 249
+  },
+  "followup": {
+    "worst": {
+      "offset": 58,
+      "cosine": 0.4656575406876477,
+      "native_id": 220,
+      "tpu_id": 220,
+      "target_id": 220,
+      "native_top1_prob": 0.9993984326688597,
+      "tpu_top1_prob": 0.9998460000816111,
+      "tpu_prob_for_native": 0.9998460000816111
+    },
+    "mismatches": [
+      {
+        "offset": 113,
+        "cosine": 0.9480070131867062,
+        "native_id": 85738,
+        "tpu_id": 17,
+        "target_id": 85738,
+        "native_top1_prob": 0.9999999876166971,
+        "tpu_top1_prob": 0.269444227635784,
+        "tpu_prob_for_native": 0.001323114031658437
+      },
+      {
+        "offset": 164,
+        "cosine": 0.9887040766277017,
+        "native_id": 84743,
+        "tpu_id": 85738,
+        "target_id": 84743,
+        "native_top1_prob": 0.8119414704371952,
+        "tpu_top1_prob": 0.99948829308388,
+        "tpu_prob_for_native": 0.0005104392079836124
+      },
+      {
+        "offset": 228,
+        "cosine": 0.9980848947819565,
+        "native_id": 220,
+        "tpu_id": 149860,
+        "target_id": 220,
+        "native_top1_prob": 0.34548471404761394,
+        "tpu_top1_prob": 0.3848975174373222,
+        "tpu_prob_for_native": 0.06288608574072033
+      }
+    ],
+    "native_matches_target": 246,
+    "tpu_matches_target": 243
+  }
+}
