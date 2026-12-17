@@ -1682,6 +1682,7 @@ def mini_ep4_fused_small_moe_pallas(
     meta_i32 = jnp.stack([layer_i, rank_i], axis=0)
     recip_f32 = jnp.stack([recip13, recip2], axis=0)
     accum_fn = _vmem_accum_nvfp4_col_chunk if is_nvfp4 else _vmem_accum_mxfp8_col_chunk
+    peer_core = 0 if _is_tpu_interpret_active() else 1
 
     def _kfn(
         meta_s,       # (2,) i32: [layer_i, chip_rank]
@@ -1695,7 +1696,7 @@ def mini_ep4_fused_small_moe_pallas(
         w13_sc_hbm,   # (L, E_loc, G13, 2304) bf16
         w2_q_hbm,     # (L, E_loc, 1152, 2304) int4 or float8_e4m3fn
         w2_sc_hbm,    # (L, E_loc, G2, 2304) bf16
-        out_hbm,      # (2, 8, 2304) f32
+        out_hbm,      # (8, 2304) f32 (in-kernel Dual-TC sum; eliminates external XLA add fusion)
         # VMEM scratch
         x_vmem,       # (8, 2304) bf16
         w13_q_buf,    # (2, 2304, 2304) int4 or float8_e4m3fn
@@ -1704,12 +1705,14 @@ def mini_ep4_fused_small_moe_pallas(
         w2_sc_buf,    # (G2, 2304) bf16
         act_vmem,     # (8, 1152) bf16
         y_acc_vmem,   # (8, 2304) f32
+        peer_vmem,    # (8, 2304) f32
         # SMEM scratch
         e_to_slot,    # (E_loc,) i32
         slot_e,       # (E_loc,) i32
         slot_rw,      # (E_loc * 8,) f32
         n_uniq_smem,  # (1,) i32
         sem,          # DMA semaphores: [0]=x/out, [1,2]=w13_q, [3,4]=w13_sc, [5]=w2_q, [6]=w2_sc
+        bsem,         # Inter-TC barrier semaphore
     ):
         tc = pl.program_id(0)
         layer = meta_s[0]
@@ -1829,18 +1832,32 @@ def mini_ep4_fused_small_moe_pallas(
 
             lax.fori_loop(0, my_n, _step, None)
 
-        wo = pltpu.make_async_copy(y_acc_vmem, out_hbm.at[tc], sem.at[0])
-        wo.start()
-        wo.wait()
+        @pl.when(tc == jnp.int32(0))
+        def _tc0_write():
+            wo = pltpu.make_async_copy(y_acc_vmem, out_hbm, sem.at[0])
+            wo.start()
+            wo.wait()
+            pl.semaphore_signal(bsem, 1, core_index=peer_core)
+
+        @pl.when(tc == jnp.int32(1))
+        def _tc1_reduce():
+            pl.semaphore_wait(bsem, 1)
+            rp = pltpu.make_async_copy(out_hbm, peer_vmem, sem.at[0])
+            rp.start()
+            rp.wait()
+            y_acc_vmem[...] = y_acc_vmem[...] + peer_vmem[...]
+            wo = pltpu.make_async_copy(y_acc_vmem, out_hbm, sem.at[0])
+            wo.start()
+            wo.wait()
 
     b_elem = 0.5 if is_nvfp4 else 1.0
     expert_bytes = int(
         (HIDDEN_SIZE * 2 * INTERMEDIATE_SIZE + INTERMEDIATE_SIZE * HIDDEN_SIZE) * b_elem
         + (w13_sc_rows * 2 * INTERMEDIATE_SIZE + w2_sc_rows * HIDDEN_SIZE) * 2
     )
-    y_2tc = pl.pallas_call(
+    y_sum = pl.pallas_call(
         _kfn,
-        out_shape=jax.ShapeDtypeStruct((2, 8, HIDDEN_SIZE), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((8, HIDDEN_SIZE), jnp.float32),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
             grid=(2,),
@@ -1860,11 +1877,13 @@ def mini_ep4_fused_small_moe_pallas(
                 pltpu.VMEM((w2_sc_rows, HIDDEN_SIZE), jnp.bfloat16),
                 pltpu.VMEM((8, INTERMEDIATE_SIZE), jnp.bfloat16),
                 pltpu.VMEM((8, HIDDEN_SIZE), jnp.float32),
+                pltpu.VMEM((8, HIDDEN_SIZE), jnp.float32),
                 pltpu.SMEM((e_loc,), jnp.int32),
                 pltpu.SMEM((e_loc,), jnp.int32),
                 pltpu.SMEM((e_loc * 8,), jnp.float32),
                 pltpu.SMEM((1,), jnp.int32),
                 pltpu.SemaphoreType.DMA((7,)),
+                pltpu.SemaphoreType.REGULAR,
             ],
         ),
         compiler_params=_mosaic_cparams(("parallel",), vmem_limit_bytes=48 * 1024 * 1024),
@@ -1886,7 +1905,6 @@ def mini_ep4_fused_small_moe_pallas(
         w2_q,
         w2_sc,
     )
-    y_sum = y_2tc[0] + y_2tc[1]
     return y_sum if (return_padded8 or n_tok == 8) else y_sum[:n_tok]
 
 
@@ -1949,6 +1967,7 @@ def mini_ep4_fused_router_small_moe_pallas(
     else:
         recip_f32 = jnp.ones((2,), dtype=jnp.float32)
     accum_fn = _vmem_accum_nvfp4_col_chunk if is_nvfp4 else _vmem_accum_mxfp8_col_chunk
+    peer_core = 0 if _is_tpu_interpret_active() else 1
 
     def _kfn(
         meta_s,       # (3,) i32: [router_layer, moe_layer, chip_rank]
@@ -1963,7 +1982,7 @@ def mini_ep4_fused_router_small_moe_pallas(
         w13_sc_hbm,   # (L, E_loc, G13, 2304)
         w2_q_hbm,     # (L, E_loc, 1152, 2304)
         w2_sc_hbm,    # (L, E_loc, G2, 2304)
-        out_hbm,      # (2, 8, 2304) f32
+        out_hbm,      # (8, 2304) f32 (in-kernel Dual-TC sum; eliminates 48 XLA add fusions)
         # VMEM scratch
         x_vmem,       # (8, 2304) bf16
         rw_mat_vmem,  # (2304, 128) bf16
@@ -1976,6 +1995,7 @@ def mini_ep4_fused_router_small_moe_pallas(
         w2_sc_buf,    # (G2, 2304)
         act_vmem,     # (8, 1152) bf16
         y_acc_vmem,   # (8, 2304) f32
+        peer_vmem,    # (8, 2304) f32
         # SMEM scratch
         ids_smem,     # (8, 128) i32
         rw_smem,      # (8, 128) f32
@@ -1984,6 +2004,7 @@ def mini_ep4_fused_router_small_moe_pallas(
         slot_rw,      # (E_loc * 8,) f32
         n_uniq_smem,  # (1,) i32
         sem,          # DMA semaphores: [0]=x/out, [1,2]=w13_q/router, [3,4]=w13_sc, [5]=w2_q, [6]=w2_sc
+        bsem,         # Inter-TC barrier semaphore
     ):
         tc = pl.program_id(0)
         r_layer = meta_s[0]
@@ -2159,9 +2180,23 @@ def mini_ep4_fused_router_small_moe_pallas(
 
             lax.fori_loop(0, my_n, _step, None)
 
-        wo = pltpu.make_async_copy(y_acc_vmem, out_hbm.at[tc], sem.at[0])
-        wo.start()
-        wo.wait()
+        @pl.when(tc == jnp.int32(0))
+        def _tc0_write():
+            wo = pltpu.make_async_copy(y_acc_vmem, out_hbm, sem.at[0])
+            wo.start()
+            wo.wait()
+            pl.semaphore_signal(bsem, 1, core_index=peer_core)
+
+        @pl.when(tc == jnp.int32(1))
+        def _tc1_reduce():
+            pl.semaphore_wait(bsem, 1)
+            rp = pltpu.make_async_copy(out_hbm, peer_vmem, sem.at[0])
+            rp.start()
+            rp.wait()
+            y_acc_vmem[...] = y_acc_vmem[...] + peer_vmem[...]
+            wo = pltpu.make_async_copy(y_acc_vmem, out_hbm, sem.at[0])
+            wo.start()
+            wo.wait()
 
     b_elem = 0.5 if is_nvfp4 else 1.0
     expert_bytes = int(
@@ -2171,10 +2206,10 @@ def mini_ep4_fused_router_small_moe_pallas(
     # Use expected distinct local experts touched per chip for accurate XLA cost/LHS scheduling
     # instead of worst-case 32/32 (`32 * (1 - (1 - 8/128)^n_tok)`).
     exp_touched = max(1, int(round(e_loc * (1.0 - (1.0 - NUM_EXPERTS_PER_TOK / 128.0) ** n_tok))))
-    y_2tc = pl.pallas_call(
+    y_sum = pl.pallas_call(
         _kfn,
         name=f"mini_router_moe_{'nvfp4' if is_nvfp4 else 'mxfp8'}",
-        out_shape=jax.ShapeDtypeStruct((2, 8, HIDDEN_SIZE), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((8, HIDDEN_SIZE), jnp.float32),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
             grid=(2,),
@@ -2200,6 +2235,7 @@ def mini_ep4_fused_router_small_moe_pallas(
                 pltpu.VMEM((w2_sc_rows, HIDDEN_SIZE), jnp.bfloat16),
                 pltpu.VMEM((8, INTERMEDIATE_SIZE), jnp.bfloat16),
                 pltpu.VMEM((8, HIDDEN_SIZE), jnp.float32),
+                pltpu.VMEM((8, HIDDEN_SIZE), jnp.float32),
                 pltpu.SMEM((8, 128), jnp.int32),
                 pltpu.SMEM((8, 128), jnp.float32),
                 pltpu.SMEM((e_loc,), jnp.int32),
@@ -2207,6 +2243,7 @@ def mini_ep4_fused_router_small_moe_pallas(
                 pltpu.SMEM((e_loc * 8,), jnp.float32),
                 pltpu.SMEM((1,), jnp.int32),
                 pltpu.SemaphoreType.DMA((7,)),
+                pltpu.SemaphoreType.REGULAR,
             ],
         ),
         compiler_params=_mosaic_cparams(("parallel",), vmem_limit_bytes=48 * 1024 * 1024),
@@ -2230,7 +2267,6 @@ def mini_ep4_fused_router_small_moe_pallas(
         w2_q,
         w2_sc,
     )
-    y_sum = y_2tc[0] + y_2tc[1]
     return y_sum if (return_padded8 or n_tok == 8) else y_sum[:n_tok]
 
 
@@ -3176,6 +3212,8 @@ def mini_swa_fused_q8_pallas(
     neg_inf_log2 = float(NEG_INF * LOG2E)
     inv_sqrt5_f32 = float(1.0 / math.sqrt(5.0))
     w_mask_i32 = int(w_len - 1)
+    reduce_wo_in_kernel = fuse_wo and (bsz == 1)
+    peer_core = 0 if _is_tpu_interpret_active() else 1
 
     def _kfn(
         sw_s, loc_s, il_s, sl_s, qp0_s,
@@ -3183,13 +3221,20 @@ def mini_swa_fused_q8_pallas(
         kr_ref, vr_ref, ks_ref, vs_ref, val_ref,
         *tail_refs,
     ):
-        if fuse_wo:
+        if reduce_wo_in_kernel:
+            wo_ref, out0_ref, kq_ref, vq_ref, kvsc_ref, wo_vmem, peer_vmem, dma_sem, bsem = tail_refs
+            b = jnp.int32(0)
+            h = pl.program_id(0)
+        elif fuse_wo:
             wo_ref, out0_ref, kq_ref, vq_ref, kvsc_ref = tail_refs
+            wo_vmem = peer_vmem = dma_sem = bsem = None
+            b = pl.program_id(0)
+            h = pl.program_id(1)
         else:
-            wo_ref = None
+            wo_ref = wo_vmem = peer_vmem = dma_sem = bsem = None
             out0_ref, kq_ref, vq_ref, kvsc_ref = tail_refs
-        b = pl.program_id(0)
-        h = pl.program_id(1)
+            b = pl.program_id(0)
+            h = pl.program_id(1)
         sh0 = (qp0_s[b] + jnp.int32(1)) & jnp.int32(w_mask_i32)
 
         row_iota = lax.broadcasted_iota(jnp.int32, (8, head_dim), 0)
@@ -3373,7 +3418,28 @@ def mini_swa_fused_q8_pallas(
                     precision=lax.Precision.DEFAULT,
                     preferred_element_type=jnp.float32,
                 )
-                out0_ref[0, 0, :, pl.ds(c0, 768)] = acc_c
+                if reduce_wo_in_kernel:
+                    wo_vmem[:, pl.ds(c0, 768)] = acc_c
+                else:
+                    out0_ref[0, 0, :, pl.ds(c0, 768)] = acc_c
+            if reduce_wo_in_kernel:
+                @pl.when(h == jnp.int32(0))
+                def _h0_write():
+                    w = pltpu.make_async_copy(wo_vmem, out0_ref.at[0], dma_sem)
+                    w.start()
+                    w.wait()
+                    pl.semaphore_signal(bsem, 1, core_index=peer_core)
+
+                @pl.when(h == jnp.int32(1))
+                def _h1_reduce():
+                    pl.semaphore_wait(bsem, 1)
+                    r = pltpu.make_async_copy(out0_ref.at[0], peer_vmem, dma_sem)
+                    r.start()
+                    r.wait()
+                    wo_vmem[...] = wo_vmem[...] + peer_vmem[...]
+                    w = pltpu.make_async_copy(wo_vmem, out0_ref.at[0], dma_sem)
+                    w.start()
+                    w.wait()
         else:
             for g in range(g_ratio):
                 out_g = out_f32[g * 8 : (g + 1) * 8, :]
@@ -3385,41 +3451,92 @@ def mini_swa_fused_q8_pallas(
                 gated_g = (out_g * jax.nn.sigmoid(gate_g)).astype(jnp.bfloat16)
                 out0_ref[0, :, pl.ds(g * head_dim, head_dim)] = gated_g
 
-    in_specs = [
-        pl.BlockSpec((1, 8, MINI_LOCAL_QKVGRS_COLS), lambda b, h, *_: (b, 0, 0)),
-        pl.BlockSpec((None, None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (il[0], b, 0, h)),
-        pl.BlockSpec((None, None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (il[0], b, 0, h)),
-        pl.BlockSpec((None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (loc[0], 0, h)),
-        pl.BlockSpec((None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (loc[0], 0, h)),
-        pl.BlockSpec((None, None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (loc[0], h, 0, 0)),
-        pl.BlockSpec((None, None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (loc[0], h, 0, 0)),
-        pl.BlockSpec((None, d_rel, w_len), lambda b, h, sw, loc, il, sl, qp: (loc[0], 0, 0)),
-        pl.BlockSpec((None, None, 1, w_len, head_dim), lambda b, h, sw, loc, il, sl, qp: (sw[0], sl[b], h, 0, 0)),
-        pl.BlockSpec((None, None, 1, w_len, head_dim), lambda b, h, sw, loc, il, sl, qp: (sw[0], sl[b], h, 0, 0)),
-        pl.BlockSpec((None, None, 1, 8, w_len), lambda b, h, sw, loc, il, sl, qp: (sw[0], b, h, 0, 0)),
-        pl.BlockSpec((None, None, 1, 8, w_len), lambda b, h, sw, loc, il, sl, qp: (sw[0], b, h, 0, 0)),
-        pl.BlockSpec((1, 8, w_len), lambda b, h, *_: (b, 0, 0)),
-    ]
-    call_args = [
-        swa_arr, loc_arr, il_arr, slot_ids_i32, qp0_i32,
-        qkvgrs_in, past_k_all, past_v_all, k_conv_all, v_conv_all,
-        q_clip_all, rel_clip_all, rel_bias_rev_t_all,
-        swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro, valid_in,
-    ]
-    if fuse_wo:
-        in_specs.append(
-            pl.BlockSpec((None, g_ratio * head_dim, HIDDEN_SIZE), lambda b, h, sw, loc, il, sl, qp: (loc[0], h, 0))
-        )
-        call_args.append(wo_all.astype(jnp.bfloat16))
-        out0_shape = jax.ShapeDtypeStruct((bsz, h_kv, 8, HIDDEN_SIZE), jnp.float32)
-        out0_spec = pl.BlockSpec((1, 1, 8, HIDDEN_SIZE), lambda b, h, *_: (b, h, 0, 0))
+    if reduce_wo_in_kernel:
+        in_specs = [
+            pl.BlockSpec((1, 8, MINI_LOCAL_QKVGRS_COLS), lambda h, *_: (0, 0, 0)),
+            pl.BlockSpec((None, None, 8, head_dim), lambda h, sw, loc, il, sl, qp: (il[0], 0, 0, h)),
+            pl.BlockSpec((None, None, 8, head_dim), lambda h, sw, loc, il, sl, qp: (il[0], 0, 0, h)),
+            pl.BlockSpec((None, 8, head_dim), lambda h, sw, loc, il, sl, qp: (loc[0], 0, h)),
+            pl.BlockSpec((None, 8, head_dim), lambda h, sw, loc, il, sl, qp: (loc[0], 0, h)),
+            pl.BlockSpec((None, None, 8, head_dim), lambda h, sw, loc, il, sl, qp: (loc[0], h, 0, 0)),
+            pl.BlockSpec((None, None, 8, head_dim), lambda h, sw, loc, il, sl, qp: (loc[0], h, 0, 0)),
+            pl.BlockSpec((None, d_rel, w_len), lambda h, sw, loc, il, sl, qp: (loc[0], 0, 0)),
+            pl.BlockSpec((None, None, 1, w_len, head_dim), lambda h, sw, loc, il, sl, qp: (sw[0], sl[0], h, 0, 0)),
+            pl.BlockSpec((None, None, 1, w_len, head_dim), lambda h, sw, loc, il, sl, qp: (sw[0], sl[0], h, 0, 0)),
+            pl.BlockSpec((None, None, 1, 8, w_len), lambda h, sw, loc, il, sl, qp: (sw[0], 0, h, 0, 0)),
+            pl.BlockSpec((None, None, 1, 8, w_len), lambda h, sw, loc, il, sl, qp: (sw[0], 0, h, 0, 0)),
+            pl.BlockSpec((1, 8, w_len), lambda h, *_: (0, 0, 0)),
+            pl.BlockSpec((None, g_ratio * head_dim, HIDDEN_SIZE), lambda h, sw, loc, il, sl, qp: (loc[0], h, 0)),
+        ]
+        call_args = [
+            swa_arr, loc_arr, il_arr, slot_ids_i32, qp0_i32,
+            qkvgrs_in, past_k_all, past_v_all, k_conv_all, v_conv_all,
+            q_clip_all, rel_clip_all, rel_bias_rev_t_all,
+            swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro, valid_in,
+            wo_all.astype(jnp.bfloat16),
+        ]
+        out0_shape = jax.ShapeDtypeStruct((1, 8, HIDDEN_SIZE), jnp.float32)
+        out_specs = [
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec((1, 1, 8, head_dim), lambda h, *_: (0, h, 0, 0)),
+            pl.BlockSpec((1, 1, 8, head_dim), lambda h, *_: (0, h, 0, 0)),
+            pl.BlockSpec((1, 1, 8, head_dim), lambda h, *_: (0, h, 0, 0)),
+        ]
+        scratch_shapes = [
+            pltpu.VMEM((8, HIDDEN_SIZE), jnp.float32),
+            pltpu.VMEM((8, HIDDEN_SIZE), jnp.float32),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.REGULAR,
+        ]
+        grid_shape = (h_kv,)
+        grid_sem = ("parallel",)
         wo_flops = bsz * h_kv * 2 * 8 * (g_ratio * head_dim) * HIDDEN_SIZE
         wo_bytes = h_kv * (g_ratio * head_dim) * HIDDEN_SIZE * 2
     else:
-        out0_shape = jax.ShapeDtypeStruct((bsz, 8, LOCAL_Q_DIM), jnp.bfloat16)
-        out0_spec = pl.BlockSpec((1, 8, g_ratio * head_dim), lambda b, h, *_: (b, 0, h))
-        wo_flops = 0
-        wo_bytes = 0
+        in_specs = [
+            pl.BlockSpec((1, 8, MINI_LOCAL_QKVGRS_COLS), lambda b, h, *_: (b, 0, 0)),
+            pl.BlockSpec((None, None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (il[0], b, 0, h)),
+            pl.BlockSpec((None, None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (il[0], b, 0, h)),
+            pl.BlockSpec((None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (loc[0], 0, h)),
+            pl.BlockSpec((None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (loc[0], 0, h)),
+            pl.BlockSpec((None, None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (loc[0], h, 0, 0)),
+            pl.BlockSpec((None, None, 8, head_dim), lambda b, h, sw, loc, il, sl, qp: (loc[0], h, 0, 0)),
+            pl.BlockSpec((None, d_rel, w_len), lambda b, h, sw, loc, il, sl, qp: (loc[0], 0, 0)),
+            pl.BlockSpec((None, None, 1, w_len, head_dim), lambda b, h, sw, loc, il, sl, qp: (sw[0], sl[b], h, 0, 0)),
+            pl.BlockSpec((None, None, 1, w_len, head_dim), lambda b, h, sw, loc, il, sl, qp: (sw[0], sl[b], h, 0, 0)),
+            pl.BlockSpec((None, None, 1, 8, w_len), lambda b, h, sw, loc, il, sl, qp: (sw[0], b, h, 0, 0)),
+            pl.BlockSpec((None, None, 1, 8, w_len), lambda b, h, sw, loc, il, sl, qp: (sw[0], b, h, 0, 0)),
+            pl.BlockSpec((1, 8, w_len), lambda b, h, *_: (b, 0, 0)),
+        ]
+        call_args = [
+            swa_arr, loc_arr, il_arr, slot_ids_i32, qp0_i32,
+            qkvgrs_in, past_k_all, past_v_all, k_conv_all, v_conv_all,
+            q_clip_all, rel_clip_all, rel_bias_rev_t_all,
+            swa_kr_ro, swa_vr_ro, swa_ks_ro, swa_vs_ro, valid_in,
+        ]
+        if fuse_wo:
+            in_specs.append(
+                pl.BlockSpec((None, g_ratio * head_dim, HIDDEN_SIZE), lambda b, h, sw, loc, il, sl, qp: (loc[0], h, 0))
+            )
+            call_args.append(wo_all.astype(jnp.bfloat16))
+            out0_shape = jax.ShapeDtypeStruct((bsz, h_kv, 8, HIDDEN_SIZE), jnp.float32)
+            out0_spec = pl.BlockSpec((1, 1, 8, HIDDEN_SIZE), lambda b, h, *_: (b, h, 0, 0))
+            wo_flops = bsz * h_kv * 2 * 8 * (g_ratio * head_dim) * HIDDEN_SIZE
+            wo_bytes = h_kv * (g_ratio * head_dim) * HIDDEN_SIZE * 2
+        else:
+            out0_shape = jax.ShapeDtypeStruct((bsz, 8, LOCAL_Q_DIM), jnp.bfloat16)
+            out0_spec = pl.BlockSpec((1, 8, g_ratio * head_dim), lambda b, h, *_: (b, 0, h))
+            wo_flops = 0
+            wo_bytes = 0
+        out_specs = [
+            out0_spec,
+            pl.BlockSpec((1, 1, 8, head_dim), lambda b, h, *_: (b, h, 0, 0)),
+            pl.BlockSpec((1, 1, 8, head_dim), lambda b, h, *_: (b, h, 0, 0)),
+            pl.BlockSpec((1, 1, 8, head_dim), lambda b, h, *_: (b, h, 0, 0)),
+        ]
+        scratch_shapes = []
+        grid_shape = (bsz, h_kv)
+        grid_sem = ("parallel", "parallel")
 
     out0_raw, kq_8, vq_8, kvsc_8 = pl.pallas_call(
         _kfn,
@@ -3432,23 +3549,19 @@ def mini_swa_fused_q8_pallas(
         ],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
-            grid=(bsz, h_kv),
+            grid=grid_shape,
             in_specs=in_specs,
-            out_specs=[
-                out0_spec,
-                pl.BlockSpec((1, 1, 8, head_dim), lambda b, h, *_: (b, h, 0, 0)),
-                pl.BlockSpec((1, 1, 8, head_dim), lambda b, h, *_: (b, h, 0, 0)),
-                pl.BlockSpec((1, 1, 8, head_dim), lambda b, h, *_: (b, h, 0, 0)),
-            ],
+            out_specs=out_specs,
+            scratch_shapes=scratch_shapes,
         ),
-        compiler_params=_mosaic_cparams(("parallel", "parallel"), vmem_limit_bytes=32 * 1024 * 1024),
+        compiler_params=_mosaic_cparams(grid_sem, vmem_limit_bytes=32 * 1024 * 1024),
         cost_estimate=pl.CostEstimate(
             flops=int(bsz * h_kv * q_rows * w_len * (4 * head_dim + 2 * d_rel) + wo_flops),
             transcendentals=int(bsz * h_kv * q_rows * w_len),
             bytes_accessed=int(bsz * h_kv * (2 * w_len * head_dim + 2 * w_len * 2) + d_rel * w_len * 2 + wo_bytes),
         ),
     )(*call_args)
-    out0_8 = (out0_raw[:, 0] + out0_raw[:, 1]) if fuse_wo else out0_raw
+    out0_8 = out0_raw if (reduce_wo_in_kernel or not fuse_wo) else (out0_raw[:, 0] + out0_raw[:, 1])
     if return_raw_kvsc:
         return (out0_8[:, :q_len, :] if pad_q > 0 else out0_8), kq_8, vq_8, kvsc_8
     ks_8 = kvsc_8[:, :, :, 0]

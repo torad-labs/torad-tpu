@@ -1129,214 +1129,211 @@ def accepted_conv_pallas(
 def _update_swa_ring_half_unstacked_b1_pallas(
     ring: jax.Array,                     # (L, S, 2, W, 128) int8
     src_tuple: tuple[jax.Array, ...],    # L x (1, 2, 8, 128) int8
-    slot_id: jax.Array,                  # (1,) int32
-    ring_offs_8: jax.Array,              # (8,) int32
-    valid_8: jax.Array,                  # (8,) int32
-    *,
-    q_len: int,
+    meta_t01: jax.Array,                 # (3,) int32: [slot, t0, t1] (-1 if unused)
+    p01_bf16: jax.Array,                 # (2, 32, 128) bf16 one-hot scatter matrices (cols 0..7)
 ) -> jax.Array:
-    """In-place Dual-TC coalesced SWA K-or-V ring updater reading L unstacked `(1, 2, 8, 128) i8` buffers."""
+    """In-place Dual-TC zero-loop MXU one-hot SWA K-or-V ring updater (`L` unstacked buffers).
+
+    Precomputes the at-most-2 unique 32-row destination tiles `(t0, t1)` and `(2, 32, 128)` one-hot
+    matrices ONCE across all 40 layers, replacing 40 unrolled `fori_loop` DMA state machines with
+    overlapped `src + dst` async DMAs and 1-cycle bit-exact `int8` MXU gathers (`P @ src`).
+    """
     n_layers = len(src_tuple)
     h_kv = int(ring.shape[2])
     tr_dst = 32  # int8 sublane DMA tile height on TPU v5p
 
-    def _kfn(slot_s, ring_s, val_s, _ring_in, *rest):
+    def _kfn(meta_s, p01_hbm, _ring_in, *rest):
         src_refs = rest[:n_layers]
         ring_out = rest[n_layers]
-        dst_vmem, src_vmem, cur_base_smem, sem = rest[n_layers + 1 :]
+        dst0_vmem, dst1_vmem, src_vmem, p01_vmem, sem = rest[n_layers + 1 :]
         tc = pl.program_id(0)
-        slot = slot_s[0]
-        src_rows = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 1)
-        dst_rows = lax.broadcasted_iota(jnp.int32, (h_kv, tr_dst, HEAD_DIM), 1)
+        slot = meta_s[0]
+        t0 = meta_s[1]
+        t1 = meta_s[2]
+        has_t0 = t0 >= jnp.int32(0)
+        has_t1 = t1 >= jnp.int32(0)
 
-        def _do_layer(l_idx: int, src_hbm):
-            r_src = pltpu.make_async_copy(src_hbm.at[0], src_vmem, sem.at[1])
-            r_src.start()
-            cur_base_smem[0] = jnp.int32(-1)
-            r_src.wait()
-            src_i32 = src_vmem[...].astype(jnp.int32)
+        @pl.when(has_t0)
+        def _run():
+            rp = pltpu.make_async_copy(p01_hbm, p01_vmem, sem.at[0])
+            rp.start()
+            rp.wait()
+            p0 = p01_vmem[0]  # (32, 128) bf16
+            p1 = p01_vmem[1]  # (32, 128) bf16
+            hit0 = (jnp.sum(p0.astype(jnp.float32), axis=1, keepdims=True) > jnp.float32(0.5))[None, :, :]
+            hit1 = (jnp.sum(p1.astype(jnp.float32), axis=1, keepdims=True) > jnp.float32(0.5))[None, :, :]
+            tb0 = t0 * jnp.int32(tr_dst)
+            tb1 = t1 * jnp.int32(tr_dst)
 
-            def _tok_step(i, _):
-                @pl.when(val_s[i] != jnp.int32(0))
-                def _upd():
-                    roff = ring_s[i]
-                    t_id = roff // jnp.int32(tr_dst)
-                    t_base = t_id * jnp.int32(tr_dst)
-                    in_tile = roff - t_base
-                    prev_id = cur_base_smem[0]
-                    need_sw = t_id != prev_id
+            def _do_layer(l_idx: int, src_hbm):
+                r_src = pltpu.make_async_copy(src_hbm.at[0], src_vmem, sem.at[0])
+                r_d0 = pltpu.make_async_copy(ring_out.at[l_idx, slot, :, pl.ds(tb0, tr_dst), :], dst0_vmem, sem.at[1])
+                r_src.start()
+                r_d0.start()
 
-                    @pl.when(need_sw & (prev_id >= jnp.int32(0)))
-                    def _flush():
-                        w = pltpu.make_async_copy(
-                            dst_vmem,
-                            ring_out.at[l_idx, slot, :, pl.ds(prev_id * jnp.int32(tr_dst), tr_dst), :],
-                            sem.at[0],
-                        )
-                        w.start()
-                        w.wait()
+                @pl.when(has_t1)
+                def _start_d1():
+                    pltpu.make_async_copy(
+                        ring_out.at[l_idx, slot, :, pl.ds(tb1, tr_dst), :], dst1_vmem, sem.at[2],
+                    ).start()
 
-                    @pl.when(need_sw)
-                    def _load():
-                        r = pltpu.make_async_copy(
-                            ring_out.at[l_idx, slot, :, pl.ds(t_id * jnp.int32(tr_dst), tr_dst), :],
-                            dst_vmem,
-                            sem.at[0],
-                        )
-                        r.start()
-                        r.wait()
-                        cur_base_smem[0] = t_id
+                r_src.wait()
+                s0 = jnp.pad(src_vmem[0].astype(jnp.bfloat16), ((0, HEAD_DIM - 8), (0, 0)))
+                s1 = jnp.pad(src_vmem[1].astype(jnp.bfloat16), ((0, HEAD_DIM - 8), (0, 0)))
 
-                    row_val = jnp.sum(jnp.where(src_rows == i, src_i32, jnp.int32(0)), axis=1, keepdims=True)
-                    dst_vmem[...] = jnp.where(
-                        dst_rows == in_tile, row_val, dst_vmem[...].astype(jnp.int32),
-                    ).astype(jnp.int8)
+                r_d0.wait()
+                u0_h0 = lax.dot(p0, s0, preferred_element_type=jnp.float32).astype(jnp.int32)
+                u0_h1 = lax.dot(p0, s1, preferred_element_type=jnp.float32).astype(jnp.int32)
+                u0 = jnp.stack([u0_h0, u0_h1], axis=0)
+                dst0_vmem[...] = jnp.where(hit0, u0, dst0_vmem[...].astype(jnp.int32)).astype(jnp.int8)
+                w_d0 = pltpu.make_async_copy(dst0_vmem, ring_out.at[l_idx, slot, :, pl.ds(tb0, tr_dst), :], sem.at[1])
+                w_d0.start()
 
-            lax.fori_loop(0, q_len, _tok_step, None)
-            last_id = cur_base_smem[0]
+                @pl.when(has_t1)
+                def _finish_d1():
+                    pltpu.make_async_copy(
+                        ring_out.at[l_idx, slot, :, pl.ds(tb1, tr_dst), :], dst1_vmem, sem.at[2],
+                    ).wait()
+                    u1_h0 = lax.dot(p1, s0, preferred_element_type=jnp.float32).astype(jnp.int32)
+                    u1_h1 = lax.dot(p1, s1, preferred_element_type=jnp.float32).astype(jnp.int32)
+                    u1 = jnp.stack([u1_h0, u1_h1], axis=0)
+                    dst1_vmem[...] = jnp.where(hit1, u1, dst1_vmem[...].astype(jnp.int32)).astype(jnp.int8)
+                    w_d1 = pltpu.make_async_copy(
+                        dst1_vmem, ring_out.at[l_idx, slot, :, pl.ds(tb1, tr_dst), :], sem.at[2],
+                    )
+                    w_d1.start()
+                    w_d1.wait()
 
-            @pl.when(last_id >= jnp.int32(0))
-            def _flush_last():
-                w = pltpu.make_async_copy(
-                    dst_vmem,
-                    ring_out.at[l_idx, slot, :, pl.ds(last_id * jnp.int32(tr_dst), tr_dst), :],
-                    sem.at[0],
-                )
-                w.start()
-                w.wait()
+                w_d0.wait()
 
-        @pl.when(tc == jnp.int32(0))
-        def _tc0():
-            for l_idx in range(0, n_layers, 2):
-                _do_layer(l_idx, src_refs[l_idx])
+            @pl.when(tc == jnp.int32(0))
+            def _tc0():
+                for l_idx in range(0, n_layers, 2):
+                    _do_layer(l_idx, src_refs[l_idx])
 
-        @pl.when(tc == jnp.int32(1))
-        def _tc1():
-            for l_idx in range(1, n_layers, 2):
-                _do_layer(l_idx, src_refs[l_idx])
+            @pl.when(tc == jnp.int32(1))
+            def _tc1():
+                for l_idx in range(1, n_layers, 2):
+                    _do_layer(l_idx, src_refs[l_idx])
 
     return pl.pallas_call(
         _kfn,
         name="mini_swa_scatter_kv_unstacked_b1",
         out_shape=jax.ShapeDtypeStruct(ring.shape, ring.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=1,
             grid=(2,),
-            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * (1 + n_layers),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * (2 + n_layers),
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=[
                 pltpu.VMEM((h_kv, tr_dst, HEAD_DIM), ring.dtype),
+                pltpu.VMEM((h_kv, tr_dst, HEAD_DIM), ring.dtype),
                 pltpu.VMEM((h_kv, 8, HEAD_DIM), ring.dtype),
-                pltpu.SMEM((1,), jnp.int32),
-                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.VMEM((2, tr_dst, HEAD_DIM), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((3,)),
             ],
         ),
-        input_output_aliases={3: 0},
+        input_output_aliases={2: 0},
         compiler_params=_mosaic_cparams(("parallel",)),
         cost_estimate=pl.CostEstimate(
             flops=0, transcendentals=0,
             bytes_accessed=n_layers * (2 * h_kv * tr_dst * HEAD_DIM + h_kv * 8 * HEAD_DIM),
         ),
-    )(slot_id, ring_offs_8, valid_8, ring, *src_tuple)
+    )(meta_t01, p01_bf16, ring, *src_tuple)
 
 
 def _update_swa_scales_unstacked_b1_pallas(
     swa_k_sc: jax.Array,                 # (L, S, 2, W) bf16
     swa_v_sc: jax.Array,                 # (L, S, 2, W) bf16
     kvsc_tuple: tuple[jax.Array, ...],   # L x (1, 2, 8, 128) bf16 (col 0 = k_sc, col 1 = v_sc)
-    slot_id: jax.Array,                  # (1,) int32
-    ring_offs_8: jax.Array,              # (8,) int32
-    valid_8: jax.Array,                  # (8,) int32
-    *,
-    q_len: int,
+    meta_sc01: jax.Array,                # (3,) int32: [slot, sc0, sc1] (-1 if unused)
+    s01_bf16: jax.Array,                 # (2, 8, 128) bf16 one-hot scatter masks
 ) -> tuple[jax.Array, jax.Array]:
-    """In-place Dual-TC coalesced SWA K/V scale updater reading L unstacked `(1, 2, 8, 128) bf16` tiles."""
+    """In-place Dual-TC zero-loop SWA K/V scale updater reading L unstacked `(1, 2, 8, 128) bf16` tiles."""
     n_layers = len(kvsc_tuple)
     h_kv = int(swa_k_sc.shape[2])
     sc_lanes = 128
 
-    def _kfn(slot_s, ring_s, val_s, _ks_in, _vs_in, *rest):
+    def _kfn(meta_s, s01_hbm, _ks_in, _vs_in, *rest):
         src_refs = rest[:n_layers]
         ks_out, vs_out = rest[n_layers], rest[n_layers + 1]
-        kst_vmem, vst_vmem, src_vmem, cur_base_smem, sem = rest[n_layers + 2 :]
+        kst0_vmem, vst0_vmem, kst1_vmem, vst1_vmem, src_vmem, s01_vmem, sem = rest[n_layers + 2 :]
         tc = pl.program_id(0)
-        slot = slot_s[0]
-        src_rows = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 1)
-        src_cols = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 2)
-        dst_cols = lax.broadcasted_iota(jnp.int32, (h_kv, sc_lanes), 1)
+        slot = meta_s[0]
+        sc0 = meta_s[1]
+        sc1 = meta_s[2]
+        has_sc0 = sc0 >= jnp.int32(0)
+        has_sc1 = sc1 >= jnp.int32(0)
 
-        def _do_layer(l_idx: int, src_hbm):
-            r_src = pltpu.make_async_copy(src_hbm.at[0], src_vmem, sem.at[2])
-            r_src.start()
-            cur_base_smem[0] = jnp.int32(-1)
-            r_src.wait()
-            src_f32 = src_vmem[...].astype(jnp.float32)
+        @pl.when(has_sc0)
+        def _run():
+            rs = pltpu.make_async_copy(s01_hbm, s01_vmem, sem.at[0])
+            rs.start()
+            rs.wait()
+            s0 = s01_vmem[0].astype(jnp.float32)  # (8, 128)
+            s1 = s01_vmem[1].astype(jnp.float32)  # (8, 128)
+            hit0 = (jnp.sum(s0, axis=0, keepdims=True) > jnp.float32(0.5))  # (1, 128)
+            hit1 = (jnp.sum(s1, axis=0, keepdims=True) > jnp.float32(0.5))  # (1, 128)
+            sb0 = sc0 * jnp.int32(sc_lanes)
+            sb1 = sc1 * jnp.int32(sc_lanes)
+            src_cols = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 2)
 
-            def _tok_step(i, _):
-                @pl.when(val_s[i] != jnp.int32(0))
-                def _upd():
-                    roff = ring_s[i]
-                    sc_id = roff // jnp.int32(sc_lanes)
-                    sc_base = sc_id * jnp.int32(sc_lanes)
-                    sc_in = roff - sc_base
-                    prev_id = cur_base_smem[0]
-                    need_sw = sc_id != prev_id
+            def _do_layer(l_idx: int, src_hbm):
+                r_src = pltpu.make_async_copy(src_hbm.at[0], src_vmem, sem.at[0])
+                rk0 = pltpu.make_async_copy(ks_out.at[l_idx, slot, :, pl.ds(sb0, sc_lanes)], kst0_vmem, sem.at[1])
+                rv0 = pltpu.make_async_copy(vs_out.at[l_idx, slot, :, pl.ds(sb0, sc_lanes)], vst0_vmem, sem.at[2])
+                r_src.start()
+                rk0.start()
+                rv0.start()
 
-                    @pl.when(need_sw & (prev_id >= jnp.int32(0)))
-                    def _flush():
-                        pb = prev_id * jnp.int32(sc_lanes)
-                        wk = pltpu.make_async_copy(kst_vmem, ks_out.at[l_idx, slot, :, pl.ds(pb, sc_lanes)], sem.at[0])
-                        wv = pltpu.make_async_copy(vst_vmem, vs_out.at[l_idx, slot, :, pl.ds(pb, sc_lanes)], sem.at[1])
-                        wk.start()
-                        wv.start()
-                        wk.wait()
-                        wv.wait()
+                @pl.when(has_sc1)
+                def _start_1():
+                    pltpu.make_async_copy(ks_out.at[l_idx, slot, :, pl.ds(sb1, sc_lanes)], kst1_vmem, sem.at[3]).start()
+                    pltpu.make_async_copy(vs_out.at[l_idx, slot, :, pl.ds(sb1, sc_lanes)], vst1_vmem, sem.at[4]).start()
 
-                    @pl.when(need_sw)
-                    def _load():
-                        sb = sc_id * jnp.int32(sc_lanes)
-                        rk = pltpu.make_async_copy(ks_out.at[l_idx, slot, :, pl.ds(sb, sc_lanes)], kst_vmem, sem.at[0])
-                        rv = pltpu.make_async_copy(vs_out.at[l_idx, slot, :, pl.ds(sb, sc_lanes)], vst_vmem, sem.at[1])
-                        rk.start()
-                        rv.start()
-                        rk.wait()
-                        rv.wait()
-                        cur_base_smem[0] = sc_id
+                r_src.wait()
+                src_f32 = src_vmem[...].astype(jnp.float32)
+                k_sc_8 = jnp.sum(jnp.where(src_cols == 0, src_f32, jnp.float32(0.0)), axis=2, keepdims=True)  # (2, 8, 1)
+                v_sc_8 = jnp.sum(jnp.where(src_cols == 1, src_f32, jnp.float32(0.0)), axis=2, keepdims=True)  # (2, 8, 1)
 
-                    k_pick = jnp.sum(
-                        jnp.where((src_rows == i) & (src_cols == 0), src_f32, jnp.float32(0.0)),
-                        axis=(1, 2),
-                    )[:, None].astype(swa_k_sc.dtype)
-                    v_pick = jnp.sum(
-                        jnp.where((src_rows == i) & (src_cols == 1), src_f32, jnp.float32(0.0)),
-                        axis=(1, 2),
-                    )[:, None].astype(swa_v_sc.dtype)
-                    hit = dst_cols == sc_in
-                    kst_vmem[...] = jnp.where(hit, k_pick, kst_vmem[...])
-                    vst_vmem[...] = jnp.where(hit, v_pick, vst_vmem[...])
+                rk0.wait()
+                rv0.wait()
+                k_u0 = jnp.sum(k_sc_8 * s0[None, :, :], axis=1).astype(swa_k_sc.dtype)
+                v_u0 = jnp.sum(v_sc_8 * s0[None, :, :], axis=1).astype(swa_v_sc.dtype)
+                kst0_vmem[...] = jnp.where(hit0, k_u0, kst0_vmem[...])
+                vst0_vmem[...] = jnp.where(hit0, v_u0, vst0_vmem[...])
+                wk0 = pltpu.make_async_copy(kst0_vmem, ks_out.at[l_idx, slot, :, pl.ds(sb0, sc_lanes)], sem.at[1])
+                wv0 = pltpu.make_async_copy(vst0_vmem, vs_out.at[l_idx, slot, :, pl.ds(sb0, sc_lanes)], sem.at[2])
+                wk0.start()
+                wv0.start()
 
-            lax.fori_loop(0, q_len, _tok_step, None)
-            last_id = cur_base_smem[0]
+                @pl.when(has_sc1)
+                def _finish_1():
+                    pltpu.make_async_copy(ks_out.at[l_idx, slot, :, pl.ds(sb1, sc_lanes)], kst1_vmem, sem.at[3]).wait()
+                    pltpu.make_async_copy(vs_out.at[l_idx, slot, :, pl.ds(sb1, sc_lanes)], vst1_vmem, sem.at[4]).wait()
+                    k_u1 = jnp.sum(k_sc_8 * s1[None, :, :], axis=1).astype(swa_k_sc.dtype)
+                    v_u1 = jnp.sum(v_sc_8 * s1[None, :, :], axis=1).astype(swa_v_sc.dtype)
+                    kst1_vmem[...] = jnp.where(hit1, k_u1, kst1_vmem[...])
+                    vst1_vmem[...] = jnp.where(hit1, v_u1, vst1_vmem[...])
+                    wk1 = pltpu.make_async_copy(kst1_vmem, ks_out.at[l_idx, slot, :, pl.ds(sb1, sc_lanes)], sem.at[3])
+                    wv1 = pltpu.make_async_copy(vst1_vmem, vs_out.at[l_idx, slot, :, pl.ds(sb1, sc_lanes)], sem.at[4])
+                    wk1.start()
+                    wv1.start()
+                    wk1.wait()
+                    wv1.wait()
 
-            @pl.when(last_id >= jnp.int32(0))
-            def _flush_last():
-                lb = last_id * jnp.int32(sc_lanes)
-                wk = pltpu.make_async_copy(kst_vmem, ks_out.at[l_idx, slot, :, pl.ds(lb, sc_lanes)], sem.at[0])
-                wv = pltpu.make_async_copy(vst_vmem, vs_out.at[l_idx, slot, :, pl.ds(lb, sc_lanes)], sem.at[1])
-                wk.start()
-                wv.start()
-                wk.wait()
-                wv.wait()
+                wk0.wait()
+                wv0.wait()
 
-        @pl.when(tc == jnp.int32(0))
-        def _tc0():
-            for l_idx in range(0, n_layers, 2):
-                _do_layer(l_idx, src_refs[l_idx])
+            @pl.when(tc == jnp.int32(0))
+            def _tc0():
+                for l_idx in range(0, n_layers, 2):
+                    _do_layer(l_idx, src_refs[l_idx])
 
-        @pl.when(tc == jnp.int32(1))
-        def _tc1():
-            for l_idx in range(1, n_layers, 2):
-                _do_layer(l_idx, src_refs[l_idx])
+            @pl.when(tc == jnp.int32(1))
+            def _tc1():
+                for l_idx in range(1, n_layers, 2):
+                    _do_layer(l_idx, src_refs[l_idx])
 
     return pl.pallas_call(
         _kfn,
@@ -1346,25 +1343,27 @@ def _update_swa_scales_unstacked_b1_pallas(
             jax.ShapeDtypeStruct(swa_v_sc.shape, swa_v_sc.dtype),
         ],
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=1,
             grid=(2,),
-            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * (2 + n_layers),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * (3 + n_layers),
             out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 2,
             scratch_shapes=[
                 pltpu.VMEM((h_kv, sc_lanes), swa_k_sc.dtype),
                 pltpu.VMEM((h_kv, sc_lanes), swa_v_sc.dtype),
+                pltpu.VMEM((h_kv, sc_lanes), swa_k_sc.dtype),
+                pltpu.VMEM((h_kv, sc_lanes), swa_v_sc.dtype),
                 pltpu.VMEM((h_kv, 8, HEAD_DIM), swa_k_sc.dtype),
-                pltpu.SMEM((1,), jnp.int32),
-                pltpu.SemaphoreType.DMA((3,)),
+                pltpu.VMEM((2, 8, HEAD_DIM), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((5,)),
             ],
         ),
-        input_output_aliases={3: 0, 4: 1},
+        input_output_aliases={2: 0, 3: 1},
         compiler_params=_mosaic_cparams(("parallel",)),
         cost_estimate=pl.CostEstimate(
             flops=0, transcendentals=0,
             bytes_accessed=n_layers * (4 * h_kv * sc_lanes * 2 + h_kv * 8 * HEAD_DIM * 2),
         ),
-    )(slot_id, ring_offs_8, valid_8, swa_k_sc, swa_v_sc, *kvsc_tuple)
+    )(meta_sc01, s01_bf16, swa_k_sc, swa_v_sc, *kvsc_tuple)
 
 
 def update_swa_ring_unstacked_b1_pallas(
@@ -1390,21 +1389,41 @@ def update_swa_ring_unstacked_b1_pallas(
     slot0 = slot_ids[0].astype(jnp.int32)
     slot_ok = (slot0 >= 0) & (slot0 < max_slots)
     v_1d = accept_mask[0].astype(jnp.bool_) & slot_ok & (pos_1d >= 0)
-    safe_slot_1 = jnp.asarray([jnp.where(slot_ok, slot0, jnp.int32(0))], dtype=jnp.int32)
+    safe_slot_0 = jnp.where(slot_ok, slot0, jnp.int32(0))
+    safe_slot_1 = safe_slot_0.reshape(1)
     safe_ring = jnp.where(v_1d, pos_1d % jnp.int32(w_len), jnp.int32(0))
     pad_q = 8 - q_len
     ring_8 = jnp.pad(safe_ring, (0, pad_q)) if pad_q > 0 else safe_ring
-    val_8 = jnp.pad(v_1d.astype(jnp.int32), (0, pad_q)) if pad_q > 0 else v_1d.astype(jnp.int32)
+    v8 = jnp.pad(v_1d, (0, pad_q), constant_values=False) if pad_q > 0 else v_1d
 
-    new_kr = _update_swa_ring_half_unstacked_b1_pallas(
-        swa_k_ring, kq_tuple, safe_slot_1, ring_8, val_8, q_len=q_len,
-    )
-    new_vr = _update_swa_ring_half_unstacked_b1_pallas(
-        swa_v_ring, vq_tuple, safe_slot_1, ring_8, val_8, q_len=q_len,
-    )
-    new_ks, new_vs = _update_swa_scales_unstacked_b1_pallas(
-        swa_k_sc, swa_v_sc, kvsc_tuple, safe_slot_1, ring_8, val_8, q_len=q_len,
-    )
+    # Precompute at-most-2 unique 32-row KV tiles & 128-col scale tiles ONCE for all 40 layers.
+    has_any = jnp.any(v8)
+    first_i = jnp.argmax(v8)
+    kv_tids = ring_8 // jnp.int32(32)
+    kv_in = ring_8 & jnp.int32(31)
+    t0 = jnp.where(has_any, kv_tids[first_i], jnp.int32(-1))
+    is_t1 = v8 & (kv_tids != t0)
+    t1 = jnp.where(jnp.any(is_t1), kv_tids[jnp.argmax(is_t1)], jnp.int32(-1))
+    meta_t01 = jnp.stack([safe_slot_0, t0, t1], axis=0)
+    r32 = jnp.arange(32, dtype=jnp.int32)[:, None]
+    m0 = v8[None, :] & (kv_tids[None, :] == t0) & (kv_in[None, :] == r32)
+    m1 = v8[None, :] & (kv_tids[None, :] == t1) & (kv_in[None, :] == r32)
+    p01_bf16 = jnp.pad(jnp.stack([m0, m1], axis=0).astype(jnp.bfloat16), ((0, 0), (0, 0), (0, HEAD_DIM - 8)))
+
+    sc_tids = ring_8 // jnp.int32(128)
+    sc_in = ring_8 & jnp.int32(127)
+    sc0 = jnp.where(has_any, sc_tids[first_i], jnp.int32(-1))
+    is_sc1 = v8 & (sc_tids != sc0)
+    sc1 = jnp.where(jnp.any(is_sc1), sc_tids[jnp.argmax(is_sc1)], jnp.int32(-1))
+    meta_sc01 = jnp.stack([safe_slot_0, sc0, sc1], axis=0)
+    c128 = jnp.arange(128, dtype=jnp.int32)[None, :]
+    s0 = v8[:, None] & (sc_tids[:, None] == sc0) & (sc_in[:, None] == c128)
+    s1 = v8[:, None] & (sc_tids[:, None] == sc1) & (sc_in[:, None] == c128)
+    s01_bf16 = jnp.stack([s0, s1], axis=0).astype(jnp.bfloat16)
+
+    new_kr = _update_swa_ring_half_unstacked_b1_pallas(swa_k_ring, kq_tuple, meta_t01, p01_bf16)
+    new_vr = _update_swa_ring_half_unstacked_b1_pallas(swa_v_ring, vq_tuple, meta_t01, p01_bf16)
+    new_ks, new_vs = _update_swa_scales_unstacked_b1_pallas(swa_k_sc, swa_v_sc, kvsc_tuple, meta_sc01, s01_bf16)
     safe_slot_q = jnp.broadcast_to(safe_slot_1, (q_len,))
     new_rp = _update_swa_ring_pos_pallas(
         swa_ring_pos, safe_slot_q, safe_ring, pos_1d, v_1d.astype(jnp.int32),
