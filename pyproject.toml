@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -23,7 +23,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
@@ -33,32 +32,37 @@ dependencies = [
     "anyio>=4.0",
     "fastapi>=0.115",
     "httpx>=0.27",
-    "huggingface-hub>=0.24",
     "jax>=0.12.1",
     "ml-dtypes>=0.5",
     "numpy>=2.0",
     "Pillow>=10.4",
     "pypdfium2>=4.30",
-    "pyyaml>=6.0",
-    "scipy>=1.13",
     "tokenizers>=0.20,<1.0",
     "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "jax[cpu]==0.12.1",
+    "mypy>=1.13",
+    "pyyaml>=6.0",
+    "scipy>=1.13",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.8",
 ]
+benchmarks = [
+    "pyarrow",
+    "xprof",
+]
 build = [
     "cython>=3.0",
-    "setuptools>=69.0",
+    "setuptools>=77.0.3",
     "wheel>=0.44",
 ]
 
 [project.scripts]
-torad-tpu-serve = "models.inkling2_small.serving.cli:main"
+torad-tpu-serve = "torad_tpu.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/torad-labs/torad-tpu"
@@ -67,9 +71,171 @@ Issues = "https://github.com/torad-labs/torad-tpu/issues"
 Documentation = "https://github.com/torad-labs/torad-tpu/tree/main/docs"
 
 [tool.setuptools.packages.find]
-include = ["models*", "harness*"]
+where = ["src"]
+include = ["torad_tpu", "torad_tpu.*"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+follow_imports = "silent"
+ignore_missing_imports = true
+# Check the production contracts and their typed owners while retaining inference
+# through JAX/Pallas implementations that aren't yet part of this scope.
+files = [
+    "tests/typing/runtime_contracts.py",
+    "tools/build_binary.py",
+    "benchmarks/acceptance.py",
+    "benchmarks/legacy_soak.py",
+    "benchmarks/public_transcripts.py",
+    "benchmarks/replay_work_load_seatd.py",
+    "src/torad_tpu/*.py",
+    "src/torad_tpu/config/",
+    "src/torad_tpu/observability/",
+    "src/torad_tpu/fleet/__init__.py",
+    "src/torad_tpu/fleet/directory.py",
+    "src/torad_tpu/fleet/evacuation.py",
+    "src/torad_tpu/engine/*.py",
+    "src/torad_tpu/engine/compilation/__init__.py",
+    "src/torad_tpu/engine/compilation/coordinator.py",
+    "src/torad_tpu/engine/compilation/shapes.py",
+    "src/torad_tpu/engine/compilation/warmer.py",
+    "src/torad_tpu/engine/compilation/warmup.py",
+    "src/torad_tpu/engine/sessions/__init__.py",
+    "src/torad_tpu/engine/sessions/affinity.py",
+    "src/torad_tpu/engine/sessions/boundary.py",
+    "src/torad_tpu/engine/sessions/lifecycle.py",
+    "src/torad_tpu/engine/sessions/parking.py",
+    "src/torad_tpu/engine/sessions/shutdown.py",
+    "src/torad_tpu/engine/sessions/swap.py",
+    "src/torad_tpu/engine/sessions/tiering.py",
+    "src/torad_tpu/engine/sessions/transfers.py",
+    "src/torad_tpu/engine/speculation/__init__.py",
+    "src/torad_tpu/engine/speculation/branches.py",
+    "src/torad_tpu/engine/speculation/calibration.py",
+    "src/torad_tpu/engine/speculation/tree.py",
+    "src/torad_tpu/engine/speculation/verification.py",
+    "src/torad_tpu/models/*.py",
+    "src/torad_tpu/models/inkling2_small/__init__.py",
+    "src/torad_tpu/models/inkling2_small/config.py",
+    "src/torad_tpu/models/inkling2_small/decode.py",
+    "src/torad_tpu/models/inkling2_small/dspark.py",
+    "src/torad_tpu/models/inkling2_small/forward.py",
+    "src/torad_tpu/models/inkling2_small/metadata.py",
+    "src/torad_tpu/models/inkling2_small/numerics.py",
+    "src/torad_tpu/models/inkling2_small/programs.py",
+    "src/torad_tpu/models/inkling2_small/sampling.py",
+    "src/torad_tpu/models/inkling2_small/scan.py",
+    "src/torad_tpu/models/inkling2_small/state.py",
+    "src/torad_tpu/models/inkling2_small/verification.py",
+    "src/torad_tpu/models/inkling2_small/loader/__init__.py",
+    "src/torad_tpu/models/inkling2_small/loader/device.py",
+    "src/torad_tpu/models/inkling2_small/loader/download.py",
+    "src/torad_tpu/models/inkling2_small/loader/ggml_dequant.py",
+    "src/torad_tpu/cache/__init__.py",
+    "src/torad_tpu/cache/offload/__init__.py",
+    "src/torad_tpu/cache/offload/format.py",
+    "src/torad_tpu/cache/offload/mirror.py",
+    "src/torad_tpu/cache/offload/write_through.py",
+    "src/torad_tpu/cache/paging/__init__.py",
+    "src/torad_tpu/cache/paging/allocation.py",
+    "src/torad_tpu/cache/paging/budget.py",
+    "src/torad_tpu/cache/paging/chunks.py",
+    "src/torad_tpu/cache/paging/precision.py",
+    "src/torad_tpu/cache/paging/restore.py",
+    "src/torad_tpu/cache/paging/sizing.py",
+    "src/torad_tpu/cache/paging/transfer.py",
+    "src/torad_tpu/cache/prefix/__init__.py",
+    "src/torad_tpu/cache/prefix/entries.py",
+    "src/torad_tpu/cache/prefix/inspection.py",
+    "src/torad_tpu/cache/prefix/replay.py",
+    "src/torad_tpu/cache/transcript/__init__.py",
+    "src/torad_tpu/scheduler/__init__.py",
+    "src/torad_tpu/scheduler/admission.py",
+    "src/torad_tpu/scheduler/decode.py",
+    "src/torad_tpu/scheduler/delivery.py",
+    "src/torad_tpu/scheduler/detokenizer.py",
+    "src/torad_tpu/scheduler/disconnect.py",
+    "src/torad_tpu/scheduler/dispatch.py",
+    "src/torad_tpu/scheduler/fairness.py",
+    "src/torad_tpu/scheduler/interface.py",
+    "src/torad_tpu/scheduler/interleave.py",
+    "src/torad_tpu/scheduler/loop.py",
+    "src/torad_tpu/scheduler/preemption.py",
+    "src/torad_tpu/scheduler/prefill.py",
+    "src/torad_tpu/scheduler/prefix.py",
+    "src/torad_tpu/scheduler/requests.py",
+    "src/torad_tpu/scheduler/selection.py",
+    "src/torad_tpu/scheduler/stream.py",
+    "src/torad_tpu/scheduler/policy/",
+    "src/torad_tpu/api/__init__.py",
+    "src/torad_tpu/api/activity.py",
+    "src/torad_tpu/api/admin.py",
+    "src/torad_tpu/api/admission.py",
+    "src/torad_tpu/api/app.py",
+    "src/torad_tpu/api/batches.py",
+    "src/torad_tpu/api/compaction.py",
+    "src/torad_tpu/api/diagnostics.py",
+    "src/torad_tpu/api/estimation.py",
+    "src/torad_tpu/api/generation.py",
+    "src/torad_tpu/api/handoff.py",
+    "src/torad_tpu/api/loops.py",
+    "src/torad_tpu/api/media.py",
+    "src/torad_tpu/api/preemption.py",
+    "src/torad_tpu/api/prompts.py",
+    "src/torad_tpu/api/services.py",
+    "src/torad_tpu/api/middleware/__init__.py",
+    "src/torad_tpu/api/middleware/deadline.py",
+    "src/torad_tpu/api/middleware/http.py",
+    "src/torad_tpu/api/streaming/__init__.py",
+    "src/torad_tpu/api/streaming/logprobs.py",
+    "src/torad_tpu/api/streaming/response.py",
+    "src/torad_tpu/api/streaming/stops.py",
+    "src/torad_tpu/api/streaming/turns.py",
+    "src/torad_tpu/api/streaming/utf8.py",
+    "src/torad_tpu/api/openai/__init__.py",
+    "src/torad_tpu/api/openai/chat*.py",
+    "src/torad_tpu/api/openai/completions.py",
+    "src/torad_tpu/api/openai/events.py",
+    "src/torad_tpu/api/openai/responses.py",
+    "src/torad_tpu/api/anthropic/__init__.py",
+    "src/torad_tpu/api/anthropic/breakpoints.py",
+    "src/torad_tpu/api/anthropic/citations.py",
+    "src/torad_tpu/api/anthropic/completion.py",
+    "src/torad_tpu/api/anthropic/messages.py",
+    "src/torad_tpu/api/anthropic/signatures.py",
+    "src/torad_tpu/api/anthropic/tokens.py",
+    "src/torad_tpu/api/anthropic/turn.py",
+    "src/torad_tpu/api/anthropic/wire.py",
+    "src/torad_tpu/kernels/*.py",
+    "src/torad_tpu/kernels/collectives/",
+    "src/torad_tpu/kernels/quantization/",
+    "src/torad_tpu/kernels/attention/__init__.py",
+    "src/torad_tpu/kernels/attention/*_paths.py",
+    "src/torad_tpu/kernels/attention/common.py",
+    "src/torad_tpu/kernels/attention/dispatch.py",
+    "src/torad_tpu/kernels/attention/far.py",
+    "src/torad_tpu/kernels/attention/fwht_int4.py",
+    "src/torad_tpu/kernels/attention/near.py",
+    "src/torad_tpu/kernels/attention/paged.py",
+    "src/torad_tpu/kernels/attention/prior_reference.py",
+    "src/torad_tpu/kernels/attention/quest.py",
+    "src/torad_tpu/kernels/attention/sliding_window.py",
+    "src/torad_tpu/kernels/attention/swa_decode.py",
+    "src/torad_tpu/kernels/moe/__init__.py",
+    "src/torad_tpu/kernels/moe/bitplane.py",
+    "src/torad_tpu/kernels/moe/odd4.py",
+    "src/torad_tpu/kernels/moe/placement.py",
+    "src/torad_tpu/kernels/moe/sparsecore.py",
+    "src/torad_tpu/kernels/moe/w3_layout.py",
+    "src/torad_tpu/kernels/moe/w3_reference.py",
+    "src/torad_tpu/kernels/moe/w4a8_reference.py",
+    "src/torad_tpu/kernels/primitives/__init__.py",
+    "src/torad_tpu/kernels/primitives/mixed_trunk.py",
+    "src/torad_tpu/kernels/primitives/prefill.py",
+    "src/torad_tpu/kernels/primitives/router.py",
+]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
-testpaths = ["harness", "models"]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
