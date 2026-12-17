@@ -648,12 +648,20 @@ def test_k2_chunked_prefill_n_valid_tokens_ctx100k_bitwise_and_nan_immunity():
             n_valid_tokens=a[14],
         )
 
-    hlo = (
-        jax.jit(_tpu_pallas_fn)
-        .trace(*args_base, jnp.int32(n_valid))
-        .lower(lowering_platforms=("tpu",))
-        .as_text("hlo")
+    from jax.experimental import topologies
+    from jax.sharding import Mesh
+
+    topo = topologies.get_topology_desc(
+        platform="tpu", topology_name="v5p:1x1x1", chips_per_host_bounds=(1, 1, 1), num_slices=1
     )
+    mesh = Mesh(np.asarray(topo.devices[:1]), ("d",))
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        hlo = (
+            jax.jit(_tpu_pallas_fn)
+            .trace(*args_base, jnp.int32(n_valid))
+            .lower(lowering_platforms=("tpu",))
+            .as_text("hlo")
+        )
     assert 'custom_call_target="tpu_custom_call"' in hlo
 
 

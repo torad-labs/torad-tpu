@@ -64,7 +64,8 @@ def test_same_inputs_as_smalls_first_client(matrix, tokenizer):
 
 def test_captured_trajectories_replay_actual_next_turns(tmp_path, tokenizer):
     # Build input-only fixtures from different complete public-source histories.
-    from scripts.claude_code_workload import source_pair, stdlib_chunks
+    from benchmarks.claude_code_workload import stdlib_chunks
+    from scripts.eval_mini import source_pair
 
     chunks = stdlib_chunks()
     paths, expected = [], []

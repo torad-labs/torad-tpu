@@ -26,7 +26,7 @@ from torad_tpu.config.context import DEFAULT_ADVERTISED_CONTEXT, DEFAULT_PHYSICA
 
 _Messages = list[dict[str, Any]]
 _Tools = list[dict[str, Any]] | None
-_Encode = Callable[[_Messages, _Tools, str | None], int]
+_Encode = Callable[[_Messages, _Tools, str | float | None], int]
 _CANONICAL_JSON = json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 _ALLOWED_IMAGE_MEDIA = frozenset(("image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"))
 
@@ -394,7 +394,7 @@ def _normalize_effort(body: Mapping[str, Any]) -> str | float | None:
 
 def normalize_count_tokens_body(
     body: Mapping[str, Any], *, vision_enabled: bool = True
-) -> tuple[_Messages, _Tools, str | None]:
+) -> tuple[_Messages, _Tools, str | float | None]:
     """Validate prompt-bearing fields and convert them to Inkling renderer input."""
     if not isinstance(body, Mapping):
         raise ValueError("count_tokens body must be an object")
@@ -418,7 +418,7 @@ def normalize_count_tokens_body(
     for message in messages:
         _append_message(out, message, vision_enabled=vision_enabled)
     eff_val = _normalize_effort(body)
-    return out, _normalize_tools(body.get("tools")), (str(eff_val) if eff_val is not None else None)
+    return out, _normalize_tools(body.get("tools")), eff_val
 
 
 def _nonnegative_integer(value: Any, field: str) -> int:
@@ -480,7 +480,7 @@ class AnthropicCountTokensPlannerV3:
         model: str | None,
         messages: _Messages,
         tools: _Tools,
-        effort: str | None,
+        effort: str | float | None,
         *,
         vision_enabled: bool = True,
     ) -> bytes:
@@ -499,7 +499,7 @@ class AnthropicCountTokensPlannerV3:
             del self._cache[key]
         self._expired += len(stale)
 
-    def _exact_count(self, digest: bytes, messages: _Messages, tools: _Tools, effort: str | None,
+    def _exact_count(self, digest: bytes, messages: _Messages, tools: _Tools, effort: str | float | None,
                      encode_fn: _Encode) -> tuple[int, bool]:
         with self._lock:
             entry = self._cache.get(digest)

@@ -15,7 +15,9 @@ from torad_tpu.config.cache import (
     DEFAULT_IDLE_OFFLOAD_TTL_S,
     DEFAULT_KV_DISK_GB,
     DEFAULT_QUEST_MIN_CONTEXT_TOKENS,
+    MINI_KV_MODES as MINI_KV_MODES,
     CacheEnvironment,
+    is_mini_model_source as is_mini_model_source,
     resolve_kv_mode,
 )
 from torad_tpu.config.context import resolve_advertised_context
@@ -25,6 +27,7 @@ from torad_tpu.config.environment import env_text
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8090
 DEFAULT_MODEL_ID = "inkling-2-small"
+MINI_DEFAULT_MODEL_ID = "inkling-2-mini"
 DEFAULT_COMPILE_CACHE_DIR = "~/.cache/torad-tpu-jax-cache"
 
 

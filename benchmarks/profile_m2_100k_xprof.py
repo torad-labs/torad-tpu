@@ -73,6 +73,7 @@ def collect_repo_dependencies(
         rel_paths = (
             "src/torad_tpu/models/inkling2_small/config.py",
             "src/torad_tpu/config/context.py",
+            "src/torad_tpu/kernels/defaults.py",
             "src/torad_tpu/kernels/moe/sparsecore.py",
             *(path.relative_to(repo_root).as_posix()
               for pattern in ("attention/**/*.py", "primitives/**/*.py", "collectives/**/*.py",

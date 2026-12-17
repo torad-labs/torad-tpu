@@ -538,6 +538,13 @@ def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = N
         numerical_canary = NumericalCanaryV3(prompt_tokens=(), config=NumericalCanaryConfig(interval_s=0))
     elif canary_cfg.enabled and callable(probe_fn):
         numerical_canary = NumericalCanaryV3(probe_fn, tokenizer=tokenizer, config=canary_cfg)
+    elif not canary_cfg.enabled:
+        numerical_canary = NumericalCanaryV3(tokenizer=tokenizer, config=canary_cfg)
+    if numerical_canary is not None and numerical_canary.enabled:
+        set_canary_hook = getattr(engine, "set_numerical_canary_hook", None)
+        if callable(set_canary_hook):
+            set_canary_hook(numerical_canary.record_live_nan)
+    if not runtime.http.min_message_input_tokens and canary_cfg.enabled and callable(probe_fn) and numerical_canary is not None:
         boot_res = numerical_canary.run_boot_probe()
         if not boot_res.ok:
             print(
@@ -546,12 +553,6 @@ def serve_http(runtime: ServingRuntime, *, boot_bench: dict[str, Any] | None = N
                 file=sys.stderr,
                 flush=True,
             )
-    elif not canary_cfg.enabled:
-        numerical_canary = NumericalCanaryV3(tokenizer=tokenizer, config=canary_cfg)
-    if numerical_canary is not None and numerical_canary.enabled:
-        set_canary_hook = getattr(engine, "set_numerical_canary_hook", None)
-        if callable(set_canary_hook):
-            set_canary_hook(numerical_canary.record_live_nan)
 
     use_dspark = getattr(engine, "dspark_weights", None) is not None and config.draft_depth > 0
     scheduler = AsyncLiveTPUv3Scheduler(

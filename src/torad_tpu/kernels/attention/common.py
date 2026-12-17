@@ -239,7 +239,11 @@ def _compute_rel_bias_fast(
 
     if q_len % 8 == 0 and d_rel == 16:
         # Pack 8 consecutive query offsets into a single 128-wide TPU lane (`q_len <= 32` -> `<= 4` groups!)
-        rbw_p = jnp.pad(rbw_bf16, ((7, 8), (0, 0)), constant_values=0.0)  # (1039, 16)
+        # On x86 CPUs without AVX-512 BF16, jaxlib 0.12's LLVM hits `Cannot select: v8bf16 = VBROADCAST`
+        # on a 128-wide bf16 gather inside `lax.scan`; gather in f32 on CPU and cast back to bf16 (bit-exact).
+        _cpu_safe = jax.default_backend() == "cpu" and not _has_abstract_tpu_mesh()
+        rbw_src = rbw_bf16.astype(jnp.float32) if _cpu_safe else rbw_bf16
+        rbw_p = jnp.pad(rbw_src, ((7, 8), (0, 0)), constant_values=0.0)  # (1039, 16)
         rbw_8 = jnp.concatenate(
             [rbw_p[q : q + (REL_EXTENT + 8)] for q in range(8)], axis=-1
         )  # (1032, 128) bf16 — exact TPU lane width!
@@ -249,8 +253,12 @@ def _compute_rel_bias_fast(
         valid_d0 = (k_positions[:, None, :] >= 0) & (d0 >= -7) & (d0 < REL_EXTENT)
         s_idx = jnp.where(valid_d0, d0 + 7, REL_EXTENT + 7)
         rel_128 = rbw_8[s_idx]  # (B, n_grp, W, 128) — exact 128-wide row gather!
-        rel_v = rel_128.reshape(bsz, n_grp, w_len, 8, 16)
-        r_g = r.astype(jnp.bfloat16).reshape(bsz, n_grp, 8, h_kv, g_ratio, 16)
+        if _cpu_safe:
+            rel_v = rel_128.reshape(bsz, n_grp, w_len, 8, 16)
+            r_g = r.astype(jnp.bfloat16).astype(jnp.float32).reshape(bsz, n_grp, 8, h_kv, g_ratio, 16)
+        else:
+            rel_v = rel_128.reshape(bsz, n_grp, w_len, 8, 16)
+            r_g = r.astype(jnp.bfloat16).reshape(bsz, n_grp, 8, h_kv, g_ratio, 16)
         rb = jnp.einsum(
             "bnokhr,bnwor->bknohw",
             r_g,

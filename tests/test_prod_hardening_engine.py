@@ -6,9 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from torad_tpu.cache.paging.allocation import KVPagePoolExhausted
+from torad_tpu.cache.prefix.pages import BoundarySnapshot
 from torad_tpu.cache.prefix.turns import TurnAwarePrefixCacheV3
 from torad_tpu.engine.compilation.warmer import BackgroundShapeWarmer
 from torad_tpu.engine.executor import LiveTPUv3Engine
+from torad_tpu.engine.sessions import tiering as tiering_mod
 from torad_tpu.engine.sessions.swap import hash_full_pages
 from torad_tpu.engine.watchdog import SchedulerHangWatchdogV3
 
@@ -69,7 +72,7 @@ def test_post_commit_mirror_failure_cannot_free_cache_page_or_leak_slot(monkeypa
     cache = engine.prefix_cache
     tokens = list(range(page_size))
     h, = cache.compute_page_hashes(tokens)
-    snap = runtime.BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=page_size)
+    snap = BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=page_size)
     cache.insert_or_pin_page(None, h, 17, snapshot=snap)
     engine.sessions = {"s": SimpleNamespace(
         slot_id=2, token_ids=tokens, page_table=[17, 19], cached_page_hashes=[h],
@@ -290,7 +293,7 @@ def test_materialization_protects_existing_pages_and_accounts_for_allocated_page
     engine.global_kv_mode = "int8"
     engine._free_pages = []
     engine.drain_async_reclaims = lambda: None
-    snap = runtime.BoundarySnapshot(boundary_tokens=4)
+    snap = BoundarySnapshot(boundary_tokens=4)
     payload = object()
     engine.tiered_kv = SimpleNamespace(get_restore_page=lambda _: (payload, snap))
     engine.gkv = {}
@@ -303,7 +306,7 @@ def test_materialization_protects_existing_pages_and_accounts_for_allocated_page
     engine._batch_restore_gkv_pages_fn = (
         lambda gkv, indices, pages: gkv | dict(zip(map(int, indices), pages))
     )
-    monkeypatch.setattr(runtime, "pack_host_pages_for_batch_restore", pack)
+    monkeypatch.setattr(tiering_mod, "pack_host_pages_for_batch_restore", pack)
     hashes = [h0, h1]
     assert engine.materialize_handoff_pages(hashes, pin_for_session=pin_for_session) == [17, 23]
     assert engine.gkv[23] is payload
@@ -340,7 +343,7 @@ def test_handoff_failure_returns_unpublished_pages_and_releases_all_attempted_pi
         return dict(zip(map(int, indices), pages, strict=True))
 
     engine._batch_restore_gkv_pages_fn = transfer
-    monkeypatch.setattr(runtime, "pack_host_pages_for_batch_restore", lambda pages, phys, **kw: (np.asarray(phys), pages))
+    monkeypatch.setattr(tiering_mod, "pack_host_pages_for_batch_restore", lambda pages, phys, **kw: (np.asarray(phys), pages))
     with pytest.raises(OSError, match="second transfer"):
         engine.materialize_handoff_pages(hashes, pin_for_session=True)
 
@@ -578,7 +581,7 @@ def test_page_shortage_does_not_start_device_resets_or_publish_partial_growth():
         return state
 
     engine._reset_quest_page_fn = reset
-    with pytest.raises(runtime.KVPagePoolExhausted):
+    with pytest.raises(KVPagePoolExhausted):
         engine.ensure_pages(session, 3 * size)
     assert seen == []
     assert session.page_table == [7] and engine._free_pages == [13]
@@ -683,7 +686,7 @@ def test_sync_close_refreshes_resident_pages_and_only_extracts_when_enabled(monk
         hashes = engine.prefix_cache.compute_page_hashes(tokens)
         for idx, h in enumerate(hashes):
             engine.prefix_cache.insert_or_pin_page(hashes[idx - 1] if idx else None, h, idx + 1)
-        snapshot = runtime.BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=size)
+        snapshot = BoundarySnapshot(swa_state=(), conv_state=(), boundary_tokens=size)
         engine.prefix_cache.set_snapshot(hashes[0], snapshot)
         tier.insert_page(hashes[0], make_page(0))
         if limit == 0:

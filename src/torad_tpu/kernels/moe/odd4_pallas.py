@@ -71,6 +71,7 @@ from torad_tpu.kernels.moe.w4a8_pallas import (
     _tp4_situ_from_packed_gu,
     _tp4_situ_from_packed_gu_vmem,
 )
+from torad_tpu.kernels.attention.common import _has_abstract_tpu_mesh
 from torad_tpu.kernels.defaults import MLP_GATE_SOFTCAP, MLP_UP_SOFTCAP
 
 
@@ -2478,7 +2479,7 @@ def mixed_w3w4_odd4_moe_tp4_prefill_pallas(
     # with 3-slot weight prefetch rings, 1536-col 3-strip VMEM gather, and 2-tile paired `M=64` MXU.
     use_vmem_gather = (
         (not is_interp)
-        and (jax.default_backend() == "tpu")
+        and (jax.default_backend() == "tpu" or _has_abstract_tpu_mesh())
         and (bm == 32)
         and (n_tok % 8 == 0)
         and (8 <= n_tok <= 4096)

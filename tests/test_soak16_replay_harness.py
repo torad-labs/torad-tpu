@@ -797,7 +797,8 @@ def test_soak16_dry_run_and_bench_batch_draft_depths_dry_run(
     rc_soak = rw.main(["--model", "inkling", "--concurrency", "16", "--dry-run"])
     assert rc_soak == 0
     dry_out = capsys.readouterr().out
-    assert "--permission-mode auto" in dry_out
+    assert "Plan only: 16 native clients" in dry_out
+    assert "minimum 200,000 input tokens" in dry_out
     assert "acceptEdits" not in dry_out
 
     out_json = tmp_path / "bench_kb.json"

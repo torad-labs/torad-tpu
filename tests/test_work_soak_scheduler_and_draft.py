@@ -853,8 +853,8 @@ def test_cross_review_f2_vision_prefill_warmup_and_warm_shape_padding():
     eng.warmup_shapes(tier="essential", run_dummy_exec=False, max_compile_workers=1)
 
     pb = eng.PAGE_BUCKETS[0]
-    # Essential warmup with vision_encoder present MUST warm (True, 1, 2048, pb, "last", True, "vision")!
-    assert (True, 1, 2048, pb, "last", True, "vision") in caches["prefill"]
+    # Essential warmup with vision_encoder present MUST warm (True, 1, 4096, pb, "last", True, "vision")!
+    assert (True, 1, 4096, pb, "last", True, "vision") in caches["prefill"]
     # Even if text Q=512 + commit (1, 512) are warm, vision Q=512 is NOT warm yet!
     caches["prefill"][(True, 1, 512, pb, "last", True)] = _fake_program("prefill", (True, 1, 512, pb, "last", True))
     caches["prefill_commit"][(1, 512)] = _fake_program("prefill_commit", (1, 512))
@@ -1271,7 +1271,10 @@ def test_warm_4k_bypass_deep_cold_srtf_and_chunked_tier2_restore(stepped_schedul
     sched = stepped_scheduler(eng, tok, use_dspark=False, max_batch_size=8)
     now_p = time.perf_counter()
     j_long = sched_mod._PrefillJob(
-        req=SimpleNamespace(req_id="rL", prompt_tokens=[1] * 170_000, temperature=0.0, top_p=1.0, cancelled=threading.Event(), created_at=now_p - 5.0),
+        req=sched_mod._PendingRequest(
+            req_id="rL", prompt_tokens=[1] * 170_000, max_tokens=4, temperature=0.0, top_p=1.0,
+            stop_strings=(), out_queue=sched_mod._AsyncOutQueue(), loop=None, created_at=now_p - 5.0,
+        ),
         session_id="deep_long",
         cached_tokens=0,
     )

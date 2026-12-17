@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tests.support.engines import NoPrefillReservations
+from torad_tpu.cache.paging.allocation import KVPagePoolExhausted
 from torad_tpu.scheduler.interleave import (
     PrefillStormGuard,
     choose_prefill_pass_indices,
@@ -585,7 +586,7 @@ def test_decode_cannot_steal_pages_reserved_for_in_progress_prefill():
         session_id="dec", slot_id=1, token_ids=[2] * size, page_table=[2]
     )
     # Reported as this one session's shortage, so the scheduler pauses it alone.
-    with pytest.raises(runtime.KVPagePoolExhausted) as starved:
+    with pytest.raises(KVPagePoolExhausted) as starved:
         eng.ensure_pages(eng.sessions["dec"], size + 1, respect_prefill_reservations=True)
     assert starved.value.session_ids == ("dec",)
     # Both reserved pages remain intact for the in-progress prefill!
@@ -683,7 +684,7 @@ def test_decoder_starved_by_prefill_reservation_at_dispatch_pauses_alone():
     )
 
     # The engine names only the starved row, before any device work, and keeps the reservation.
-    with pytest.raises(runtime.KVPagePoolExhausted) as starved:
+    with pytest.raises(KVPagePoolExhausted) as starved:
         eng.submit_plain_step(["dec_ok", "dec_blocked"], [5, 5])
     assert starved.value.session_ids == ("dec_blocked",)
     assert eng._free_pages == [10, 11]

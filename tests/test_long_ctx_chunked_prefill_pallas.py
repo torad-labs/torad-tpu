@@ -148,6 +148,8 @@ def test_long_ctx_far_prefill_pallas_interpret_parity_and_nan_immunity(
     layer_idx = jnp.int32(1) if num_layers is not None else None
     scale = 1.0 / math.sqrt(HEAD_DIM)
 
+    # Native INT8xINT8 MXU QK (`int8_qk=True`) quantizes Q per-row into INT8 vs BF16 Q in `_far_splitk_ref`.
+    tol = 5e-2 if kv_dtype == jnp.int8 else 1e-2
     res = check_interpret(
         lambda *a: long_ctx_far_prefill_pallas(
             *a, layer_idx=layer_idx, scale=scale, use_pallas=True
@@ -156,8 +158,8 @@ def test_long_ctx_far_prefill_pallas_interpret_parity_and_nan_immunity(
             *a, layer_idx=layer_idx, scale=scale, use_pallas=False
         ),
         (q_h, kp, vp, ks, vs, bt, nfar),
-        rtol=1e-2,
-        atol=1e-2,
+        rtol=tol,
+        atol=tol,
         detect_races=True,
         out_of_bounds_reads="raise",
     )

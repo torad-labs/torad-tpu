@@ -66,51 +66,16 @@ from torad_tpu.config.speculation import (
     resolve_draft_k_for_batch,
 )
 
+from torad_tpu.config.server import (
+    MINI_DEFAULT_MODEL_ID as MINI_DEFAULT_MODEL_ID,
+    MINI_KV_MODES as MINI_KV_MODES,
+    is_mini_model_source as is_mini_model_source,
+)
+
 _LOGGER = logging.getLogger(__name__)
 
-MINI_DEFAULT_MODEL_ID: str = "inkling-2-mini"
-MINI_KV_MODES: tuple[str, ...] = ("int8", "bf16")
 MINI_PRIMARY_PREFILL_CHUNK: int = 2048
 _DEFAULT_MINI_PAGES_FALLBACK: int = 1280
-
-
-def is_mini_model_source(model_source: str | None) -> bool:
-    """Detect whether `--model` points at an Inkling 2 Mini checkpoint (no JAX import)."""
-    if not model_source:
-        return False
-    raw = str(model_source).strip()
-    if not raw:
-        return False
-    low = raw.lower().rstrip("/")
-    if low.endswith(".gguf"):
-        return False
-
-    # 1. Inspect local `config.json` when available (authoritative check).
-    if not low.startswith(("http://", "https://", "gs://", "s3://")):
-        p = Path(raw).expanduser()
-        cfg_candidates: list[Path] = []
-        if p.is_dir():
-            cfg_candidates.append(p / "config.json")
-        elif p.is_file():
-            if p.name == "config.json":
-                cfg_candidates.append(p)
-            elif p.suffix.lower() == ".safetensors":
-                cfg_candidates.append(p.parent / "config.json")
-        for cfg_path in cfg_candidates:
-            if cfg_path.is_file():
-                try:
-                    doc = json.loads(cfg_path.read_text(encoding="utf-8"))
-                    if isinstance(doc, Mapping):
-                        tc = doc.get("text_config")
-                        if isinstance(tc, Mapping) and tc.get("model_type") == "inkling2_loop_text":
-                            return True
-                        return doc.get("model_type") == "inkling2_loop_text"
-                except (OSError, ValueError, TypeError):
-                    _LOGGER.debug("Ignoring unreadable config.json at %s", cfg_path)
-
-    # 2. Remote URL / HF repo shorthand heuristic (`thinkingmachines/Inkling-2-Mini...`).
-    path_no_q = low.split("?", 1)[0].split("@", 1)[0]
-    return any(tok in path_no_q for tok in ("inkling-2-mini", "inkling2-mini", "inkling2_mini"))
 
 
 def _sample_from_logits_host(
