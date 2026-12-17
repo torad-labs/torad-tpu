@@ -318,7 +318,7 @@ def _run_lookahead_chunk_pipeline(
     col_slices: list[tuple[jax.Array, jax.Array]],
     collective_fn: Callable[[jax.Array], jax.Array],
     *,
-    out_dtype: jnp.dtype,
+    out_dtype: DTypeLike,
     use_barrier: bool,
 ) -> jax.Array:
     """Execute 1-chunk-lookahead overlapped MXU GEMM + ICI collective pipeline.
