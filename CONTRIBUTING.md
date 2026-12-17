@@ -17,11 +17,12 @@ uv pip install -e ".[dev,build]"
 
 ## Long-context Claude Code acceptance
 
-The only workload for testing or benchmarking this project is a live Claude Code session doing
-multi-turn coding work on the target TPU. The minimum is **200,000 input tokens per request**,
-not a maximum window, a fleet average, or the length after several turns. Do not use a smaller
-trial, synthetic HTTP traffic, CPU tests, or kernel timings instead. If the real workload is
-unavailable, record **not verified**.
+For end-to-end serving acceptance claims (milestones, releases, and serving-throughput numbers),
+the qualifying workload is a live Claude Code session doing multi-turn coding work on the target
+TPU with at least **200,000 input tokens per request** (not a maximum window, a fleet average, or
+the length after several turns). Targeted TPU kernel benchmarks, parity checks, XProf profiles,
+and unit/invariant tests are encouraged for daily iteration, but they never substitute for live
+end-to-end acceptance; if the live run was not performed, record **not verified**.
 
 Use an **isolated** four-chip v5p-8 TPU server and a trusted local checkout with native Claude Code and
 seatd. Set `TORAD_TPU_MIN_MESSAGE_INPUT_TOKENS=200000` on that server before startup. The Messages
