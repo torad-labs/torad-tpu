@@ -69,6 +69,10 @@ from torad_tpu.models.inkling2_mini.moe_ep4_pallas import (
     mini_ep4_router_moe_forward,
     psum_f32_to_bf16,
 )
+from torad_tpu.models.inkling2_mini.prefill_kv_pallas import (
+    prefill_update_global_kv_pages_pallas,
+    prefill_update_swa_ring_pallas,
+)
 from torad_tpu.models.inkling2_mini.sharding import mini_tp4_kv_specs, mini_tp4_weight_specs
 from torad_tpu.models.inkling2_mini.spec import (
     CORE_START,
@@ -1405,6 +1409,9 @@ def _mini_tp4_prefill_body(
             phys_pages,
             page_offs,
             use_pallas=use_pallas,
+            prefill_block_table=block_table,
+            prefill_start_pos=start_pos,
+            prefill_n_valid=n_valid,
         )
     # Only a terminal chunk needs the vocabulary projection. Keep tap 48 and
     # both cache commits unconditional; readout is replicated across all chips.
@@ -1457,14 +1464,18 @@ def _apply_prefill_kv_updates(
     valid_all = idx < n_valid
     # For SWA ring (width 1024), only the last <=1024 valid tokens remain in window.
     valid_swa = valid_all & (idx >= jnp.maximum(jnp.int32(0), n_valid - jnp.int32(SLIDING_WINDOW_SIZE)))
+    use_prefill_kv_pallas = (
+        _should_use_pallas(use_pallas)
+        and (kv.swa_k_ring.dtype == jnp.int8)
+        and (kv.k_pages.dtype == jnp.int8)
+    )
 
-    # 1. SWA ring update (Pallas DMA for T<=16, contiguous-index `scatter_swa_ring_masked` for T>16
-    #    so XLA never inserts full-pool transpose copies on non-adjacent `[:, slot, :, off, :]` slices).
-    swa_k_5d = swa_k.transpose(0, 2, 1, 3)[:, None]
-    swa_v_5d = swa_v.transpose(0, 2, 1, 3)[:, None]
-    swa_ks_4d = swa_ksc.transpose(0, 2, 1)[:, None]
-    swa_vs_4d = swa_vsc.transpose(0, 2, 1)[:, None]
+    # 1. SWA ring update (aliased in-place Pallas block-DMA for T>16 eliminates multi-GB XLA pool copies).
     if t_len <= 16:
+        swa_k_5d = swa_k.transpose(0, 2, 1, 3)[:, None]
+        swa_v_5d = swa_v.transpose(0, 2, 1, 3)[:, None]
+        swa_ks_4d = swa_ksc.transpose(0, 2, 1)[:, None]
+        swa_vs_4d = swa_vsc.transpose(0, 2, 1)[:, None]
         # update_swa_ring_v3 expects k_new_q: (L, B, H_kv, Q, D) and k_new_sc: (L, B, H_kv, Q).
         swa_kr, swa_vr, swa_ks, swa_vs, swa_rp = update_swa_ring_v3(
             kv.swa_k_ring, kv.swa_v_ring, kv.swa_k_sc, kv.swa_v_sc,
@@ -1472,7 +1483,17 @@ def _apply_prefill_kv_updates(
             slot_id.reshape(1), positions[None, :], valid_swa[None, :],
             swa_ring_pos=kv.swa_ring_pos, use_pallas=use_pallas,
         )
+    elif use_prefill_kv_pallas:
+        swa_kr, swa_vr, swa_ks, swa_vs, swa_rp = prefill_update_swa_ring_pallas(
+            kv.swa_k_ring, kv.swa_v_ring, kv.swa_k_sc, kv.swa_v_sc, kv.swa_ring_pos,
+            swa_k, swa_v, swa_ksc, swa_vsc,
+            slot_id, positions[0], n_valid,
+        )
     else:
+        swa_k_5d = swa_k.transpose(0, 2, 1, 3)[:, None]
+        swa_v_5d = swa_v.transpose(0, 2, 1, 3)[:, None]
+        swa_ks_4d = swa_ksc.transpose(0, 2, 1)[:, None]
+        swa_vs_4d = swa_vsc.transpose(0, 2, 1)[:, None]
         swa_kr, swa_vr, swa_ks, swa_vs, swa_rp = scatter_swa_ring_masked(
             kv.swa_k_ring, kv.swa_v_ring, kv.swa_k_sc, kv.swa_v_sc, kv.swa_ring_pos,
             swa_k_5d, swa_v_5d, swa_ks_4d, swa_vs_4d,
@@ -1480,23 +1501,29 @@ def _apply_prefill_kv_updates(
             ring_size=SLIDING_WINDOW_SIZE,
         )
 
-    # 2. Global KV page update (Pallas DMA for T<=256, contiguous-index `scatter_global_kv_masked`
-    #    for T>256 so XLA updates the donated pool in-place with zero multi-GB layout copy!).
-    log_pages = jnp.clip(positions // PAGE_SIZE, 0, block_table.shape[0] - 1)
-    phys_pages = block_table[log_pages]
-    page_offs = positions % PAGE_SIZE
-    if t_len <= 256:
-        kp, vp, ks, vs = update_global_kv_pages_v3(
-            kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
-            glob_k, glob_v, phys_pages, page_offs, valid_all,
-            k_new_sc=glob_ksc, v_new_sc=glob_vsc, use_pallas=use_pallas,
-        )
-    else:
-        kp, vp, ks, vs = scatter_global_kv_masked(
+    # 2. Global KV page update (aliased in-place Pallas block-DMA for T>16 eliminates multi-GB pool copies).
+    if t_len > 16 and use_prefill_kv_pallas:
+        kp, vp, ks, vs = prefill_update_global_kv_pages_pallas(
             kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
             glob_k, glob_v, glob_ksc, glob_vsc,
-            phys_pages, page_offs, valid_all,
+            block_table, positions[0], n_valid,
         )
+    else:
+        log_pages = jnp.clip(positions // PAGE_SIZE, 0, block_table.shape[0] - 1)
+        phys_pages = block_table[log_pages]
+        page_offs = positions % PAGE_SIZE
+        if t_len <= 256:
+            kp, vp, ks, vs = update_global_kv_pages_v3(
+                kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
+                glob_k, glob_v, phys_pages, page_offs, valid_all,
+                k_new_sc=glob_ksc, v_new_sc=glob_vsc, use_pallas=use_pallas,
+            )
+        else:
+            kp, vp, ks, vs = scatter_global_kv_masked(
+                kv.k_pages, kv.v_pages, kv.k_scales, kv.v_scales,
+                glob_k, glob_v, glob_ksc, glob_vsc,
+                phys_pages, page_offs, valid_all,
+            )
 
     # 3. ShortConv 3->4 padded slot updates.
     def _pad4(arr3: jax.Array) -> jax.Array:

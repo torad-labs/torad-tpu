@@ -35,6 +35,7 @@ from torad_tpu.models.inkling2_mini.kernels_fast import (
     mini_dspark_markov_logits_pallas,
 )
 from torad_tpu.models.inkling2_mini.moe_ep4_pallas import _should_use_pallas
+from torad_tpu.models.inkling2_mini.prefill_kv_pallas import prefill_update_global_kv_pages_pallas
 from torad_tpu.models.inkling2_mini.spec import (
     FINAL_LOGIT_SOFTCAPPING,
     HEAD_DIM,
@@ -567,6 +568,9 @@ def dspark_commit_tp4(
     write_page_offs: jax.Array,  # (B, T) int32
     *,
     use_pallas: bool | None = None,
+    prefill_block_table: jax.Array | None = None,
+    prefill_start_pos: jax.Array | None = None,
+    prefill_n_valid: jax.Array | None = None,
 ) -> MiniDSparkKVCache:
     """Commit accepted target taps into Mini's split DSpark KV cache + per-slot `last_f_rnn`."""
     bsz, t_len = int(target_features.shape[0]), int(target_features.shape[1])
@@ -641,7 +645,28 @@ def dspark_commit_tp4(
             flat_pp = write_phys_pages.reshape(n_tok)
             flat_po = write_page_offs.reshape(n_tok)
             flat_val = valid_mask.reshape(n_tok)
-            if n_tok <= 256:
+            if (
+                bsz == 1
+                and t_len > 16
+                and _should_use_pallas(use_pallas)
+                and prefill_block_table is not None
+                and prefill_start_pos is not None
+                and prefill_n_valid is not None
+            ):
+                k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = prefill_update_global_kv_pages_pallas(
+                    k_pages_glob,
+                    v_pages_glob,
+                    k_scales_glob,
+                    v_scales_glob,
+                    flat_k,
+                    flat_v,
+                    flat_ks,
+                    flat_vs,
+                    prefill_block_table,
+                    prefill_start_pos,
+                    prefill_n_valid,
+                )
+            elif n_tok <= 256:
                 k_pages_glob, v_pages_glob, k_scales_glob, v_scales_glob = update_global_kv_pages_v3(
                     k_pages_glob,
                     v_pages_glob,
