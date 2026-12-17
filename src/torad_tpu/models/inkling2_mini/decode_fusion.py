@@ -1274,7 +1274,11 @@ def _update_swa_ring_half_unstacked_b1_pallas(
     def _kfn(meta_s, p01_hbm, _ring_in, *rest):
         src_refs = rest[:n_layers]
         ring_out = rest[n_layers]
-        dst0_vmem, dst1_vmem, src_vmem, p01_vmem, sem = rest[n_layers + 1 :]
+        dst0_vmem = rest[n_layers + 1]
+        dst1_vmem = rest[n_layers + 2]
+        src_vmem = rest[n_layers + 3]
+        p01_vmem = rest[n_layers + 4]
+        sem = rest[n_layers + 5]
         tc = pl.program_id(0)
         slot = meta_s[0]
         t0 = meta_s[1]
@@ -1385,8 +1389,15 @@ def _update_swa_scales_unstacked_b1_pallas(
 
     def _kfn(meta_s, s01_hbm, _ks_in, _vs_in, *rest):
         src_refs = rest[:n_layers]
-        ks_out, vs_out = rest[n_layers], rest[n_layers + 1]
-        kst0_vmem, vst0_vmem, kst1_vmem, vst1_vmem, src_vmem, s01_vmem, sem = rest[n_layers + 2 :]
+        ks_out = rest[n_layers]
+        vs_out = rest[n_layers + 1]
+        kst0_vmem = rest[n_layers + 2]
+        vst0_vmem = rest[n_layers + 3]
+        kst1_vmem = rest[n_layers + 4]
+        vst1_vmem = rest[n_layers + 5]
+        src_vmem = rest[n_layers + 6]
+        s01_vmem = rest[n_layers + 7]
+        sem = rest[n_layers + 8]
         tc = pl.program_id(0)
         slot = meta_s[0]
         sc0 = meta_s[1]
@@ -1595,12 +1606,20 @@ def update_global_kv_pages_unstacked_b1_pallas(
         kq_refs = rest[:n_layers]
         vq_refs = rest[n_layers : 2 * n_layers]
         kvsc_refs = rest[2 * n_layers : 3 * n_layers]
-        kp_out, vp_out, ks_out, vs_out = rest[3 * n_layers : 3 * n_layers + 4]
-        (
-            kt_vmem, vt_vmem, kst_vmem, vst_vmem,
-            ksrc_vmem, vsrc_vmem, scsrc_vmem,
-            cur_smem, sem,
-        ) = rest[3 * n_layers + 4 :]
+        base = 3 * n_layers
+        kp_out = rest[base]
+        vp_out = rest[base + 1]
+        ks_out = rest[base + 2]
+        vs_out = rest[base + 3]
+        kt_vmem = rest[base + 4]
+        vt_vmem = rest[base + 5]
+        kst_vmem = rest[base + 6]
+        vst_vmem = rest[base + 7]
+        ksrc_vmem = rest[base + 8]
+        vsrc_vmem = rest[base + 9]
+        scsrc_vmem = rest[base + 10]
+        cur_smem = rest[base + 11]
+        sem = rest[base + 12]
         tc = pl.program_id(0)
         src_rows = lax.broadcasted_iota(jnp.int32, (h_kv, 8, HEAD_DIM), 1)
         dst_rows = lax.broadcasted_iota(jnp.int32, (h_kv, tr_dst, HEAD_DIM), 1)
